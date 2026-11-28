@@ -76,6 +76,38 @@ fn bytes_of(encoded: &crate::encode::Encoded, out: &mut Vec<u8>) {
     out.extend_from_slice(format!("{unknown:?}").as_bytes());
 }
 
+/// The process's private bytes and its peak working set, in MB (Windows only; zeros elsewhere).
+fn memory_mb() -> (f64, f64) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut Counters, cb: u32) -> i32;
+        }
+        let mut counters = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Default::default() };
+        // Safe: the counters are ours and sized as the call is told.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        if ok != 0 {
+            return (counters.pagefile_usage as f64 / 1e6, counters.peak_working_set_size as f64 / 1e6);
+        }
+    }
+    (0.0, 0.0)
+}
+
 pub fn main(args: &[String]) {
     let reg = Reg::load(&args[0]).unwrap_or_else(|e| {
         eprintln!("regulation: {e}");
@@ -137,11 +169,7 @@ pub fn main(args: &[String]) {
             cache.misses,
             cache.sizes()
         );
-        let [hits, misses] = encoder.row_counts();
-        println!(
-            "row cache over the fills: hits {hits} misses {misses}; a Pokemon is {} bytes inline",
-            std::mem::size_of::<crate::position::Pokemon>()
-        );
+        println!("Pokemon rows over the fills (row_counts): {:?}", encoder.row_counts());
     }
     if let Some(path) = flag("--write") {
         std::fs::write(&path, &bytes).expect("the reference");
@@ -165,6 +193,7 @@ pub fn main(args: &[String]) {
     }
 
     for round in 0..repeat {
+        let (private_before, _) = memory_mb();
         let encoder = Encoder::new(&reg);
         let started = Instant::now();
         for (rules, leaves) in &fills {
@@ -173,11 +202,16 @@ pub fn main(args: &[String]) {
         }
         let seconds = started.elapsed().as_secs_f64();
         let bind = encoder.take_bind_us() / 1e6;
+        // What the encoder still holds after the fills (its caches), as the process's private
+        // bytes grew over the round.
+        let (private_after, peak) = memory_mb();
         println!(
-            "round {round}: {:.3} us/position ({:.3} s), bind {:.3} us/position",
+            "round {round}: {:.3} us/position ({:.3} s), bind {:.3} us/position, private bytes +{:.1} MB, peak working set {:.0} MB",
             seconds / positions as f64 * 1e6,
             seconds,
-            bind / positions as f64 * 1e6
+            bind / positions as f64 * 1e6,
+            private_after - private_before,
+            peak
         );
     }
     if args.iter().any(|a| a == "--parts") {

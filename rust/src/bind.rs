@@ -219,11 +219,6 @@ pub struct BindCache {
     fields: HashMap<Box<[u64]>, (u64, Rc<FieldState>), WordBuild>,
     mons: HashMap<Box<[u64]>, Rc<MonEntry>, WordBuild>,
     pairs: HashMap<[u64; 7], Rc<PairValue>, WordBuild>,
-    /// IKA-472: `mons`' entries again under the whole Pokemon (its derived `==`, every
-    /// field), found without building the key words. `mon_words` reads the Pokemon alone,
-    /// so an equal Pokemon has the same entry. Emptied with `mons`, and on its own when full.
-    whole: HashMap<u64, Vec<(Pokemon, Rc<MonEntry>)>, WordBuild>,
-    whole_len: usize,
     words: Words,
     /// The numbers given to Pokemon and fields, never reused (not even after emptying),
     /// so a pair's key can never name a Pokemon it was not made for.
@@ -234,8 +229,6 @@ pub struct BindCache {
 
 /// Entries of each map before all three are emptied (about 30 MB at most per process).
 const CACHE_LIMIT: usize = 1 << 17;
-/// Entries of `whole` before it is emptied (a Pokemon each, about 20 MB).
-const WHOLE_LIMIT: usize = 1 << 15;
 
 impl BindCache {
     fn check_size(&mut self) {
@@ -243,12 +236,6 @@ impl BindCache {
             self.fields.clear();
             self.mons.clear();
             self.pairs.clear();
-            self.whole.clear();
-            self.whole_len = 0;
-        }
-        if self.whole_len > WHOLE_LIMIT {
-            self.whole.clear();
-            self.whole_len = 0;
         }
     }
 
@@ -577,17 +564,6 @@ impl<T> std::ops::Index<usize> for Two<T> {
     }
 }
 
-/// Whether `whole` holds this Pokemon's entry: equal by the derived `==`. Built with
-/// `ika472-whole-control`, only the species is compared, so an entry is taken from a different
-/// Pokemon (the positive control of `encode-bench --check`).
-#[inline]
-fn same_whole(kept: &Pokemon, mon: &Pokemon) -> bool {
-    #[cfg(feature = "ika472-whole-control")]
-    return kept.species == mon.species;
-    #[cfg(not(feature = "ika472-whole-control"))]
-    return kept == mon;
-}
-
 /// One live active Pokemon of a position.
 struct Active {
     index: usize,
@@ -665,13 +641,7 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
                 continue;
             }
             let entry = match cache.as_deref_mut() {
-                Some(cache) => 'entry: {
-                    let hash = crate::encode::pokemon_hash(mon, false);
-                    if let Some(list) = cache.whole.get(&hash) {
-                        if let Some((_, entry)) = list.iter().find(|(kept, _)| same_whole(kept, mon)) {
-                            break 'entry Some(entry.clone());
-                        }
-                    }
+                Some(cache) => {
                     let mut words = std::mem::take(&mut cache.words);
                     mon_words(&mut words, mon);
                     let found = cache.mons.get(&words.0[..]).cloned();
@@ -687,10 +657,6 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
                         },
                     };
                     cache.words = words;
-                    if let Some(entry) = &entry {
-                        cache.whole.entry(hash).or_default().push(((**mon).clone(), entry.clone()));
-                        cache.whole_len += 1;
-                    }
                     entry
                 }
                 None => Battler::from_pokemon(reg, mon).ok().map(|battler| {

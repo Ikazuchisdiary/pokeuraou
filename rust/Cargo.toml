@@ -35,11 +35,9 @@ default = ["mimalloc"]
 encode-count = []
 # IKA-472: every fill's leaves written to $POKEURAOU_ENCODE_DUMP, for `encode-bench`. Off by default.
 encode-dump = []
-# IKA-472's positive controls: the row cache (`ika472-row-control`) or the bind cache's Pokemon
-# under the whole Pokemon (`ika472-whole-control`) takes an entry of the same species without
-# comparing the rest. Never for use; `encode-bench --check` has to report a difference.
+# IKA-472's positive control: a Pokemon row is copied from another Pokemon of the same species
+# without comparing the rest. Never for use; `encode-bench --check` has to report a difference.
 ika472-row-control = []
-ika472-whole-control = []
 mimalloc = ["dep:mimalloc"]
 # IKA-470: dump every LP the port solves to $POKEURAOU_LP_DUMP.<pid> (one in $POKEURAOU_LP_DUMP_EVERY),
 # and the `lp-bench` command that solves a dump under HiGHS option sets. Off by default.

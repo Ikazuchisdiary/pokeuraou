@@ -254,48 +254,26 @@ pub struct EncodeRules {
 /// `String` key cost two allocations a Pokemon row).
 type StatCache = HashMap<(IdKey, IdKey, [i64; 6]), [f64; 6], crate::bind::WordBuild>;
 
-/// IKA-472: Pokemon rows already written, kept from one call to the next under the whole
-/// Pokemon and its side's `mega_used`. A row (its ids and its numbers) reads only those, the
-/// encoder's vocabulary and regulation, and the rule; revision 1 of the rule also reads the
-/// side's `mega_capable_slots`, so it never uses this cache. Two Pokemon are the same entry
-/// only when they are equal by the derived `==`, which compares every field; the hash below
-/// reads a few of them, and a collision costs a comparison that fails.
+/// IKA-472: inside one call of `encode_positions_with`, a Pokemon row is written once and copied
+/// to every later row of an equal Pokemon. A row (its ids and its numbers) reads only the
+/// Pokemon, its side's `mega_used`, the encoder's vocabulary and regulation, and the rule;
+/// revision 1 of the rule also reads the side's `mega_capable_slots`, so it never copies. Two
+/// Pokemon are equal when they are one `Rc`, or by the derived `==`, which compares every field;
+/// the hash below reads a few of the fields, and a collision costs a comparison that fails.
+/// Nothing is kept from one call to the next.
 ///
 /// Of a fill's Pokemon rows, about 92% were a Pokemon equal to another row of the same fill
 /// (records/IKA-472.md).
-#[derive(Default)]
-pub(crate) struct RowCache {
-    by_hash: HashMap<u64, Vec<u32>, crate::bind::WordBuild>,
-    entries: Vec<RowEntry>,
-    /// Rows found here and rows written afresh, since the encoder was made.
-    pub(crate) hits: usize,
-    pub(crate) misses: usize,
-}
 
-struct RowEntry {
-    mon: Pokemon,
-    mega_used: bool,
-    /// species, ability, item, the four moves.
-    ids: [i32; 7],
-    row: Box<[f32]>,
-    /// The unknown volatiles the row counted, each once a time it is written.
-    unknown: Vec<String>,
-}
-
-/// Entries before the row cache is emptied (a row of about 100 numbers and a Pokemon each,
-/// under 30 MB).
-const ROW_CACHE_LIMIT: usize = 1 << 15;
-
-/// The row cache's hash (and the bind cache's, `bind::BindCache::whole`): a few words of what
-/// varies between the Pokemon of a game.
+/// The hash of those copies: a few words of what varies between the Pokemon of a game.
 pub(crate) fn pokemon_hash(mon: &Pokemon, mega_used: bool) -> u64 {
     use std::hash::Hasher;
     let mut h = crate::bind::WordHasher::default();
     let first = |id: Id| id.words()[0] ^ id.words()[1].rotate_left(29);
     h.write_u64(first(mon.species));
-    // The positive controls (`same_pokemon`, `bind::same_whole`) hash the species alone, so a
-    // Pokemon of the same species meets the comparison they weaken.
-    #[cfg(any(feature = "ika472-row-control", feature = "ika472-whole-control"))]
+    // The positive control (`same_pokemon`) hashes the species alone, so a Pokemon of the same
+    // species meets the comparison it weakens.
+    #[cfg(feature = "ika472-row-control")]
     return {
         let _ = mega_used;
         h.finish()
@@ -330,8 +308,8 @@ pub(crate) fn pokemon_hash(mon: &Pokemon, mega_used: bool) -> u64 {
     h.finish()
 }
 
-/// Whether two Pokemon are one entry of the row cache: equal by the derived `==`. Built with
-/// `ika472-row-control`, only the species is compared, so a row is taken from a different
+/// Whether a row may be copied from `kept` to `mon`: equal by the derived `==`. Built with
+/// `ika472-row-control`, only the species is compared, so a row is copied from a different
 /// Pokemon (the positive control of `encode-bench --check`).
 #[inline]
 fn same_pokemon(kept: &Pokemon, mon: &Pokemon) -> bool {
@@ -339,33 +317,6 @@ fn same_pokemon(kept: &Pokemon, mon: &Pokemon) -> bool {
     return kept.species == mon.species;
     #[cfg(not(feature = "ika472-row-control"))]
     return kept == mon;
-}
-
-impl RowCache {
-    /// The entry equal to (`mon`, `mega_used`), counted as a hit or a miss.
-    fn find(&mut self, hash: u64, mon: &Pokemon, mega_used: bool) -> Option<&RowEntry> {
-        let entries = &self.entries;
-        let found = self.by_hash.get(&hash).and_then(|list| {
-            list.iter()
-                .map(|k| &entries[*k as usize])
-                .find(|entry| entry.mega_used == mega_used && same_pokemon(&entry.mon, mon))
-        });
-        if found.is_some() {
-            self.hits += 1;
-        } else {
-            self.misses += 1;
-        }
-        found
-    }
-
-    fn insert(&mut self, hash: u64, entry: RowEntry) {
-        if self.entries.len() >= ROW_CACHE_LIMIT {
-            self.entries.clear();
-            self.by_hash.clear();
-        }
-        self.by_hash.entry(hash).or_default().push(self.entries.len() as u32);
-        self.entries.push(entry);
-    }
 }
 
 pub struct Encoder<'a> {
@@ -376,20 +327,20 @@ pub struct Encoder<'a> {
     stats: std::cell::RefCell<StatCache>,
     /// IKA-429: the bind columns' pair rolls, under exact keys (`bind::BindCache`).
     pub bind_cache: std::cell::RefCell<crate::bind::BindCache>,
-    /// IKA-472: Pokemon rows under the whole Pokemon (`RowCache`).
-    rows: std::cell::RefCell<RowCache>,
+    /// IKA-472: rows copied from the same `Rc`, rows copied from an equal Pokemon, and rows
+    /// written, since the encoder was made.
+    row_counts: std::cell::Cell<[usize; 3]>,
     /// Microseconds spent on the bind columns since the last `take_bind_us`.
     bind_us: std::cell::Cell<f64>,
 }
 
 /// An `Encoder` without its regulation (`Encoder::into_parts`): the vocabulary, the widths and
-/// the three caches.
+/// the two caches.
 pub struct EncoderParts {
     vocab: Vocabulary,
     widths: Widths,
     stats: StatCache,
     bind_cache: crate::bind::BindCache,
-    rows: RowCache,
 }
 
 impl<'a> Encoder<'a> {
@@ -413,7 +364,7 @@ impl<'a> Encoder<'a> {
             widths,
             stats: Default::default(),
             bind_cache: Default::default(),
-            rows: Default::default(),
+            row_counts: Default::default(),
             bind_us: Default::default(),
         }
     }
@@ -426,7 +377,6 @@ impl<'a> Encoder<'a> {
             widths: self.widths,
             stats: self.stats.into_inner(),
             bind_cache: self.bind_cache.into_inner(),
-            rows: self.rows.into_inner(),
         }
     }
 
@@ -438,15 +388,15 @@ impl<'a> Encoder<'a> {
             widths: parts.widths,
             stats: std::cell::RefCell::new(parts.stats),
             bind_cache: std::cell::RefCell::new(parts.bind_cache),
-            rows: std::cell::RefCell::new(parts.rows),
+            row_counts: Default::default(),
             bind_us: Default::default(),
         }
     }
 
-    /// The row cache's hits and misses so far (IKA-472).
-    pub fn row_counts(&self) -> [usize; 2] {
-        let rows = self.rows.borrow();
-        [rows.hits, rows.misses]
+    /// Rows copied from the same `Rc`, rows copied from an equal Pokemon, and rows written,
+    /// so far (IKA-472).
+    pub fn row_counts(&self) -> [usize; 3] {
+        self.row_counts.get()
     }
 
     /// The bind columns' microseconds since the last call (IKA-429), for a fill's header.
@@ -577,8 +527,14 @@ impl<'a> Encoder<'a> {
             unknown_volatiles: HashMap::new(),
         });
 
-        // Where each (Pokemon address, `mega_used`) was first written, by its flat row.
-        let mut written: HashMap<(usize, bool), usize, crate::bind::WordBuild> = HashMap::default();
+        // Rows written in this call (`pokemon_hash`), by flat row: under the Pokemon's address
+        // and its side's `mega_used` (the positions are borrowed for the whole call, so an
+        // address names one Pokemon here), and under the hash of the Pokemon. A row that
+        // counted an unknown volatile is in neither, so it is written, and counted, again.
+        let mut by_address: HashMap<(usize, bool), usize, crate::bind::WordBuild> = HashMap::default();
+        let mut by_content: HashMap<u64, Vec<usize>, crate::bind::WordBuild> = HashMap::default();
+        let mut counts = self.row_counts.get();
+        let width = self.widths.mon;
         for (b, position) in positions.iter().enumerate() {
             let field_at = b * self.widths.field;
             timed!(1, self.encode_field(&mut out.field[field_at..field_at + self.widths.field], position));
@@ -591,47 +547,39 @@ impl<'a> Encoder<'a> {
                 ));
                 for (p, one_mon) in one_side.pokemon.iter().take(m).enumerate() {
                     let flat = (b * 2 + s) * m + p;
-                    // IKA-472: a row already written for this same `Rc` is copied. The
-                    // positions are borrowed for the whole call, so an address names one
-                    // Pokemon here. The row reads the Pokemon, its side's `mega_used` and,
-                    // only under revision 1, the side's `mega_capable_slots`, so revision 1
-                    // never copies. A row that counted an unknown volatile is written again,
-                    // so that it is counted again.
                     let key = (std::rc::Rc::as_ptr(one_mon) as usize, one_side.mega_used);
+                    let mut hash = 0;
                     if !rules.mega_from_slots {
-                        if let Some(&from) = written.get(&key) {
+                        let mut from = by_address.get(&key).copied();
+                        if from.is_some() {
+                            counts[0] += 1;
+                        } else {
+                            hash = pokemon_hash(one_mon, one_side.mega_used);
+                            from = by_content.get(&hash).and_then(|rows| {
+                                rows.iter().copied().find(|row| {
+                                    // The flat row names its position, side and Pokemon.
+                                    let side = &positions[row / (2 * m)].sides[(row / m) % 2];
+                                    side.mega_used == one_side.mega_used
+                                        && same_pokemon(&side.pokemon[row % m], one_mon)
+                                })
+                            });
+                            if from.is_some() {
+                                counts[1] += 1;
+                            }
+                        }
+                        if let Some(from) = from {
                             out.mask[flat] = 1.0;
                             out.species[flat] = out.species[from];
                             out.ability[flat] = out.ability[from];
                             out.item[flat] = out.item[from];
                             out.moves.copy_within(from * 4..from * 4 + 4, flat * 4);
-                            let width = self.widths.mon;
                             out.mon.copy_within(from * width..(from + 1) * width, flat * width);
+                            by_address.insert(key, from);
                             continue;
                         }
                     }
-                    let width = self.widths.mon;
+                    counts[2] += 1;
                     let mon_at = flat * width;
-                    // An equal Pokemon's row from this call or an earlier one (`RowCache`).
-                    let hash = if rules.mega_from_slots { 0 } else { pokemon_hash(one_mon, one_side.mega_used) };
-                    if !rules.mega_from_slots {
-                        let mut cache = self.rows.borrow_mut();
-                        if let Some(entry) = cache.find(hash, one_mon, one_side.mega_used) {
-                            out.mask[flat] = 1.0;
-                            out.species[flat] = entry.ids[0];
-                            out.ability[flat] = entry.ids[1];
-                            out.item[flat] = entry.ids[2];
-                            out.moves[flat * 4..flat * 4 + 4].copy_from_slice(&entry.ids[3..7]);
-                            out.mon[mon_at..mon_at + width].copy_from_slice(&entry.row);
-                            for name in &entry.unknown {
-                                *out.unknown_volatiles.entry(name.clone()).or_insert(0) += 1;
-                            }
-                            if entry.unknown.is_empty() {
-                                written.insert(key, flat);
-                            }
-                            continue;
-                        }
-                    }
                     #[cfg(feature = "encode-count")]
                     let ids_started = std::time::Instant::now();
                     out.mask[flat] = 1.0;
@@ -650,30 +598,14 @@ impl<'a> Encoder<'a> {
                         rules,
                         &mut out.unknown_volatiles,
                     ));
-                    if !counted {
-                        written.insert(key, flat);
-                    }
-                    if !rules.mega_from_slots {
-                        let mut ids = [0i32; 7];
-                        ids[0] = out.species[flat];
-                        ids[1] = out.ability[flat];
-                        ids[2] = out.item[flat];
-                        ids[3..7].copy_from_slice(&out.moves[flat * 4..flat * 4 + 4]);
-                        let unknown = if counted { self.unknown_of(one_mon) } else { Vec::new() };
-                        self.rows.borrow_mut().insert(
-                            hash,
-                            RowEntry {
-                                mon: (**one_mon).clone(),
-                                mega_used: one_side.mega_used,
-                                ids,
-                                row: out.mon[mon_at..mon_at + width].into(),
-                                unknown,
-                            },
-                        );
+                    if !counted && !rules.mega_from_slots {
+                        by_address.insert(key, flat);
+                        by_content.entry(hash).or_default().push(flat);
                     }
                 }
             }
         }
+        self.row_counts.set(counts);
         // IKA-429: the bind columns, last in each Pokemon's row and each side's; timed apart
         // (`bind_us`), so a fill's header can say what they cost.
         let bind_started = std::time::Instant::now();
@@ -903,18 +835,6 @@ impl<'a> Encoder<'a> {
         counted
     }
 
-    /// The names `encode_mon` counts in `unknown` for `mon`, once each time it counts them.
-    fn unknown_of(&self, mon: &Pokemon) -> Vec<String> {
-        let mut names: Vec<String> = mon
-            .volatiles
-            .iter()
-            .filter(|v| !self.vocab.volatile_index.contains_key(&IdKey(v.id)))
-            .map(|v| v.id.as_str().to_string())
-            .collect();
-        names.extend(mon.unmodelled_volatiles.iter().map(|v| v.as_str().to_string()));
-        names
-    }
-
     /// A move's vocabulary integer as a float32 column (0 for none or unknown).
     fn move_id_of(&self, id: Option<crate::id::Id>) -> f32 {
         match id {
@@ -939,3 +859,7 @@ pub fn locked_move_of(mon: &Pokemon) -> Option<crate::id::Id> {
     }
     None
 }
+
+#[cfg(test)]
+#[path = "encode_unit_tests.rs"]
+mod unit_tests;
