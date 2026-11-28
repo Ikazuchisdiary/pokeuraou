@@ -28,11 +28,14 @@ mod deepen;
 #[cfg(feature = "count-resolves")]
 mod dupcount;
 mod drawcheck;
+#[cfg(feature = "encode-count")]
+mod encstats;
 mod damage;
 mod damage_callback;
 mod effects;
 mod encode;
 mod encode_games;
+mod encbench;
 mod encoded_node;
 mod fixedpoint;
 mod held;
@@ -135,6 +138,8 @@ fn main() {
         Some("node") => node_main(&args[2..]),
         Some("encode") => encode_main(&args[2..]),
         Some("encode-games") => encode_games::main(&args[2..]),
+        // IKA-472: the encoder on recorded fills' leaves (`encbench.rs`).
+        Some("encode-bench") => encbench::main(&args[2..]),
         Some("clones") => clones_main(&args[2..]),
         Some("bind-bench") => bind_bench_main(&args[2..]),
         // IKA-471: the fills' turns replayed from a `dump-fills` dump.

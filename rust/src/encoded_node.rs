@@ -385,6 +385,8 @@ fn fill_on<'r>(
     let resolve_us = resolve_started.elapsed().as_secs_f64() * 1e6;
     let encode_started = std::time::Instant::now();
     let borrowed: Vec<&Position> = collector.leaves.iter().collect();
+    #[cfg(feature = "encode-dump")]
+    crate::encbench::dump(&collector.leaves, request.encoding);
     let encoded = encoder.encode_positions_with(&borrowed, request.encoding);
     let encode_us = encode_started.elapsed().as_secs_f64() * 1e6;
 

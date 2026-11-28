@@ -589,6 +589,8 @@ pub(crate) fn self_switch_decision(step: &Value) -> Value {
 fn report(stats: &Stats, elapsed: f64, out_path: &str, store: &str) {
     #[cfg(feature = "count-resolves")]
     crate::dupcount::flush();
+    #[cfg(feature = "encode-count")]
+    crate::encstats::report(stats.finished.max(1) as f64);
     #[cfg(feature = "phase-report")]
     {
         let finished = stats.finished.max(1) as f64;

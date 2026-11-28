@@ -150,7 +150,7 @@ impl Hasher for WordHasher {
     }
 }
 
-type WordBuild = BuildHasherDefault<WordHasher>;
+pub(crate) type WordBuild = BuildHasherDefault<WordHasher>;
 
 /// Words of a key, written field by field.
 #[derive(Default)]
@@ -219,6 +219,11 @@ pub struct BindCache {
     fields: HashMap<Box<[u64]>, (u64, Rc<FieldState>), WordBuild>,
     mons: HashMap<Box<[u64]>, Rc<MonEntry>, WordBuild>,
     pairs: HashMap<[u64; 7], Rc<PairValue>, WordBuild>,
+    /// IKA-472: `mons`' entries again under the whole Pokemon (its derived `==`, every
+    /// field), found without building the key words. `mon_words` reads the Pokemon alone,
+    /// so an equal Pokemon has the same entry. Emptied with `mons`, and on its own when full.
+    whole: HashMap<u64, Vec<(Pokemon, Rc<MonEntry>)>, WordBuild>,
+    whole_len: usize,
     words: Words,
     /// The numbers given to Pokemon and fields, never reused (not even after emptying),
     /// so a pair's key can never name a Pokemon it was not made for.
@@ -229,6 +234,8 @@ pub struct BindCache {
 
 /// Entries of each map before all three are emptied (about 30 MB at most per process).
 const CACHE_LIMIT: usize = 1 << 17;
+/// Entries of `whole` before it is emptied (a Pokemon each, about 20 MB).
+const WHOLE_LIMIT: usize = 1 << 15;
 
 impl BindCache {
     fn check_size(&mut self) {
@@ -236,7 +243,18 @@ impl BindCache {
             self.fields.clear();
             self.mons.clear();
             self.pairs.clear();
+            self.whole.clear();
+            self.whole_len = 0;
         }
+        if self.whole_len > WHOLE_LIMIT {
+            self.whole.clear();
+            self.whole_len = 0;
+        }
+    }
+
+    /// Entries of the field, Pokemon and pair maps (IKA-472's `encode-bench`).
+    pub fn sizes(&self) -> [usize; 3] {
+        [self.fields.len(), self.mons.len(), self.pairs.len()]
     }
 
     fn number(&mut self) -> u64 {
@@ -522,6 +540,54 @@ fn field_words(words: &mut Words, pos: &Position) {
     words.int(pos.sides[0].active.len() as i64);
 }
 
+/// At most two of something, inline (IKA-472: a side's live active Pokemon without a heap
+/// allocation each call).
+struct Two<T> {
+    items: [Option<T>; 2],
+    len: usize,
+}
+
+impl<T> Two<T> {
+    fn new() -> Two<T> {
+        Two { items: [None, None], len: 0 }
+    }
+    fn push(&mut self, item: T) {
+        self.items[self.len] = Some(item);
+        self.len += 1;
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.items[..self.len].iter().map(|item| item.as_ref().expect("filled below len"))
+    }
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.items[..self.len].iter_mut().map(|item| item.as_mut().expect("filled below len"))
+    }
+}
+
+impl<T> std::ops::Index<usize> for Two<T> {
+    type Output = T;
+    fn index(&self, k: usize) -> &T {
+        assert!(k < self.len, "index {k} of {}", self.len);
+        self.items[k].as_ref().expect("filled below len")
+    }
+}
+
+/// Whether `whole` holds this Pokemon's entry: equal by the derived `==`. Built with
+/// `ika472-whole-control`, only the species is compared, so an entry is taken from a different
+/// Pokemon (the positive control of `encode-bench --check`).
+#[inline]
+fn same_whole(kept: &Pokemon, mon: &Pokemon) -> bool {
+    #[cfg(feature = "ika472-whole-control")]
+    return kept.species == mon.species;
+    #[cfg(not(feature = "ika472-whole-control"))]
+    return kept == mon;
+}
+
 /// One live active Pokemon of a position.
 struct Active {
     index: usize,
@@ -553,12 +619,20 @@ fn lookup(cache: Option<&mut BindCache>, key: [u64; 7], make: impl FnOnce() -> P
     match cache {
         None => Rc::new(make()),
         Some(cache) => {
+            #[cfg(feature = "encode-count")]
+            crate::encstats::COUNTS[12].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(found) = cache.pairs.get(&key) {
                 cache.hits += 1;
                 return found.clone();
             }
             cache.misses += 1;
+            #[cfg(feature = "encode-count")]
+            crate::encstats::COUNTS[11].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "encode-count")]
+            let make_started = std::time::Instant::now();
             let made = Rc::new(make());
+            #[cfg(feature = "encode-count")]
+            crate::encstats::add(10, make_started.elapsed().as_nanos() as u64);
             cache.pairs.insert(key, made.clone());
             made
         }
@@ -573,7 +647,15 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
         // Before anything is looked up, so nothing found here is emptied under this call.
         cache.check_size();
     }
-    let mut actives: [Vec<Active>; 2] = [Vec::with_capacity(2), Vec::with_capacity(2)];
+    #[cfg(feature = "encode-count")]
+    let mut clock = std::time::Instant::now();
+    #[cfg(feature = "encode-count")]
+    let mut lap = |k: usize| {
+        let now = std::time::Instant::now();
+        crate::encstats::add(k, (now - clock).as_nanos() as u64);
+        clock = now;
+    };
+    let mut actives: [Two<Active>; 2] = [Two::new(), Two::new()];
     let mut next_id = 0u64;
     for (s, side) in pos.sides.iter().enumerate().take(2) {
         for (slot, index) in side.active.iter().enumerate().take(2) {
@@ -583,7 +665,13 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
                 continue;
             }
             let entry = match cache.as_deref_mut() {
-                Some(cache) => {
+                Some(cache) => 'entry: {
+                    let hash = crate::encode::pokemon_hash(mon, false);
+                    if let Some(list) = cache.whole.get(&hash) {
+                        if let Some((_, entry)) = list.iter().find(|(kept, _)| same_whole(kept, mon)) {
+                            break 'entry Some(entry.clone());
+                        }
+                    }
                     let mut words = std::mem::take(&mut cache.words);
                     mon_words(&mut words, mon);
                     let found = cache.mons.get(&words.0[..]).cloned();
@@ -599,6 +687,10 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
                         },
                     };
                     cache.words = words;
+                    if let Some(entry) = &entry {
+                        cache.whole.entry(hash).or_default().push(((**mon).clone(), entry.clone()));
+                        cache.whole_len += 1;
+                    }
                     entry
                 }
                 None => Battler::from_pokemon(reg, mon).ok().map(|battler| {
@@ -621,6 +713,8 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
             });
         }
     }
+    #[cfg(feature = "encode-count")]
+    lap(5);
     if actives[0].is_empty() || actives[1].is_empty() {
         return Bound { rows, sides };
     }
@@ -643,12 +737,16 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
         None => (0, Rc::new(field_state(pos))),
     };
     let field: &FieldState = &field;
+    #[cfg(feature = "encode-count")]
+    lap(6);
     let trick_room = field.trick_room();
     for (s, list) in actives.iter_mut().enumerate() {
         for active in list.iter_mut() {
             active.speed = effective_speed(&active.battler, field, &pos.sides[s].side_conditions);
         }
     }
+    #[cfg(feature = "encode-count")]
+    lap(7);
     let hp_key = |exact: bool, hp: i64| if exact { hp as u64 } else { u64::MAX };
     let fainted_key = |attacker: &Active| {
         if attacker.entry.reads_fainted {
@@ -694,12 +792,18 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
                     hp_key(hp_exact, defender.battler.hp),
                     fainted_key(attacker),
                 ];
+                #[cfg(feature = "encode-count")]
+                let misses_before = cache.as_deref().map(|c| c.misses).unwrap_or(0);
                 let value = lookup(cache.as_deref_mut(), key, || {
                     evaluate_pair(
                         reg, field, &attacker.battler, &defender.battler, &attacker.entry.moves, foe_side,
                         live_foes, ally_alive, &attacker.ctx, false,
                     )
                 });
+                #[cfg(feature = "encode-count")]
+                if cache.as_deref().map(|c| c.misses).unwrap_or(0) > misses_before {
+                    crate::encstats::classify_miss(&key);
+                }
                 let mut best_bind = 0u32;
                 let mut best_ko = 0u32;
                 for eval in &value.moves {
@@ -724,6 +828,8 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
             }
         }
     }
+    #[cfg(feature = "encode-count")]
+    lap(8);
     for s in 0..2 {
         for (a, active) in actives[s].iter().enumerate() {
             // Sums over at most two foes, halved: bind is in 1/32, so / 64; ko in 1/16, / 32.
@@ -811,7 +917,7 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
         if let Some((a, k)) = spread_by {
             let binder = &actives[s][a];
             let binder_priority = move_priority(reg, binder.entry.moves[k].as_str(), &binder.battler, field);
-            for foe in &actives[foe_side] {
+            for foe in actives[foe_side].iter() {
                 if foe.entry.moves.iter().any(|id| id.as_str() == RELEASE_WIDE_GUARD) {
                     wide_guard = 1.0;
                 }
@@ -835,6 +941,8 @@ pub fn bind(reg: &Reg, pos: &Position, m: usize, cache: Option<&mut BindCache>) 
         ];
     }
     let _ = next_id;
+    #[cfg(feature = "encode-count")]
+    lap(9);
     Bound { rows, sides }
 }
 
