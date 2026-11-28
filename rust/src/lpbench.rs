@@ -207,3 +207,159 @@ pub fn main(args: &[String]) {
         );
     }
 }
+
+/// IKA-474: `game-bench <dump> [--repeats N] [--limit N]`. Every row player's LP of the dump
+/// (`maximin` and `_bayesian_maximin`: the free variables cost -1) is read back as its game (the
+/// classes' matrices as the LP holds them, weighted by their LP's scale, and equal weights), and
+/// the game is solved by `solve` (one class) or `solve_bayesian`, whole and with the dominated
+/// rows and columns removed, in turn per game (the fastest of N each). It prints the times, the
+/// value differences, and how far the pruned strategies are from an equilibrium of the whole game
+/// (the worse of what each side's strategy gives up against the whole game's value).
+pub fn game_main(args: &[String]) {
+    let path = &args[0];
+    let (mut repeats, mut limit) = (3usize, usize::MAX);
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repeats" => repeats = args[i + 1].parse().unwrap(),
+            "--limit" => limit = args[i + 1].parse().unwrap(),
+            other => panic!("game-bench: unknown argument {other}"),
+        }
+        i += 2;
+    }
+    let mut games: Vec<(Vec<(Vec<f64>, usize, usize)>, usize)> = Vec::new();
+    for lp in read(path, usize::MAX) {
+        if games.len() >= limit {
+            break;
+        }
+        let m = lp.free_from;
+        if lp.c[m] != -1.0 || lp.rows != lp.n_ub + 1 {
+            continue;
+        }
+        // Rows j < n_ub: a column of class `index` (1.0 at m + index), entries -w * A[i][j].
+        let mut classes: Vec<Vec<Vec<f64>>> = vec![Vec::new(); lp.cols - m];
+        for j in 0..lp.n_ub {
+            let row = &lp.a[j * lp.cols..(j + 1) * lp.cols];
+            let k = (m..lp.cols).find(|&c| row[c] == 1.0).unwrap() - m;
+            classes[k].push(row[..m].iter().map(|v| -v).collect());
+        }
+        let mats = classes
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .map(|cols| {
+                let n = cols.len();
+                let mut data = vec![0.0; m * n];
+                for (j, col) in cols.iter().enumerate() {
+                    for (r, v) in col.iter().enumerate() {
+                        data[r * n + j] = *v;
+                    }
+                }
+                (data, m, n)
+            })
+            .collect();
+        games.push((mats, m));
+    }
+    // The ways (prune, duals): the first, IKA-470's, is the reference.
+    let ways = [("plain", (false, false)), ("prune", (true, false)), ("duals", (false, true)), ("both", (true, true))];
+    let solve = |mats: &[(Vec<f64>, usize, usize)], way: (bool, bool)| {
+        crate::lp::set_ways(Some(way));
+        let r = if mats.len() == 1 {
+            crate::lp::solve(&mats[0].0, mats[0].1, mats[0].2, 1e-9)
+        } else {
+            crate::lp::solve_bayesian(mats, &vec![1.0; mats.len()], 1e-9)
+        };
+        crate::lp::set_ways(None);
+        r
+    };
+    let nw = ways.len();
+    let mut time = vec![0.0f64; nw];
+    let (mut dvalue, mut gap, mut failed) = (vec![0.0f64; nw], vec![0.0f64; nw], vec![0usize; nw]);
+    let mut cells = 0usize;
+    let counters = || {
+        [&crate::lp::CLOSED, &crate::lp::SHRUNK, &crate::lp::DUALS, &crate::lp::DUAL_MISSES, &crate::lp::LPS]
+            .map(|c| c.load(Ordering::Relaxed))
+    };
+    let start = counters();
+    let mut by_shape: std::collections::BTreeMap<String, (usize, Vec<f64>)> = Default::default();
+    for (mats, m) in &games {
+        let mut best = vec![f64::INFINITY; nw];
+        let mut answers: Vec<Option<Result<crate::lp::Solved, crate::lp::Unsolved>>> = (0..nw).map(|_| None).collect();
+        for _ in 0..repeats {
+            for (s, (_, way)) in ways.iter().enumerate() {
+                let t = std::time::Instant::now();
+                let r = solve(mats, *way);
+                best[s] = best[s].min(t.elapsed().as_secs_f64());
+                answers[s] = Some(r);
+            }
+        }
+        let n: usize = mats.iter().map(|x| x.2).sum();
+        cells += m * n;
+        let shape = if mats.len() == 1 { format!("{m}x{n}") } else { format!("{m}x{n}/{}", mats.len()) };
+        let e = by_shape.entry(shape).or_insert_with(|| (0, vec![0.0; nw]));
+        e.0 += 1;
+        for s in 0..nw {
+            time[s] += best[s];
+            e.1[s] += best[s];
+        }
+        let Some(Ok(reference)) = &answers[0] else {
+            failed[0] += 1;
+            continue;
+        };
+        let v = reference.value();
+        for s in 1..nw {
+            let Some(Ok(got)) = &answers[s] else {
+                failed[s] += 1;
+                continue;
+            };
+            dvalue[s] = dvalue[s].max((got.value() - v).abs());
+            // The strategies in the whole game (classes weighted 1/k).
+            let k = mats.len() as f64;
+            let x = &got.x;
+            let mut row_guarantee = 0.0;
+            let mut col_rows = vec![0.0; *m];
+            for ((data, _, nk), y) in mats.iter().zip(&got.ys) {
+                let mut worst = f64::INFINITY;
+                for j in 0..*nk {
+                    let xa: f64 = (0..*m).map(|i| x[i] * data[i * nk + j]).sum();
+                    worst = worst.min(xa);
+                }
+                row_guarantee += worst / k;
+                for (i, r) in col_rows.iter_mut().enumerate() {
+                    *r += (0..*nk).map(|j| data[i * nk + j] * y[j]).sum::<f64>() / k;
+                }
+            }
+            let col_guarantee = col_rows.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            gap[s] = gap[s].max(v - row_guarantee).max(col_guarantee - v);
+        }
+    }
+    let end = counters();
+    let n = games.len() as f64;
+    let per = |i: usize| (end[i] - start[i]) / repeats as u64;
+    println!(
+        "games {}  cells {cells}  over the repeats of all ways, per repeat: closed {}  shrunk {}  duals {}  dual misses {}  LPs {}",
+        games.len(),
+        per(0),
+        per(1),
+        per(2),
+        per(3),
+        per(4)
+    );
+    println!("way\tus/game\tratio\tmax|dvalue|\tmax equilibrium gap\tfailed");
+    for (s, (name, _)) in ways.iter().enumerate() {
+        println!(
+            "{name}\t{:.2}\t{:.3}\t{:.2e}\t{:.2e}\t{}",
+            time[s] * 1e6 / n,
+            time[s] / time[0],
+            dvalue[s],
+            gap[s],
+            failed[s]
+        );
+    }
+    let mut shapes: Vec<_> = by_shape.into_iter().collect();
+    shapes.sort_by(|a, b| (b.1).1[0].partial_cmp(&(a.1).1[0]).unwrap());
+    println!("shape\tgames\t{}", ways.iter().map(|(name, _)| format!("{name} us/game")).collect::<Vec<_>>().join("\t"));
+    for (shape, (count, t)) in shapes.iter().take(15) {
+        let cols: Vec<String> = t.iter().map(|v| format!("{:.1}", v * 1e6 / *count as f64)).collect();
+        println!("{shape}\t{count}\t{}", cols.join("\t"));
+    }
+}

@@ -152,6 +152,8 @@ fn main() {
         Some("pool-match-worker") => boardworker::main(&args[2..]),
         #[cfg(feature = "lp-dump")]
         Some("lp-bench") => lpbench::main(&args[2..]),
+        #[cfg(feature = "lp-dump")]
+        Some("game-bench") => lpbench::game_main(&args[2..]),
         _ => {
             eprintln!(
                 "usage:\n  {0} damage <regulation.json> <cases.json> [repeats]\n  \

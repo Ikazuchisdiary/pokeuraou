@@ -22,6 +22,7 @@ the Rust worker's records with it key for key (records/IKA-458.md sections 16.5 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from argparse import Namespace
@@ -269,10 +270,25 @@ def mirrored_games(mirror_pool, tmp_path_factory):  # noqa: ANN001, ANN201
         {"value": _leaf_model(encoder)}, arms={"value": ["stub.pt"]},
         q_models={"q": _MirroredQ(encoder.vocab.fingerprint())},
     )
+    # IKA-474: the worker solves its games with IKA-470's two LPs over the whole game. With the
+    # dominated rows and columns removed first, the selection game of these seeds ends on another
+    # equilibrium, and both seats pick charizard and garchomp. At that position the turn-1 values
+    # sum to 0.9842 with IKA-470's LPs as well (the selection pruned, every other game solved as
+    # before; records/IKA-474.md), so that turn-1 node is not symmetric under the seat swap for
+    # reasons outside the LP. This test holds the record's sign and units, not the LP.
+    plain = os.environ.get("POKEURAOU_LP_PLAIN")
+    os.environ["POKEURAOU_LP_PLAIN"] = "1"
     try:
         config = _config(mirror_pool, address, tmp, tmp / "store")
-        _play(config, address, tmp / "g.jsonl", 0, 6)
+        log = _play(config, address, tmp / "g.jsonl", 0, 6)
+        # The worker read the switch: no game went without HiGHS or by the duals.
+        assert re.search(r"lp: \d+ solves, \d+ solved again with scipy's options, 0 games without HiGHS, "
+                         r"0 games shrunk, 0 games by duals", log), log[-2000:]
     finally:
+        if plain is None:
+            del os.environ["POKEURAOU_LP_PLAIN"]
+        else:
+            os.environ["POKEURAOU_LP_PLAIN"] = plain
         server.shutdown()
         server.server_close()
     rows = [json.loads(line) for line in (tmp / "g.jsonl").read_bytes().decode().splitlines()]

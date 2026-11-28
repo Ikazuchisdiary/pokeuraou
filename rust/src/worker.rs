@@ -681,10 +681,17 @@ fn report(stats: &Stats, elapsed: f64, out_path: &str, store: &str) {
         stats.mirror_draws,
     );
     // IKA-470: the LPs the fast HiGHS options failed and scipy's options solved again.
+    // IKA-474: the games answered without HiGHS, those whose LPs ran on fewer rows or columns,
+    // and those whose column mixes came from the row LP's duals (and those whose did not).
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
     println!(
-        "  lp: {} solves, {} solved again with scipy's options",
-        crate::lp::LPS.load(std::sync::atomic::Ordering::Relaxed),
-        crate::lp::FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+        "  lp: {} solves, {} solved again with scipy's options, {} games without HiGHS, {} games shrunk, {} games by duals ({} missed)",
+        crate::lp::LPS.load(relaxed),
+        crate::lp::FALLBACKS.load(relaxed),
+        crate::lp::CLOSED.load(relaxed),
+        crate::lp::SHRUNK.load(relaxed),
+        crate::lp::DUALS.load(relaxed),
+        crate::lp::DUAL_MISSES.load(relaxed),
     );
     // IKA-471: how often a fill's action was answered from `resolve::fill_cache`.
     let relaxed = std::sync::atomic::Ordering::Relaxed;

@@ -16,6 +16,14 @@
 //! game may end on another optimal vertex: the port's strategies are no longer scipy's to the
 //! bit. The `lp-dump` feature's `lp-bench` command and `POKEURAOU_HIGHS_OPTS` found the options.
 //!
+//! IKA-474: before the LPs, `solve` and `solve_bayesian` remove weakly dominated rows and
+//! columns (`undominated`); a game left with one row, one column per class or a 2 x 2 without a
+//! saddle is answered without HiGHS (`CLOSED`), and the rest runs the row LP alone, the column
+//! mixes read from its duals (`solve_one_lp`, `DUALS`). The value stays within the LPs'
+//! tolerance and the strategies are an equilibrium of the whole game, but which equilibrium a
+//! degenerate game ends on may change. `POKEURAOU_LP_PLAIN=1` runs IKA-470's two LPs over the
+//! whole game; the `lp-dump` feature's `game-bench` command compares the ways on a dump.
+//!
 //! The port's own requests (belief nodes, replacements, selection, the deepening) call
 //! `solve` and `solve_bayesian` directly. One command reaches it from Python (`portlp.py`):
 //! * `lp` -- a list of games (a matrix, or a Bayesian game's matrices and weights), each
@@ -269,6 +277,19 @@ pub(crate) fn solve_lp(
     b_eq: &[f64],
     free_from: usize,
 ) -> Result<Vec<f64>, String> {
+    solve_lp_duals(c, a, n_ub, b_ub, b_eq, free_from).map(|(x, _)| x)
+}
+
+/// `solve_lp`, with the rows' duals (HiGHS's signs: a `<=` row that binds has a dual <= 0 when
+/// minimising).
+fn solve_lp_duals(
+    c: &[f64],
+    a: &[f64],
+    n_ub: usize,
+    b_ub: &[f64],
+    b_eq: &[f64],
+    free_from: usize,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
     #[cfg(feature = "lp-dump")]
     crate::lpbench::dump(c, a, n_ub, b_ub, b_eq, free_from);
     match solve_lp_with(c, a, n_ub, b_ub, b_eq, free_from, true) {
@@ -304,6 +325,8 @@ const FAST_TOLERANCE: f64 = 1e-8;
 #[cfg(test)]
 thread_local! {
     static FAIL_FAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The LPs this thread ran (the tests run in parallel; `LPS` counts every thread's).
+    static THREAD_LPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn solve_lp_with(
@@ -314,7 +337,9 @@ fn solve_lp_with(
     b_eq: &[f64],
     free_from: usize,
     fast: bool,
-) -> Result<Vec<f64>, String> {
+) -> Result<(Vec<f64>, Vec<f64>), String> {
+    #[cfg(test)]
+    THREAD_LPS.with(|n| n.set(n.get() + 1));
     #[cfg(test)]
     if fast && FAIL_FAST.with(|f| f.get()) {
         return Err("the fast options are refused (test hook)".into());
@@ -421,7 +446,7 @@ fn solve_lp_with(
             "The solution does not satisfy the constraints within the required tolerance of {tol:.2E}"
         ));
     }
-    Ok(x)
+    Ok((x, row_dual))
 }
 
 /// `equilibrium._maximin`: the row player's LP of `payoff` (m x n, row-major).
@@ -484,7 +509,139 @@ pub enum Unsolved {
     Failed(String),
 }
 
-/// `equilibrium.solve` of an m x n matrix (row-major).
+/// Games answered without HiGHS (IKA-474: after the dominated rows and columns went, one row,
+/// one column per class, or a 2 x 2 game with no saddle).
+pub static CLOSED: AtomicU64 = AtomicU64::new(0);
+/// Games whose LPs ran on fewer rows or columns than the game had (IKA-474).
+pub static SHRUNK: AtomicU64 = AtomicU64::new(0);
+
+/// IKA-474: how much better a row (smaller a column) must be in every entry to rule out another.
+const MARGIN: f64 = 1e-9;
+
+/// IKA-474: the rows and, per class, the columns that iterated strict dominance keeps.
+/// `mats[k]` is m x `ns[k]` (row-major) as the LPs see it: the row player maximises, the
+/// column player of class k minimises. A row goes when another kept row is better in every kept
+/// column of every live class (`live[k]`: a class of weight 0 does not count); a column of class
+/// k goes when another kept column of the same class is smaller in every kept row. No
+/// equilibrium uses a strictly dominated row or column, so the equilibria of what is left,
+/// padded with zeros, are exactly those of the whole game, and the order of removal does not
+/// change what is left (weak dominance would keep the value but not every equilibrium, and what
+/// it keeps would depend on which side is the row player; the two seats of a mirror then ended
+/// on different equilibria).
+///
+/// "Better" and "smaller" are by more than `MARGIN` in every entry. The two seats' matrices of
+/// one game may differ in the last bits; an entry that is better by a rounding error in one
+/// seat and equal in the other would remove a row in one seat only.
+fn undominated(mats: &[&[f64]], ns: &[usize], m: usize, live: &[bool]) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut rows: Vec<usize> = (0..m).collect();
+    let mut cols: Vec<Vec<usize>> = ns.iter().map(|&n| (0..n).collect()).collect();
+    loop {
+        let mut changed = false;
+        // Rows: i goes if some other kept row i2 is >= everywhere (and the first of equals stays).
+        let mut a = 0;
+        while a < rows.len() {
+            let i = rows[a];
+            let gone = rows.iter().any(|&i2| {
+                i2 != i
+                    && mats.iter().enumerate().all(|(k, data)| {
+                        let n = ns[k];
+                        !live[k] || cols[k].iter().all(|&j| data[i2 * n + j] > data[i * n + j] + MARGIN)
+                    })
+            });
+            if gone && rows.len() > 1 {
+                rows.remove(a);
+                changed = true;
+            } else {
+                a += 1;
+            }
+        }
+        // Columns of each class: j goes if some other kept column j2 is <= everywhere.
+        for (k, data) in mats.iter().enumerate() {
+            let n = ns[k];
+            let kept = &mut cols[k];
+            let mut b = 0;
+            while b < kept.len() {
+                let j = kept[b];
+                let gone =
+                    kept.iter().any(|&j2| j2 != j && rows.iter().all(|&i| data[i * n + j2] + MARGIN < data[i * n + j]));
+                if gone && kept.len() > 1 {
+                    kept.remove(b);
+                    changed = true;
+                } else {
+                    b += 1;
+                }
+            }
+        }
+        if !changed {
+            return (rows, cols);
+        }
+    }
+}
+
+/// IKA-474: a game left without a choice to mix, answered without HiGHS: one row (each class's
+/// one column is then its best), or one column per class (the row player's best row against
+/// them). `mats` are the reduced matrices (as `undominated` reads them), `w` the class weights.
+/// The value is both LPs' value; the strategies are pure. None when the game is not of that shape.
+fn closed_pure(mats: &[Vec<f64>], ns: &[usize], m: usize, w: &[f64]) -> Option<(f64, usize, Vec<usize>)> {
+    // One class with rows left over is a game whose rows tie (within `MARGIN`) against its one
+    // column; its mirror has one row and tied columns, which the LP answers. The LP answers
+    // this one too, so the two seats are answered the same way.
+    if ns.iter().all(|&n| n == 1) && (m == 1 || mats.len() > 1) {
+        // The column player's mix is fixed: the row player takes its best row.
+        let mut best: Option<(f64, usize)> = None;
+        for i in 0..m {
+            let v = sum_of(mats.iter().zip(w).map(|(data, wk)| wk * data[i]));
+            if best.is_none_or(|(b, _)| v > b) {
+                best = Some((v, i));
+            }
+        }
+        let (v, i) = best?;
+        return Some((v, i, vec![0; ns.len()]));
+    }
+    None
+}
+
+/// IKA-474: a 2 x 2 game with no dominated row or column has no saddle, and its one equilibrium
+/// mixes both rows and both columns: x = (d - c) / D, y = (d - b) / D, value (ad - bc) / D, with
+/// D = a - b - c + d. None when the numbers leave (0, 1) (left to the LP).
+fn closed_two(p: &[f64]) -> Option<(f64, [f64; 2], [f64; 2])> {
+    let (a, b, c, d) = (p[0], p[1], p[2], p[3]);
+    let den = a - b - c + d;
+    if den == 0.0 || !den.is_finite() {
+        return None;
+    }
+    let (x0, y0) = ((d - c) / den, (d - b) / den);
+    let inside = |v: f64| v > 0.0 && v < 1.0;
+    if !inside(x0) || !inside(y0) {
+        return None;
+    }
+    Some(((a * d - b * c) / den, [x0, 1.0 - x0], [y0, 1.0 - y0]))
+}
+
+/// `values` at the positions `at` of a vector of `len` zeros.
+fn spread(values: &[f64], at: &[usize], len: usize) -> Vec<f64> {
+    let mut out = vec![0.0; len];
+    for (v, &k) in values.iter().zip(at) {
+        out[k] = *v;
+    }
+    out
+}
+
+/// The sub-matrix of `data` (m x n) on `rows` and `cols`.
+fn pick(data: &[f64], n: usize, rows: &[usize], cols: &[usize]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(rows.len() * cols.len());
+    for &i in rows {
+        for &j in cols {
+            out.push(data[i * n + j]);
+        }
+    }
+    out
+}
+
+/// `equilibrium.solve` of an m x n matrix (row-major). IKA-474: the dominated rows and columns
+/// go first (`undominated`), a game left with one row, one column or a 2 x 2 without a saddle is
+/// answered without HiGHS, the column mix of the rest comes from the row LP's duals
+/// (`solve_one_lp`), and the strategies come back with zeros where rows and columns went.
 pub fn solve(payoff: &[f64], m: usize, n: usize, eps: f64) -> Result<Solved, Unsolved> {
     if m == 0 || n == 0 || payoff.len() != m * n {
         return Err(Unsolved::Invalid(format!("payoff must be a non-empty 2-D array, got {m} x {n}")));
@@ -492,6 +649,222 @@ pub fn solve(payoff: &[f64], m: usize, n: usize, eps: f64) -> Result<Solved, Uns
     if payoff.iter().any(|v| !v.is_finite()) {
         return Err(Unsolved::Invalid("payoff contains non-finite entries".into()));
     }
+    let (prune, one) = ways();
+    if !prune && !one {
+        return solve_two_lps(payoff, m, n, eps);
+    }
+    solve_classes(&[(payoff.to_vec(), m, n)], &[1.0], eps, true, prune, one)
+}
+
+/// IKA-474: what `solve` and `solve_bayesian` do before and instead of the two LPs: remove the
+/// dominated rows and columns (and answer the games left without a choice to mix without HiGHS),
+/// and read the column player's mixes from the row LP's duals. Both by default;
+/// `POKEURAOU_LP_PLAIN=1` neither (IKA-470's two LPs over the whole game, the control),
+/// `POKEURAOU_LP_NOPRUNE=1` and `POKEURAOU_LP_NODUALS=1` one of them each.
+fn ways() -> (bool, bool) {
+    #[cfg(any(test, feature = "lp-dump"))]
+    if let Some(ways) = WAYS.with(|w| w.get()) {
+        return ways;
+    }
+    static WAYS_ENV: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *WAYS_ENV.get_or_init(|| {
+        let set = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+        let plain = set("POKEURAOU_LP_PLAIN");
+        (!plain && !set("POKEURAOU_LP_NOPRUNE"), !plain && !set("POKEURAOU_LP_NODUALS"))
+    })
+}
+
+/// The tests' and the bench's hook: this thread's (prune, duals), or the default.
+#[cfg(any(test, feature = "lp-dump"))]
+thread_local! {
+    static WAYS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bench's switch (`game-bench`): this thread's (prune, duals), or None for the default.
+#[cfg(any(test, feature = "lp-dump"))]
+pub fn set_ways(ways: Option<(bool, bool)>) {
+    WAYS.with(|w| w.set(ways));
+}
+
+/// Games whose column mixes came from the row LP's duals (IKA-474), and games whose duals were
+/// not mixes within 1e-6 and ran the column LP after all.
+pub static DUALS: AtomicU64 = AtomicU64::new(0);
+pub static DUAL_MISSES: AtomicU64 = AtomicU64::new(0);
+/// Games whose row LP ended on a degenerate vertex, so the column LP ran (IKA-474).
+pub static DEGENERATE: AtomicU64 = AtomicU64::new(0);
+
+/// `solve` (`single`: the column LP of the two is `maximin` of -A^T) and `solve_bayesian` past
+/// their checks, the IKA-474 way (`ways`).
+fn solve_classes(
+    mats: &[(Vec<f64>, usize, usize)],
+    weights: &[f64],
+    eps: f64,
+    single: bool,
+    prune: bool,
+    one: bool,
+) -> Result<Solved, Unsolved> {
+    // One class: the game and its mirror (-A^T, the other seat's view of it) are solved in the
+    // same orientation, so the two seats end on the same equilibrium. The row-first removal
+    // and the duals' vertex would otherwise depend on which side is the row player.
+    if mats.len() == 1 && mirror_first(&mats[0].0, mats[0].1, mats[0].2) {
+        let (data, m, n) = (&mats[0].0, mats[0].1, mats[0].2);
+        let mut t = vec![0.0; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                t[j * m + i] = -data[i * n + j];
+            }
+        }
+        let s = solve_oriented(&[(t, n, m)], weights, eps, single, prune, one)?;
+        let Solved { value_row, value_col, x, mut ys } = s;
+        return Ok(Solved { value_row: -value_col, value_col: -value_row, x: ys.remove(0), ys: vec![x] });
+    }
+    solve_oriented(mats, weights, eps, single, prune, one)
+}
+
+/// Whether the mirror of the m x n game `a` (-A^T, n x m) comes first in a total order of games
+/// (the shape, then the entries row by row by `f64::total_cmp`). The mirror's mirror is `a`, so
+/// of a game and its mirror exactly one comes first, unless the two are the same game.
+fn mirror_first(a: &[f64], m: usize, n: usize) -> bool {
+    if (n, m) != (m, n) {
+        return (n, m) < (m, n);
+    }
+    // Entry (r, c) of the mirror is -a[c][r].
+    for r in 0..n {
+        for c in 0..m {
+            match (-a[c * n + r]).total_cmp(&a[r * n + c]) {
+                std::cmp::Ordering::Less => return true,
+                std::cmp::Ordering::Greater => return false,
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+    }
+    false
+}
+
+/// `solve_classes` in the orientation given.
+fn solve_oriented(
+    mats: &[(Vec<f64>, usize, usize)],
+    weights: &[f64],
+    eps: f64,
+    single: bool,
+    prune: bool,
+    one: bool,
+) -> Result<Solved, Unsolved> {
+    let m = mats[0].1;
+    let ns: Vec<usize> = mats.iter().map(|(_, _, n)| *n).collect();
+    let total_w = sum_f64(weights);
+    let w: Vec<f64> = weights.iter().map(|v| v / total_w).collect();
+    let whole = |mats: &[(Vec<f64>, usize, usize)]| {
+        if one {
+            solve_one_lp(mats, weights, eps)
+        } else if single {
+            solve_two_lps(&mats[0].0, mats[0].1, mats[0].2, eps)
+        } else {
+            solve_bayesian_whole(mats, weights, eps)
+        }
+    };
+    if !prune || w.iter().any(|v| !v.is_finite()) {
+        return whole(mats);
+    }
+    // The strictly dominated rows and columns (a positive weight keeps the order of a class's
+    // entries; a class of weight 0 does not rule out a row).
+    let views: Vec<&[f64]> = mats.iter().map(|(data, _, _)| data.as_slice()).collect();
+    let live: Vec<bool> = w.iter().map(|v| *v > 0.0).collect();
+    let (rows, cols) = undominated(&views, &ns, m, &live);
+    let rns: Vec<usize> = cols.iter().map(Vec::len).collect();
+    let shrunk = rows.len() < m || rns != ns;
+    let two = mats.len() == 1 && rows.len() == 2 && rns[0] == 2;
+    let pure = rns.iter().all(|&n| n == 1);
+    if !shrunk && !two && !pure {
+        return whole(mats);
+    }
+    let reduced: Vec<(Vec<f64>, usize, usize)> =
+        mats.iter().zip(&cols).map(|((data, _, n), c)| (pick(data, *n, &rows, c), rows.len(), c.len())).collect();
+    let pad = |s: Solved| Solved {
+        value_row: s.value_row,
+        value_col: s.value_col,
+        x: spread(&s.x, &rows, m),
+        ys: s.ys.iter().zip(&cols).zip(&ns).map(|((y, c), n)| spread(y, c, *n)).collect(),
+    };
+    let datas: Vec<Vec<f64>> = reduced.iter().map(|(d, _, _)| d.clone()).collect();
+    if let Some((v, i, js)) = closed_pure(&datas, &rns, rows.len(), &w) {
+        CLOSED.fetch_add(1, Ordering::Relaxed);
+        return Ok(pad(Solved {
+            value_row: v,
+            value_col: v,
+            x: spread(&[1.0], &[i], rows.len()),
+            ys: js.iter().zip(&rns).map(|(&j, &n)| spread(&[1.0], &[j], n)).collect(),
+        }));
+    }
+    if two {
+        if let Some((v, x, y)) = closed_two(&datas[0]) {
+            CLOSED.fetch_add(1, Ordering::Relaxed);
+            let s = pad(Solved { value_row: v, value_col: v, x: x.to_vec(), ys: vec![y.to_vec()] });
+            return Ok(Solved { x: clean(&s.x, eps), ys: s.ys.iter().map(|y| clean(y, eps)).collect(), ..s });
+        }
+        if !shrunk {
+            return whole(mats);
+        }
+    }
+    SHRUNK.fetch_add(1, Ordering::Relaxed);
+    Ok(pad(whole(&reduced)?))
+}
+
+/// IKA-474: the Bayesian game (one class is `solve`'s game) by its row LP alone. The row LP's
+/// duals on the columns' rows are the column player's mixes (each class's sum to 1: the dual
+/// constraint of its value variable), the column LP's solution. Their value is the most any row
+/// gets against them. The duals are used only when the row LP's vertex is not degenerate (as
+/// many entries away from 0 as the LP has rows: the basic row mix, the classes' values and the
+/// slack columns), so the column LP has one solution and the duals are it. Otherwise, or when
+/// the duals are not mixes within 1e-6, the column LP runs.
+fn solve_one_lp(mats: &[(Vec<f64>, usize, usize)], weights: &[f64], eps: f64) -> Result<Solved, Unsolved> {
+    let m = mats[0].1;
+    let total_w = sum_f64(weights);
+    let w: Vec<f64> = weights.iter().map(|v| v / total_w).collect();
+    let columns: Vec<usize> = mats.iter().map(|(_, _, cols)| *cols).collect();
+    let total: usize = columns.iter().sum();
+    let (value_row, x_lp, duals) = bayesian_row_lp(mats, &w)?;
+    let x_raw = &x_lp[..m];
+    // The vertex: positive row weights, the k free values, and the columns' rows with slack.
+    const AWAY: f64 = 1e-9;
+    let mut away = x_raw.iter().filter(|v| **v > AWAY).count() + mats.len();
+    for (k, (data, _, n)) in mats.iter().enumerate() {
+        for j in 0..*n {
+            let got = w[k] * sum_of((0..m).map(|i| x_raw[i] * data[i * n + j]));
+            if got - x_lp[m + k] > AWAY {
+                away += 1;
+            }
+        }
+    }
+    if away != total + 1 {
+        DEGENERATE.fetch_add(1, Ordering::Relaxed);
+        let (value_col, ys) = bayesian_col_lp(mats, &w, eps)?;
+        return Ok(Solved { value_row, value_col, x: clean(x_raw, eps), ys });
+    }
+    let mut ys = Vec::with_capacity(mats.len());
+    let mut at = 0;
+    for &n in &columns {
+        let y: Vec<f64> = duals[at..at + n].iter().map(|d| -d).collect();
+        at += n;
+        if y.iter().any(|v| !v.is_finite() || *v < -1e-7) || (sum_f64(&y) - 1.0).abs() > 1e-6 {
+            DUAL_MISSES.fetch_add(1, Ordering::Relaxed);
+            let (value_col, ys) = bayesian_col_lp(mats, &w, eps)?;
+            return Ok(Solved { value_row, value_col, x: clean(&x_raw, eps), ys });
+        }
+        ys.push(clean(&y, eps));
+    }
+    debug_assert_eq!(at, total);
+    DUALS.fetch_add(1, Ordering::Relaxed);
+    let value_col = (0..m)
+        .map(|i| {
+            sum_of(mats.iter().zip(&ys).zip(&w).map(|(((data, _, n), y), wk)| wk * dot(&data[i * n..(i + 1) * n], y)))
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    Ok(Solved { value_row, value_col, x: clean(&x_raw, eps), ys })
+}
+
+/// `equilibrium.solve` by its two LPs, the game as given (IKA-470's way, `POKEURAOU_LP_PLAIN`).
+fn solve_two_lps(payoff: &[f64], m: usize, n: usize, eps: f64) -> Result<Solved, Unsolved> {
     let (value_row, x_raw) =
         maximin(payoff, m, n).map_err(|why| Unsolved::Failed(format!("row LP failed: {why}")))?;
     // The column player minimises A: the row player of -A^T.
@@ -536,14 +909,35 @@ pub fn solve_bayesian(
     if weights.iter().cloned().fold(f64::INFINITY, f64::min) < 0.0 {
         return Err(Unsolved::Invalid("class weights must be non-negative".into()));
     }
+    let (prune, one) = ways();
+    if !prune && !one {
+        return solve_bayesian_whole(mats, weights, eps);
+    }
+    solve_classes(mats, weights, eps, false, prune, one)
+}
+
+/// `equilibrium.solve_bayesian` by its two LPs, the games as given (checked by the caller;
+/// IKA-470's way, `POKEURAOU_LP_PLAIN`).
+fn solve_bayesian_whole(
+    mats: &[(Vec<f64>, usize, usize)],
+    weights: &[f64],
+    eps: f64,
+) -> Result<Solved, Unsolved> {
     let total_w = sum_f64(weights);
     let w: Vec<f64> = weights.iter().map(|v| v / total_w).collect();
-    let k = mats.len();
-    let columns: Vec<usize> = mats.iter().map(|(_, _, cols)| *cols).collect();
-    let total: usize = columns.iter().sum();
+    let (value_row, x, _) = bayesian_row_lp(mats, &w)?;
+    let (value_col, ys) = bayesian_col_lp(mats, &w, eps)?;
+    Ok(Solved { value_row, value_col, x: clean(&x[..mats[0].1], eps), ys })
+}
 
+/// `_bayesian_maximin` (`w` normalised): the value, the LP's solution (the row mix, not cleaned,
+/// then each class's value) and the rows' duals.
+fn bayesian_row_lp(mats: &[(Vec<f64>, usize, usize)], w: &[f64]) -> Result<(f64, Vec<f64>, Vec<f64>), Unsolved> {
+    let m = mats[0].1;
+    let k = mats.len();
+    let total: usize = mats.iter().map(|(_, _, cols)| *cols).sum();
     // `_bayesian_maximin`: x_0..x_{m-1}, then v_0..v_{k-1}.
-    let row = {
+    {
         let cols = m + k;
         let mut c = vec![0.0; cols];
         for v in c.iter_mut().skip(m) {
@@ -564,12 +958,20 @@ pub fn solve_bayesian(
         for i in 0..m {
             a[total * cols + i] = 1.0;
         }
-        let x = solve_lp(&c, &a, total, &vec![0.0; total], &[1.0], m)
+        let (x, duals) = solve_lp_duals(&c, &a, total, &vec![0.0; total], &[1.0], m)
             .map_err(|why| Unsolved::Failed(format!("Bayesian row LP failed: {why}")))?;
-        (sum_f64(&x[m..]), x[..m].to_vec())
-    };
+        Ok((sum_f64(&x[m..]), x, duals))
+    }
+}
+
+/// `_bayesian_minimax` (`w` normalised): the value and the cleaned column mixes.
+fn bayesian_col_lp(mats: &[(Vec<f64>, usize, usize)], w: &[f64], eps: f64) -> Result<(f64, Vec<Vec<f64>>), Unsolved> {
+    let m = mats[0].1;
+    let k = mats.len();
+    let columns: Vec<usize> = mats.iter().map(|(_, _, cols)| *cols).collect();
+    let total: usize = columns.iter().sum();
     // `_bayesian_minimax`: y per class (concatenated), then u.
-    let col = {
+    {
         let cols = total + 1;
         let mut c = vec![0.0; cols];
         c[total] = 1.0;
@@ -601,9 +1003,8 @@ pub fn solve_bayesian(
             ys.push(clean(&x[offset..offset + n], eps));
             offset += n;
         }
-        (x[total], ys)
-    };
-    Ok(Solved { value_row: row.0, value_col: col.0, x: clean(&row.1, eps), ys: col.1 })
+        Ok((x[total], ys))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1414,7 @@ pub fn lp_command(value: &Value) -> Value {
     };
     let eps = value.get("eps").and_then(Value::as_f64).unwrap_or(1e-9);
     let before = LPS.load(Ordering::Relaxed);
+    let (closed_before, shrunk_before) = (CLOSED.load(Ordering::Relaxed), SHRUNK.load(Ordering::Relaxed));
     let mut answers = Vec::with_capacity(games.len());
     for game in games {
         GAMES.fetch_add(1, Ordering::Relaxed);
@@ -1039,13 +1441,24 @@ pub fn lp_command(value: &Value) -> Value {
             Err(why) => unsolved_json(why),
         });
     }
-    json!({ "kind": "lp", "answers": answers, "lps": LPS.load(Ordering::Relaxed) - before })
+    json!({
+        "kind": "lp",
+        "answers": answers,
+        "lps": LPS.load(Ordering::Relaxed) - before,
+        "closed": CLOSED.load(Ordering::Relaxed) - closed_before,
+        "shrunk": SHRUNK.load(Ordering::Relaxed) - shrunk_before,
+    })
 }
 
 /// The counters, for `parallel`'s report and the tests.
 pub fn report() -> Value {
     json!({
         "lps": LPS.load(Ordering::Relaxed),
+        "closed": CLOSED.load(Ordering::Relaxed),
+        "shrunk": SHRUNK.load(Ordering::Relaxed),
+        "duals": DUALS.load(Ordering::Relaxed),
+        "dualMisses": DUAL_MISSES.load(Ordering::Relaxed),
+        "degenerate": DEGENERATE.load(Ordering::Relaxed),
         "fallbacks": FALLBACKS.load(Ordering::Relaxed),
         "games": GAMES.load(Ordering::Relaxed),
         "ns": NS.iter().map(|n| n.load(Ordering::Relaxed)).collect::<Vec<_>>(),
@@ -1105,8 +1518,8 @@ mod tests {
             a[n * cols + i] = 1.0;
         }
         let zeros = vec![0.0; n];
-        let fast = solve_lp_with(&c, &a, n, &zeros, &[1.0], m, true).unwrap();
-        let slow = solve_lp_with(&c, &a, n, &zeros, &[1.0], m, false).unwrap();
+        let fast = solve_lp_with(&c, &a, n, &zeros, &[1.0], m, true).unwrap().0;
+        let slow = solve_lp_with(&c, &a, n, &zeros, &[1.0], m, false).unwrap().0;
         assert!((fast[m] - slow[m]).abs() < 1e-6, "{} against {}", fast[m], slow[m]);
         // The instance the thread kept after `solve_lp` carries the fast options.
         solve_lp(&c, &a, n, &zeros, &[1.0], m).unwrap();
@@ -1233,5 +1646,215 @@ mod tests {
         let payoff = fold(&block, 2, 2, &[0.4, 0.8], 2, 2).unwrap();
         let first = 0.75f64.mul_add(0.4, 0.25f64.mul_add(0.8, 0.0));
         assert_eq!(payoff, vec![first, 0.0, 0.0, 0.0]);
+    }
+
+    /// A small generator of games: values in [0, 1), rounded to tenths when `ties`.
+    fn random_matrix(seed: &mut u64, m: usize, n: usize, ties: bool) -> Vec<f64> {
+        (0..m * n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = ((*seed >> 11) as f64) / (1u64 << 53) as f64;
+                if ties { (v * 10.0).floor() / 10.0 } else { v }
+            })
+            .collect()
+    }
+
+    /// How far `s` is from an equilibrium of the Bayesian game `mats` (weights `w`, normalised)
+    /// of value `v`: the worse of what the row mix and the columns' mixes give up against `v`.
+    fn equilibrium_gap(mats: &[(Vec<f64>, usize, usize)], w: &[f64], s: &Solved, v: f64) -> f64 {
+        let total = sum_f64(w);
+        let m = mats[0].1;
+        let mut row_guarantee = 0.0;
+        let mut col_rows = vec![0.0; m];
+        for (((data, _, n), y), wk) in mats.iter().zip(&s.ys).zip(w) {
+            let wk = wk / total;
+            let worst = (0..*n)
+                .map(|j| (0..m).map(|i| s.x[i] * data[i * n + j]).sum::<f64>())
+                .fold(f64::INFINITY, f64::min);
+            row_guarantee += wk * worst;
+            for (i, r) in col_rows.iter_mut().enumerate() {
+                *r += wk * (0..*n).map(|j| data[i * n + j] * y[j]).sum::<f64>();
+            }
+        }
+        let col_guarantee = col_rows.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        (v - row_guarantee).max(col_guarantee - v)
+    }
+
+    /// `f` the IKA-470 way: the whole game, two LPs.
+    fn whole<T>(f: impl FnOnce() -> T) -> T {
+        set_ways(Some((false, false)));
+        let out = f();
+        set_ways(None);
+        out
+    }
+
+    /// IKA-474: with the dominated rows and columns removed, the column mixes read from the row
+    /// LP's duals, or both, `solve` and `solve_bayesian` give the IKA-470 way's value (1e-7: the
+    /// LPs' tolerance is 1e-8) and strategies that are an equilibrium of the whole game, on games
+    /// with ties, a dominating row and a dominated column. The positive control: the counters
+    /// show games answered without HiGHS, games whose LPs shrank and mixes read from duals, and
+    /// the check refuses a strategy that is not an equilibrium.
+    #[test]
+    fn pruned_games_keep_the_value_and_an_equilibrium() {
+        let mut seed = 474u64;
+        let (closed0, shrunk0) = (CLOSED.load(Ordering::Relaxed), SHRUNK.load(Ordering::Relaxed));
+        let (mut closed, mut shrunk, mut duals) = (0, 0, 0);
+        for g in 0..400 {
+            let m = 1 + (g % 9);
+            let classes = if g % 2 == 0 { 1 } else { 1 + (g / 2) % 4 };
+            let ties = g % 3 == 0;
+            let mut mats = Vec::new();
+            for k in 0..classes {
+                let n = 1 + (g * 7 + k * 3) % 11;
+                let mut data = random_matrix(&mut seed, m, n, ties);
+                if g % 5 == 0 && m > 1 {
+                    // Row 0 dominates every other row.
+                    for j in 0..n {
+                        data[j] = (0..m).map(|i| data[i * n + j]).fold(f64::NEG_INFINITY, f64::max);
+                    }
+                }
+                if g % 7 == 0 && n > 1 {
+                    // Column n - 1 is dominated (at least as large as column 0 everywhere).
+                    for i in 0..m {
+                        data[i * n + n - 1] = data[i * n] + 0.05;
+                    }
+                }
+                mats.push((data, m, n));
+            }
+            let w: Vec<f64> = (0..classes).map(|k| 0.5 + k as f64).collect();
+            let run = || {
+                if classes == 1 {
+                    let (data, m, n) = &mats[0];
+                    solve(data, *m, *n, 1e-9).unwrap()
+                } else {
+                    solve_bayesian(&mats, &w, 1e-9).unwrap()
+                }
+            };
+            let reference = whole(run);
+            let v = reference.value();
+            for ways in [(true, true), (true, false), (false, true)] {
+                let (c0, s0, d0) =
+                    (CLOSED.load(Ordering::Relaxed), SHRUNK.load(Ordering::Relaxed), DUALS.load(Ordering::Relaxed));
+                set_ways(Some(ways));
+                let got = run();
+                set_ways(None);
+                if ways == (true, true) {
+                    closed += CLOSED.load(Ordering::Relaxed) - c0;
+                    shrunk += SHRUNK.load(Ordering::Relaxed) - s0;
+                    duals += DUALS.load(Ordering::Relaxed) - d0;
+                }
+                assert!((got.value() - v).abs() < 1e-7, "game {g} {ways:?}: {} against {v}", got.value());
+                assert!((got.value_row - got.value_col).abs() < 1e-7, "game {g} {ways:?}");
+                let gap = equilibrium_gap(&mats, &w, &got, v);
+                assert!(gap < 1e-7, "game {g} {ways:?}: the strategies give up {gap}");
+                assert_eq!(got.x.len(), m);
+                assert!((sum_f64(&got.x) - 1.0).abs() < 1e-12);
+                for (y, (_, _, n)) in got.ys.iter().zip(&mats) {
+                    assert_eq!(y.len(), *n);
+                    assert!((sum_f64(y) - 1.0).abs() < 1e-12);
+                }
+            }
+        }
+        assert!(closed > 50 && shrunk > 50 && duals > 50, "closed {closed}, shrunk {shrunk}, duals {duals}");
+        assert!(CLOSED.load(Ordering::Relaxed) - closed0 >= closed);
+        assert!(SHRUNK.load(Ordering::Relaxed) - shrunk0 >= shrunk);
+        // The check can fail: matching pennies' pure strategies give up a half.
+        let pennies = vec![(vec![1.0, 0.0, 0.0, 1.0], 2, 2)];
+        let pure = Solved { value_row: 0.5, value_col: 0.5, x: vec![1.0, 0.0], ys: vec![vec![1.0, 0.0]] };
+        assert!(equilibrium_gap(&pennies, &[1.0], &pure, 0.5) > 0.4);
+    }
+
+    /// IKA-474: a 2 x 2 game with no saddle is answered without HiGHS, as the LPs answer it; a
+    /// game with a saddle loses its dominated row and column and is answered pure.
+    #[test]
+    fn small_games_are_answered_without_highs() {
+        let lps = || THREAD_LPS.with(|n| n.get());
+        let before = lps();
+        let s = solve(&[0.8, 0.2, 0.3, 0.6], 2, 2, 1e-9).unwrap();
+        let reference = whole(|| solve(&[0.8, 0.2, 0.3, 0.6], 2, 2, 1e-9)).unwrap();
+        assert_eq!(lps() - before, 2, "only the reference ran HiGHS");
+        // x = (0.6 - 0.3) / 0.9, y = (0.6 - 0.2) / 0.9, value (0.48 - 0.06) / 0.9.
+        assert!((s.x[0] - 1.0 / 3.0).abs() < 1e-12 && (s.ys[0][0] - 4.0 / 9.0).abs() < 1e-12);
+        assert!((s.value() - 0.42 / 0.9).abs() < 1e-12);
+        assert!((s.value() - reference.value()).abs() < 1e-8);
+        assert!((s.x[0] - reference.x[0]).abs() < 1e-7 && (s.ys[0][0] - reference.ys[0][0]).abs() < 1e-7);
+        // Row 1 is dominated, then column 0: the saddle (0, 1).
+        let before = lps();
+        let s = solve(&[0.9, 0.6, 0.1, 0.2], 2, 2, 1e-9).unwrap();
+        assert_eq!(lps(), before);
+        assert_eq!((s.x.clone(), s.ys[0].clone(), s.value()), (vec![1.0, 0.0], vec![0.0, 1.0], 0.6));
+        // One row against three classes: each class's smallest column.
+        let mats = vec![(vec![0.3, 0.1], 1, 2), (vec![0.5], 1, 1), (vec![0.9, 0.4, 0.7], 1, 3)];
+        let s = solve_bayesian(&mats, &[1.0, 1.0, 2.0], 1e-9).unwrap();
+        assert_eq!(lps(), before);
+        assert_eq!(s.ys, vec![vec![0.0, 1.0], vec![1.0], vec![0.0, 1.0, 0.0]]);
+        assert!((s.value() - (0.25 * 0.1 + 0.25 * 0.5 + 0.5 * 0.4)).abs() < 1e-15);
+        // The control: the IKA-470 way runs both LPs for each.
+        let before = lps();
+        whole(|| solve_bayesian(&mats, &[1.0, 1.0, 2.0], 1e-9)).unwrap();
+        assert_eq!(lps() - before, 2);
+    }
+
+    /// IKA-474: a game and its mirror (-A^T, the other seat's view) end on the same equilibrium,
+    /// to the bit, on games with ties (many equilibria), of one class and through `solve`. The
+    /// control: the IKA-470 way is mirror-exact as well (its column LP is the mirror's row LP),
+    /// and without the shared orientation the duals' vertex differs on some of these games.
+    #[test]
+    fn a_game_and_its_mirror_end_on_one_equilibrium() {
+        let mut seed = 4741u64;
+        let mirror = |a: &[f64], m: usize, n: usize| {
+            let mut t = vec![0.0; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    t[j * m + i] = -a[i * n + j];
+                }
+            }
+            t
+        };
+        let mut differ_unshared = 0;
+        for g in 0..300 {
+            let (m, n) = (2 + g % 7, 2 + (g / 7) % 7);
+            let a = random_matrix(&mut seed, m, n, true);
+            let b = mirror(&a, m, n);
+            let (s, t) = (solve(&a, m, n, 1e-9).unwrap(), solve(&b, n, m, 1e-9).unwrap());
+            assert_eq!(s.x, t.ys[0], "game {g}");
+            assert_eq!(s.ys[0], t.x, "game {g}");
+            assert_eq!((s.value_row, s.value_col), (-t.value_col, -t.value_row), "game {g}");
+            let bayes = solve_bayesian(&[(a.clone(), m, n)], &[1.0], 1e-9).unwrap();
+            let bayes_t = solve_bayesian(&[(b.clone(), n, m)], &[1.0], 1e-9).unwrap();
+            assert_eq!(bayes.x, bayes_t.ys[0], "game {g}");
+            let (p, q) = whole(|| (solve(&a, m, n, 1e-9).unwrap(), solve(&b, n, m, 1e-9).unwrap()));
+            assert_eq!(p.x, q.ys[0], "game {g}, the IKA-470 way");
+            // Both orientations solved as given (what the shared orientation replaces).
+            let (u, v) = (
+                solve_oriented(&[(a.clone(), m, n)], &[1.0], 1e-9, true, true, true).unwrap(),
+                solve_oriented(&[(b.clone(), n, m)], &[1.0], 1e-9, true, true, true).unwrap(),
+            );
+            if u.x != v.ys[0] || u.ys[0] != v.x {
+                differ_unshared += 1;
+            }
+        }
+        assert!(differ_unshared > 0, "no game tells the orientations apart");
+    }
+
+    /// IKA-474: a game with nothing dominated runs one LP, and the column mix read from its duals
+    /// is the column LP's (rock-paper-scissors has one equilibrium); the IKA-470 way runs two.
+    #[test]
+    fn the_column_mix_comes_from_the_row_lps_duals() {
+        let lps = || THREAD_LPS.with(|n| n.get());
+        // Rock-paper-scissors, shifted and skewed so the mixes are not uniform.
+        let payoff = [0.5, 0.2, 0.9, 0.8, 0.5, 0.3, 0.1, 0.7, 0.5];
+        let (d0, before) = (DUALS.load(Ordering::Relaxed), lps());
+        let s = solve(&payoff, 3, 3, 1e-9).unwrap();
+        assert_eq!(lps() - before, 1);
+        assert!(DUALS.load(Ordering::Relaxed) > d0);
+        let before = lps();
+        let reference = whole(|| solve(&payoff, 3, 3, 1e-9)).unwrap();
+        assert_eq!(lps() - before, 2);
+        assert!((s.value_col - reference.value_col).abs() < 1e-8, "{} against {}", s.value_col, reference.value_col);
+        for (a, b) in s.ys[0].iter().zip(&reference.ys[0]) {
+            assert!((a - b).abs() < 1e-7, "{:?} against {:?}", s.ys[0], reference.ys[0]);
+        }
+        assert!(s.ys[0].iter().all(|p| *p > 0.1), "a mixed answer: {:?}", s.ys[0]);
     }
 }

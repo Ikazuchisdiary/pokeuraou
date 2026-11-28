@@ -56,9 +56,14 @@ def _close(a, b) -> bool:  # noqa: ANN001
 def test_the_ports_games_are_solves(roster) -> None:  # noqa: ANN001
     reg = roster.reg
     games = _games(np.random.default_rng(381))
-    before = portlp.COUNTS["lps"]
+    before = (portlp.COUNTS["lps"], portlp.COUNTS["closed"])
     got = portlp.solve_many(reg, games)
-    assert portlp.COUNTS["lps"] - before == 2 * len(games)
+    # IKA-474: a game left with one row or a 2 x 2 without a saddle is answered without HiGHS;
+    # every other game runs one LP (the column mix is read from its duals). The dominating rows
+    # make some of each.
+    closed = portlp.COUNTS["closed"] - before[1]
+    assert 0 < closed < len(games)
+    assert portlp.COUNTS["lps"] - before[0] == len(games) - closed
     for a, e in zip(games, got, strict=True):
         assert isinstance(e, equilibrium.Equilibrium)
         assert is_the_solve(a, e, equilibrium.solve(a))
@@ -125,9 +130,11 @@ def test_the_ports_bayesian_equilibria_are_solve_bayesians(roster) -> None:  # n
             mats.append(a)
         w = rng.random(k) * 3.0 if k > 1 else np.asarray([1.0])
         games.append((mats, w))
-    before = (portlp.COUNTS["lps"], portlp.COUNTS["crossings"])
+    before = (portlp.COUNTS["lps"], portlp.COUNTS["crossings"], portlp.COUNTS["closed"])
     got = portlp.solve_bayesian_many(roster.reg, games)
-    assert portlp.COUNTS["lps"] - before[0] == 2 * len(games)
+    closed = portlp.COUNTS["closed"] - before[2]
+    assert 0 < closed < len(games)
+    assert portlp.COUNTS["lps"] - before[0] == len(games) - closed
     assert portlp.COUNTS["crossings"] - before[1] == 1
     for (mats, w), e in zip(games, got, strict=True):
         assert isinstance(e, equilibrium.BayesianEquilibrium)

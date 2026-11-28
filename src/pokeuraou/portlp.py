@@ -79,7 +79,11 @@ COUNTS = {"crossings": 0, "games": 0, "bayes": 0, "folded": 0, "whole": 0, "lps"
           # The steps the port handed back to the game's own loop (a state of the game the loop
           # answers itself: a bench the sheet cannot explain, an empty menu, a turn with no
           # outcome), not faults.
-          "handoffs": 0}
+          "handoffs": 0,
+          # IKA-474: the games of `lp` requests the port answered without HiGHS (after the
+          # dominated rows and columns went: one row, one column per class, or a 2 x 2 game
+          # with no saddle).
+          "closed": 0}
 
 
 def _b64(a: np.ndarray) -> str:
@@ -100,6 +104,7 @@ def _ask(reg: Any, request: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401 -
     answer = port.ask(reg, lambda node: node.lp(request))
     COUNTS["crossings"] += 1
     COUNTS["lps"] += int(answer.get("lps", 0))
+    COUNTS["closed"] += int(answer.get("closed", 0))
     if "fault" in answer:
         raise PortFault("lp", str(answer["fault"]))
     return answer
