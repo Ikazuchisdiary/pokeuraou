@@ -1415,6 +1415,7 @@ pub fn lp_command(value: &Value) -> Value {
     let eps = value.get("eps").and_then(Value::as_f64).unwrap_or(1e-9);
     let before = LPS.load(Ordering::Relaxed);
     let (closed_before, shrunk_before) = (CLOSED.load(Ordering::Relaxed), SHRUNK.load(Ordering::Relaxed));
+    let column_before = DEGENERATE.load(Ordering::Relaxed) + DUAL_MISSES.load(Ordering::Relaxed);
     let mut answers = Vec::with_capacity(games.len());
     for game in games {
         GAMES.fetch_add(1, Ordering::Relaxed);
@@ -1447,6 +1448,9 @@ pub fn lp_command(value: &Value) -> Value {
         "lps": LPS.load(Ordering::Relaxed) - before,
         "closed": CLOSED.load(Ordering::Relaxed) - closed_before,
         "shrunk": SHRUNK.load(Ordering::Relaxed) - shrunk_before,
+        // The games whose column mix needed its own LP (a degenerate vertex, or duals that were
+        // not a mix).
+        "columnLps": DEGENERATE.load(Ordering::Relaxed) + DUAL_MISSES.load(Ordering::Relaxed) - column_before,
     })
 }
 

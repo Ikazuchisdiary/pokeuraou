@@ -83,7 +83,10 @@ COUNTS = {"crossings": 0, "games": 0, "bayes": 0, "folded": 0, "whole": 0, "lps"
           # IKA-474: the games of `lp` requests the port answered without HiGHS (after the
           # dominated rows and columns went: one row, one column per class, or a 2 x 2 game
           # with no saddle).
-          "closed": 0}
+          "closed": 0,
+          # IKA-474: the games of `lp` requests whose column mix needed a second LP (the row LP
+          # ended on a degenerate vertex, or its duals were not a mix).
+          "column_lps": 0}
 
 
 def _b64(a: np.ndarray) -> str:
@@ -105,6 +108,7 @@ def _ask(reg: Any, request: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401 -
     COUNTS["crossings"] += 1
     COUNTS["lps"] += int(answer.get("lps", 0))
     COUNTS["closed"] += int(answer.get("closed", 0))
+    COUNTS["column_lps"] += int(answer.get("columnLps", 0))
     if "fault" in answer:
         raise PortFault("lp", str(answer["fault"]))
     return answer
