@@ -81,7 +81,7 @@ COUNTS = {"crossings": 0, "games": 0, "bayes": 0, "folded": 0, "whole": 0, "lps"
           # outcome), not faults.
           "handoffs": 0,
           # IKA-474: the games of `lp` requests the port answered without HiGHS (after the
-          # dominated rows and columns went: one row, one column per class, or a 2 x 2 game
+          # dominated rows and columns went: one column per class (or a 1 x 1), or a 2 x 2 game
           # with no saddle).
           "closed": 0,
           # IKA-474: the games of `lp` requests whose column mix needed a second LP (the row LP

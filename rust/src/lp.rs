@@ -16,9 +16,9 @@
 //! game may end on another optimal vertex: the port's strategies are no longer scipy's to the
 //! bit. The `lp-dump` feature's `lp-bench` command and `POKEURAOU_HIGHS_OPTS` found the options.
 //!
-//! IKA-474: before the LPs, `solve` and `solve_bayesian` remove weakly dominated rows and
-//! columns (`undominated`); a game left with one row, one column per class or a 2 x 2 without a
-//! saddle is answered without HiGHS (`CLOSED`), and the rest runs the row LP alone, the column
+//! IKA-474: before the LPs, `solve` and `solve_bayesian` remove strictly dominated rows and
+//! columns (`undominated`); a game left with one column per class (or a 1 x 1) or a 2 x 2 without
+//! a saddle is answered without HiGHS (`CLOSED`), and the rest runs the row LP alone, the column
 //! mixes read from its duals (`solve_one_lp`, `DUALS`). The value stays within the LPs'
 //! tolerance and the strategies are an equilibrium of the whole game, but which equilibrium a
 //! degenerate game ends on may change. `POKEURAOU_LP_PLAIN=1` runs IKA-470's two LPs over the
@@ -509,8 +509,8 @@ pub enum Unsolved {
     Failed(String),
 }
 
-/// Games answered without HiGHS (IKA-474: after the dominated rows and columns went, one row,
-/// one column per class, or a 2 x 2 game with no saddle).
+/// Games answered without HiGHS (IKA-474: after the dominated rows and columns went, one
+/// column per class (or a 1 x 1), or a 2 x 2 game with no saddle).
 pub static CLOSED: AtomicU64 = AtomicU64::new(0);
 /// Games whose LPs ran on fewer rows or columns than the game had (IKA-474).
 pub static SHRUNK: AtomicU64 = AtomicU64::new(0);
@@ -639,8 +639,8 @@ fn pick(data: &[f64], n: usize, rows: &[usize], cols: &[usize]) -> Vec<f64> {
 }
 
 /// `equilibrium.solve` of an m x n matrix (row-major). IKA-474: the dominated rows and columns
-/// go first (`undominated`), a game left with one row, one column or a 2 x 2 without a saddle is
-/// answered without HiGHS, the column mix of the rest comes from the row LP's duals
+/// go first (`undominated`), a game left with one column per class (or a 1 x 1) or a 2 x 2 without a
+/// saddle is answered without HiGHS, the column mix of the rest comes from the row LP's duals
 /// (`solve_one_lp`), and the strategies come back with zeros where rows and columns went.
 pub fn solve(payoff: &[f64], m: usize, n: usize, eps: f64) -> Result<Solved, Unsolved> {
     if m == 0 || n == 0 || payoff.len() != m * n {
@@ -802,9 +802,9 @@ fn solve_oriented(
             let s = pad(Solved { value_row: v, value_col: v, x: x.to_vec(), ys: vec![y.to_vec()] });
             return Ok(Solved { x: clean(&s.x, eps), ys: s.ys.iter().map(|y| clean(y, eps)).collect(), ..s });
         }
-        if !shrunk {
-            return whole(mats);
-        }
+    }
+    if !shrunk {
+        return whole(mats);
     }
     SHRUNK.fetch_add(1, Ordering::Relaxed);
     Ok(pad(whole(&reduced)?))

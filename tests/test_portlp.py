@@ -58,7 +58,7 @@ def test_the_ports_games_are_solves(roster) -> None:  # noqa: ANN001
     games = _games(np.random.default_rng(381))
     before = (portlp.COUNTS["lps"], portlp.COUNTS["closed"], portlp.COUNTS["column_lps"])
     got = portlp.solve_many(reg, games)
-    # IKA-474: a game left with one row or a 2 x 2 without a saddle is answered without HiGHS;
+    # IKA-474: a game left with one column per class or a 2 x 2 without a saddle is answered without HiGHS;
     # every other game runs one LP and reads the column mix from its duals, unless the vertex is
     # degenerate (the rounded games' ties) and the columns get an LP of their own. The dominating
     # rows and the ties make some of each.
