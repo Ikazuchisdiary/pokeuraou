@@ -256,16 +256,32 @@ def _played(
 
 
 def game_from_record(
-    record: dict[str, Any], index: int, pools: dict[str, Any] | None = None
+    record: dict[str, Any],
+    index: int,
+    pools: dict[str, Any] | None = None,
+    *,
+    reg: Regulation | None = None,
 ) -> Game:
     """One record line (`GameRecord.to_json`'s shape) as a `Game`."""
     pools = {} if pools is None else pools
-    teams, note = _pool_teams(record, pools)
+    inline_sheets = record.get("teamSheets")
+    if inline_sheets and len(inline_sheets) == 2 and reg is not None:
+        teams: tuple[Roster, Roster] | None = (
+            _roster(reg, inline_sheets[0]),
+            _roster(reg, inline_sheets[1]),
+        )
+        note = " / ".join(str(n) for n in (record.get("notes") or []) if n)
+    else:
+        teams, note = _pool_teams(record, pools)
     human = record.get("human")
     side = int(human["side"]) if human else 0
     outcome = record.get("outcome")
     names = [t.name for t in teams] if teams else ["側0", "側1"]
-    if human:
+    if record.get("label"):
+        you = "勝ち" if outcome is not None and (outcome > 0.5) == (side == 0) else (
+            "負け" if outcome is not None else "不明")
+        label = f"{record['label']}・{you}・{record.get('turns')} ターン"
+    elif human:
         you = "勝ち" if outcome is not None and (outcome > 0.5) == (side == 0) else (
             "負け" if outcome is not None else "打ち切り")
         # Counted from 1, as the game page counts its games (IKA-356).
@@ -285,18 +301,30 @@ def game_from_record(
 
 
 def load_games(
-    path: Path, *, pools: dict[str, Any] | None = None, limit: int | None = None
+    path: Path,
+    *,
+    pools: dict[str, Any] | None = None,
+    limit: int | None = None,
+    reg: Regulation | None = None,
 ) -> list[Game]:
-    """The games of a record file (one JSON line each), the first ``limit`` of them."""
+    """The games of a record file (JSONL or a single pretty-printed match JSON), up to ``limit``."""
     pools = {} if pools is None else pools
+    raw_all = path.read_bytes()
+    stripped = raw_all.lstrip()
+    if stripped.startswith(b"{"):
+        try:
+            one = json.loads(raw_all)
+            if isinstance(one, dict) and "decisions" in one:
+                return [game_from_record(one, 0, pools, reg=reg)]
+        except ValueError:
+            pass
     games = []
-    with path.open("rb") as handle:
-        for index, raw in enumerate(handle):
-            if limit is not None and len(games) >= limit:
-                break
-            if not raw.strip():
-                continue
-            games.append(game_from_record(json.loads(raw), index, pools))
+    for index, raw in enumerate(raw_all.splitlines()):
+        if limit is not None and len(games) >= limit:
+            break
+        if not raw.strip():
+            continue
+        games.append(game_from_record(json.loads(raw), index, pools, reg=reg))
     return games
 
 
@@ -636,6 +664,8 @@ class Settings:
     #: The depth discount (``d<P>``, IKA-342), a factor a ply, or None: none. The default is
     #: a person's game's (`humanplay.PLAY_DISCOUNT`, IKA-477).
     discount: float | None = PLAY_DISCOUNT
+    #: IKA-477 iterative deepening level share (e.g. 0.1), or None: off.
+    iterative: float | None = None
     #: The menus' fill (`search.parse_rank_fill`). Unnamed (None), a leaf-ranked menu takes
     #: `search.SHIPPED_RANK_FILL` and needs the process's Q (IKA-341); `tools/analyze.py`
     #: always names one -- q-nocover by the Q, else refs2 with a note, as play_human does.
@@ -793,6 +823,11 @@ class Result:
     #: The width it ended at, and the widths it was widened to while it read (IKA-354).
     width: int = 0
     widened_to: list[int] = field(default_factory=list)
+    #: Per-action EV loss (equilibrium value - action EV, >= 0) aligned with `ours` / `theirs`.
+    ev_loss: list[float] | None = None
+    foe_ev_loss: list[float] | None = None
+    #: Expected win-rate payoff matrix (len(ours), len(theirs)) in `side`'s units [0, 1].
+    payoff: np.ndarray | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1014,7 +1049,8 @@ class Analyzer:
                 cells=ENDLESS, cost=StopCost(stop, started, wall=max_steps is None),
                 levels=settings.levels,
                 outside=outside, progress=session, discount=settings.discount,
-                grow=session.widen,
+                iterative=settings.iterative, grow=session.widen,
+                include_payoff=True,
             )
         except EquilibriumError as problem:
             session.halt("error", str(problem))
@@ -1044,6 +1080,8 @@ class Analyzer:
             notes=notes + sorted(solved.unmodelled),
             memory=None if watch is None else watch.peak,
             width=int(state["width"]), widened_to=widened_to,
+            ev_loss=solved.ev_loss, foe_ev_loss=solved.foe_ev_loss,
+            payoff=solved.payoff,
         )
         if status is not None:
             status(session, Reading() if watch is None else watch.last, "done:" + reason)
@@ -1069,20 +1107,25 @@ class Analyzer:
 
 @dataclass
 class Source:
-    """Where the page's games come from: a record file, or a point file of a game being
-    played (read again each time it is asked)."""
+    """Where the page's games come from: a record file, a point file of a game being
+    played (read again each time it is asked), or an in-memory live push source."""
 
     name: str
-    path: Path
+    path: Path | None = None
     current: bool = False
+    live: bool = False
     limit: int | None = None
     games: list[Game] = field(default_factory=list)
 
     def load(self, reg: Regulation, pools: dict[str, Any]) -> list[Game]:
-        if self.current:
+        if self.live:
+            return self.games
+        if self.path is None:
+            self.games = []
+        elif self.current:
             self.games = [load_point(reg, self.path)] if self.path.exists() else []
         else:
-            self.games = load_games(self.path, pools=pools, limit=self.limit)
+            self.games = load_games(self.path, pools=pools, limit=self.limit, reg=reg)
         return self.games
 
 
@@ -1110,7 +1153,14 @@ class Service:
         out: Path | None = None,
         pools: dict[str, Any] | None = None,
         say: Callable[[str], None] = lambda text: None,
+        matches_dir: Path | None = None,
+        auto_seconds: float = 10.0,
     ) -> None:
+        from .live_capture import LiveCaptureSession
+        from .match_store import MatchStore
+        from .regulation import repo_root
+        from .studio_api import VideoImportManager
+
         self.analyzer = analyzer
         self.server = server
         self.sources = list(sources)
@@ -1121,6 +1171,24 @@ class Service:
         self.out = out
         self.pools = {} if pools is None else pools
         self.say = say
+        self.auto_seconds = max(0.5, float(auto_seconds))
+        self.match_store = MatchStore(matches_dir or (repo_root() / "data" / "matches"))
+        self._latest_live_summary: dict[str, Any] | None = None
+        self.capture = LiveCaptureSession(
+            analyzer.reg,
+            self.match_store,
+            loc=analyzer.loc,
+            on_turn_ready=self._on_capture_turn_ready,
+            on_match_finished=self._on_capture_match_finished,
+            say=say,
+        )
+        self.video_importer = VideoImportManager(
+            analyzer.reg,
+            self.match_store,
+            loc=analyzer.loc,
+            on_match_ready=lambda mid, sec: self._on_capture_match_finished(mid, max_seconds=sec),
+            say=say,
+        )
         self.commands: queue.Queue[dict[str, Any]] = queue.Queue()
         self.session: Session | None = None
         self.runs = 0
@@ -1189,6 +1257,443 @@ class Service:
             if kind == "quit" and self.session is not None:
                 self.session.halt("person")
             self.commands.put(message)
+
+    def _on_capture_turn_ready(self, match_id: str, decision_idx: int) -> None:
+        """Called in realtime mode when a new turn stabilizes: interrupt stale read and analyze it."""
+        if self.session is not None:
+            self.session.halt("new")
+        self.commands.put(
+            {
+                "cmd": "analyze-match",
+                "matchId": match_id,
+                "decision": decision_idx,
+                "maxSeconds": self.max_seconds or self.auto_seconds,
+                "live": True,
+            }
+        )
+
+    def _on_capture_match_finished(self, match_id: str, *, max_seconds: float | None = None) -> None:
+        """Queue every unanalyzed turn of a finished match for background post-game analysis."""
+        match = self.match_store.get(match_id)
+        if match is None:
+            return
+        decs = match.get("decisions") or []
+        queued = 0
+        sec = max_seconds or self.auto_seconds
+        for idx, dec in enumerate(decs):
+            if dec.get("analysis") is None:
+                self.commands.put(
+                    {
+                        "cmd": "analyze-match",
+                        "matchId": match_id,
+                        "decision": idx,
+                        "maxSeconds": sec,
+                    }
+                )
+                queued += 1
+        if queued > 0:
+            self.match_store.set_status(match_id, "running")
+        elif decs:
+            self.match_store.set_status(match_id, "done")
+
+    def analyze_match_turn(self, message: dict[str, Any]) -> Result | None:
+        """Analyze one decision of a stored ``pokeuraou-match-v2`` and persist its result."""
+        from .match_store import format_analysis_summary
+
+        match_id = str(message.get("matchId") or "")
+        dec_idx = int(message.get("decision", 0))
+        match = self.match_store.get(match_id)
+        if match is None:
+            return None
+        try:
+            game = game_from_record(match, 0, self.pools, reg=self.analyzer.reg)
+            point = game.points[dec_idx]
+        except (IndexError, ValueError, KeyError) as problem:
+            self.say(f"match analysis skipped ({match_id}#{dec_idx}): {problem}")
+            return None
+
+        # Also mirror into the live source so the localhost:8337 analysis view shows it live!
+        live_idx = next((i for i, s in enumerate(self.sources) if s.live), None)
+        if live_idx is not None:
+            self.sources[live_idx].games = [game]
+            self.publish_catalogue(reload=False)
+
+        self.server.begin_run()
+        run = self.runs
+        self.runs += 1
+        kept: list[Session] = []
+
+        def keep(session: Session) -> None:
+            self.session = session
+            kept.append(session)
+
+        sec = float(message.get("maxSeconds") or self.auto_seconds)
+        pos = point.pos()
+        is_cts = match.get("format", "cts") == "cts" and game.teams is not None
+
+        cts_belief_json: dict[str, Any] | None = None
+        cts_worlds: list[Any] = []
+        if is_cts and game.teams is not None:
+            try:
+                from .cts_belief import build_cts_worlds, build_match_cts_belief
+
+                beliefs = build_match_cts_belief(match, self.analyzer.reg, dec_idx)
+                cts_belief_json = {k: v.to_json() for k, v in beliefs.items()}
+                cts_worlds = build_cts_worlds(
+                    self.analyzer.reg,
+                    pos,
+                    game.teams[1],
+                    beliefs,
+                    loc=self.analyzer.loc,
+                    max_worlds=3,
+                )
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                self.say(f"cts belief fallback ({match_id}#{dec_idx}): {exc}")
+                cts_worlds = []
+
+        self.say(
+            f"match analysis {run}: {match_id} / turn {point.turn} ({sec:g}s"
+            + (f", {len(cts_worlds)} CTS worlds" if len(cts_worlds) > 1 else "")
+            + ")"
+        )
+        world_results: list[Result] = []
+        try:
+            if cts_worlds and game.teams is not None:
+                n_w = len(cts_worlds)
+                for wi, w in enumerate(cts_worlds):
+                    w_sec = sec if n_w == 1 else max(0.7, sec * float(w.weight))
+                    w_point = Point(
+                        decision=point.decision,
+                        turn=point.turn,
+                        position=w.position.to_json(),
+                        seen=point.seen,
+                        value=point.value,
+                        played=point.played,
+                    )
+                    w_game = Game(
+                        label=game.label,
+                        points=[w_point],
+                        teams=(game.teams[0], w.foe_roster),
+                        leads=game.leads,
+                        side=game.side,
+                        information=game.information,
+                        note=game.note,
+                        index=game.index,
+                    )
+                    res_w = self.analyzer.run(
+                        w_game,
+                        w_point,
+                        0,
+                        listener=self.server.listener if wi == 0 else None,
+                        run=run,
+                        max_steps=self.max_steps,
+                        max_seconds=w_sec,
+                        limits=self.limits,
+                        status=self.status,
+                        on_session=keep,
+                        tag=(
+                            {"source": live_idx, "game": 0, "decision": dec_idx}
+                            if live_idx is not None and wi == 0
+                            else None
+                        ),
+                    )
+                    world_results.append(res_w)
+                result = world_results[0]
+            else:
+                result = self.analyzer.run(
+                    game,
+                    point,
+                    0,
+                    listener=self.server.listener,
+                    run=run,
+                    max_steps=self.max_steps,
+                    max_seconds=sec,
+                    limits=self.limits,
+                    status=self.status,
+                    on_session=keep,
+                    tag=(
+                        {"source": live_idx, "game": 0, "decision": dec_idx}
+                        if live_idx is not None
+                        else None
+                    ),
+                )
+        except EquilibriumError as problem:
+            self.say(f"match analysis equilibrium error ({match_id}#{dec_idx}): {problem}")
+            return None
+        finally:
+            self.session = None
+
+        # Compute hidden-bench belief distribution for UI when opponent has unseen slots
+        bench_belief: list[dict[str, Any]] | None = None
+        if game.teams is not None and game.information == "hidden-bench":
+            try:
+                foe_seen = point.seen[1]
+                comps = completions(self.analyzer.reg, pos, 1, game.teams[1], foe_seen)
+                if len(comps) > 1:
+                    priors = self.analyzer.prior(game)
+                    weights = _bench_weights(
+                        self.analyzer.reg,
+                        comps,
+                        1,
+                        priors[1] if priors else None,
+                        game.leads[1],
+                    )
+                    pairs = sorted(zip(comps, weights, strict=True), key=lambda x: -x[1])
+                    bench_belief = [
+                        {
+                            "bench": [
+                                m.base_species
+                                for m in c.sides[1].pokemon
+                                if m.base_species not in foe_seen
+                            ],
+                            "prob": round(float(w), 4),
+                        }
+                        for c, w in pairs[:5]
+                    ]
+            except (KeyError, ValueError, TypeError) as exc:
+                self.say(f"bench belief skipped ({match_id}#{dec_idx}): {exc}")
+                bench_belief = None
+
+        search_meta = {
+            "budgetSeconds": round(sec, 2),
+            "leaf": self.analyzer.name,
+            "discount": self.analyzer.settings.discount,
+            "iterative": self.analyzer.settings.iterative,
+        }
+        if cts_worlds and world_results:
+            from .cts_belief import combine_world_results
+
+            summary = combine_world_results(
+                self.analyzer.reg,
+                pos,
+                cts_worlds,
+                world_results,
+                played_choice=point.played[0],
+                foe_played_choice=point.played[1],
+                loc=self.analyzer.loc,
+                bench_belief=bench_belief,
+                meta=search_meta,
+            )
+        else:
+            summary = format_analysis_summary(
+                self.analyzer.reg,
+                pos,
+                result,
+                played_choice=point.played[0],
+                foe_played_choice=point.played[1],
+                loc=self.analyzer.loc,
+                bench_belief=bench_belief,
+                meta=search_meta,
+            )
+        self._latest_live_summary = {"matchId": match_id, "turn": point.turn, **summary}
+        self.match_store.update_turn_analysis(
+            match_id,
+            dec_idx,
+            result=result,
+            summary=summary,
+            cts_belief=cts_belief_json,
+        )
+        self.results.append(result)
+        return result
+
+    def handle_http(self, method: str, path: str, body: bytes) -> tuple[int, dict[str, Any]] | None:
+        """HTTP bridge endpoints for external live clients (e.g. pokemon_cam / PokéStudio)."""
+        from .live_capture import decode_image_rgb
+        from .studio_api import handle_studio_http
+        from .video_kifu import resolve_anthropic_auth
+
+        delegated = handle_studio_http(self, method, path, body)
+        if delegated is not None:
+            return delegated
+        path = path.split("?", 1)[0]
+
+        if method == "GET" and path == "/api/live/health":
+            _ak, secret = resolve_anthropic_auth()
+            return 200, {
+                "ok": True,
+                "regulation": self.analyzer.reg.meta.format_id,
+                "agent": self.analyzer.name,
+                "vlmAvailable": bool(secret),
+                "autoSeconds": self.auto_seconds,
+                "discount": self.analyzer.settings.discount,
+                "iterative": self.analyzer.settings.iterative,
+                "matchesCount": len(self.match_store.list_summaries()),
+                "capture": self.capture.status(),
+            }
+
+        if method == "POST" and path == "/api/live":
+            from .kifu_to_record import pokecam_live_to_record
+
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                record = pokecam_live_to_record(payload, self.analyzer.reg)
+                game = game_from_record(record, 0, self.pools, reg=self.analyzer.reg)
+                if not game.points:
+                    return 400, {"ok": False, "error": "局面が空です"}
+            except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError) as exc:
+                return 400, {"ok": False, "error": str(exc)}
+            live_idx = next((i for i, s in enumerate(self.sources) if s.live), None)
+            if live_idx is None:
+                self.sources.append(Source("PokéCam ライブ", live=True))
+                live_idx = len(self.sources) - 1
+            self.sources[live_idx].games = [game]
+            self.publish_catalogue(reload=False)
+            dec_idx = len(game.points) - 1
+            self.command(
+                {
+                    "cmd": "analyze",
+                    "source": live_idx,
+                    "game": 0,
+                    "decision": dec_idx,
+                    "side": int(payload.get("side", 0)),
+                }
+            )
+            return 200, {
+                "ok": True,
+                "label": game.label,
+                "turn": game.points[dec_idx].turn,
+                "decisions": len(game.points),
+            }
+
+        # -- Real-time capture session endpoints
+        if method == "POST" and path == "/api/capture/start":
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                st = self.capture.configure(
+                    party=payload.get("party"),
+                    foe_ots_text=str(payload.get("foeOtsText") or ""),
+                    analysis_mode=str(payload.get("analysisMode") or "postgame"),
+                    use_vlm=bool(payload.get("useVlm", True)),
+                )
+            except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError) as exc:
+                return 400, {"ok": False, "error": str(exc)}
+            return 200, {"ok": True, **st}
+
+        if method == "POST" and path == "/api/capture/frame":
+            if not body:
+                return 400, {"ok": False, "error": "フレームが空です"}
+            try:
+                frame = decode_image_rgb(body)
+                st = self.capture.ingest_frame(frame)
+            except (ValueError, TypeError, OSError, RuntimeError) as exc:
+                return 400, {"ok": False, "error": str(exc)}
+            return 200, {"ok": True, **st}
+
+        if method == "POST" and path == "/api/capture/finish":
+            match = self.capture.finish()
+            return 200, {
+                "ok": True,
+                "matchId": match["id"] if match else None,
+                "turns": len(match["decisions"]) if match else 0,
+            }
+
+        if method == "GET" and path == "/api/capture/status":
+            return 200, {"ok": True, **self.capture.status()}
+
+        # -- What-if single-turn Rust port simulation for Studio preview
+        if method == "POST" and path == "/api/studio/simulate":
+            from .studio_api import simulate_what_if
+
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                res = simulate_what_if(
+                    self.analyzer.reg,
+                    payload["position"],
+                    str(payload.get("ownChoice") or ""),
+                    str(payload.get("foeChoice") or ""),
+                    loc=self.analyzer.loc,
+                )
+            except (
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+                KeyError,
+                ValueError,
+                TypeError,
+                RuntimeError,
+            ) as exc:
+                return 400, {"ok": False, "error": str(exc)}
+            return 200, {"ok": True, **res}
+
+        # -- Unified MatchStore endpoints
+        if method == "GET" and path == "/api/matches":
+            return 200, {"ok": True, "matches": self.match_store.list_summaries()}
+
+        if path.startswith("/api/matches/"):
+            rest = path[len("/api/matches/") :].strip("/")
+            parts = rest.split("/")
+            match_id = parts[0]
+            if method == "GET" and len(parts) == 1:
+                match = self.match_store.get(match_id)
+                if match is None:
+                    return 404, {"ok": False, "error": "試合が見つかりません"}
+                return 200, {"ok": True, "match": match}
+            if method == "DELETE" and len(parts) == 1:
+                deleted = self.match_store.delete(match_id)
+                if not deleted:
+                    return 404, {"ok": False, "error": "試合が見つかりません"}
+                return 200, {"ok": True}
+            if method == "POST" and len(parts) == 2 and parts[1] == "cts-override":
+                from .cts_belief import apply_cts_override_to_match
+
+                match = self.match_store.get(match_id)
+                if match is None:
+                    return 404, {"ok": False, "error": "試合が見つかりません"}
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                    species = str(payload.get("species") or "")
+                    if not species:
+                        return 400, {"ok": False, "error": "species が必要です"}
+                    override = None if payload.get("reset") else payload
+                    apply_cts_override_to_match(match, self.analyzer.reg, species, override)
+                    self.match_store.save(match)
+                    re_dec = payload.get("reanalyzeDecision")
+                    if re_dec is not None:
+                        self.match_store.set_status(match_id, "running")
+                        self.commands.put(
+                            {
+                                "cmd": "analyze-match",
+                                "matchId": match_id,
+                                "decision": int(re_dec),
+                                "maxSeconds": float(payload.get("seconds") or self.auto_seconds),
+                            }
+                        )
+                except (
+                    json.JSONDecodeError,
+                    UnicodeDecodeError,
+                    KeyError,
+                    ValueError,
+                    TypeError,
+                    OSError,
+                ) as exc:
+                    return 400, {"ok": False, "error": str(exc)}
+                return 200, {"ok": True, "match": match}
+            if method == "POST" and len(parts) == 2 and parts[1] == "analyze":
+                match = self.match_store.get(match_id)
+                if match is None:
+                    return 404, {"ok": False, "error": "試合が見つかりません"}
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                seconds = float(payload.get("seconds") or self.auto_seconds)
+                turn_only = payload.get("decision")
+                decs = match.get("decisions") or []
+                indices = (
+                    [int(turn_only)]
+                    if turn_only is not None
+                    else list(range(len(decs)))
+                )
+                self.match_store.set_status(match_id, "running")
+                for idx in indices:
+                    if 0 <= idx < len(decs):
+                        self.commands.put(
+                            {
+                                "cmd": "analyze-match",
+                                "matchId": match_id,
+                                "decision": idx,
+                                "maxSeconds": seconds,
+                            }
+                        )
+                return 200, {"ok": True, "queued": len(indices)}
+
+        return None
 
     def _widens(self, session: Session, message: dict[str, Any]) -> bool:
         """Whether ``message`` asks the running read for a wider width and nothing else
@@ -1358,6 +1863,10 @@ class Service:
                     if later.get("cmd") == "analyze":
                         message = later
                 self.analyze(message)
+                if once:
+                    return
+            elif kind == "analyze-match":
+                self.analyze_match_turn(message)
                 if once:
                     return
 

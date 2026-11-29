@@ -497,3 +497,52 @@ def test_the_default_batch_is_eight(pool, served, monkeypatch) -> None:  # noqa:
     pos = _positions(pool, 1, seed=29)[0]
     _got, snap = _last_snapshot(pool, pos, 0, served, 3000)
     assert snap["batch"] == 8
+
+
+def test_solve_move_payoff_and_ev_loss_both_sides(pool, served) -> None:  # noqa: ANN001, F811
+    """`include_payoff` is off by default (zero extra work on play/timed paths), and when on,
+    both depth-1 (`belief_solve`: ``1 - p.T``) and deepened (`portdeepen`: ``1 + p``) paths
+    orient `payoff` in `me`'s [0, 1] units and agree on both sides."""
+    pos = _positions(pool, 1, seed=11)[0]
+
+    # Default (include_payoff=False): no payoff / ev_loss computed on either path
+    for cells in (0, 60):
+        plain = _read(pool, pos, 0, served, cells, levels=2)
+        assert plain.payoff is None
+        assert plain.ev_loss is None
+        assert plain.foe_ev_loss is None
+
+    # Depth-1 (belief_solve) vs portdeepen at depth guard 1 (root matrix only): both sides must agree
+    d1_0 = _read(pool, pos, 0, served, 0, include_payoff=True)
+    d1_1 = _read(pool, pos, 1, served, 0, include_payoff=True)
+    pd_0 = _read(pool, pos, 0, served, 1, levels=1, include_payoff=True)
+    pd_1 = _read(pool, pos, 1, served, 1, levels=1, include_payoff=True)
+
+    for res, me in ((d1_0, 0), (d1_1, 1), (pd_0, 0), (pd_1, 1)):
+        assert res.payoff is not None
+        assert res.ev_loss is not None
+        assert res.foe_ev_loss is not None
+        assert np.all(res.payoff >= -1e-6) and np.all(res.payoff <= 1.0 + 1e-6)
+        side_val = res.value if me == 0 else 1.0 - res.value
+        expected = float(res.strategy @ res.payoff @ np.asarray(res.model, dtype=np.float64))
+        assert expected == pytest.approx(side_val, abs=1e-4)
+        ev_loss_arr = np.asarray(res.ev_loss, dtype=np.float64)
+        assert np.all(ev_loss_arr >= -1e-9)
+        support = res.strategy > 1e-3
+        assert np.all(ev_loss_arr[support] < 1e-3)
+
+    # Zero-sum complement across sides on both paths, and unrefined cells match across paths
+    assert np.allclose(d1_0.payoff + d1_1.payoff.T, 1.0, atol=1e-5)
+    assert np.allclose(pd_0.payoff + pd_1.payoff.T, 1.0, atol=1e-5)
+    total_cells = d1_0.payoff.size
+    match_0 = int(np.sum(np.isclose(d1_0.payoff, pd_0.payoff, atol=1e-5)))
+    match_1 = int(np.sum(np.isclose(d1_1.payoff, pd_1.payoff, atol=1e-5)))
+    assert match_0 >= total_cells - pd_0.deepened.expanded
+    assert match_1 >= total_cells - pd_1.deepened.expanded
+
+    # Actual deepening on side 1 also stays in [0, 1] and matches side 1's equilibrium value
+    deep_1 = _read(pool, pos, 1, served, 120, levels=2, include_payoff=True)
+    assert deep_1.payoff is not None
+    assert np.all(deep_1.payoff >= -1e-6) and np.all(deep_1.payoff <= 1.0 + 1e-6)
+    expected_1 = float(deep_1.strategy @ deep_1.payoff @ np.asarray(deep_1.model, dtype=np.float64))
+    assert expected_1 == pytest.approx(1.0 - deep_1.value, abs=1e-4)

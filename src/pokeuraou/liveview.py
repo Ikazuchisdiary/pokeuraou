@@ -768,6 +768,7 @@ class LiveServer:
         web: Path = WEB,
         sprite_url: str | None = None,
         on_command: Callable[[dict[str, Any]], None] | None = None,
+        on_http: Callable[[str, str, bytes], tuple[int, dict[str, Any]] | None] | None = None,
         keep_steps: int | None = None,
         links: dict[str, str] | None = None,
     ) -> None:
@@ -775,6 +776,9 @@ class LiveServer:
         #: Called (on the socket's thread) with each ``{"cmd": ...}`` a page sends: the
         #: analysis mode's requests (IKA-337). None: such messages are dropped.
         self.on_command = on_command
+        #: Optional JSON HTTP handler ``(method, path, body) -> (status, payload) | None``
+        #: for external bridges such as pokemon_cam live push.
+        self.on_http = on_http
         #: At most this many steps of the decision in progress are kept for a page that
         #: connects late (every other one is dropped past it); None keeps them all. A read
         #: with no budget sends steps for as long as it runs.
@@ -805,11 +809,57 @@ class LiveServer:
             def log_message(self, *args: Any) -> None:  # noqa: ANN401
                 del args
 
+            def _send_cors(self) -> None:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Capture-Time")
+
+            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self._send_cors()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_OPTIONS(self) -> None:  # noqa: N802
+                self.send_response(204)
+                self._send_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                path = self.path.split("?", 1)[0]
+                if server.on_http is not None:
+                    handled = server.on_http("DELETE", path, b"")
+                    if handled is not None:
+                        self._send_json(handled[0], handled[1])
+                        return
+                self.send_error(404)
+
+            def do_POST(self) -> None:  # noqa: N802
+                if server.on_http is not None:
+                    size = int(self.headers.get("Content-Length") or "0")
+                    body = self.rfile.read(max(0, size)) if size > 0 else b""
+                    handled = server.on_http("POST", self.path, body)
+                    if handled is not None:
+                        self._send_json(handled[0], handled[1])
+                        return
+                self.send_error(404)
+
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.startswith("/ws"):
                     server._serve_socket(self)
                     return
-                found = FILES.get(self.path.split("?", 1)[0])
+                path = self.path.split("?", 1)[0]
+                if path.startswith("/api/") and server.on_http is not None:
+                    handled = server.on_http("GET", self.path, b"")
+                    if handled is not None:
+                        self._send_json(handled[0], handled[1])
+                        return
+                found = FILES.get(path)
                 if found is not None:
                     body = (server.web / found[0]).read_bytes()
                     if found[0] == "live.html" and server.links:

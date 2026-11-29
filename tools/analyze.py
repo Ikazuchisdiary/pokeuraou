@@ -69,6 +69,12 @@ def main(argv: list[str] | None = None) -> None:
                     help="a record file (one game a line); may be given more than once")
     ap.add_argument("--current", type=Path, default=None,
                     help="the point file of a game being played (play_human --current-out)")
+    ap.add_argument("--live", action="store_true",
+                    help="accept live battle snapshots & frames via /api/* (e.g. from pokemon_cam)")
+    ap.add_argument("--matches-dir", type=Path, default=None,
+                    help="directory for saved pokeuraou-match-v2 JSON files (default data/matches/)")
+    ap.add_argument("--auto-seconds", type=float, default=10.0,
+                    help="seconds per turn for background post-game / live auto-analysis (default 10.0)")
     ap.add_argument("--limit", type=int, default=500, help="games read from each record file")
     ap.add_argument("--pool", default="regmc-matchupweb",
                     help="the pool whose regulation the positions are in (and whose teams they name)")
@@ -89,6 +95,8 @@ def main(argv: list[str] | None = None) -> None:
                     help="the deepening's depth discount a ply (a label's d<P> as P / 100, "
                     f"IKA-342); default {humanplay.PLAY_DISCOUNT} (humanplay.PLAY_DISCOUNT, IKA-477); "
                     "1 or more reads without one")
+    ap.add_argument("--iterative", type=float, default=None,
+                    help="enable IKA-477 iterative deepening at this level share (e.g. 0.1); default off")
     ap.add_argument("--open", action="store_true",
                     help="read with the opponent's bench open (the recorded position whole)")
     ap.add_argument("--threads", type=int, default=humanplay.default_threads(),
@@ -131,8 +139,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--locale", default="ja")
     args = ap.parse_args(argv)
     parse_bench_drop(args.bench_drop)
-    if not args.record and args.current is None:
-        raise SystemExit("give --record (a record file) or --current (a point file)")
+    if not args.record and args.current is None and not args.live:
+        raise SystemExit("give --record (a record file), --current (a point file), or --live")
     if args.no_view and args.game is None:
         raise SystemExit("--no-view reads --game/--decision once: give --game")
     if args.no_view and args.max_steps is None and args.max_seconds is None:
@@ -169,6 +177,7 @@ def main(argv: list[str] | None = None) -> None:
     settings = analysis.Settings(
         width=args.width, oracle=_oracle_width(args.oracle), levels=args.max_levels,
         discount=None if args.depth_discount is None or args.depth_discount >= 1 else args.depth_discount,
+        iterative=args.iterative,
         rank_fill=fill, bench_drop=args.bench_drop, open_information=args.open,
         interval_ms=args.interval_ms,
     )
@@ -176,10 +185,13 @@ def main(argv: list[str] | None = None) -> None:
     sources = [analysis.Source(path.name, path, limit=args.limit) for path in args.record]
     if args.current is not None:
         sources.append(analysis.Source("進行中の局", args.current, current=True))
+    if args.live:
+        sources.append(analysis.Source("PokéCam ライブ", live=True))
     limits = analysis.Limits(rss_gb=args.max_rss_gb, free_gb=args.min_free_gb, gpu_gb=args.max_gpu_gb)
     say(f"analysis: leaf {name} / menus {fill} / width {settings.width} / oracle {settings.oracle_label()}"
         f" / guard {settings.levels}"
         + (f" / discount {settings.discount:g}" if settings.discount is not None else "")
+        + (f" / iterative {settings.iterative:g}" if settings.iterative is not None else "")
         + f" / {args.threads} thread(s)"
         + (f" / {args.max_steps} steps" if args.max_steps is not None else "")
         + (f" / {args.max_seconds:g} s" if args.max_seconds is not None else ""))
@@ -189,12 +201,14 @@ def main(argv: list[str] | None = None) -> None:
     server = liveview.LiveServer(
         args.view_host, 0 if args.no_view else args.view_port, sink=sink,
         sprite_url=args.sprite_url, on_command=lambda message: service.command(message),
+        on_http=lambda method, path, body: service.handle_http(method, path, body),
         keep_steps=600, links={"game-url": args.game_url} if args.game_url else None,
     ).start()
     pools = {pool.id: pool}
     service = analysis.Service(
         analyzer, server, sources, limits=limits, max_steps=args.max_steps,
         max_seconds=args.max_seconds, threads=args.threads, out=args.out, pools=pools, say=say,
+        matches_dir=args.matches_dir, auto_seconds=args.auto_seconds,
     )
     first = None
     if args.game is not None:

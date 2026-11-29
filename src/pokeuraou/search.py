@@ -292,6 +292,50 @@ class BeliefResult:
     #: matrix per completion in side 0's orientation, their weights) -- references, nothing
     #: computed.
     node_payoff: tuple | None = None
+    #: Expected value loss (value - row_ev, clipped at 0) per action in this side's menu.
+    ev_loss: np.ndarray | None = None
+    #: Weighted-average EV loss per opponent action across completions (when menus align).
+    col_ev_loss: np.ndarray | None = None
+    #: Weighted-average payoff matrix in side 0's orientation (len(ours), len(theirs)), [0, 1].
+    payoff: np.ndarray | None = None
+
+
+def _avg_col_ev_loss(
+    per_class: Sequence[np.ndarray], weights: np.ndarray
+) -> np.ndarray | None:
+    if not per_class:
+        return None
+    n = len(per_class[0])
+    if any(len(c) != n for c in per_class):
+        return None
+    w = np.asarray(weights, dtype=np.float64)
+    total = float(w.sum())
+    if total <= 0.0:
+        return None
+    w = w / total
+    out = np.zeros(n, dtype=np.float64)
+    for k, arr in enumerate(per_class):
+        out += w[k] * np.asarray(arr, dtype=np.float64)
+    return out
+
+
+def _weighted_payoff(
+    mats: Sequence[np.ndarray], weights: np.ndarray, side: int
+) -> np.ndarray | None:
+    if not mats:
+        return None
+    shape = np.asarray(mats[0]).shape
+    if len(shape) != 2 or any(np.asarray(m).shape != shape for m in mats):
+        return None
+    w = np.asarray(weights, dtype=np.float64)
+    total = float(w.sum())
+    if total <= 0.0:
+        return None
+    w = w / total
+    acc = np.zeros(shape, dtype=np.float64)
+    for k, m in enumerate(mats):
+        acc += w[k] * np.asarray(m, dtype=np.float64)
+    return acc if side == 0 else -acc.T
 
 
 def belief_solve(
@@ -389,6 +433,9 @@ def belief_solve(
             theirs=col,
             unmodelled=nodes[side].unmodelled,
             classes=len(matrices),
+            ev_loss=np.asarray(solved.row_ev_loss, dtype=np.float64),
+            col_ev_loss=_avg_col_ev_loss(solved.col_ev_loss, solved.weights),
+            payoff=_weighted_payoff(matrices, solved.weights, side),
         )
         if progress is not None:
             own, other = (row, col) if side == 0 else (col, row)

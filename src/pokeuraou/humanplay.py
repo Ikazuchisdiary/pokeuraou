@@ -1250,6 +1250,12 @@ class SolvedMove:
     value: float
     deepened: Any  # deepen.Deepened or None
     unmodelled: set[str]
+    #: Per-action EV loss (equilibrium value minus action EV, >= 0) for this side's menu.
+    ev_loss: list[float] | None = None
+    #: Per-action EV loss for the opponent's menu (when available).
+    foe_ev_loss: list[float] | None = None
+    #: Expected win-rate payoff matrix (len(mine), len(other)) in `me`'s units [0, 1].
+    payoff: np.ndarray | None = None
 
 
 def solve_move(
@@ -1274,6 +1280,7 @@ def solve_move(
     replace: bool | None = None,
     knockouts: bool | None = None,
     iterative: float | None = None,
+    include_payoff: bool = False,
 ) -> SolvedMove:
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
@@ -1282,9 +1289,12 @@ def solve_move(
     the port (`portdeepen`, IKA-464), the budget read by ``cost``; ``outside`` adds the
     root's swap oracle; ``levels`` and ``discount`` are the depth guard and the depth
     discount (IKA-342); ``grow`` widens the root mid-read (`deepen.Grow`, IKA-354);
-    ``batch`` is the cells a step refines (None: `portdeepen.BATCH`, IKA-467). What
-    `HumanGame` asks at each move, and what the analysis mode asks with no budget
-    (IKA-337). Raises `EquilibriumError` as the solves do."""
+    ``batch`` is the cells a step refines (None: `portdeepen.BATCH`, IKA-467);
+    ``include_payoff`` computes per-action ``ev_loss`` / ``foe_ev_loss`` and the weighted
+    ``payoff`` matrix in ``me``'s [0, 1] units (used by analysis mode; skipped by default
+    so live play and timed matches pay no extra work). What `HumanGame` asks at each move,
+    and what the analysis mode asks with no budget (IKA-337). Raises `EquilibriumError` as
+    the solves do."""
     you = 1 - me
     if exact:
         # IKA-463: the open node is the port's `beliefNode` on one exact completion a side
@@ -1301,17 +1311,42 @@ def solve_move(
             hidden=not exact, grow=grow, batch=batch, replace=replace, knockouts=knockouts,
             iterative=iterative,
         )
+        ev_loss: list[float] | None = None
+        foe_ev_loss: list[float] | None = None
+        payoff_me: np.ndarray | None = None
+        if include_payoff and isinstance(got.snapshot, dict) and "prices" in got.snapshot:
+            mine_now = got.ours if me == 0 else got.theirs
+            other_now = got.theirs if me == 0 else got.ours
+            w_arr = np.asarray([float(it.weight) for it in items], dtype=np.float64)
+            if w_arr.sum() > 0:
+                w_arr = w_arr / w_arr.sum()
+            eq, prices = portdeepen._equilibrium(  # noqa: SLF001
+                got.snapshot, w_arr, len(mine_now), len(other_now),
+            )
+            ev_loss = [float(x) for x in eq.row_ev_loss]
+            if eq.col_ev_loss:
+                col_acc = np.zeros(len(other_now), dtype=np.float64)
+                for k, arr in enumerate(eq.col_ev_loss):
+                    col_acc += w_arr[k] * np.asarray(arr, dtype=np.float64)
+                foe_ev_loss = [float(x) for x in col_acc]
+            if prices:
+                p_acc = np.zeros((len(mine_now), len(other_now)), dtype=np.float64)
+                for k, p_mat in enumerate(prices):
+                    p_acc += w_arr[k] * np.asarray(p_mat, dtype=np.float64)
+                payoff_me = p_acc if me == 0 else (1.0 + p_acc)
         return SolvedMove(
             strategy=got.strategy, model=_averaged(got.replies, [item.weight for item in items]),
             ours=got.ours, theirs=got.theirs,
             value=float(got.value) if me == 0 else -float(got.value),
             deepened=got.deepened, unmodelled=got.unmodelled,
+            ev_loss=ev_loss, foe_ev_loss=foe_ev_loss, payoff=payoff_me,
         )
     answers = belief_solve(
         reg, pos, ours, theirs, spreads,
         {me: leaf, you: _not_asked}, budget=budget, sides=(me,), progress=progress,
     )
     got = answers[me]
+    p_mat = got.payoff if include_payoff else None
     return SolvedMove(
         strategy=np.asarray(got.strategy, dtype=np.float64),
         model=_averaged(got.replies, [item.weight for item in spreads[you]]),
@@ -1319,6 +1354,15 @@ def solve_move(
         # Side 1 solved the negated transpose: its value back in side 0's units.
         value=float(got.value) if me == 0 else -float(got.value),
         deepened=None, unmodelled=set(got.unmodelled),
+        ev_loss=(
+            [float(x) for x in got.ev_loss] if (include_payoff and got.ev_loss is not None) else None
+        ),
+        foe_ev_loss=(
+            [float(x) for x in got.col_ev_loss]
+            if (include_payoff and got.col_ev_loss is not None)
+            else None
+        ),
+        payoff=(p_mat if me == 0 else (1.0 - p_mat.T)) if p_mat is not None else None,
     )
 
 
