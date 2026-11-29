@@ -411,7 +411,7 @@ class VideoImportManager:
         display_name: str,
         party: list[dict[str, Any]] | None = None,
         foe_ots_text: str = "",
-        use_vlm: bool = True,
+        use_vlm: bool = False,
         auto_seconds: float = 10.0,
         cleanup_path: Path | None = None,
     ) -> dict[str, Any]:

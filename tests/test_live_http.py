@@ -189,3 +189,30 @@ def test_serve_keeps_analyze_match_queued_behind_analyze() -> None:
     loop.join(10)
     assert not loop.is_alive(), f"the loop waits for requests it dropped: {ran}"
     assert ran == [("analyze", 2), ("match", 0), ("match", 1)]
+
+
+def _upgrade(server: liveview.LiveServer, origin: str | None) -> int:
+    import socket
+
+    host, port = server.address
+    lines = [
+        "GET /ws HTTP/1.1", f"Host: {host}:{port}", "Upgrade: websocket", "Connection: Upgrade",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version: 13",
+    ]
+    if origin is not None:
+        lines.append(f"Origin: {origin}")
+    with socket.create_connection((host, port), timeout=10) as sock:
+        crlf = "\r\n"
+        sock.sendall((crlf.join(lines) + crlf + crlf).encode())
+        head = sock.recv(64).decode("latin-1")
+    return int(head.split()[1])
+
+
+def test_the_socket_refuses_another_site(server: liveview.LiveServer) -> None:
+    # Before the follow-up fix /ws took any origin: another site could send {"cmd": "quit"}.
+    _, port = server.address
+    assert _upgrade(server, "https://evil.example") == 403
+    assert _upgrade(server, f"http://localhost:{port}") == 101
+    assert _upgrade(server, f"http://127.0.0.1:{port}") == 101
+    assert _upgrade(server, "http://localhost:5173") == 101
+    assert _upgrade(server, None) == 101

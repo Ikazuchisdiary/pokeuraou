@@ -148,3 +148,46 @@ def test_decode_reads_the_image_pipe_only(monkeypatch: pytest.MonkeyPatch) -> No
     assert cmd[cmd.index("-f") + 1] == "image2pipe" and cmd.index("-f") < i
     assert cmd[cmd.index("-protocol_whitelist") + 1] == "pipe" and cmd.index("-protocol_whitelist") < i
     assert seen["kw"].get("timeout")
+
+
+def test_rebuilding_keeps_a_cts_override_and_its_belief(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Before the follow-up fix the next turn's rebuild dropped the match-level CTS keys.
+    monkeypatch.setattr(live_capture, "run_winrt_ocr_batch", _fake_ocr(""))
+    session = _session(tmp_path)
+    session._process_turn_boundary(_snap(1.0))  # noqa: SLF001
+
+    def add_override(match: dict) -> None:
+        match["ctsOverrides"] = {"gengar": {"item": "focussash"}}
+        match["ctsBelief"] = {"gengar": {"p": 1.0}}
+        match["decisions"][0]["ctsBelief"] = {"gengar": {"p": 1.0}}
+
+    session.store.update("test-live-match", add_override)
+    session._process_turn_boundary(_snap(2.0))  # noqa: SLF001
+    saved = session.store.get("test-live-match")
+    assert saved["ctsOverrides"] == {"gengar": {"item": "focussash"}}
+    assert saved["ctsBelief"] == {"gengar": {"p": 1.0}}
+    assert saved["decisions"][0]["ctsBelief"] == {"gengar": {"p": 1.0}}
+
+
+def test_a_missing_port_stops_the_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Before the follow-up fix the worker logged the error and kept taking frames.
+    from pokeuraou.rustnode import PortUnavailable
+
+    def no_port(*args: object, **kwargs: object) -> None:
+        raise PortUnavailable("no exe")
+
+    monkeypatch.setattr(live_capture, "run_winrt_ocr_batch", _fake_ocr(""))
+    session = _session(tmp_path)
+    session.active = True
+    monkeypatch.setattr(session, "_process_turn_boundary", no_port)
+    session._submit("boundary", _snap(1.0))  # noqa: SLF001
+    session.drain()
+    status = session.status()
+    assert status["active"] is False
+    assert status["portError"] == "no exe"
+    import numpy as np
+
+    with pytest.raises(PortUnavailable):
+        session.ingest_frame(np.zeros((1080, 1920, 3), dtype=np.uint8), 5.0)

@@ -991,6 +991,19 @@ class LiveServer:
         host, port = self.httpd.server_address[:2]
         return str(host), int(port)
 
+    def _own_origin(self, origin: str) -> bool:
+        """Whether ``origin`` is this server's own page (by its host or a loopback name)."""
+        from urllib.parse import urlsplit
+
+        try:
+            parts = urlsplit(origin)
+            port = parts.port
+        except ValueError:
+            return False
+        host, own_port = self.address
+        names = {str(host), "localhost", "127.0.0.1", "::1"}
+        return parts.scheme == "http" and parts.hostname in names and port == own_port
+
     @property
     def url(self) -> str:
         host, port = self.address
@@ -1080,6 +1093,11 @@ class LiveServer:
         key = handler.headers.get("Sec-WebSocket-Key")
         if not key or "websocket" not in handler.headers.get("Upgrade", "").lower():
             handler.send_error(400, "a websocket is asked for with Upgrade")
+            return
+        # A page of another site must not drive the service (quit, analyze) or read it.
+        origin = handler.headers.get("Origin")
+        if origin is not None and not self._own_origin(origin) and origin not in self.allow_origins:
+            handler.send_error(403, "this origin may not open the socket")
             return
         handler.send_response(101, "Switching Protocols")
         handler.send_header("Upgrade", "websocket")

@@ -26,6 +26,7 @@ from .kifu_to_record import _party_entries_to_roster, parse_pokepaste
 from .match_store import MatchStore, build_match_v2, make_match_id
 from .names import Localiser
 from .regulation import Regulation
+from .rustnode import PortUnavailable
 from .teams import Roster
 from .video_kifu import (
     _PREVIEW_OPP_PROMPT,
@@ -130,6 +131,9 @@ class LiveCaptureSession:
 
         self.lock = threading.Lock()
         self.active = False
+        #: Set when the port is missing or stale (`PortUnavailable`): the capture stops and
+        #: takes no more frames, as every other path stops (CLAUDE.md).
+        self.port_error: str | None = None
         self.analysis_mode = "postgame"  # "postgame" | "realtime"
         #: Off unless `configure(use_vlm=True)`: the VLM sends a crop of the screen to an
         #: outside API, which must never happen just because a key is in the environment.
@@ -255,6 +259,7 @@ class LiveCaptureSession:
             "foeSix": list(self.foe_six),
             "result": self.result,
             "framesReceived": self.frames_received,
+            "portError": self.port_error,
         }
 
     def status(self) -> dict[str, Any]:
@@ -276,6 +281,8 @@ class LiveCaptureSession:
         prev_match_to_finalize: str | None = None
 
         with self.lock:
+            if self.port_error is not None:
+                raise PortUnavailable(self.port_error)
             if not self.active:
                 self.active = True
             if self.t0 is None:
@@ -462,6 +469,17 @@ class LiveCaptureSession:
                     box.append(self._process_battle_segments())
                 elif kind == "finish":
                     box.append(self._finish_now())
+            except PortUnavailable as exc:
+                # No port, no record: stop taking frames instead of dropping every turn.
+                msg = f"live capture stopped: the port is unavailable: {exc}"
+                self.say(msg)
+                with self.lock:
+                    self.port_error = str(exc)
+                    self.active = False
+                    self.warnings.append(msg)
+                    self._ocr_busy = False
+                    self._finish_pending = False
+                box[:] = [exc]
             except Exception as exc:  # noqa: BLE001 -- the worker must outlive one bad job
                 # The error is not dropped: it goes to the log, to the match's warnings and,
                 # for a waiting caller, back as the raised exception.
@@ -854,9 +872,17 @@ class LiveCaptureSession:
         def keep_analysis(existing: dict[str, Any]) -> dict[str, Any]:
             old_decs = existing.get("decisions") or []
             for idx, dec in enumerate(match["decisions"]):
-                if idx < len(old_decs) and old_decs[idx].get("analysis") is not None:
+                if idx >= len(old_decs):
+                    continue
+                if old_decs[idx].get("analysis") is not None:
                     for key in _ANALYSIS_KEYS:
                         dec[key] = old_decs[idx].get(key)
+                if "ctsBelief" in old_decs[idx]:
+                    dec["ctsBelief"] = old_decs[idx]["ctsBelief"]
+            # A user's CTS override and the belief built from it outlive the next turn.
+            for key in _MATCH_CTS_KEYS:
+                if key in existing:
+                    match[key] = existing[key]
             return match
 
         return self.store.update(match_id, keep_analysis, create=match)
@@ -906,6 +932,7 @@ class LiveCaptureSession:
 
 #: Decision keys that carry an analysis and survive rebuilding the record from the kifu.
 _ANALYSIS_KEYS = ("searchValue", "ownActions", "ownPolicy", "foeActions", "foePolicy", "analysis")
+_MATCH_CTS_KEYS = ("ctsOverrides", "ctsBelief", "ctsBeliefSheet")
 
 
 __all__ = ["LiveCaptureSession", "decode_image_rgb"]
