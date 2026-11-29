@@ -39,6 +39,7 @@ DEFAULT_EXEMPT_PREFIXES = (
     "docs/tools-inventory.md",
     "docs/wf-summary-0917.txt",
     "docs/ika66-width48-pool.md",
+    "docs/research-notes.md",
 )
 
 #: Directory names pruned during recursive path scans.

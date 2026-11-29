@@ -61,7 +61,15 @@ cd rust && cargo test --release
 - **機械固有の絶対パス禁止:** `src/`・`tools/` などにホームディレクトリの絶対パスを書かない（`tests/test_no_machine_specific_paths.py`）。
 - **`scratchpad/` は当時の調査記録として不変**（lint しない・書き換えない）。`TODO.md` も凍結済みで参照専用。
 - **`data/` は git 管理外。** 生成データ・モデル・大会データ（standings）・使用率（priors）を置く。
+- **Windows worktree の削除注意:** worktree 内にメインツリーの `data/`・`vendor/` 等へのシンボリックリンク／NTFS ジャンクションがある場合、`git worktree remove` を直接実行するとリンク先の実体まで削除される。worktree を消す前に必ずリンク（`SymbolicLink` / `Junction`）を検出し、リンクのみ先に外してから削除する。
 - **実行環境:** Windows（PowerShell / Git Bash。Git Bash の MSYS パス変換に注意）。重い並列ジョブ（1 コア超・30 秒超）を走らせるときは機械資源（8 物理 / 16 論理コア、RAM 94 GB、RTX 5070）の競合を避ける。
+
+---
+
+## マルチエージェント協業（Gemini オーケストレータ ＋ Claude 実装者）
+
+- **単一情報源:** ルールは本ファイル（Claude は `CLAUDE.md` の `@AGENTS.md` 経由）、手順は `.claude/skills/`（Antigravity は `.agents/skills.json` 経由）を共有する。
+- **受け渡しゲート:** 実装担当は完了時に `uv run python tools/check.py`（コード変更時は関連テスト／`--full`）を通し、オーケストレータまたは別エージェントが差分を確認してから `master` へ統合する。
 
 ---
 
