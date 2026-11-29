@@ -572,9 +572,12 @@ class LiveCaptureSession:
                         if ev.get("kind") == "match-end" and self.result is None:
                             self.result = ev.get("result")
                             match_ended = True
-                        elif ev.get("side") == "opponent" and ev.get("species"):
-                            if ev["species"] not in self.foe_six:
-                                self.foe_six.append(ev["species"])
+                        elif (
+                            ev.get("side") == "opponent"
+                            and ev.get("species")
+                            and ev["species"] not in self.foe_six
+                        ):
+                            self.foe_six.append(ev["species"])
         finally:
             with self.lock:
                 self._ocr_busy = False
