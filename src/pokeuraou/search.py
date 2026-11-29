@@ -349,6 +349,7 @@ def belief_solve(
     budget: Budget,
     sides: Sequence[int] = (0, 1),
     progress: _deepen.Progress | None = None,
+    want_payoff: bool = False,
 ) -> dict[int, BeliefResult]:
     """Both sides' answers, resolving each turn as few times as it has to be resolved.
 
@@ -372,6 +373,10 @@ def belief_solve(
     `progress` is called with the depth-1 answer of every wanted side (`deepen.Step`'s
     ``start`` and ``done``, IKA-332; the step's root says which side). It changes nothing
     that is computed.
+
+    `want_payoff` fills each answer's ``ev_loss``, ``col_ev_loss`` and ``payoff`` (the
+    analysis mode's per-action losses and weighted matrix); off, they stay None and nothing
+    extra is computed.
     """
     from .beliefnode import belief_payoffs
 
@@ -433,9 +438,11 @@ def belief_solve(
             theirs=col,
             unmodelled=nodes[side].unmodelled,
             classes=len(matrices),
-            ev_loss=np.asarray(solved.row_ev_loss, dtype=np.float64),
-            col_ev_loss=_avg_col_ev_loss(solved.col_ev_loss, solved.weights),
-            payoff=_weighted_payoff(matrices, solved.weights, side),
+            ev_loss=np.asarray(solved.row_ev_loss, dtype=np.float64) if want_payoff else None,
+            col_ev_loss=(
+                _avg_col_ev_loss(solved.col_ev_loss, solved.weights) if want_payoff else None
+            ),
+            payoff=_weighted_payoff(matrices, solved.weights, side) if want_payoff else None,
         )
         if progress is not None:
             own, other = (row, col) if side == 0 else (col, row)

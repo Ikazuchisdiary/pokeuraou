@@ -546,3 +546,92 @@ def test_solve_move_payoff_and_ev_loss_both_sides(pool, served) -> None:  # noqa
     assert np.all(deep_1.payoff >= -1e-6) and np.all(deep_1.payoff <= 1.0 + 1e-6)
     expected_1 = float(deep_1.strategy @ deep_1.payoff @ np.asarray(deep_1.model, dtype=np.float64))
     assert expected_1 == pytest.approx(1.0 - deep_1.value, abs=1e-4)
+
+
+def test_belief_solve_computes_no_payoff_unless_asked(pool, served) -> None:  # noqa: ANN001, F811
+    """`search.belief_solve` leaves ``ev_loss``, ``col_ev_loss`` and ``payoff`` None by default
+    (the play and match paths read none of them) and fills them with ``want_payoff``. The
+    positive control: before ``want_payoff`` it filled them on every call."""
+    from pokeuraou.search import belief_solve
+
+    pos = _positions(pool, 1, seed=11)[0]
+    ours = list(narrow(pool.reg, pos, 0, limit=6).actions)
+    theirs = list(narrow(pool.reg, pos, 1, limit=6).actions)
+    spreads = humanplay.open_spreads(pos)
+    leaves = {0: served, 1: served}
+    plain = belief_solve(pool.reg, pos, ours, theirs, spreads, leaves, budget=Budget.matrix())
+    for side in (0, 1):
+        assert plain[side].ev_loss is None
+        assert plain[side].col_ev_loss is None
+        assert plain[side].payoff is None
+    asked = belief_solve(pool.reg, pos, ours, theirs, spreads, leaves, budget=Budget.matrix(),
+                         want_payoff=True)
+    for side in (0, 1):
+        assert asked[side].ev_loss is not None
+        assert asked[side].col_ev_loss is not None
+        assert asked[side].payoff is not None
+        np.testing.assert_array_equal(asked[side].strategy, plain[side].strategy)
+
+
+def _hidden_spreads(pool, pos) -> dict:  # noqa: ANN001, F811
+    """Side 1's bench hidden: one completion per pair of unseen sheet members, with uneven
+    weights (so a plain mean would not pass for the weighted one); side 0 open."""
+    import dataclasses
+
+    from pokeuraou.hidden import completions
+
+    comps = completions(pool.reg, pos, 1, list(pool.teams[1].sets))
+    raw = np.arange(1, len(comps) + 1, dtype=np.float64)
+    raw /= raw.sum()
+    comps = [dataclasses.replace(c, weight=float(w)) for c, w in zip(comps, raw, strict=True)]
+    return {0: humanplay.open_spreads(pos)[0], 1: comps}
+
+
+def test_solve_move_payoff_is_the_weighted_sum_over_hidden_completions(pool, served) -> None:  # noqa: ANN001, F811
+    """A hidden read (``exact`` False, K > 1 completions of side 1's bench): side 0's ``payoff``
+    is the completions' matrices summed with their weights, and ``foe_ev_loss`` is the weighted
+    sum of each completion's column loss under the read's own mixture, on the depth-1 path
+    (`belief_solve`) and on the port's deepening at depth guard 1 (nothing refined)."""
+    import dataclasses
+
+    pos = _positions(pool, 1, seed=11)[0]
+    ours = list(narrow(pool.reg, pos, 0, limit=6).actions)
+    theirs = list(narrow(pool.reg, pos, 1, limit=6).actions)
+    spreads = _hidden_spreads(pool, pos)
+    comps = spreads[1]
+    assert len(comps) > 1
+    weights = np.asarray([c.weight for c in comps], dtype=np.float64)
+
+    def read(spr: dict, cells: int, **kwargs) -> humanplay.SolvedMove:  # noqa: ANN003
+        return humanplay.solve_move(pool.reg, pos, 0, ours, theirs, spr, served,
+                                    budget=Budget.matrix(), exact=False, cells=cells,
+                                    include_payoff=True, **kwargs)
+
+    # Each completion alone (weight 1): its own matrix in side 0's [0, 1] units.
+    singles = []
+    for c in comps:
+        alone = read({0: spreads[0], 1: [dataclasses.replace(c, weight=1.0)]}, 0)
+        assert alone.payoff is not None
+        singles.append(np.asarray(alone.payoff, dtype=np.float64))
+    expected = sum(w * p for w, p in zip(weights, singles, strict=True))
+
+    d1 = read(spreads, 0)
+    pd = read(spreads, 1, levels=1)
+    for res in (d1, pd):
+        assert res.payoff is not None and res.ev_loss is not None and res.foe_ev_loss is not None
+        assert res.payoff.shape == expected.shape
+        assert np.all(res.payoff >= -1e-6) and np.all(res.payoff <= 1.0 + 1e-6)
+        ev_loss = np.asarray(res.ev_loss, dtype=np.float64)
+        assert np.all(ev_loss >= -1e-9)
+        assert np.all(ev_loss[res.strategy > 1e-3] < 1e-3)
+        assert len(res.foe_ev_loss) == expected.shape[1]
+        assert min(res.foe_ev_loss) >= -1e-9
+    # Depth 1: the column loss under d1's own mixture, completion by completion, weighted.
+    x = np.asarray(d1.strategy, dtype=np.float64)
+    foe = sum(w * ((x @ p) - (x @ p).min()) for w, p in zip(weights, singles, strict=True))
+    np.testing.assert_allclose(d1.foe_ev_loss, foe, atol=1e-6)
+    np.testing.assert_allclose(d1.payoff, expected, atol=1e-6)
+    unrefined = int(np.sum(np.isclose(pd.payoff, expected, atol=1e-5)))
+    assert unrefined >= expected.size - pd.deepened.expanded
+    # The weights are uneven, so the plain mean is a different matrix (the check can fail).
+    assert not np.allclose(np.mean(singles, axis=0), expected, atol=1e-6)

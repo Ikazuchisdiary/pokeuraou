@@ -39,18 +39,25 @@ from .video_kifu import (
 
 
 def _data_root(store: MatchStore) -> Path:
-    """Resolve the shared ``data/`` directory (works in both main repo and git worktrees)."""
+    """The ``data/`` directory: the match store's parent when it is one, else this checkout's."""
     cand = store.root.parent
     if cand.name == "data" and cand.is_dir():
         return cand
-    own = repo_root() / "data"
-    if own.is_dir():
-        return own
-    # Sibling main repo fallback when running inside a worktree without a data junction
-    sibling = repo_root().parent / "pokeuraou" / "data"
-    if sibling.is_dir():
-        return sibling
-    return own
+    return repo_root() / "data"
+
+
+#: The paths a binary body is posted to (`liveview.LiveServer.binary_paths`): a raw video.
+BINARY_PATHS = ("/api/videos/upload",)
+
+
+def _under(root: Path, target: Path) -> Path | None:
+    """``target`` resolved, when it is a file under ``root``; else None."""
+    try:
+        found = target.resolve()
+        found.relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None
+    return found if found.is_file() else None
 
 
 def _safe_rel_jsonl(data_dir: Path, rel: str) -> Path | None:
@@ -518,26 +525,35 @@ def handle_studio_http(
         return 200, {"ok": True, "jobs": service.video_importer.list_jobs()}
 
     if method == "POST" and path == "/api/videos/import":
+        # JSON naming a video file under ``data/`` (a path elsewhere is refused unread, so a
+        # request cannot read, or learn of, files outside it). The server has parsed the
+        # body as a JSON object (Content-Type application/json).
+        payload = json.loads(body.decode("utf-8")) if body else {}
+        named = str(payload.get("videoPath") or "")
+        if not named:
+            return 400, {"ok": False, "error": "videoPath が必要です"}
+        given = Path(named)
+        vpath = _under(data_dir, given if given.is_absolute() else data_dir / given)
+        if vpath is None:
+            return 400, {"ok": False, "error": "videoPath は data/ の下の動画ファイルにしてください"}
+        job = service.video_importer.start_job(
+            video_path=vpath,
+            display_name=vpath.name,
+            party=payload.get("party"),
+            foe_ots_text=str(payload.get("foeOtsText") or ""),
+            # The VLM is sent images only when asked by name.
+            use_vlm=payload.get("useVlm") is True,
+            auto_seconds=float(payload.get("autoSeconds", service.auto_seconds)),
+        )
+        return 200, {"ok": True, "job": job}
+
+    if method == "POST" and path == "/api/videos/upload":
+        # The raw video bytes (Content-Type video/* or application/octet-stream), ?name=...
         try:
-            # Either JSON pointing to a local file path, or raw uploaded video bytes with ?name=...
-            if body[:1] == b"{":
-                payload = json.loads(body.decode("utf-8"))
-                vpath = Path(str(payload.get("videoPath") or ""))
-                if not vpath.is_file():
-                    return 400, {"ok": False, "error": f"動画ファイルが見つかりません: {vpath}"}
-                job = service.video_importer.start_job(
-                    video_path=vpath,
-                    display_name=vpath.name,
-                    party=payload.get("party"),
-                    foe_ots_text=str(payload.get("foeOtsText") or ""),
-                    use_vlm=bool(payload.get("useVlm", True)),
-                    auto_seconds=float(payload.get("autoSeconds", service.auto_seconds)),
-                )
-                return 200, {"ok": True, "job": job}
             if not body:
                 return 400, {"ok": False, "error": "動画データが空です"}
-            name = (qs.get("name") or ["upload.mp4"])[0]
-            use_vlm = (qs.get("vlm") or ["1"])[0] != "0"
+            name = Path((qs.get("name") or ["upload.mp4"])[0]).name
+            use_vlm = (qs.get("vlm") or ["0"])[0] == "1"
             auto_sec = float((qs.get("seconds") or [str(service.auto_seconds)])[0])
             suffix = Path(name).suffix or ".mp4"
             tmp = Path(tempfile.gettempdir()) / f"pokestudio_{make_match_id('up')}{suffix}"

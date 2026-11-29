@@ -70,9 +70,20 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--current", type=Path, default=None,
                     help="the point file of a game being played (play_human --current-out)")
     ap.add_argument("--live", action="store_true",
-                    help="accept live battle snapshots & frames via /api/* (e.g. from pokemon_cam)")
+                    help="accept live battle snapshots & frames via /api/* (e.g. from pokemon_cam). "
+                    "Without --live or --matches-dir there is no /api/*")
     ap.add_argument("--matches-dir", type=Path, default=None,
-                    help="directory for saved pokeuraou-match-v2 JSON files (default data/matches/)")
+                    help="directory for saved pokeuraou-match-v2 JSON files (default data/matches/); "
+                    "opens /api/* as --live does")
+    ap.add_argument("--api-token", default=None,
+                    help="the secret every /api/* request carries in the X-Pokeuraou-Token header "
+                    "(default: a random one, printed at start-up)")
+    ap.add_argument("--allow-origin", action="append", default=[],
+                    help="a browser origin (e.g. http://localhost:5173) allowed to call /api/* "
+                    "(CORS); may be given more than once. Default: none")
+    ap.add_argument("--max-body-mb", type=float, default=liveview.MAX_BODY / 2**20,
+                    help="the largest /api/* POST body read, in MB (default 64; a raw video "
+                    "upload needs more, or import it from a file under data/)")
     ap.add_argument("--auto-seconds", type=float, default=10.0,
                     help="seconds per turn for background post-game / live auto-analysis (default 10.0)")
     ap.add_argument("--limit", type=int, default=500, help="games read from each record file")
@@ -198,17 +209,23 @@ def main(argv: list[str] | None = None) -> None:
 
     sink = liveview.FileSink(args.live_out) if args.live_out is not None else None
     service: analysis.Service
+    # IKA-479: /api/* (state-changing: matches, video import, capture) only when asked for,
+    # behind a token, JSON by content type, and CORS only for the origins named.
+    http = args.live or args.matches_dir is not None
     server = liveview.LiveServer(
         args.view_host, 0 if args.no_view else args.view_port, sink=sink,
         sprite_url=args.sprite_url, on_command=lambda message: service.command(message),
-        on_http=lambda method, path, body: service.handle_http(method, path, body),
+        on_http=(lambda method, path, body: service.handle_http(method, path, body)) if http else None,
         keep_steps=600, links={"game-url": args.game_url} if args.game_url else None,
+        api_token=args.api_token, allow_origins=args.allow_origin,
+        binary_paths=analysis.http_binary_paths() if http else (),
+        max_body=int(args.max_body_mb * 2**20), say=say,
     ).start()
     pools = {pool.id: pool}
     service = analysis.Service(
         analyzer, server, sources, limits=limits, max_steps=args.max_steps,
         max_seconds=args.max_seconds, threads=args.threads, out=args.out, pools=pools, say=say,
-        matches_dir=args.matches_dir, auto_seconds=args.auto_seconds,
+        matches_dir=args.matches_dir, auto_seconds=args.auto_seconds, live=args.live,
     )
     first = None
     if args.game is not None:
@@ -216,6 +233,9 @@ def main(argv: list[str] | None = None) -> None:
                  "side": args.side}
     if not args.no_view:
         print(f"画面: {server.url}", file=sys.stderr)
+        if server.api_token is not None:
+            print(f"外部の道具の API: {server.url}api/  ヘッダ {liveview.TOKEN_HEADER}: "
+                  f"{server.api_token}", file=sys.stderr)
         if args.open_browser:
             import webbrowser
 

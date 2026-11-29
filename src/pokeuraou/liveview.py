@@ -33,10 +33,12 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import hmac
 import html
 import json
 import queue
 import re
+import secrets
 import socket
 import struct
 import threading
@@ -750,6 +752,16 @@ FILES = {
 #: mode's catalogue is sent again after each read, with the reads.
 LATEST_ONLY = frozenset({"catalogue"})
 
+#: The header that carries `LiveServer.api_token` on every ``/api/*`` request (IKA-479). A
+#: custom header also makes a browser ask first (CORS preflight), so a page on another
+#: origin cannot send it unless that origin is allowed.
+TOKEN_HEADER = "X-Pokeuraou-Token"
+#: The largest ``/api/*`` POST body read (64 MB: a frame is a few MB; a long video is
+#: imported from a file under ``data/`` instead).
+MAX_BODY = 64 * 2**20
+#: The content types a binary ``/api/*`` POST may declare (`LiveServer.binary_paths`).
+_BINARY_TYPES = ("image/", "video/")
+
 
 class LiveServer:
     """The page, the socket, and the game's frames for every page connected.
@@ -771,14 +783,36 @@ class LiveServer:
         on_http: Callable[[str, str, bytes], tuple[int, dict[str, Any]] | None] | None = None,
         keep_steps: int | None = None,
         links: dict[str, str] | None = None,
+        api_token: str | None = None,
+        allow_origins: Sequence[str] = (),
+        binary_paths: Sequence[str] = (),
+        max_body: int = MAX_BODY,
+        say: Callable[[str], None] | None = None,
     ) -> None:
         self.wire = Wire()
         #: Called (on the socket's thread) with each ``{"cmd": ...}`` a page sends: the
         #: analysis mode's requests (IKA-337). None: such messages are dropped.
         self.on_command = on_command
         #: Optional JSON HTTP handler ``(method, path, body) -> (status, payload) | None``
-        #: for external bridges such as pokemon_cam live push.
+        #: for external bridges such as pokemon_cam live push (IKA-479). ``path`` is the
+        #: request's whole path, query included, for every method. None: no ``/api/*``.
+        #: A ``ValueError`` / ``TypeError`` / ``KeyError`` it raises answers 400, anything
+        #: else 500; both are said (``say``).
         self.on_http = on_http
+        #: The secret every ``/api/*`` request carries in `TOKEN_HEADER`: ``api_token``, or
+        #: a random one made here when ``on_http`` is given (shown at start-up, so the
+        #: capture tool can be set to it). None when there is no ``/api/*``.
+        self.api_token = (api_token or secrets.token_urlsafe(24)) if on_http is not None else None
+        #: The origins a browser page may call ``/api/*`` from (CORS); none by default, so
+        #: no web page can, whatever its origin.
+        self.allow_origins = frozenset(allow_origins)
+        #: The ``/api/*`` paths whose POST body is an image or a video (``image/*``,
+        #: ``video/*``, ``application/octet-stream``); every other POST is JSON
+        #: (``application/json``, an object).
+        self.binary_paths = frozenset(binary_paths)
+        #: The largest POST body read; a longer one is refused with 413, unread.
+        self.max_body = int(max_body)
+        self.say = say or (lambda _text: None)
         #: At most this many steps of the decision in progress are kept for a page that
         #: connects late (every other one is dropped past it); None keeps them all. A read
         #: with no budget sends steps for as long as it runs.
@@ -810,9 +844,16 @@ class LiveServer:
                 del args
 
             def _send_cors(self) -> None:
-                self.send_header("Access-Control-Allow-Origin", "*")
+                # Only an origin named with `allow_origins` is told it may read the answer.
+                origin = self.headers.get("Origin")
+                if origin is None or origin not in server.allow_origins:
+                    return
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Capture-Time")
+                self.send_header(
+                    "Access-Control-Allow-Headers", f"Content-Type, X-Capture-Time, {TOKEN_HEADER}"
+                )
 
             def _send_json(self, status: int, payload: dict[str, Any]) -> None:
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -824,41 +865,98 @@ class LiveServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _refuse(self, status: int, error: str) -> None:
+                # The body (if any) is left unread: the connection is not reused.
+                self.close_connection = True
+                self._send_json(status, {"ok": False, "error": error})
+
+            def _api(self, method: str) -> bool:
+                """Answers an ``/api/*`` request; False when it is not one (or there is no
+                ``on_http``), for the caller's own answer."""
+                path = self.path.split("?", 1)[0]
+                if server.on_http is None or not path.startswith("/api/"):
+                    return False
+                sent = self.headers.get(TOKEN_HEADER) or ""
+                if server.api_token is None or not hmac.compare_digest(
+                    sent.encode("utf-8"), server.api_token.encode("utf-8")
+                ):
+                    self._refuse(403, f"{TOKEN_HEADER} が合いません")
+                    return True
+                body = b""
+                if method == "POST":
+                    kind = (self.headers.get("Content-Type") or "").split(";", 1)[0]
+                    kind = kind.strip().lower()
+                    binary = path in server.binary_paths
+                    if binary:
+                        fits = kind.startswith(_BINARY_TYPES) or kind == "application/octet-stream"
+                    else:
+                        fits = kind == "application/json"
+                    if not fits:
+                        want = "image/*・video/*・application/octet-stream" if binary else (
+                            "application/json")
+                        self._refuse(415, f"Content-Type は {want} にしてください")
+                        return True
+                    length = (self.headers.get("Content-Length") or "0").strip()
+                    if not length.isdigit():
+                        self._refuse(400, "Content-Length が数ではありません")
+                        return True
+                    size = int(length)
+                    if size > server.max_body:
+                        self._refuse(413, f"本文が {server.max_body} バイトを超えています")
+                        return True
+                    body = self.rfile.read(size) if size > 0 else b""
+                    if not binary:
+                        try:
+                            parsed = json.loads(body.decode("utf-8")) if body else {}
+                        except (UnicodeDecodeError, ValueError) as problem:
+                            self._send_json(400, {"ok": False, "error": f"JSON が読めません: {problem}"})
+                            return True
+                        if not isinstance(parsed, dict):
+                            self._send_json(
+                                400, {"ok": False, "error": "JSON のオブジェクトを送ってください"}
+                            )
+                            return True
+                try:
+                    handled = server.on_http(method, self.path, body)
+                except (ValueError, TypeError, KeyError) as problem:
+                    server.say(f"http {method} {path}: 400 {type(problem).__name__}: {problem}")
+                    self._send_json(400, {"ok": False, "error": f"{type(problem).__name__}: {problem}"})
+                    return True
+                except Exception as problem:  # noqa: BLE001 - the answer says it, the log too
+                    server.say(f"http {method} {path}: 500 {type(problem).__name__}: {problem}")
+                    self._send_json(500, {"ok": False, "error": f"{type(problem).__name__}: {problem}"})
+                    return True
+                if handled is None:
+                    self._send_json(404, {"ok": False, "error": "その API はありません"})
+                else:
+                    self._send_json(handled[0], handled[1])
+                return True
+
             def do_OPTIONS(self) -> None:  # noqa: N802
+                origin = self.headers.get("Origin")
+                if server.on_http is None or origin is None or origin not in server.allow_origins:
+                    self.send_error(403)
+                    return
                 self.send_response(204)
                 self._send_cors()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_DELETE(self) -> None:  # noqa: N802
-                path = self.path.split("?", 1)[0]
-                if server.on_http is not None:
-                    handled = server.on_http("DELETE", path, b"")
-                    if handled is not None:
-                        self._send_json(handled[0], handled[1])
-                        return
-                self.send_error(404)
+                if not self._api("DELETE"):
+                    self.send_error(404)
 
             def do_POST(self) -> None:  # noqa: N802
-                if server.on_http is not None:
-                    size = int(self.headers.get("Content-Length") or "0")
-                    body = self.rfile.read(max(0, size)) if size > 0 else b""
-                    handled = server.on_http("POST", self.path, body)
-                    if handled is not None:
-                        self._send_json(handled[0], handled[1])
-                        return
-                self.send_error(404)
+                if not self._api("POST"):
+                    self.send_error(404)
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.startswith("/ws"):
                     server._serve_socket(self)
                     return
+                if self._api("GET"):
+                    return
                 path = self.path.split("?", 1)[0]
-                if path.startswith("/api/") and server.on_http is not None:
-                    handled = server.on_http("GET", self.path, b"")
-                    if handled is not None:
-                        self._send_json(handled[0], handled[1])
-                        return
                 found = FILES.get(path)
                 if found is not None:
                     body = (server.web / found[0]).read_bytes()

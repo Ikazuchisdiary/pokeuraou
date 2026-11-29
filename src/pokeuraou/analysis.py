@@ -43,6 +43,7 @@ and stops the read with a reason before a limit (`Limits`).
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import ctypes
 import json
@@ -307,24 +308,37 @@ def load_games(
     limit: int | None = None,
     reg: Regulation | None = None,
 ) -> list[Game]:
-    """The games of a record file (JSONL or a single pretty-printed match JSON), up to ``limit``."""
+    """The games of a record file (JSONL or a single pretty-printed match JSON), up to ``limit``.
+
+    The first non-blank line decides: a line that is a JSON object is JSONL, streamed and
+    stopped at ``limit``; otherwise the file is one JSON document (a ``pokeuraou-match-v2``
+    written with indent), and only then is the whole file read."""
     pools = {} if pools is None else pools
-    raw_all = path.read_bytes()
-    stripped = raw_all.lstrip()
-    if stripped.startswith(b"{"):
+    with path.open("rb") as handle:
+        first = b""
+        for raw in handle:
+            if raw.strip():
+                first = raw
+                break
+    jsonl = False
+    if first:
         try:
-            one = json.loads(raw_all)
-            if isinstance(one, dict) and "decisions" in one:
-                return [game_from_record(one, 0, pools, reg=reg)]
+            jsonl = isinstance(json.loads(first), dict)
         except ValueError:
-            pass
+            jsonl = False
+    if first and not jsonl:
+        one = json.loads(path.read_bytes())
+        if isinstance(one, dict) and "decisions" in one:
+            return [game_from_record(one, 0, pools, reg=reg)]
+        raise ValueError(f"{path}: neither JSON lines nor one match record")
     games = []
-    for index, raw in enumerate(raw_all.splitlines()):
-        if limit is not None and len(games) >= limit:
-            break
-        if not raw.strip():
-            continue
-        games.append(game_from_record(json.loads(raw), index, pools, reg=reg))
+    with path.open("rb") as handle:
+        for index, raw in enumerate(handle):
+            if limit is not None and len(games) >= limit:
+                break
+            if not raw.strip():
+                continue
+            games.append(game_from_record(json.loads(raw), index, pools, reg=reg))
     return games
 
 
@@ -1129,6 +1143,18 @@ class Source:
         return self.games
 
 
+def http_binary_paths() -> tuple[str, ...]:
+    """The ``/api/*`` paths `Service.handle_http` takes a binary body on (`liveview.LiveServer`
+    ``binary_paths``): a captured frame, a raw video upload."""
+    from .studio_api import BINARY_PATHS
+
+    return ("/api/capture/frame", *BINARY_PATHS)
+
+
+#: The fields of a CTS set override (`cts_belief.build_species_belief`): which candidate
+#: is pinned, and its moves, item, ability and nature.
+CTS_OVERRIDE_FIELDS = ("candidateIndex", "moves", "item", "ability", "nature")
+
 #: The status frame's states (`liveview.Wire.status`).
 STATES = ("idle", "running", "done")
 
@@ -1155,12 +1181,8 @@ class Service:
         say: Callable[[str], None] = lambda text: None,
         matches_dir: Path | None = None,
         auto_seconds: float = 10.0,
+        live: bool = False,
     ) -> None:
-        from .live_capture import LiveCaptureSession
-        from .match_store import MatchStore
-        from .regulation import repo_root
-        from .studio_api import VideoImportManager
-
         self.analyzer = analyzer
         self.server = server
         self.sources = list(sources)
@@ -1172,23 +1194,36 @@ class Service:
         self.pools = {} if pools is None else pools
         self.say = say
         self.auto_seconds = max(0.5, float(auto_seconds))
-        self.match_store = MatchStore(matches_dir or (repo_root() / "data" / "matches"))
         self._latest_live_summary: dict[str, Any] | None = None
-        self.capture = LiveCaptureSession(
-            analyzer.reg,
-            self.match_store,
-            loc=analyzer.loc,
-            on_turn_ready=self._on_capture_turn_ready,
-            on_match_finished=self._on_capture_match_finished,
-            say=say,
-        )
-        self.video_importer = VideoImportManager(
-            analyzer.reg,
-            self.match_store,
-            loc=analyzer.loc,
-            on_match_ready=lambda mid, sec: self._on_capture_match_finished(mid, max_seconds=sec),
-            say=say,
-        )
+        #: The external clients' ``/api/*`` (IKA-479): the match store, the live capture and
+        #: the video import, only with ``live`` or a ``matches_dir``. Without them nothing is
+        #: made (no directory, no regulation dictionary) and `handle_http` answers nothing.
+        self.http = bool(live or matches_dir is not None)
+        self.match_store: Any = None  # match_store.MatchStore
+        self.capture: Any = None  # live_capture.LiveCaptureSession
+        self.video_importer: Any = None  # studio_api.VideoImportManager
+        if self.http:
+            from .live_capture import LiveCaptureSession
+            from .match_store import MatchStore
+            from .regulation import repo_root
+            from .studio_api import VideoImportManager
+
+            self.match_store = MatchStore(matches_dir or (repo_root() / "data" / "matches"))
+            self.capture = LiveCaptureSession(
+                analyzer.reg,
+                self.match_store,
+                loc=analyzer.loc,
+                on_turn_ready=self._on_capture_turn_ready,
+                on_match_finished=self._on_capture_match_finished,
+                say=say,
+            )
+            self.video_importer = VideoImportManager(
+                analyzer.reg,
+                self.match_store,
+                loc=analyzer.loc,
+                on_match_ready=lambda mid, sec: self._on_capture_match_finished(mid, max_seconds=sec),
+                say=say,
+            )
         self.commands: queue.Queue[dict[str, Any]] = queue.Queue()
         self.session: Session | None = None
         self.runs = 0
@@ -1297,7 +1332,28 @@ class Service:
             self.match_store.set_status(match_id, "done")
 
     def analyze_match_turn(self, message: dict[str, Any]) -> Result | None:
-        """Analyze one decision of a stored ``pokeuraou-match-v2`` and persist its result."""
+        """Analyze one decision of a stored ``pokeuraou-match-v2`` and persist its result.
+
+        A read stopped by a newer request (``halt("new")``: the person's ``analyze``, a new
+        live turn) is not saved: the request goes back on the queue. Anything the read
+        raises but `PortUnavailable` (which stops the service, as everywhere) marks the
+        match ``error``, is said, and is shown on the page; the loop goes on."""
+        from .rustnode import PortUnavailable
+
+        match_id = str(message.get("matchId") or "")
+        try:
+            return self._analyze_match_turn(message)
+        except PortUnavailable:
+            raise
+        except Exception as problem:  # noqa: BLE001 - said, marked and shown; the loop goes on
+            text = f"{type(problem).__name__}: {problem}"
+            self.say(f"match analysis failed ({match_id}#{message.get('decision')}): {text}")
+            with contextlib.suppress(OSError, ValueError):
+                self.match_store.set_status(match_id, "error")
+            self.server.listener("error", {"message": f"試合の分析が止まりました: {text}"})
+            return None
+
+    def _analyze_match_turn(self, message: dict[str, Any]) -> Result | None:
         from .match_store import format_analysis_summary
 
         match_id = str(message.get("matchId") or "")
@@ -1305,12 +1361,13 @@ class Service:
         match = self.match_store.get(match_id)
         if match is None:
             return None
-        try:
-            game = game_from_record(match, 0, self.pools, reg=self.analyzer.reg)
-            point = game.points[dec_idx]
-        except (IndexError, ValueError, KeyError) as problem:
-            self.say(f"match analysis skipped ({match_id}#{dec_idx}): {problem}")
-            return None
+        #: What the saved summary says about how it was read (`summary["notes"]`).
+        notes: list[str] = []
+        # A record or a decision that cannot be read raises: the match is marked ``error``.
+        game = game_from_record(match, 0, self.pools, reg=self.analyzer.reg)
+        if not 0 <= dec_idx < len(game.points):
+            raise IndexError(f"decision {dec_idx} of {len(game.points)}")
+        point = game.points[dec_idx]
 
         # Also mirror into the live source so the localhost:8337 analysis view shows it live!
         live_idx = next((i for i, s in enumerate(self.sources) if s.live), None)
@@ -1329,6 +1386,8 @@ class Service:
 
         sec = float(message.get("maxSeconds") or self.auto_seconds)
         pos = point.pos()
+        if "format" not in match:
+            notes.append("記録に format が無いので、CTS の記録として読んだ")
         is_cts = match.get("format", "cts") == "cts" and game.teams is not None
 
         cts_belief_json: dict[str, Any] | None = None
@@ -1349,6 +1408,8 @@ class Service:
                 )
             except (KeyError, ValueError, TypeError, OSError) as exc:
                 self.say(f"cts belief fallback ({match_id}#{dec_idx}): {exc}")
+                notes.append(f"CTS の推定を使わなかった（{type(exc).__name__}: {exc}）")
+                cts_belief_json = None
                 cts_worlds = []
 
         self.say(
@@ -1357,6 +1418,8 @@ class Service:
             + ")"
         )
         world_results: list[Result] = []
+        result: Result | None = None
+        stopped = False
         try:
             if cts_worlds and game.teams is not None:
                 n_w = len(cts_worlds)
@@ -1397,8 +1460,11 @@ class Service:
                             else None
                         ),
                     )
+                    if res_w.stop == "new":
+                        break
                     world_results.append(res_w)
-                result = world_results[0]
+                stopped = len(world_results) < n_w
+                result = world_results[0] if world_results else None
             else:
                 result = self.analyzer.run(
                     game,
@@ -1417,38 +1483,28 @@ class Service:
                         else None
                     ),
                 )
-        except EquilibriumError as problem:
-            self.say(f"match analysis equilibrium error ({match_id}#{dec_idx}): {problem}")
-            return None
+                stopped = result.stop == "new"
         finally:
             self.session = None
+        if stopped or result is None:
+            # A newer request stopped this read: nothing is saved, it is read again later.
+            self.say(f"match analysis {run}: stopped by a newer request, queued again")
+            self.commands.put(message)
+            return None
 
         # Compute hidden-bench belief distribution for UI when opponent has unseen slots
         bench_belief: list[dict[str, Any]] | None = None
         if game.teams is not None and game.information == "hidden-bench":
             try:
-                foe_seen = point.seen[1]
-                comps = completions(self.analyzer.reg, pos, 1, game.teams[1], foe_seen)
+                # The read's own belief (`Analyzer.spreads`): side 1's completions, weighted.
+                believed = self.analyzer.spreads(game, point, pos, self.analyzer.settings, [])
+                comps = list(believed[1]) if believed is not None else []
                 if len(comps) > 1:
-                    priors = self.analyzer.prior(game)
-                    weights = _bench_weights(
-                        self.analyzer.reg,
-                        comps,
-                        1,
-                        priors[1] if priors else None,
-                        game.leads[1],
-                    )
-                    pairs = sorted(zip(comps, weights, strict=True), key=lambda x: -x[1])
+                    total = sum(float(c.weight) for c in comps) or 1.0
+                    pairs = sorted(comps, key=lambda c: -float(c.weight))
                     bench_belief = [
-                        {
-                            "bench": [
-                                m.base_species
-                                for m in c.sides[1].pokemon
-                                if m.base_species not in foe_seen
-                            ],
-                            "prob": round(float(w), 4),
-                        }
-                        for c, w in pairs[:5]
+                        {"bench": list(c.species), "prob": round(float(c.weight) / total, 4)}
+                        for c in pairs[:5]
                     ]
             except (KeyError, ValueError, TypeError) as exc:
                 self.say(f"bench belief skipped ({match_id}#{dec_idx}): {exc}")
@@ -1485,6 +1541,15 @@ class Service:
                 bench_belief=bench_belief,
                 meta=search_meta,
             )
+        if len(world_results) > 1:
+            # The decision's mixtures (``ownPolicy``, ``foePolicy``) are saved from one read;
+            # the win rate and the choices above are the worlds' together.
+            notes.append(
+                f"方策の列（ownPolicy・foePolicy）は CTS の世界 0（重み {float(cts_worlds[0].weight):.3f}）"
+                f"の読みで、勝率と候補は {len(world_results)} 個の世界を合わせた結果"
+            )
+            summary["policyWorld"] = 0
+        summary["notes"] = [*summary.get("notes", []), *notes]
         self._latest_live_summary = {"matchId": match_id, "turn": point.turn, **summary}
         self.match_store.update_turn_analysis(
             match_id,
@@ -1497,10 +1562,17 @@ class Service:
         return result
 
     def handle_http(self, method: str, path: str, body: bytes) -> tuple[int, dict[str, Any]] | None:
-        """HTTP bridge endpoints for external live clients (e.g. pokemon_cam / PokéStudio)."""
+        """HTTP bridge endpoints for external live clients (e.g. pokemon_cam / PokéStudio).
+
+        ``path`` is the request's whole path (query included). `liveview.LiveServer` has
+        checked the token, the content type and the size, and parsed a JSON body to an
+        object; a ``ValueError`` / ``TypeError`` / ``KeyError`` raised here answers 400.
+        None (no ``/api/*`` without ``live`` or a ``matches_dir``): 404."""
+        if not self.http:
+            return None
         from .live_capture import decode_image_rgb
         from .studio_api import handle_studio_http
-        from .video_kifu import resolve_anthropic_auth
+        from .video_kifu import _find_ant_cli
 
         delegated = handle_studio_http(self, method, path, body)
         if delegated is not None:
@@ -1508,12 +1580,18 @@ class Service:
         path = path.split("?", 1)[0]
 
         if method == "GET" and path == "/api/live/health":
-            _ak, secret = resolve_anthropic_auth()
+            # Whether a VLM could be asked, without asking for the credentials (no
+            # ``ant auth print-credentials`` a request): a key in the environment, or the CLI.
+            vlm = bool(
+                os.environ.get("ANTHROPIC_API_KEY", "").strip()
+                or os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+                or _find_ant_cli()
+            )
             return 200, {
                 "ok": True,
                 "regulation": self.analyzer.reg.meta.format_id,
                 "agent": self.analyzer.name,
-                "vlmAvailable": bool(secret),
+                "vlmAvailable": vlm,
                 "autoSeconds": self.auto_seconds,
                 "discount": self.analyzer.settings.discount,
                 "iterative": self.analyzer.settings.iterative,
@@ -1526,6 +1604,9 @@ class Service:
 
             try:
                 payload = json.loads(body.decode("utf-8"))
+                side = int(payload.get("side", 0))
+                if side not in (0, 1):
+                    return 400, {"ok": False, "error": f"side は 0 か 1 です: {side}"}
                 record = pokecam_live_to_record(payload, self.analyzer.reg)
                 game = game_from_record(record, 0, self.pools, reg=self.analyzer.reg)
                 if not game.points:
@@ -1545,7 +1626,7 @@ class Service:
                     "source": live_idx,
                     "game": 0,
                     "decision": dec_idx,
-                    "side": int(payload.get("side", 0)),
+                    "side": side,
                 }
             )
             return 200, {
@@ -1563,7 +1644,8 @@ class Service:
                     party=payload.get("party"),
                     foe_ots_text=str(payload.get("foeOtsText") or ""),
                     analysis_mode=str(payload.get("analysisMode") or "postgame"),
-                    use_vlm=bool(payload.get("useVlm", True)),
+                    # The VLM is sent images only when asked by name (IKA-479 review).
+                    use_vlm=payload.get("useVlm") is True,
                 )
             except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError) as exc:
                 return 400, {"ok": False, "error": str(exc)}
@@ -1635,37 +1717,44 @@ class Service:
             if method == "POST" and len(parts) == 2 and parts[1] == "cts-override":
                 from .cts_belief import apply_cts_override_to_match
 
-                match = self.match_store.get(match_id)
-                if match is None:
-                    return 404, {"ok": False, "error": "試合が見つかりません"}
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                species = str(payload.get("species") or "")
+                if not species:
+                    return 400, {"ok": False, "error": "species が必要です"}
+                # The set's fields only: the request's own keys (species, reanalyzeDecision,
+                # seconds) are not an override, and no field is no override (IKA-479 review).
+                fields = {k: payload[k] for k in CTS_OVERRIDE_FIELDS if k in payload}
+                override = None if payload.get("reset") or not fields else fields
+                re_dec = payload.get("reanalyzeDecision")
+                re_dec = None if re_dec is None else int(re_dec)
+                seconds = float(payload.get("seconds") or self.auto_seconds)
+                failed: list[BaseException] = []
+
+                def change(match: dict[str, Any]) -> dict[str, Any]:
+                    # Read, changed and written under the store's lock (no lost update).
+                    try:
+                        apply_cts_override_to_match(match, self.analyzer.reg, species, override)
+                    except Exception as problem:
+                        failed.append(problem)
+                        raise
+                    return match
+
                 try:
-                    payload = json.loads(body.decode("utf-8")) if body else {}
-                    species = str(payload.get("species") or "")
-                    if not species:
-                        return 400, {"ok": False, "error": "species が必要です"}
-                    override = None if payload.get("reset") else payload
-                    apply_cts_override_to_match(match, self.analyzer.reg, species, override)
-                    self.match_store.save(match)
-                    re_dec = payload.get("reanalyzeDecision")
-                    if re_dec is not None:
-                        self.match_store.set_status(match_id, "running")
-                        self.commands.put(
-                            {
-                                "cmd": "analyze-match",
-                                "matchId": match_id,
-                                "decision": int(re_dec),
-                                "maxSeconds": float(payload.get("seconds") or self.auto_seconds),
-                            }
-                        )
-                except (
-                    json.JSONDecodeError,
-                    UnicodeDecodeError,
-                    KeyError,
-                    ValueError,
-                    TypeError,
-                    OSError,
-                ) as exc:
-                    return 400, {"ok": False, "error": str(exc)}
+                    match = self.match_store.update(match_id, change)
+                except KeyError:
+                    if failed:
+                        raise
+                    return 404, {"ok": False, "error": "試合が見つかりません"}
+                if re_dec is not None:
+                    self.match_store.set_status(match_id, "running")
+                    self.commands.put(
+                        {
+                            "cmd": "analyze-match",
+                            "matchId": match_id,
+                            "decision": re_dec,
+                            "maxSeconds": seconds,
+                        }
+                    )
                 return 200, {"ok": True, "match": match}
             if method == "POST" and len(parts) == 2 and parts[1] == "analyze":
                 match = self.match_store.get(match_id)
@@ -1680,6 +1769,10 @@ class Service:
                     if turn_only is not None
                     else list(range(len(decs)))
                 )
+                if any(not 0 <= idx < len(decs) for idx in indices):
+                    return 400, {"ok": False, "error": f"decision は 0 から {len(decs) - 1} です"}
+                if not indices:
+                    return 200, {"ok": True, "queued": 0}
                 self.match_store.set_status(match_id, "running")
                 for idx in indices:
                     if 0 <= idx < len(decs):
@@ -1843,8 +1936,11 @@ class Service:
         self.publish_catalogue()
         if first is not None:
             self.commands.put(first)
+        #: Requests taken off the queue while looking for a newer ``analyze``, kept in order
+        #: and run before the queue's next ones (an ``analyze-match`` is never dropped).
+        backlog: collections.deque[dict[str, Any]] = collections.deque()
         while True:
-            message = self.commands.get()
+            message = backlog.popleft() if backlog else self.commands.get()
             kind = message.get("cmd")
             if kind == "quit":
                 return
@@ -1852,7 +1948,7 @@ class Service:
                 self.publish_catalogue()
                 continue
             if kind == "analyze":
-                # A newer request waiting behind this one replaces it.
+                # A newer request waiting behind this one replaces it; the others wait.
                 while True:
                     try:
                         later = self.commands.get_nowait()
@@ -1862,6 +1958,8 @@ class Service:
                         return
                     if later.get("cmd") == "analyze":
                         message = later
+                    else:
+                        backlog.append(later)
                 self.analyze(message)
                 if once:
                     return

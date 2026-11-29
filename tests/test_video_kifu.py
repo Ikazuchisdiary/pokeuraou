@@ -377,7 +377,7 @@ def test_anthropic_vlm_request_shape(monkeypatch) -> None:  # noqa: ANN001
     assert body["messages"][0]["content"][0]["type"] == "image"
 
 
-def test_pokecam_live_http_bridge() -> None:
+def test_pokecam_live_http_bridge(tmp_path: Path) -> None:
     reg = _reg()
     payload = {
         "kind": "pokecam-live-snapshot",
@@ -461,6 +461,8 @@ def test_pokecam_live_http_bridge() -> None:
         analyzer,
         _DummyServer(),  # type: ignore[arg-type]
         [analysis.Source("PokéCam ライブ", live=True)],
+        matches_dir=tmp_path,
+        live=True,
     )
     status, health = service.handle_http("GET", "/api/live/health", b"")
     assert status == 200

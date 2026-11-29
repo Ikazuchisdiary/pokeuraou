@@ -1314,7 +1314,8 @@ def solve_move(
         ev_loss: list[float] | None = None
         foe_ev_loss: list[float] | None = None
         payoff_me: np.ndarray | None = None
-        if include_payoff and isinstance(got.snapshot, dict) and "prices" in got.snapshot:
+        if include_payoff:
+            # The port's snapshot always carries the root's prices (`deepen.rs` `snapshot`).
             mine_now = got.ours if me == 0 else got.theirs
             other_now = got.theirs if me == 0 else got.ours
             w_arr = np.asarray([float(it.weight) for it in items], dtype=np.float64)
@@ -1344,9 +1345,10 @@ def solve_move(
     answers = belief_solve(
         reg, pos, ours, theirs, spreads,
         {me: leaf, you: _not_asked}, budget=budget, sides=(me,), progress=progress,
+        want_payoff=include_payoff,
     )
     got = answers[me]
-    p_mat = got.payoff if include_payoff else None
+    p_mat = got.payoff
     return SolvedMove(
         strategy=np.asarray(got.strategy, dtype=np.float64),
         model=_averaged(got.replies, [item.weight for item in spreads[you]]),
@@ -1354,14 +1356,8 @@ def solve_move(
         # Side 1 solved the negated transpose: its value back in side 0's units.
         value=float(got.value) if me == 0 else -float(got.value),
         deepened=None, unmodelled=set(got.unmodelled),
-        ev_loss=(
-            [float(x) for x in got.ev_loss] if (include_payoff and got.ev_loss is not None) else None
-        ),
-        foe_ev_loss=(
-            [float(x) for x in got.col_ev_loss]
-            if (include_payoff and got.col_ev_loss is not None)
-            else None
-        ),
+        ev_loss=[float(x) for x in got.ev_loss] if got.ev_loss is not None else None,
+        foe_ev_loss=[float(x) for x in got.col_ev_loss] if got.col_ev_loss is not None else None,
         payoff=(p_mat if me == 0 else (1.0 - p_mat.T)) if p_mat is not None else None,
     )
 
