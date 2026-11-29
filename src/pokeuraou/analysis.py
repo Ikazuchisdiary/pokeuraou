@@ -1654,9 +1654,13 @@ class Service:
         if method == "POST" and path == "/api/capture/frame":
             if not body:
                 return 400, {"ok": False, "error": "フレームが空です"}
+            from .rustnode import PortUnavailable
+
             try:
                 frame = decode_image_rgb(body)
                 st = self.capture.ingest_frame(frame)
+            except PortUnavailable as exc:
+                return 503, {"ok": False, "error": str(exc), "portError": str(exc)}
             except (ValueError, TypeError, OSError, RuntimeError) as exc:
                 return 400, {"ok": False, "error": str(exc)}
             return 200, {"ok": True, **st}

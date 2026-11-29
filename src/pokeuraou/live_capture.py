@@ -213,6 +213,9 @@ class LiveCaptureSession:
                     model=vlm_model,
                 )
         with self.lock:
+            # A new start tries the port again: if it is still missing, the first turn stops
+            # the capture the same way and says so.
+            self.port_error = None
             self.analysis_mode = "realtime" if analysis_mode == "realtime" else "postgame"
             self.use_vlm = bool(use_vlm)
             if party:

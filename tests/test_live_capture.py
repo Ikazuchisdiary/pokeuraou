@@ -191,3 +191,7 @@ def test_a_missing_port_stops_the_capture(tmp_path: Path, monkeypatch: pytest.Mo
 
     with pytest.raises(PortUnavailable):
         session.ingest_frame(np.zeros((1080, 1920, 3), dtype=np.uint8), 5.0)
+    # A new start tries the port again instead of reporting active with a port error.
+    started = session.configure()
+    assert started.get("portError") is None
+    assert session.status()["portError"] is None
