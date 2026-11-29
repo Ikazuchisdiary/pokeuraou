@@ -638,8 +638,9 @@ def test_solve_move_payoff_is_the_weighted_sum_over_hidden_completions(pool, ser
 
 
 def _decided_position(pool, seed: int):  # noqa: ANN001, ANN202, F811
-    """Side 1 down to one Pokemon on the board, at 1 HP, poisoned and holding nothing: every
-    turn ends the game in side 0's favour, so every cell of the root is worth 1."""
+    """Side 1 down to one Pokemon on the board, at 1 HP, poisoned and holding nothing. For the
+    seeds the test reads (5 and 6) every turn ends the game in side 0's favour, so every cell of
+    the root is worth 1; the test checks that on the depth-1 prices before it reads."""
     pos = _positions(pool, 1, seed=seed)[0]
     side = pos.sides[1]
     last = next(m for m in side.pokemon if m.active_index is not None)
@@ -651,16 +652,31 @@ def _decided_position(pool, seed: int):  # noqa: ANN001, ANN202, F811
     return pos
 
 
+def _prices(snap: dict) -> np.ndarray:
+    import base64
+
+    return np.frombuffer(base64.b64decode(snap["prices"]), dtype="<f8")
+
+
 def test_a_decided_root_is_read_no_further(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
     """A root whose equilibrium plays only cells with d(1 - d) under `engine_deepen.DECIDED` is
     decided: the read stops before its first refinement (`decided` in the snapshot) and answers
-    the depth-1 game. A threshold above every cell's d(1 - d) (0.26) stops any read at once; the
-    positive control is the same read with the stop off (0), which refines cells."""
+    the depth-1 game. A threshold above every cell's d(1 - d) (0.26) stops any read at once, with
+    the swap oracle too; the positive control is the same read with the stop off (0), which
+    refines cells (the exe before the stop refined 12 here). A read that widens its root as it
+    goes (``grow``) does not stop."""
+    from pokeuraou.actions import side_actions
+
     pos = _positions(pool, 1, seed=31)[0]
+    outside = (side_actions(pool.reg, pos, 0), side_actions(pool.reg, pos, 1))
     monkeypatch.setattr(engine_deepen, "DECIDED", 0.26)
     stopped, snap = _last_snapshot(pool, pos, 0, served, 3000)
     assert snap["expanded"] == 0, "a read past a decided root"
     assert snap["decided"] is True
+    _wide, wide = _last_snapshot(pool, pos, 0, served, 30000, outside=outside)
+    assert wide["widened"] > 0 and wide["expanded"] == 0 and wide["decided"] is True
+    _grown, grown = _last_snapshot(pool, pos, 0, served, 3000, grow=lambda spent: None)
+    assert grown["decided"] is False and grown["expanded"] > 0
     monkeypatch.setattr(engine_deepen, "DECIDED", 0.0)
     _plain_read, plain = _last_snapshot(pool, pos, 0, served, 3000)
     assert plain["decided"] is False and plain["expanded"] > 0
@@ -671,20 +687,22 @@ def test_a_decided_root_is_read_no_further(pool, served, monkeypatch) -> None:  
         steps: list = []
         got = _read(pool, _decided_position(pool, seed), 0, served, 3000, levels=4, progress=steps.append)
         first, last = steps[0].root.port, steps[-1].root.port
+        np.testing.assert_array_equal(_prices(first), 1.0)
         assert last["decided"] is True and last["expanded"] == 0, seed
         assert got.value == pytest.approx(1.0)
         np.testing.assert_array_equal(np.asarray(first["x"]), np.asarray(last["x"]))
 
 
-def test_the_decided_stop_leaves_an_undecided_read_as_it_was(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
+@pytest.mark.parametrize("me", [0, 1])
+def test_the_decided_stop_leaves_an_undecided_read_as_it_was(pool, served, monkeypatch, me) -> None:  # noqa: ANN001, F811
     """On positions no cell of which is decided (the stand-in leaf is in [0.05, 0.95]), the read
-    with the stop (`engine_deepen.DECIDED`, 1e-6) is the read without it, to the bit."""
+    with the stop (`engine_deepen.DECIDED`, 1e-6) is the read without it, to the bit, for either
+    side (side 1's prices are side 0's negated: a wrong sign would stop every side-1 read)."""
     for pos in _positions(pool, 2, seed=37):
-        on, snap_on = _last_snapshot(pool, pos, 0, served, 1500)
+        monkeypatch.setattr(engine_deepen, "DECIDED", 1e-6)
+        on, snap_on = _last_snapshot(pool, pos, me, served, 1500)
         monkeypatch.setattr(engine_deepen, "DECIDED", 0.0)
-        off, snap_off = _last_snapshot(pool, pos, 0, served, 1500)
-        monkeypatch.undo()
-        monkeypatch.setattr(engine_deepen, "BATCH", 1)
+        off, snap_off = _last_snapshot(pool, pos, me, served, 1500)
         assert snap_on["decided"] is False and snap_on["expanded"] > 0
         np.testing.assert_array_equal(on.strategy, off.strategy)
         assert on.value == off.value and snap_on["expanded"] == snap_off["expanded"]

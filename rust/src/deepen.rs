@@ -72,6 +72,11 @@
 //! actions are asked against the other side's support; the one that gains most joins the root
 //! (its line filled in every completion) and a weightless action of the same side, with no
 //! refined cell, leaves.
+//!
+//! **A decided root**: when the oracle has added nothing and every cell the root's equilibrium
+//! plays has d(1 - d) below `decided`, the read ends there (`exhausted`, and `decided` in the
+//! snapshot): those cells' priority is about 0, and the read would spend its budget off the
+//! equilibrium.
 
 use crate::legal::{Act, SideAct};
 use crate::lp::{self, f64s, f64s_text};
@@ -1847,7 +1852,8 @@ impl Read {
         out
     }
 
-    /// Steps until the budget, the slice or the tree runs out: why it stopped.
+    /// Steps until the budget, the slice or the tree runs out, or the root is decided: why it
+    /// stopped.
     fn run(
         &mut self,
         reg: &Reg,

@@ -49,9 +49,12 @@ BATCH = 8
 #: before IKA-476, whose child played its next turn with the fainted slot empty.
 REPLACE = True
 #: A root whose equilibrium plays only cells with d(1 - d) below this (d: side 0's value) is
-#: decided, and the read stops there (`deepenStart`'s ``decided``; 0: never). In 30 recorded
-#: positions read open at 16 s of counted cells, 14 had a depth-1 value under 0.01 or over 0.99
-#: and took 66% of the refined cells, two of them at exactly 0.
+#: decided, and the read stops there (`deepenStart`'s ``decided``; 0: never). Such a root's
+#: equilibrium cells have priority about 0, so the read spent its budget off the equilibrium:
+#: in 30 recorded positions read open at 16 s of counted cells, the two at a value of exactly 0
+#: (the ones this threshold stops) refined 20% of all the refined cells (10,157 of 50,965). A
+#: read that widens its root as it goes (``grow``, the analysis mode) does not stop: a row or
+#: a column it adds may undo the decision.
 DECIDED = 1e-6
 #: A slice of wall time between two readings of the move's budget, in milliseconds.
 SLICE_MS = 250.0
@@ -253,7 +256,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         "replace": bool(REPLACE if replace is None else replace),
         **({"knockouts": bool(knockouts)} if knockouts is not None else {}),
         **({"iterative": float(iterative)} if iterative is not None else {}),
-        "branches": BRANCHES, "childWidth": CHILD_WIDTH, "decided": float(DECIDED),
+        "branches": BRANCHES, "childWidth": CHILD_WIDTH,
+        "decided": 0.0 if grow is not None else float(DECIDED),
         "batch": max(1, int(BATCH if batch is None else batch)),
         **_q_server(reg),
     }
