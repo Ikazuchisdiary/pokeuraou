@@ -10,22 +10,27 @@ Calls `pokeuraou.port.turns` / `pokeuraou.port.turn` on every turn of a
 3. **Annotate luck draws** (crits, misses, secondary procs) from `PortBranch.chance`, and
    report CTS damage discrepancies (hints about opponent EVs/items when CTS priors differ
    from observed HP).
+
+A missing or stale port stops the verification (`PortUnavailable` is raised, as on every
+production road). A turn the port declines is counted as ``refused``; a turn whose
+branches pause for a mid-turn replacement is resumed (`port.resume_alternatives`) and
+compared at its end, and is ``paused`` only when it could not be resumed.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from . import port
-from .actions import SideAction, side_actions
+from .actions import MoveAction, SideAction, SlotAction, SwitchAction, side_actions
 from .budget import Budget
 from .names import Localiser, localiser
 from .position import Pokemon, Position
 from .progress import action_label
 from .regulation import Regulation
-from .rustnode import PortBranch, PortUnavailable
+from .rustnode import PortBranch, PortPause
 
 DEFAULT_VERIFY_BUDGET = Budget(
     damage_rolls=16,
@@ -36,6 +41,17 @@ DEFAULT_VERIFY_BUDGET = Budget(
     enumerate_speed_ties=True,
     max_branches=256,
 )
+
+#: At most this many (own, foe) pairs are sent to the port for one turn (8 x 8).
+MAX_PAIRS = 64
+#: At most this many paused branches are resumed for one turn.
+MAX_RESUMES = 48
+#: In CTS the opponent's spread is a guess, so HP is compared in bands of this many points
+#: before a critical hit is allowed to explain it (`_branch_key`).
+CTS_HP_BAND = 15.0
+
+#: The statuses a turn's verification can end in, and that `verify_match` counts.
+STATUSES = ("exact", "cts-plausible", "mismatch", "paused", "refused", "skipped")
 
 
 def _observed_turn_actions(
@@ -53,10 +69,38 @@ def _observed_turn_actions(
             actor = str(node["actor"])
             if actor not in used_move:
                 used_move[actor] = str(node["move"])
-        for eff in node.get("effects") or []:
+        for eff in _effects(node):
             if eff.get("kind") == "faint" and eff.get("side") == side_name and eff.get("target"):
                 fainted_sps.add(str(eff["target"]))
     return used_move, mega_sps, fainted_sps
+
+
+def _effects(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """A node's effects; an effect seen with no action open is a top-level element of the
+    timeline (`match_store.build_turn_timeline`) and is its own effect."""
+    if "effects" in node:
+        return list(node.get("effects") or [])
+    return [node]
+
+
+def _observed_switches(timeline: Sequence[dict[str, Any]], side_name: str) -> tuple[list[str], set[str]]:
+    """``(species switched in by choice, species switched out)`` for one side.
+
+    A switch-in after a faint is a replacement, not a choice of the turn, and is left out."""
+    ins: list[str] = []
+    outs: set[str] = set()
+    for node in timeline:
+        if (
+            node.get("kind") == "switch"
+            and node.get("side") == side_name
+            and node.get("actor")
+            and node.get("reason") != "faint"
+        ):
+            ins.append(str(node["actor"]))
+        for eff in _effects(node):
+            if eff.get("kind") == "switch-out" and eff.get("side") == side_name and eff.get("target"):
+                outs.add(str(eff["target"]))
+    return ins, outs
 
 
 def _observed_timeline_hits(
@@ -73,10 +117,31 @@ def _observed_timeline_hits(
                 tgt = eff.get("target")
                 if ek in ("hp", "faint", "endured", "effectiveness", "protected") and tgt:
                     hits.setdefault(key, []).append(str(tgt))
-        for eff in node.get("effects") or []:
+        for eff in _effects(node):
             if eff.get("kind") == "faint" and eff.get("side") and eff.get("target"):
                 fainted.add((str(eff["side"]), str(eff["target"])))
     return hits, fainted
+
+
+def _target_hint(
+    pos: Position, side_idx: int, act: SideAction, hits: dict[tuple[str, str], list[str]]
+) -> int:
+    """How many of the action's single targets the timeline saw being hit."""
+    side_name = "ally" if side_idx == 0 else "opponent"
+    actives = pos.sides[side_idx].active_pokemon()
+    opp_actives = pos.sides[1 - side_idx].active_pokemon()
+    bonus = 0
+    for sa in act.slots:
+        mon = actives[sa.slot] if sa.slot < len(actives) else None
+        if mon is None or not isinstance(sa, MoveAction):
+            continue
+        tgts = hits.get((side_name, mon.base_species))
+        # Showdown target: +1 = opp_left (slot 0), +2 = opp_right (slot 1)
+        if tgts and sa.target in (1, 2):
+            opp_mon = opp_actives[sa.target - 1] if (sa.target - 1) < len(opp_actives) else None
+            if opp_mon is not None and opp_mon.base_species in tgts:
+                bonus += 1
+    return bonus
 
 
 def _candidate_actions(
@@ -84,89 +149,103 @@ def _candidate_actions(
     pos: Position,
     side_idx: int,
     timeline: Sequence[dict[str, Any]],
-    *,
-    max_candidates: int = 8,
-) -> list[SideAction]:
-    """Filter legal `SideAction`s to those matching observed moves & Mega Evolutions."""
+) -> tuple[list[SideAction], list[str]]:
+    """The legal `SideAction`s that agree with what the timeline shows, and any warnings.
+
+    Per active slot (looked up by the slot action's own ``slot``):
+
+    - a move was seen: that move, every target, Mega Evolution as seen;
+    - the Pokemon was seen switching out, or a chosen switch-in has no other source: a
+      switch to the species that came in;
+    - it fainted without being seen to act: one option stands for all (it never acted);
+    - nothing was seen: every option, since a flinch, sleep or a missed caption looks alike.
+
+    The list is ordered by how many targets the timeline saw hit (`_target_hint`).
+    """
     side_name = "ally" if side_idx == 0 else "opponent"
-    used_move, mega_sps, _fainted = _observed_turn_actions(timeline, side_name)
+    used_move, mega_sps, fainted_sps = _observed_turn_actions(timeline, side_name)
+    switch_ins, switch_outs = _observed_switches(timeline, side_name)
     legal = side_actions(reg, pos, side_idx)
     if not legal:
-        return []
+        return [], []
     actives = pos.sides[side_idx].active_pokemon()
+    active_species = {m.base_species for m in actives if m is not None}
+    chosen_ins = [sp for sp in switch_ins if sp not in active_species]
+    warnings: list[str] = []
 
-    if not used_move:
-        return legal[:max_candidates]
-
-    # Score every legal action by match on observed (move, mega, explicit single-target hit)
-    hits, _tl_faint = _observed_timeline_hits(timeline)
-    opp_actives = pos.sides[1 - side_idx].active_pokemon()
-    scored: list[tuple[int, SideAction]] = []
-    for act in legal:
-        score = 0
-        mismatch = False
-        for slot_i, mon in enumerate(actives):
-            if mon is None or slot_i >= len(act.slots):
-                continue
-            obs_mv = used_move.get(mon.base_species)
-            sa = act.slots[slot_i]
-            if obs_mv is not None:
-                if getattr(sa, "move_id", None) == obs_mv:
-                    score += 10
-                    if bool(getattr(sa, "mega", False)) == (mon.base_species in mega_sps):
-                        score += 3
-                    tgts = hits.get((side_name, mon.base_species))
-                    sa_tgt = getattr(sa, "target", None)
-                    if tgts and sa_tgt in (1, 2):
-                        opp_mon = opp_actives[sa_tgt - 1] if (sa_tgt - 1) < len(opp_actives) else None
-                        if opp_mon is not None and opp_mon.base_species in tgts:
-                            score += 5
-                else:
-                    mismatch = True
-        if not mismatch and score > 0:
-            scored.append((score, act))
-
-    if not scored:
-        # Relax mismatch filter if OCR misread one move
+    def slot_options(slot: int) -> list[SlotAction]:
+        out: list[SlotAction] = []
         for act in legal:
-            score = 0
-            for slot_i, mon in enumerate(actives):
-                if mon is None or slot_i >= len(act.slots):
-                    continue
-                obs_mv = used_move.get(mon.base_species)
-                sa = act.slots[slot_i]
-                if obs_mv is not None and getattr(sa, "move_id", None) == obs_mv:
-                    score += 10
-            if score > 0:
-                scored.append((score, act))
+            for sa in act.slots:
+                if sa.slot == slot and sa not in out:
+                    out.append(sa)
+        return out
 
-    if not scored:
-        return legal[:max_candidates]
-
-    best = max(s for s, _ in scored)
-    tier = [a for s, a in scored if s == best]
-
-    # Deduplicate choices that differ only on an unacted (fainted-before-acting) slot
-    acted_slots = [i for i, mon in enumerate(actives) if mon is not None and mon.base_species in used_move]
-    dedup: list[SideAction] = []
-    seen_sig: set[tuple[Any, ...]] = set()
-    for act in tier:
-        sig = tuple(
-            (
-                getattr(act.slots[i], "kind", None),
-                getattr(act.slots[i], "move_id", None),
-                getattr(act.slots[i], "target", None),
-                bool(getattr(act.slots[i], "mega", False)),
+    def predicate(slot: int, relaxed: bool) -> Callable[[SlotAction], bool]:
+        mon = actives[slot] if slot < len(actives) else None
+        if mon is None:
+            return lambda _sa: True
+        base = mon.base_species
+        obs_mv = used_move.get(base)
+        if obs_mv is not None and not relaxed:
+            mega = base in mega_sps
+            return lambda sa: isinstance(sa, MoveAction) and sa.move_id == obs_mv and bool(sa.mega) == mega
+        if obs_mv is not None:
+            return lambda _sa: True
+        if base in switch_outs and chosen_ins and not relaxed:
+            return lambda sa: isinstance(sa, SwitchAction) and sa.species in chosen_ins
+        if base in switch_outs and not relaxed:
+            return lambda sa: isinstance(sa, SwitchAction)
+        if base in fainted_sps and not relaxed:
+            options = slot_options(slot)
+            pick = next(
+                (
+                    sa
+                    for sa in options
+                    if isinstance(sa, MoveAction) and not sa.mega
+                ),
+                options[0] if options else None,
             )
-            for i in acted_slots
-            if i < len(act.slots)
+            return lambda sa: sa == pick
+        # Nothing seen of this slot, or a switch-in with no switch-out to place it: all.
+        return lambda _sa: True
+
+    def filtered(relaxed: bool) -> list[SideAction]:
+        preds = {i: predicate(i, relaxed) for i in range(len(actives))}
+        return [
+            act
+            for act in legal
+            if all(preds.get(sa.slot, lambda _sa: True)(sa) for sa in act.slots)
+        ]
+
+    cands = filtered(False)
+    if not cands:
+        warnings.append(
+            f"{'味方' if side_idx == 0 else '相手'}の見えた技・交代と合う合法手が無いので、"
+            "技と交代の条件を外して照合した（読み取りの誤りの可能性）"
         )
-        if sig not in seen_sig:
-            seen_sig.add(sig)
-            dedup.append(act)
-        if len(dedup) >= max_candidates:
-            break
-    return dedup
+        cands = filtered(True)
+    if not cands:
+        cands = list(legal)
+
+    hits, _tl_faint = _observed_timeline_hits(timeline)
+    order = sorted(range(len(cands)), key=lambda i: (-_target_hint(pos, side_idx, cands[i], hits), i))
+    return [cands[i] for i in order], warnings
+
+
+def _trim_pairs(
+    own: list[SideAction], foe: list[SideAction], max_pairs: int = MAX_PAIRS
+) -> tuple[list[SideAction], list[SideAction], bool]:
+    """Cut the longer list until the pairs fit ``max_pairs`` (each list is in hint order)."""
+    if len(own) * len(foe) <= max_pairs:
+        return own, foe, False
+    if len(own) >= len(foe):
+        foe = foe[:max_pairs]
+        own = own[: max(1, max_pairs // len(foe))]
+    else:
+        own = own[:max_pairs]
+        foe = foe[: max(1, max_pairs // len(own))]
+    return own, foe, True
 
 
 def _mon_by_base(pos: Position, side_idx: int) -> dict[str, Pokemon]:
@@ -192,7 +271,7 @@ class _BranchScore:
 
 
 def _score_branch(
-    branch: PortBranch,
+    branch: PortBranch | PortPause,
     *,
     start_pos: Position,
     next_pos: Position | None,
@@ -201,6 +280,7 @@ def _score_branch(
     outcome: float | None,
     is_last_turn: bool,
     is_ots: bool,
+    check_outcome: bool = True,
 ) -> _BranchScore:
     """Compare a Rust-simulated end-of-turn branch against observed next-turn & timeline facts."""
     bpos = branch.position
@@ -331,8 +411,9 @@ def _score_branch(
                 structural_errors += 1
                 warnings.append(f"追い風状態が不一致 (予想={b_tw}, 実測={n_tw})")
 
-    # 3. Last-turn match outcome check (`bpos.winner` is "p1" | "p2")
-    if is_last_turn and outcome is not None:
+    # 3. Last-turn match outcome check (`bpos.winner` is "p1" | "p2"). Skipped by the caller
+    # when no branch of the turn ends the game: then it tells no branch from another.
+    if is_last_turn and outcome is not None and check_outcome:
         want_winner = "p1" if outcome > 0.5 else "p2"
         if not bpos.ended or bpos.winner != want_winner:
             checks["outcome"] = False
@@ -371,6 +452,47 @@ def _format_chances_ja(chances: Sequence[str]) -> list[str]:
     return out
 
 
+def _crits(chances: Sequence[str]) -> int:
+    return sum(1 for raw in chances if raw.split()[:1] == ["crit"])
+
+
+@dataclass
+class _Scored:
+    """One compared branch: the pair it came from, where it came from, and its score."""
+
+    pair: int
+    #: "branch" (an end-of-turn outcome), "resumed" (the end of a resumed pause) or
+    #: "pause" (a pause compared as it stands, when it could not be resumed).
+    origin: str
+    #: Index of the outcome in the turn's branches (``origin == "branch"``), else -1.
+    index: int
+    score: _BranchScore
+    hint: int
+    crits: int = 0
+    chances: tuple[str, ...] = ()
+
+
+def _branch_key(s: _Scored, is_ots: bool) -> tuple[Any, ...]:
+    """Order of preference among compared branches.
+
+    Structure first. In OTS the HP is exact and comes next. In CTS the opponent's spread
+    is a guess, so HP is compared in bands (`CTS_HP_BAND`) and, within a band, a branch
+    without a critical hit is preferred: a crit explains a small HP gap only when nothing
+    else does. (The probability threshold this replaced fell under every branch once the
+    damage rolls were enumerated.)"""
+    sc = s.score
+    if is_ots:
+        return (sc.structural_errors, sc.hp_penalty, -s.hint, -sc.probability)
+    return (
+        sc.structural_errors,
+        round(sc.hp_penalty / CTS_HP_BAND),
+        s.crits,
+        sc.hp_penalty,
+        -s.hint,
+        -sc.probability,
+    )
+
+
 def verify_turn(
     reg: Regulation,
     decisions: Sequence[dict[str, Any]],
@@ -380,8 +502,12 @@ def verify_turn(
     is_ots: bool = False,
     loc: Localiser | None = None,
     budget: Budget = DEFAULT_VERIFY_BUDGET,
+    max_pairs: int = MAX_PAIRS,
+    max_resumes: int = MAX_RESUMES,
 ) -> dict[str, Any]:
-    """Verify one turn against the Rust ``port`` and resolve exact target choices."""
+    """Verify one turn against the Rust ``port`` and resolve exact target choices.
+
+    Raises `rustnode.PortUnavailable` when there is no port to ask."""
     loc_obj = loc or localiser(reg, "ja")
     dec = decisions[turn_idx]
     pos = Position.from_json(dec["position"])
@@ -391,57 +517,82 @@ def verify_turn(
     next_display = next_dec.get("boardDisplay") if next_dec is not None else None
     timeline = dec.get("timeline") or []
 
-    own_cands = _candidate_actions(reg, pos, 0, timeline)
-    foe_cands = _candidate_actions(reg, pos, 1, timeline)
+    own_cands, own_warn = _candidate_actions(reg, pos, 0, timeline)
+    foe_cands, foe_warn = _candidate_actions(reg, pos, 1, timeline)
     if not own_cands or not foe_cands:
         return {"status": "skipped", "warnings": ["合法手候補を取得できませんでした"]}
+    own_cands, foe_cands, truncated = _trim_pairs(own_cands, foe_cands, max_pairs)
+    notes = own_warn + foe_warn
+    if truncated:
+        notes.append(f"候補の組が多いので {len(own_cands)}×{len(foe_cands)} 組に絞って照合した")
 
-    # Hint-sort candidates using observed timeline targets (speeds up tie-breaking)
     hits, _tl_faint = _observed_timeline_hits(timeline)
-
-    def target_hint_bonus(act: SideAction, side_idx: int) -> int:
-        side_name = "ally" if side_idx == 0 else "opponent"
-        actives = pos.sides[side_idx].active_pokemon()
-        opp_actives = pos.sides[1 - side_idx].active_pokemon()
-        bonus = 0
-        for slot_i, mon in enumerate(actives):
-            if mon is None or slot_i >= len(act.slots):
-                continue
-            tgts = hits.get((side_name, mon.base_species))
-            if not tgts:
-                continue
-            sa_tgt = getattr(act.slots[slot_i], "target", None)
-            # Showdown target: +1 = opp_left (slot 0), +2 = opp_right (slot 1)
-            if sa_tgt in (1, 2):
-                opp_mon = opp_actives[sa_tgt - 1] if (sa_tgt - 1) < len(opp_actives) else None
-                if opp_mon is not None and opp_mon.base_species in tgts:
-                    bonus += 1
-        return bonus
-
     asks: list[tuple[Position, list[SideAction]]] = []
     pairs: list[tuple[SideAction, SideAction, int]] = []
     for oa in own_cands:
-        ob = target_hint_bonus(oa, 0)
+        ob = _target_hint(pos, 0, oa, hits)
         for fa in foe_cands:
-            fb = target_hint_bonus(fa, 1)
             asks.append((pos, [oa, fa]))
-            pairs.append((oa, fa, ob + fb))
+            pairs.append((oa, fa, ob + _target_hint(pos, 1, fa, hits)))
 
-    try:
-        results = port.turns(reg, asks, budget, full=True)
-    except (PortUnavailable, port.PortRefused, OSError) as exc:
-        return {"status": "skipped", "warnings": [f"Rust port 利用不可: {exc}"]}
+    # `PortUnavailable` is not caught: without the port nothing here can be checked.
+    results = port.turns(reg, asks, budget, full=True)
 
-    best_key: tuple[int, int, float, int, float] | None = None
-    best_pair: tuple[SideAction, SideAction] | None = None
-    best_score: _BranchScore | None = None
-    best_branch_idx = 0
-
-    for (oa, fa, hint_bonus), res in zip(pairs, results, strict=True):
-        if isinstance(res, port.PortRefused) or not res.outcomes:
+    refused = 0
+    gathered: list[tuple[int, str, int, PortBranch | PortPause]] = []
+    resumes_left = max_resumes
+    unresumed = 0
+    for p_idx, res in enumerate(results):
+        if isinstance(res, port.PortRefused):
+            refused += 1
             continue
-        for b_idx, br in enumerate(res.outcomes):
-            sc = _score_branch(
+        for b_idx, br in enumerate(res.outcomes or []):
+            gathered.append((p_idx, "branch", b_idx, br))
+        for pause in res.pauses or []:
+            if resumes_left <= 0:
+                gathered.append((p_idx, "pause", -1, pause))
+                unresumed += 1
+                continue
+            resumes_left -= 1
+            try:
+                _chooser, options = port.resume_alternatives(reg, pause)
+            except port.PortRefused:
+                gathered.append((p_idx, "pause", -1, pause))
+                unresumed += 1
+                continue
+            for _option, rturn in options:
+                for rbr in rturn.outcomes or []:
+                    gathered.append((p_idx, "resumed", -1, rbr))
+                for rpause in rturn.pauses or []:
+                    gathered.append((p_idx, "pause", -1, rpause))
+                    unresumed += 1
+
+    if not gathered:
+        if refused == len(results):
+            return {
+                "status": "refused",
+                "candidatesChecked": len(pairs),
+                "refusedPairs": refused,
+                "warnings": [*notes, "Rust port がこのターンのすべての候補の組を扱えませんでした"],
+            }
+        return {
+            "status": "mismatch",
+            "candidatesChecked": len(pairs),
+            "refusedPairs": refused,
+            "warnings": [*notes, "Rust port で一致する分岐を生成できませんでした"],
+        }
+
+    check_outcome = True
+    if is_last and outcome is not None and not any(br.position.ended for _p, _o, _i, br in gathered):
+        check_outcome = False
+        notes.append("記録の最後のターンで決着する分岐が無いので、勝敗は照合していない")
+
+    scored = [
+        _Scored(
+            pair=p_idx,
+            origin=origin,
+            index=b_idx,
+            score=_score_branch(
                 br,
                 start_pos=pos,
                 next_pos=next_pos,
@@ -450,39 +601,45 @@ def verify_turn(
                 outcome=outcome,
                 is_last_turn=is_last,
                 is_ots=is_ots,
-            )
-            # Prefer exact structural match; in CTS avoid tiny-probability crit branches when
-            # a normal branch only differs by modest CTS EV/spread uncertainty.
-            cts_hp = round(sc.hp_penalty / 15.0) if (not is_ots and sc.probability < 0.05) else sc.hp_penalty
-            low_prob_pen = 1 if (not is_ots and sc.probability < 0.02 and sc.hp_penalty > 0) else 0
-            key = (
-                sc.structural_errors,
-                low_prob_pen,
-                cts_hp if not is_ots else sc.hp_penalty,
-                -hint_bonus,
-                -sc.probability,
-            )
-            if best_key is None or key < best_key:
-                best_key = key
-                best_pair = (oa, fa)
-                best_score = sc
-                best_branch_idx = b_idx
+                check_outcome=check_outcome,
+            ),
+            hint=pairs[p_idx][2],
+        )
+        for p_idx, origin, b_idx, br in gathered
+    ]
 
-    if best_pair is None or best_score is None:
-        return {"status": "mismatch", "warnings": ["Rust port で一致する分岐を生成できませんでした"]}
+    # The draws are asked for again on the few pairs still in the running (the batch has no
+    # traces): the same branches in the same order (IKA-345), with the crits named.
+    best_struct = min(s.score.structural_errors for s in scored)
+    leaders: list[int] = []
+    for s in sorted(scored, key=lambda s: _branch_key(s, is_ots)):
+        if s.score.structural_errors > best_struct:
+            break
+        if s.origin == "branch" and s.pair not in leaders:
+            leaders.append(s.pair)
+        if len(leaders) >= 4:
+            break
+    for p_idx in leaders:
+        oa, fa, _h = pairs[p_idx]
+        try:
+            detailed = port.turn(reg, pos, [oa, fa], budget, full=True, events=True)
+        except port.PortRefused:
+            continue
+        outs = detailed.outcomes or []
+        for s in scored:
+            if s.pair == p_idx and s.origin == "branch" and s.index < len(outs):
+                s.chances = tuple(outs[s.index].chance)
+                s.crits = _crits(s.chances)
 
-    oa, fa = best_pair
-    chances_ja: list[str] = []
-    try:
-        detailed = port.turn(reg, pos, [oa, fa], budget, full=True, events=True)
-        if detailed.outcomes and best_branch_idx < len(detailed.outcomes):
-            chances_ja = _format_chances_ja(detailed.outcomes[best_branch_idx].chance)
-    except (PortUnavailable, port.PortRefused, OSError):
-        pass
-
-    if best_score.structural_errors == 0 and not best_score.hp_diffs:
+    best = min(scored, key=lambda s: _branch_key(s, is_ots))
+    oa, fa, _h = pairs[best.pair]
+    sc = best.score
+    if best.origin == "pause":
+        status = "paused"
+        notes.append("途中交代の枝を最後まで進められず、交代の手前の局面で照合した")
+    elif sc.structural_errors == 0 and not sc.hp_diffs:
         status = "exact"
-    elif best_score.structural_errors == 0:
+    elif sc.structural_errors == 0:
         status = "cts-plausible"
     else:
         status = "mismatch"
@@ -493,12 +650,16 @@ def verify_turn(
         "foeChoice": fa.to_choice(),
         "ownLabel": str(action_label(reg, oa, pos, 0, loc=loc_obj)),
         "foeLabel": str(action_label(reg, fa, pos, 1, loc=loc_obj)),
-        "probability": round(best_score.probability, 4),
+        "probability": round(sc.probability, 4),
         "candidatesChecked": len(pairs),
-        "checks": best_score.checks,
-        "hpDiffs": best_score.hp_diffs,
-        "chances": chances_ja,
-        "warnings": best_score.warnings,
+        "refusedPairs": refused,
+        "unresumedPauses": unresumed,
+        "branchOrigin": best.origin,
+        "structuralErrors": sc.structural_errors,
+        "checks": sc.checks,
+        "hpDiffs": sc.hp_diffs,
+        "chances": _format_chances_ja(best.chances),
+        "warnings": [*notes, *sc.warnings],
     }
 
 
@@ -510,13 +671,16 @@ def verify_match(
     update_choices: bool = True,
     budget: Budget = DEFAULT_VERIFY_BUDGET,
 ) -> dict[str, Any]:
-    """Verify every turn of a ``pokeuraou-match-v2`` dict in place and return summary stats."""
+    """Verify every turn of a ``pokeuraou-match-v2`` dict in place and return summary stats.
+
+    With ``update_choices`` a turn's ``ownChosen`` / ``foeChosen`` are replaced by the
+    port's resolution only when it matched (``exact`` or ``cts-plausible``)."""
     loc_obj = loc or localiser(reg, "ja")
     decs = match.get("decisions") or []
     is_ots = match.get("format") == "ots"
     outcome = match.get("outcome")
 
-    counts = {"exact": 0, "cts-plausible": 0, "mismatch": 0, "skipped": 0}
+    counts = dict.fromkeys(STATUSES, 0)
     for idx, dec in enumerate(decs):
         ver = verify_turn(
             reg,
@@ -530,16 +694,25 @@ def verify_match(
         dec["verify"] = ver
         st = ver.get("status", "skipped")
         counts[st] = counts.get(st, 0) + 1
-        if update_choices and ver.get("ownChoice") and ver.get("foeChoice"):
+        if (
+            update_choices
+            and st in ("exact", "cts-plausible")
+            and ver.get("ownChoice")
+            and ver.get("foeChoice")
+        ):
             dec["ownChosen"] = ver["ownChoice"]
             dec["foeChosen"] = ver["foeChoice"]
 
+    verified = counts["exact"] + counts["cts-plausible"]
     if counts["mismatch"] > 0:
         overall = "mismatch"
     elif counts["exact"] == len(decs) and len(decs) > 0:
         overall = "exact"
-    elif counts["exact"] + counts["cts-plausible"] == len(decs) and len(decs) > 0:
+    elif verified == len(decs) and len(decs) > 0:
         overall = "cts-plausible"
+    elif verified > 0:
+        # Some turns matched and the rest could not be checked (paused, refused, skipped).
+        overall = "partial"
     else:
         overall = "skipped"
 
@@ -548,6 +721,8 @@ def verify_match(
         "exactTurns": counts["exact"],
         "plausibleTurns": counts["cts-plausible"],
         "mismatchTurns": counts["mismatch"],
+        "pausedTurns": counts["paused"],
+        "refusedTurns": counts["refused"],
         "skippedTurns": counts["skipped"],
         "totalTurns": len(decs),
     }
@@ -557,6 +732,7 @@ def verify_match(
 
 __all__ = [
     "DEFAULT_VERIFY_BUDGET",
+    "STATUSES",
     "verify_match",
     "verify_turn",
 ]

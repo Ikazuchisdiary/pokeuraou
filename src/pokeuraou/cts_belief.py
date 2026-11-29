@@ -10,16 +10,15 @@ top weighted plausible opponent worlds when active opponent sets are uncertain.
 
 from __future__ import annotations
 
-import functools
 import itertools
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
 
-from .equilibrium import solve_bayesian
+from .equilibrium import BayesianEquilibrium, solve_bayesian
 from .position import MoveSlot, Position
 from .priors import SampledSet
 from .rankedentry import Candidate, FieldPrior, Observation, RankedError, UnknownSpecies, neutral_spread
@@ -28,17 +27,33 @@ from .selfplay import _set_json
 from .stats import nature_multipliers, stats_from_sp
 from .teams import Roster
 
+#: Loaded field priors by format id. Only successful loads are kept: a missing file is
+#: asked again next time (the data may have been fetched since).
+_FIELD_PRIORS: dict[str, FieldPrior] = {}
 
-@functools.lru_cache(maxsize=4)
-def get_field_prior(format_id: str) -> FieldPrior | None:
-    """Load and cache `FieldPrior` (tournament standings + spread pool) for a regulation."""
+
+def load_field_prior(format_id: str) -> tuple[FieldPrior | None, str | None]:
+    """`FieldPrior` for a regulation and, when there is none, why (for the notes).
+
+    Only a missing data file gives ``(None, reason)``; any other failure (a broken file, a
+    bug) is raised rather than read as "no tournament data"."""
+    cached = _FIELD_PRIORS.get(format_id)
+    if cached is not None:
+        return cached, None
     from .regulation import load_regulation
 
+    reg = load_regulation(format_id)
     try:
-        reg = load_regulation(format_id)
-        return FieldPrior.load(reg)
-    except Exception:  # noqa: BLE001
-        return None
+        prior = FieldPrior.load(reg)
+    except FileNotFoundError as exc:
+        return None, f"大会データのファイルが無い（{exc.filename or exc}）"
+    _FIELD_PRIORS[format_id] = prior
+    return prior, None
+
+
+def get_field_prior(format_id: str) -> FieldPrior | None:
+    """`load_field_prior` without the reason."""
+    return load_field_prior(format_id)[0]
 
 
 def _base_species(reg: Regulation, sid: str) -> str:
@@ -48,11 +63,23 @@ def _base_species(reg: Regulation, sid: str) -> str:
     return sid
 
 
-def _mega_stone_for(reg: Regulation, base_sid: str) -> str | None:
-    for iid, item in reg.items.items():
-        if item.mega_stone and base_sid in {to_id(k) for k in item.mega_stone}:
-            return iid
-    return None
+def _mega_stone_for(reg: Regulation, base_sid: str, mega_form: str | None = None) -> str | None:
+    """The stone that turns ``base_sid`` into ``mega_form``.
+
+    Without the form, only a species with a single stone has an answer (Charizard has X
+    and Y, and picking the first would be a guess)."""
+    stones = [
+        (iid, {to_id(k): to_id(v) for k, v in item.mega_stone.items()})
+        for iid, item in reg.items.items()
+        if item.mega_stone and base_sid in {to_id(k) for k in item.mega_stone}
+    ]
+    if mega_form:
+        form = to_id(mega_form)
+        for iid, mapping in stones:
+            if mapping.get(base_sid) == form:
+                return iid
+        return None
+    return stones[0][0] if len(stones) == 1 else None
 
 
 def extract_turn_observations(
@@ -70,10 +97,23 @@ def extract_turn_observations(
 
     def _entry(raw_sp: str) -> dict[str, Any]:
         sid = _base_species(reg, to_id(raw_sp))
-        return obs.setdefault(
+        ent = obs.setdefault(
             sid,
-            {"moves": [], "ability": None, "item": None, "mega": False, "itemConsumed": False},
+            {
+                "moves": [],
+                "ability": None,
+                "item": None,
+                "mega": False,
+                "megaForm": None,
+                "itemConsumed": False,
+            },
         )
+        # A mega forme's id names the stone (Charizard X or Y): keep it.
+        raw_id = to_id(raw_sp)
+        if raw_id != sid and raw_id in reg.species and reg.species[raw_id].is_mega:
+            ent["mega"] = True
+            ent["megaForm"] = raw_id
+        return ent
 
     decisions = match.get("decisions") or []
     # 1. Events from strictly earlier turns (causal: already happened before this decision)
@@ -90,7 +130,13 @@ def extract_turn_observations(
                         ent["moves"].append(mv)
                 elif kind == "mega":
                     ent["mega"] = True
-            for eff in node.get("effects") or []:
+                    to = to_id(str(node.get("to") or ""))
+                    if to in reg.species and reg.species[to].is_mega:
+                        ent["megaForm"] = to
+            # An effect seen with no action open (an Intimidate on a switch-in, say) is a
+            # top-level element of the timeline: read it as its own effect.
+            effects = node.get("effects") if "effects" in node else [node]
+            for eff in effects or []:
                 if eff.get("side") != "opponent" or not eff.get("target"):
                     continue
                 ent = _entry(str(eff["target"]))
@@ -118,9 +164,9 @@ def extract_turn_observations(
                 mid = to_id(str(mv))
                 if mid in reg.moves and mid not in ent["moves"]:
                     ent["moves"].append(mid)
-            if info.get("ability"):
+            if info.get("ability") and to_id(str(info["ability"])) in reg.abilities:
                 ent["ability"] = to_id(str(info["ability"]))
-            if info.get("item"):
+            if info.get("item") and to_id(str(info["item"])) in reg.items:
                 ent["item"] = to_id(str(info["item"]))
             if info.get("mega"):
                 ent["mega"] = True
@@ -132,9 +178,63 @@ def extract_turn_observations(
         if len(sides) >= 2:
             for mon in sides[1].get("pokemon") or []:
                 if mon.get("isMega"):
-                    _entry(str(mon.get("baseSpecies") or mon.get("species") or ""))["mega"] = True
+                    ent = _entry(str(mon.get("baseSpecies") or mon.get("species") or ""))
+                    ent["mega"] = True
+                    form = to_id(str(mon.get("species") or ""))
+                    if form in reg.species and reg.species[form].is_mega:
+                        ent["megaForm"] = form
 
     return obs
+
+
+def _match_observations(match: dict[str, Any], reg: Regulation) -> dict[str, dict[str, Any]]:
+    """Everything the record shows of the opponent by its end (to tell which parts of a
+    sheet built from the whole match were seen only later)."""
+    decisions = match.get("decisions") or []
+    obs = extract_turn_observations(match, reg, len(decisions))
+    for raw_sp, info in (match.get("observed") or {}).get("opponent", {}).items():
+        if not isinstance(info, dict):
+            continue
+        sid = _base_species(reg, to_id(raw_sp))
+        ent = obs.setdefault(sid, {"moves": [], "ability": None, "item": None, "mega": False})
+        for mv in info.get("moves") or []:
+            mid = to_id(str(mv))
+            if mid in reg.moves and mid not in ent["moves"]:
+                ent["moves"].append(mid)
+        if info.get("ability"):
+            ent["ability"] = ent.get("ability") or to_id(str(info["ability"]))
+        if info.get("item"):
+            ent["item"] = ent.get("item") or to_id(str(info["item"]))
+    return obs
+
+
+def _sheet_as_of(
+    reg: Regulation,
+    sheet_mon: dict[str, Any],
+    seen_now: dict[str, Any] | None,
+    seen_by_end: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """A sheet entry built from the whole match, cut back to what was known at the turn.
+
+    The moves, item and ability the record shows only after the turn are removed (a mega
+    stone too, when the Mega Evolution came later); what is left is either seen by then or
+    a filler that no observation produced."""
+    now = seen_now or {}
+    end = seen_by_end or {}
+    known_moves = {to_id(str(m)) for m in now.get("moves") or []}
+    later_moves = {to_id(str(m)) for m in end.get("moves") or []} - known_moves
+    out = dict(sheet_mon)
+    out["moves"] = [m for m in (sheet_mon.get("moves") or []) if to_id(str(m)) not in later_moves]
+    for key in ("item", "ability"):
+        val = sheet_mon.get(key)
+        if val and end.get(key) and to_id(str(val)) == to_id(str(end[key])) and not now.get(key):
+            out[key] = None
+    item = out.get("item")
+    if item and end.get("mega") and not now.get("mega"):
+        it = reg.items.get(to_id(str(item)))
+        if it is not None and it.mega_stone:
+            out["item"] = None
+    return out
 
 
 @dataclass
@@ -165,6 +265,12 @@ class SpeciesCtsBelief:
     move_probs: list[dict[str, Any]]
     item_probs: list[dict[str, Any]]
     ability_probs: list[dict[str, Any]]
+    #: Probability of the consistent sets outside ``candidates`` (the top K only show part).
+    other_prob: float = 0.0
+    #: An ability seen after Mega Evolution that the base species cannot have (Shadow Tag
+    #: on Mega Gengar): shown, but not used to read the sheet's ability.
+    observed_mega_ability: str | None = None
+    notes: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -176,6 +282,9 @@ class SpeciesCtsBelief:
             "observedAbility": self.observed_ability,
             "observedItem": self.observed_item,
             "observedMega": self.observed_mega,
+            "observedMegaAbility": self.observed_mega_ability,
+            "otherProb": round(self.other_prob, 4),
+            "notes": list(self.notes),
             "overrideActive": self.override_active,
             "candidates": [
                 {
@@ -201,22 +310,31 @@ def _fit_spread_for_moves(
     reg: Regulation,
     prior: FieldPrior | None,
     species_id: str,
-    nature: str,
-    moves: Sequence[str],
+    nature: str | None,
+    observed_moves: Sequence[str],
 ) -> tuple[str, dict[str, int]]:
-    """Choose a matching spread & nature; if observed moves are clearly physical/special, align nature."""
-    phys = sum(
-        1 for m in moves if (mv := reg.moves.get(m)) is not None and mv.category == "Physical"
-    )
-    spec = sum(
-        1 for m in moves if (mv := reg.moves.get(m)) is not None and mv.category == "Special"
-    )
-    adj_nature = nature
-    nat_obj = reg.natures.get(nature)
-    if phys >= 2 and spec == 0 and nat_obj and nat_obj.minus == "atk":
-        adj_nature = "Jolly" if nat_obj.plus == "spe" else "Adamant"
-    elif spec >= 2 and phys == 0 and nat_obj and nat_obj.minus == "spa":
-        adj_nature = "Timid" if nat_obj.plus == "spe" else "Modest"
+    """The nature and a matching spread.
+
+    A nature the tournament data gives is kept as it is. Only when there is none is it
+    guessed, and then from the moves actually seen (a Body Press with Foul Play is no
+    reason to make a Bold set Adamant)."""
+    if nature:
+        adj_nature = nature
+    else:
+        phys = sum(
+            1 for m in observed_moves
+            if (mv := reg.moves.get(m)) is not None and mv.category == "Physical"
+        )
+        spec = sum(
+            1 for m in observed_moves
+            if (mv := reg.moves.get(m)) is not None and mv.category == "Special"
+        )
+        if phys >= 2 and spec == 0:
+            adj_nature = "Adamant"
+        elif spec >= 2 and phys == 0:
+            adj_nature = "Modest"
+        else:
+            adj_nature = "Serious"
 
     if prior is not None:
         sp, _src, _n = prior._spread(species_id, adj_nature)  # noqa: SLF001
@@ -233,7 +351,10 @@ def _candidate_to_sampled(
     obs_ability: str | None,
     obs_item: str | None,
     obs_mega: bool,
+    mega_form: str | None = None,
 ) -> SampledSet:
+    # ``obs_ability`` is a base-species ability here (`build_species_belief` keeps a mega
+    # forme's apart), so it can go on the sheet.
     ability = obs_ability or cand.ability
     if not ability:
         ability = (
@@ -241,7 +362,7 @@ def _candidate_to_sampled(
         ) or (to_id(reg.species[species_id].abilities[0]) if reg.species[species_id].abilities else "")
     item = obs_item or cand.item
     if obs_mega and (not item or not (reg.items.get(item) and reg.items[item].mega_stone)):
-        stone = _mega_stone_for(reg, species_id)
+        stone = _mega_stone_for(reg, species_id, mega_form)
         if stone:
             item = stone
 
@@ -255,7 +376,7 @@ def _candidate_to_sampled(
     if not moves:
         moves = ["protect"] if "protect" in reg.moves else [next(iter(reg.moves))]
 
-    nature, sp = _fit_spread_for_moves(reg, prior, species_id, cand.nature or "Serious", moves)
+    nature, sp = _fit_spread_for_moves(reg, prior, species_id, cand.nature or None, obs_moves)
     return SampledSet(
         species=species_id,
         ability=to_id(ability),
@@ -283,12 +404,25 @@ def build_species_belief(
     obs_ability = to_id(str(obs_d["ability"])) if obs_d.get("ability") else None
     obs_item = to_id(str(obs_d["item"])) if obs_d.get("item") else None
     obs_mega = bool(obs_d.get("mega"))
+    mega_form = to_id(str(obs_d["megaForm"])) if obs_d.get("megaForm") else None
+    notes: list[str] = []
     if obs_mega and not obs_item:
-        obs_item = _mega_stone_for(reg, base_sid)
+        obs_item = _mega_stone_for(reg, base_sid, mega_form)
+    # An ability the base species cannot have was seen after Mega Evolution (Shadow Tag on
+    # Mega Gengar): it says nothing of the sheet's ability, so it neither narrows the
+    # field's sets nor goes on the sheet.
+    obs_mega_ability: str | None = None
+    base_abilities = (
+        {to_id(a) for a in reg.species[base_sid].abilities} if base_sid in reg.species else set()
+    )
+    if obs_ability is not None and base_abilities and obs_ability not in base_abilities:
+        obs_mega_ability, obs_ability = obs_ability, None
+        notes.append(f"メガシンカ後の特性 {obs_mega_ability} は元の特性の推定に使っていない")
 
     overlap_tier = 1
     prior_count = 0
     consistent_count = 0
+    fitted = False
     members: tuple[Any, ...] = ()
     ranked: list[Candidate] = []
 
@@ -314,14 +448,22 @@ def build_species_belief(
                 # Partial fallback: relax item/ability first, or score by max move overlap
                 full_sb = prior.belief(base_sid, None)
                 narrowed = full_sb.observe(Observation(moves=frozenset(obs_moves)))
-                if not narrowed.members:
+                if narrowed.members:
+                    notes.append("持ち物・特性の観測と合う型が大会データに無いので、技だけで絞った")
+                else:
+                    # Nothing in the field fits what was seen: the sets below are the
+                    # unnarrowed field's, fitted to the observations, not consistent ones.
                     narrowed = sb
+                    fitted = True
+                    notes.append("見た技と合う型が大会データに無いので、絞る前の型に観測を当てはめた")
             members = narrowed.members
-            consistent_count = len(members)
+            consistent_count = 0 if fitted else len(members)
             ranked = narrowed.candidates()
         except (UnknownSpecies, RankedError):
             members = ()
             ranked = []
+    elif prior is None:
+        notes.append("大会データが無いので、型は対戦の記録のシートから作った")
 
     # Marginal posterior probabilities over moves / items / abilities from consistent members
     total_m = max(len(members), 1)
@@ -338,30 +480,46 @@ def build_species_belief(
 
     # Build top-K distinct whole-set candidates
     candidates: list[CtsCandidateSet] = []
+    other_prob = 0.0
     if ranked:
         top_ranked = ranked[:max_candidates]
-        top_sum = sum(c.count for c in top_ranked) or 1
+        # The share of every set the members hold, not of the top K alone: 9, 1, 1 of 100
+        # is 0.09 for the first, and the rest is `other_prob`.
+        total_count = sum(c.count for c in ranked) or 1
         for idx, cand in enumerate(top_ranked):
             sampled = _candidate_to_sampled(
-                reg, prior, base_sid, cand, obs_moves, obs_ability, obs_item, obs_mega,
+                reg, prior, base_sid, cand, obs_moves, obs_ability, obs_item, obs_mega, mega_form,
             )
             candidates.append(
                 CtsCandidateSet(
                     index=idx,
-                    prob=cand.count / top_sum,
+                    prob=cand.count / total_count,
                     count=cand.count,
                     sampled=sampled,
-                    source="tournament" if consistent_count > 0 else "fitted",
+                    source="fitted" if fitted else "tournament",
                 )
             )
+        other_prob = max(0.0, 1.0 - sum(c.prob for c in candidates))
     elif fallback_sheet_mon is not None:
         sp_map = {k: int((fallback_sheet_mon.get("sp") or {}).get(k, 0)) for k in STAT_IDS}
-        fb_mvs = [to_id(str(m)) for m in (fallback_sheet_mon.get("moves") or [])]
+        fb_mvs = [
+            to_id(str(m)) for m in (fallback_sheet_mon.get("moves") or []) if to_id(str(m)) in reg.moves
+        ]
         mvs = list(dict.fromkeys(obs_moves + fb_mvs))
+        if not mvs:
+            mvs = ["protect"] if "protect" in reg.moves else [next(iter(reg.moves))]
+            notes.append("その時点で分かっている技が無いので、技は仮に入れた")
         fb_item = to_id(str(fallback_sheet_mon["item"])) if fallback_sheet_mon.get("item") else None
+        fb_ability = to_id(str(fallback_sheet_mon.get("ability") or ""))
+        if fb_ability not in base_abilities:
+            fb_ability = (
+                to_id(reg.species[base_sid].abilities[0])
+                if base_sid in reg.species and reg.species[base_sid].abilities
+                else fb_ability
+            )
         sampled = SampledSet(
             species=base_sid,
-            ability=obs_ability or to_id(str(fallback_sheet_mon.get("ability") or "")),
+            ability=obs_ability or fb_ability,
             item=obs_item or fb_item,
             nature=str(fallback_sheet_mon.get("nature") or "Serious"),
             sp=sp_map,
@@ -467,6 +625,9 @@ def build_species_belief(
         move_probs=move_probs[:6],
         item_probs=item_probs[:4],
         ability_probs=ability_probs[:3],
+        other_prob=0.0 if override_active else other_prob,
+        observed_mega_ability=obs_mega_ability,
+        notes=notes,
     )
 
 
@@ -477,13 +638,22 @@ def build_match_cts_belief(
     *,
     prior: FieldPrior | None = None,
 ) -> dict[str, SpeciesCtsBelief]:
-    """Build per-species CTS belief for all 6 opponent species at turn ``dec_idx``."""
-    fp = prior if prior is not None else get_field_prior(reg.meta.format_id)
+    """Build per-species CTS belief for all 6 opponent species at turn ``dec_idx``.
+
+    Only what was seen before the turn is used. The opponent's sheet in the record is
+    built from the whole match, so the parts of it seen only later are cut out
+    (`_sheet_as_of`) before it stands in for a species the tournament data lacks."""
+    missing: str | None = None
+    if prior is not None:
+        fp: FieldPrior | None = prior
+    else:
+        fp, missing = load_field_prior(reg.meta.format_id)
     foe_six = [to_id(s) for s in (match.get("foeSix") or [])]
     obs_map = extract_turn_observations(match, reg, dec_idx)
+    obs_end = _match_observations(match, reg)
     overrides = match.get("ctsOverrides") or {}
     sheet_by_sp = {
-        to_id(str(m.get("species") or "")): m
+        _base_species(reg, to_id(str(m.get("species") or ""))): m
         for m in ((match.get("teamSheets") or [{}, {}])[1].get("sheet") or [])
     }
 
@@ -491,6 +661,7 @@ def build_match_cts_belief(
     for sid in foe_six:
         if sid not in reg.species:
             continue
+        sheet_mon = sheet_by_sp.get(sid)
         out[sid] = build_species_belief(
             reg,
             fp,
@@ -498,8 +669,14 @@ def build_match_cts_belief(
             foe_six,
             obs_dict=obs_map.get(sid),
             override=overrides.get(sid),
-            fallback_sheet_mon=sheet_by_sp.get(sid),
+            fallback_sheet_mon=(
+                _sheet_as_of(reg, sheet_mon, obs_map.get(sid), obs_end.get(sid))
+                if sheet_mon is not None
+                else None
+            ),
         )
+        if missing:
+            out[sid].notes.append(missing)
     return out
 
 
@@ -509,12 +686,12 @@ def _apply_set_to_mon(reg: Regulation, mon: Any, sset: SampledSet) -> None:
     was_hp1 = mon.hp == 1 and not mon.fainted
 
     sp_entry = reg.species.get(mon.species) or reg.species.get(sset.species)
-    base = np.array(
-        [getattr(sp_entry.base_stats, k, 80) for k in STAT_IDS] if sp_entry else [80] * 6,
-        dtype=np.int64,
-    )
-    sp_vec = np.array([int(sset.sp.get(k, 0)) for k in STAT_IDS], dtype=np.int64)
-    nat_num = nature_multipliers(reg, [sset.nature or "Serious"])[0]
+    if sp_entry is None:
+        raise KeyError(f"{mon.species} は {reg.meta.format_id} の種族に無い")
+    # `Species.base_stats` is a tuple in STAT_IDS order (as `belief` and `kifu_to_record` read it).
+    base = np.array(sp_entry.base_stats, dtype=np.int64)
+    sp_vec = np.array([[int(sset.sp.get(k, 0)) for k in STAT_IDS]], dtype=np.int64)
+    nat_num = nature_multipliers(reg, [sset.nature or "Serious"])
     new_maxhp = int(stats_from_sp(reg, base, sp_vec, nat_num, level=mon.level)[0, 0])
 
     mon.nature = sset.nature
@@ -544,9 +721,24 @@ def _apply_set_to_mon(reg: Regulation, mon: Any, sset: SampledSet) -> None:
             new_moves.append(old_pp[mv_id])
         else:
             mv_obj = reg.moves.get(mv_id)
-            maxpp = int(mv_obj.pp * 8 // 5) if mv_obj else 16
+            # A slot starts a battle with `Move.start_pp` (the champions mod's PP, IKA-244).
+            maxpp = int(mv_obj.start_pp) if mv_obj else 16
             new_moves.append(MoveSlot(id=mv_id, pp=maxpp, maxpp=maxpp, disabled=False, used=False))
     mon.moves = new_moves
+
+
+def _world_roster(base: Roster, new_sets: Sequence[SampledSet]) -> Roster:
+    """``base`` with the world's sets. A status-screen stat belongs to the set it was read
+    from, so it is kept only where the set did not change."""
+    shown = list(base.shown_stats) + [None] * max(0, len(new_sets) - len(base.shown_stats))
+    return replace(
+        base,
+        sets=list(new_sets),
+        shown_stats=[
+            shown[i] if i < len(base.sets) and base.sets[i] is s else None
+            for i, s in enumerate(new_sets)
+        ],
+    )
 
 
 @dataclass
@@ -612,7 +804,7 @@ def build_cts_worlds(
                 weight=1.0,
                 diff_tags=[],
                 position=w_pos,
-                foe_roster=replace(base_foe_roster, sets=tuple(new_sets)),
+                foe_roster=_world_roster(base_foe_roster, new_sets),
             )
         ]
 
@@ -674,10 +866,139 @@ def build_cts_worlds(
                 weight=raw_w / w_sum,
                 diff_tags=tags,
                 position=w_pos,
-                foe_roster=replace(base_foe_roster, sets=tuple(new_sets)),
+                foe_roster=_world_roster(base_foe_roster, new_sets),
             )
         )
     return worlds
+
+
+@dataclass
+class WorldGame:
+    """The game over every world, solved once (`solve_world_game`).
+
+    Each world is one opponent type, or, when its result carries the matrix of each of
+    its own types (its bench completions: ``payoff_classes`` and ``class_weights``), one
+    type per (world, completion) with weight ``w_world * w_completion``. The opponent knows
+    its type in both; averaging a world's completions first would let it forget its bench
+    and overstate our value (`solve_bayesian`). The per-world answers below fold the
+    completions back with their weights."""
+
+    rows: list[str]
+    weights: np.ndarray
+    #: Per world, its payoff over ``rows`` (its completions averaged: for display only).
+    world_mats: list[np.ndarray]
+    eq: BayesianEquilibrium
+    #: Per world: the opponent's mixture, its per-action EV loss and our value there.
+    col_strategies: list[np.ndarray]
+    col_ev_loss: list[np.ndarray]
+    world_values: list[float]
+    #: True when every world gave its completions' matrices and they were solved as types.
+    flattened: bool
+    types: int
+    #: Per world, how many of its rows were dropped for not being in every world.
+    dropped_rows: list[int]
+    #: Per type: (world, row-restricted matrix, weight of the completion within the world).
+    _types: list[tuple[int, np.ndarray, float]] = field(default_factory=list, repr=False)
+
+    def played_value(self, world: int, row: int) -> float:
+        """Our value in ``world`` for row ``row`` against the opponent's answer there."""
+        total = 0.0
+        for t, (k, mat, cw) in enumerate(self._types):
+            if k == world:
+                total += cw * float(mat[row, :] @ np.asarray(self.eq.col_strategies[t]))
+        return total
+
+
+def _completions(result: Any) -> tuple[list[np.ndarray], np.ndarray] | None:
+    """A result's per-completion matrices and weights, when it carries them and they
+    average to its ``payoff``; None otherwise."""
+    mats = getattr(result, "payoff_classes", None)
+    cw = getattr(result, "class_weights", None)
+    payoff = getattr(result, "payoff", None)
+    if not mats or cw is None or payoff is None or len(mats) != len(cw):
+        return None
+    arrs = [np.asarray(m, dtype=np.float64) for m in mats]
+    w = np.asarray(cw, dtype=np.float64).reshape(-1)
+    if w.sum() <= 0 or any(a.shape != np.shape(payoff) for a in arrs):
+        return None
+    w = w / w.sum()
+    if not np.allclose(sum(wi * a for wi, a in zip(w, arrs, strict=True)), payoff, atol=1e-6):
+        return None
+    return arrs, w
+
+
+def solve_world_game(world_weights: Sequence[float], world_results: Sequence[Any]) -> WorldGame:
+    """Solve the worlds as one Bayesian game over the rows every world offers.
+
+    Raises ``ValueError`` when no row is common to every world, or a result has no matrix."""
+    if any(getattr(r, "payoff", None) is None for r in world_results):
+        raise ValueError("a world's result has no payoff matrix")
+    rows = list(world_results[0].ours)
+    for r in world_results[1:]:
+        r_set = set(r.ours)
+        rows = [ch for ch in rows if ch in r_set]
+    if not rows:
+        raise ValueError("no row is common to every world")
+    weights = np.asarray(world_weights, dtype=np.float64)
+    weights = weights / weights.sum()
+
+    comps = [_completions(r) for r in world_results]
+    flattened = all(c is not None for c in comps)
+    world_mats: list[np.ndarray] = []
+    types: list[tuple[int, np.ndarray, float]] = []
+    type_w: list[float] = []
+    dropped: list[int] = []
+    for k, r in enumerate(world_results):
+        idx_map = {ch: i for i, ch in enumerate(r.ours)}
+        row_idx = [idx_map[ch] for ch in rows]
+        dropped.append(len(r.ours) - len(rows))
+        world_mats.append(np.asarray(r.payoff, dtype=np.float64)[row_idx, :])
+        got = comps[k]
+        if flattened and got is not None:
+            for mat, cw in zip(got[0], got[1], strict=True):
+                types.append((k, mat[row_idx, :], float(cw)))
+                type_w.append(float(weights[k]) * float(cw))
+        else:
+            types.append((k, world_mats[k], 1.0))
+            type_w.append(float(weights[k]))
+
+    eq = solve_bayesian([m for _k, m, _c in types], np.asarray(type_w, dtype=np.float64))
+    x = np.asarray(eq.row_strategy, dtype=np.float64)
+    col_strategies: list[np.ndarray] = []
+    col_ev_loss: list[np.ndarray] = []
+    world_values: list[float] = []
+    for k in range(len(world_results)):
+        n_cols = world_mats[k].shape[1]
+        y = np.zeros(n_cols)
+        loss = np.zeros(n_cols)
+        val = 0.0
+        for t, (owner, mat, cw) in enumerate(types):
+            if owner != k:
+                continue
+            yt = np.asarray(eq.col_strategies[t], dtype=np.float64)
+            y += cw * yt
+            loss += cw * np.asarray(eq.col_ev_loss[t], dtype=np.float64)
+            val += cw * float(x @ mat @ yt)
+        col_strategies.append(y)
+        col_ev_loss.append(loss)
+        world_values.append(val)
+    return WorldGame(
+        rows=rows, weights=weights, world_mats=world_mats, eq=eq, col_strategies=col_strategies,
+        col_ev_loss=col_ev_loss, world_values=world_values, flattened=flattened,
+        types=len(types), dropped_rows=dropped, _types=types,
+    )
+
+
+def _world_entry(world: CtsWorld, result: Any, weight: float, stats: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "label": world.label,
+        "weight": round(float(weight), 4),
+        "winRate": round(float(result.value0), 4),
+        "depth": stats["depth"],
+        "nodes": stats["nodes"],
+        "cells": stats["cells"],
+        "seconds": stats["seconds"],
+    }
 
 
 def combine_world_results(
@@ -693,7 +1014,13 @@ def combine_world_results(
     bench_belief: list[dict[str, Any]] | None = None,
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Combine multiple per-world `analysis.Result` payoff matrices via exact `solve_bayesian`."""
+    """Combine multiple per-world `analysis.Result` payoff matrices via exact `solve_bayesian`.
+
+    ``summary["ctsNotes"]`` says how the worlds were combined when it was not the full
+    game: one world standing in for the others, rows dropped, or the worlds' completions
+    averaged (`WorldGame`). A result may carry ``payoff_classes`` (its completions'
+    matrices, same shape and units as ``payoff``) and ``class_weights``; without them a
+    world with several completions is solved on its averaged matrix, which reads high."""
     from .match_store import (
         _choice_label_ja,
         _grade_played_move,
@@ -703,7 +1030,14 @@ def combine_world_results(
     from .names import localiser
 
     loc_obj = loc or localiser(reg, "ja")
-    if len(worlds) == 1 or any(getattr(r, "payoff", None) is None for r in world_results):
+    game: WorldGame | None = None
+    fallback_reason: str | None = None
+    if len(worlds) > 1:
+        try:
+            game = solve_world_game([w.weight for w in worlds], world_results)
+        except ValueError as exc:
+            fallback_reason = str(exc)
+    if game is None:
         summary = format_analysis_summary(
             reg,
             worlds[0].position,
@@ -715,47 +1049,35 @@ def combine_world_results(
             bench_belief=bench_belief,
             meta=meta,
         )
-        w0_stats = extract_search_stats(world_results[0])
+        w_total = sum(float(w.weight) for w in worlds) or 1.0
         summary["ctsWorlds"] = [
-            {
-                "label": worlds[0].label,
-                "weight": 1.0,
-                "winRate": round(float(world_results[0].value0), 4),
-                "depth": w0_stats["depth"],
-                "nodes": w0_stats["nodes"],
-                "cells": w0_stats["cells"],
-                "seconds": w0_stats["seconds"],
-            }
+            _world_entry(
+                worlds[0],
+                world_results[0],
+                1.0 if len(worlds) == 1 else float(worlds[0].weight) / w_total,
+                extract_search_stats(world_results[0]),
+            )
         ]
+        if len(worlds) > 1:
+            summary["ctsNotes"] = [
+                f"{len(worlds)} 世界をまとめられず、そのうち 1 つ（{worlds[0].label}）で代用した"
+                f"（{fallback_reason}）"
+            ]
         return summary
 
-    # Intersect `ours` rows common to all worlds (usually identical since side 0's mon/moves are fixed!)
-    common_ours = list(world_results[0].ours)
-    for r in world_results[1:]:
-        r_set = set(r.ours)
-        common_ours = [ch for ch in common_ours if ch in r_set]
-    if not common_ours:
-        return format_analysis_summary(
-            reg,
-            worlds[0].position,
-            world_results[0],
-            played_choice=played_choice,
-            foe_played_choice=foe_played_choice,
-            loc=loc_obj,
-            top_k=top_k,
-            bench_belief=bench_belief,
-            meta=meta,
+    common_ours = game.rows
+    mats = game.world_mats
+    weights = game.weights
+    eq = game.eq
+    cts_notes: list[str] = []
+    if any(game.dropped_rows):
+        cts_notes.append(
+            "どの世界にもある手だけで解いた（世界ごとに落とした手の数: "
+            + "・".join(str(n) for n in game.dropped_rows)
+            + "）"
         )
-
-    mats: list[np.ndarray] = []
-    weights = np.asarray([w.weight for w in worlds], dtype=np.float64)
-    weights = weights / weights.sum()
-    for r in world_results:
-        idx_map = {ch: i for i, ch in enumerate(r.ours)}
-        row_idx = [idx_map[ch] for ch in common_ours]
-        mats.append(np.asarray(r.payoff, dtype=np.float64)[row_idx, :])
-
-    eq = solve_bayesian(mats, weights)
+    if not game.flattened and any(int(getattr(r, "classes", 1) or 1) > 1 for r in world_results):
+        cts_notes.append("裏の決定化ごとの行列が無いので、世界ごとに平均した行列で解いた（勝率は高めに出る）")
     win_rate = float(eq.value)
     played_norm = played_choice.strip() if played_choice else None
     foe_played_norm = foe_played_choice.strip() if foe_played_choice else None
@@ -799,11 +1121,10 @@ def combine_world_results(
     world_breakdowns: list[dict[str, Any]] = []
     played_row_i = common_ours.index(played_norm) if (played_norm and played_norm in common_ours) else None
 
-    for k, (w, r, mat) in enumerate(zip(worlds, world_results, mats, strict=True)):
-        yk = np.asarray(eq.col_strategies[k], dtype=np.float64)
-        xk = np.asarray(eq.row_strategy, dtype=np.float64)
-        world_wr = float(xk @ mat @ yk)
-        played_w_wr = float(mat[played_row_i, :] @ yk) if played_row_i is not None else None
+    for k, (w, r) in enumerate(zip(worlds, world_results, strict=True)):
+        yk = game.col_strategies[k]
+        world_wr = game.world_values[k]
+        played_w_wr = game.played_value(k, played_row_i) if played_row_i is not None else None
         best_foe_j = int(np.argmax(yk))
         best_foe_ch = r.theirs[best_foe_j]
         best_foe_lbl = _choice_label_ja(reg, w.position, 1, best_foe_ch, loc_obj)
@@ -840,8 +1161,8 @@ def combine_world_results(
                 },
             )
             bucket["prob"] += float(weights[k]) * p
-            if j < len(eq.col_ev_loss[k]):
-                bucket["loss_num"] += float(weights[k]) * float(eq.col_ev_loss[k][j])
+            if j < len(game.col_ev_loss[k]):
+                bucket["loss_num"] += float(weights[k]) * float(game.col_ev_loss[k][j])
                 bucket["loss_den"] += float(weights[k])
             if foe_played_norm and ch == foe_played_norm:
                 bucket["isPlayed"] = True
@@ -870,7 +1191,7 @@ def combine_world_results(
         row_choices.append(played_norm)
 
     w0_theirs = world_results[0].theirs
-    w0_y = np.asarray(eq.col_strategies[0], dtype=np.float64)
+    w0_y = game.col_strategies[0]
     w0_cols_ranked = sorted(
         [(w0_theirs[j], float(w0_y[j]), j) for j in range(len(w0_theirs))],
         key=lambda x: -x[1],
@@ -918,6 +1239,8 @@ def combine_world_results(
         "foeTopChoices": foe_top,
         "matchupMatrix": matchup_matrix,
         "ctsWorlds": world_breakdowns,
+        "ctsTypes": game.types,
+        **({"ctsNotes": cts_notes} if cts_notes else {}),
         "playedChoice": played_norm,
         "playedLabel": _choice_label_ja(reg, base_pos, 0, played_norm, loc_obj) if played_norm else None,
         "playedProb": played_prob,
@@ -970,7 +1293,9 @@ def apply_cts_override_to_match(
         last_beliefs = build_match_cts_belief(match, reg, 0)
     match["ctsBelief"] = {k: v.to_json() for k, v in last_beliefs.items()}
 
-    # Sync teamSheets[1] with updated posterior/override primary sets
+    # The latest belief's primary sets go beside the record's sheet, never over it:
+    # `teamSheets[1]` stays what the record was built with, so a later turn's belief cannot
+    # leak back into an earlier turn's reading (`build_match_cts_belief` cuts it per turn).
     sheets = match.get("teamSheets") or []
     if len(sheets) >= 2 and isinstance(sheets[1], dict):
         new_sheet = []
@@ -978,10 +1303,10 @@ def apply_cts_override_to_match(
             e_sid = _base_species(reg, to_id(str(entry.get("species") or "")))
             sb = last_beliefs.get(e_sid)
             if sb and sb.candidates:
-                new_sheet.append(_set_json(sb.candidates[0].sampled))
+                new_sheet.append(_set_json(reg, sb.candidates[0].sampled))
             else:
                 new_sheet.append(entry)
-        sheets[1]["sheet"] = new_sheet
+        match["ctsBeliefSheet"] = {"sheet": new_sheet}
     return match
 
 
@@ -989,6 +1314,7 @@ __all__ = [
     "CtsCandidateSet",
     "CtsWorld",
     "SpeciesCtsBelief",
+    "WorldGame",
     "apply_cts_override_to_match",
     "build_cts_worlds",
     "build_match_cts_belief",
@@ -996,4 +1322,6 @@ __all__ = [
     "combine_world_results",
     "extract_turn_observations",
     "get_field_prior",
+    "load_field_prior",
+    "solve_world_game",
 ]
