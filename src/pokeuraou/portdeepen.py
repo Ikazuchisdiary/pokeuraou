@@ -44,6 +44,10 @@ BRANCHES = 3
 #: after 1,200 pairs: -7.5 Elo [-19.6, +4.5], SPRT(-10, 0) LLR -0.67.
 #: The default is 8. The reason is the user's decision (11/28), made on that undecided result.
 BATCH = 8
+#: IKA-476: a refined cell's branch that owes a replacement (a faint at the end of the turn) is
+#: read after the replacement node, solved on the leaf, as a game is played. False is the read
+#: before IKA-476, whose child played its next turn with the fainted slot empty.
+REPLACE = True
 #: A slice of wall time between two readings of the move's budget, in milliseconds.
 SLICE_MS = 250.0
 #: Steps in a slice where the budget is read off counted work (a `deepen.Cost`).
@@ -205,6 +209,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     cost: Any = None,  # noqa: ANN401 - deepen.Cost, WallCost or a wrapper
     levels: int | None = None,
     discount: float | None = None,
+    replace: bool | None = None,
     outside: tuple[Sequence[SideAction], Sequence[SideAction]] | None = None,
     progress: Callable[[Step], None] | None = None,
     hidden: bool = True,
@@ -237,7 +242,9 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         "menus": [_codes(ours), _codes(theirs)],
         "weights": [float(w) for w in weights],
         "outside": None if outside is None else [_codes(outside[0]), _codes(outside[1])],
-        "levels": guard, "discount": discount, "branches": BRANCHES, "childWidth": CHILD_WIDTH,
+        "levels": guard, "discount": discount,
+        "replace": bool(REPLACE if replace is None else replace),
+        "branches": BRANCHES, "childWidth": CHILD_WIDTH,
         "batch": max(1, int(BATCH if batch is None else batch)),
         **_q_server(reg),
     }

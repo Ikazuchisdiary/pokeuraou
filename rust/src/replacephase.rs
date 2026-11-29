@@ -48,7 +48,7 @@ pub fn replacement_phase(reg: &Reg, encoder: &Encoder, value: &Value) -> Value {
 }
 
 /// `switch_actions_after_faint` of the slots a side owes, or its passes where it owes none.
-fn options_of(pos: &Position, side: usize, owed: &[bool]) -> Vec<Vec<SlotAction>> {
+pub(crate) fn options_of(pos: &Position, side: usize, owed: &[bool]) -> Vec<Vec<SlotAction>> {
     let found = if owed.iter().any(|o| *o) {
         let both = [owed.first().copied().unwrap_or(false), owed.get(1).copied().unwrap_or(false)];
         replacement_options(pos, side, both)

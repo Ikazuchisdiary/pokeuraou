@@ -203,11 +203,13 @@ def _python_deepening() -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_the_port_s_tree_is_the_python_deepening_with_the_q_s_children(pool, served) -> None:  # noqa: ANN001, F811
+def test_the_port_s_tree_is_the_python_deepening_with_the_q_s_children(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
     """The port's read is `deepen.py`'s with the children by the Q's 8 (``c8``): the same steps,
     the same depth, the same value and the same mixture as Python's deepening gave on the same
     reads before IKA-464 removed it (the frozen answers). Without the oracle, so the steps are
-    the deepening's alone; at both seats, on mixed answers."""
+    the deepening's alone; at both seats, on mixed answers. Python's deepening read a child that
+    owes a replacement with the fainted slot empty, so this read does too (``REPLACE`` off)."""
+    monkeypatch.setattr(portdeepen, "REPLACE", False)
     want = {(r["position"], r["me"]): r for r in _python_deepening()["tree"]}
     mixed = 0
     for p, pos in enumerate(_positions(pool, 4, seed=11)):
@@ -220,6 +222,41 @@ def test_the_port_s_tree_is_the_python_deepening_with_the_q_s_children(pool, ser
             np.testing.assert_allclose(port.strategy, python["strategy"], atol=1e-7)
             mixed += float(np.max(port.strategy)) < 1 - 1e-6
     assert len(want) == 8 and mixed >= 1, "no mixed answer"
+
+
+def _weak_positions(pool, count: int, seed: int) -> list:  # noqa: ANN001, F811
+    """`_positions` with every Pokemon on the field at 5 to 30% of its HP: most turns faint one."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for pos in _positions(pool, count, seed=seed):
+        for side in pos.sides:
+            for mon in side.pokemon:
+                if mon.active_index is not None:
+                    mon.hp = max(1, int(mon.maxhp * rng.uniform(0.05, 0.3)))
+        out.append(pos)
+    return out
+
+
+def test_a_child_is_read_after_its_replacement(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
+    """IKA-476: a refined cell's branch that owes a replacement (a faint at the end of the turn)
+    is read after the replacement node, so no child below the root keeps a fainted slot empty.
+    The positive control is the read before IKA-476 (``REPLACE`` off) on the same positions:
+    its children owe replacements (``owedBranches``) and none was replaced. With it on, every
+    such branch was replaced (``replaced``) and none is left owing one (a replacement that
+    fainted again on entering would owe one; these positions have no hazards)."""
+    owed = {}
+    replaced = {}
+    for flag in (False, True):
+        monkeypatch.setattr(portdeepen, "REPLACE", flag)
+        owed[flag] = replaced[flag] = 0
+        for pos in _weak_positions(pool, 2, seed=41):
+            for me in (0, 1):
+                _got, snap = _last_snapshot(pool, pos, me, served, 1500)
+                assert snap["liveBranches"] > 0
+                owed[flag] += int(snap["owedBranches"])
+                replaced[flag] += int(snap["replaced"])
+    assert owed[False] > 0 and replaced[False] == 0, (owed, replaced)
+    assert owed[True] == 0 and replaced[True] > 0, (owed, replaced)
 
 
 def test_a_read_widened_mid_way_keeps_its_tree(pool, served) -> None:  # noqa: ANN001, F811
@@ -255,7 +292,7 @@ def _move(pool, pos, served, cells, cost, **kwargs):  # noqa: ANN001, ANN003, AN
                                 levels=4, **kwargs)
 
 
-def test_a_priced_budget_is_read_as_the_python_deepening_reads_it(pool, served) -> None:  # noqa: ANN001, F811
+def test_a_priced_budget_is_read_as_the_python_deepening_reads_it(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
     """A count clock's budget priced by `deepen.COSTS` (a person's count-clock game, the tests'
     agents): the port reads the cost's units before every step, the levels and the root's cells
     at each refinement included, as `deepen.py` read them (``c8``, the frozen answers). After
@@ -269,8 +306,11 @@ def test_a_priced_budget_is_read_as_the_python_deepening_reads_it(pool, served) 
     may part, at any step, only where Python's best two were tied there (within a relative
     1e-12: position 0's step 11 ties to 2.2e-13); the step is not fixed. A read that parts at a
     step with no tie, or that reads the budget otherwise, fails here. The steps compared are at
-    least those before each position's first tie, which no choice between tied cells can part."""
+    least those before each position's first tie, which no choice between tied cells can part.
+    As in the frozen tree's test, ``REPLACE`` is off: Python's deepening did not replace."""
     from pokeuraou.deepen import COSTS, Cost
+
+    monkeypatch.setattr(portdeepen, "REPLACE", False)
 
     def tied(first: float, second: float | None) -> bool:
         return second is not None and abs(first - second) <= 1e-12 * max(abs(first), abs(second))

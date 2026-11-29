@@ -653,10 +653,16 @@ def test_a_pondering_agent_reads_until_the_person_chooses_and_replays(pool, tmp_
     )
     again, _, _ = _play(pool, script, seed=5, agent=agent, turns=2)
     assert json.dumps(again, ensure_ascii=False) == json.dumps(first, ensure_ascii=False)
-    # The control: the same inputs without the stop points are another game.
-    bare, _, _ = _play(pool, ScriptPerson(first["human"]["inputs"]), seed=5, agent=agent,
-                       turns=2)
-    assert json.dumps(bare, ensure_ascii=False) != json.dumps(first, ensure_ascii=False)
+    # The control: the same inputs without the stop points are another game. The game can part
+    # so early that a scripted input is no longer legal (IKA-476's replacements did that here):
+    # the script has left the game, which is another game too.
+    try:
+        bare, _, _ = _play(pool, ScriptPerson(first["human"]["inputs"]), seed=5, agent=agent,
+                           turns=2)
+    except ValueError as left:
+        assert "is not legal here" in str(left)
+    else:
+        assert json.dumps(bare, ensure_ascii=False) != json.dumps(first, ensure_ascii=False)
     # The person's action is read only after the agent drew its own: another first
     # answer, the same stop points, the same first move of the agent.
     from pokeuraou.position import Position

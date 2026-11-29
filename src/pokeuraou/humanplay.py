@@ -1187,6 +1187,10 @@ class Agent:
     ponder_seconds: float = PLAY_PONDER_SECONDS
     #: The cells a step of the deepening refines (IKA-467), or None: `portdeepen.BATCH`.
     batch: int | None = None
+    #: The deepening's depth discount, a factor a ply (IKA-342's ``d<P>``), or None: none.
+    discount: float | None = None
+    #: IKA-476: read a child that owes a replacement after it (None: `portdeepen.REPLACE`).
+    replace: bool | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1255,6 +1259,7 @@ def solve_move(
     discount: float | None = None,
     grow: Any = None,  # noqa: ANN401 - deepen.Grow
     batch: int | None = None,
+    replace: bool | None = None,
 ) -> SolvedMove:
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
@@ -1279,7 +1284,7 @@ def solve_move(
         got = portdeepen.deepen_move(
             reg, pos, me, list(ours), list(theirs), items, leaf, budget=budget, cells=cells,
             cost=cost, levels=levels, discount=discount, outside=outside, progress=progress,
-            hidden=not exact, grow=grow, batch=batch,
+            hidden=not exact, grow=grow, batch=batch, replace=replace,
         )
         return SolvedMove(
             strategy=got.strategy, model=_averaged(got.replies, [item.weight for item in items]),
@@ -1764,7 +1769,8 @@ class HumanGame:
             solved = solve_move(
                 reg, pos, me, ours, theirs, spreads, agent.leaf, budget=budget, exact=exact,
                 cells=cells, cost=cost, levels=agent.max_levels,
-                outside=outside, progress=progress, batch=agent.batch,
+                outside=outside, progress=progress, batch=agent.batch, discount=agent.discount,
+                replace=agent.replace,
             )
         except EquilibriumError:
             return None
@@ -2326,6 +2332,8 @@ def play(
         **({"ponder": {"seconds": agent.ponder_seconds}} if agent.ponder else {}),
         # The cells a deepening step refines, as the game read them (IKA-467).
         "batch": portdeepen.BATCH if agent.batch is None else agent.batch,
+        **({"discount": agent.discount} if agent.discount is not None else {}),
+        **({"replace": agent.replace} if agent.replace is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

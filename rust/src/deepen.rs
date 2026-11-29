@@ -17,6 +17,7 @@
 //!   "weights": [w..],                // the other side's completions (its jobs, in order)
 //!   "outside": [A0, A1] | null,      // the swap oracle's candidates (`sall`: every legal action)
 //!   "levels": L, "discount": d | null, "branches": 3, "childWidth": 8, "batch": K,
+//!   "replace": bool,                // IKA-476: a branch owing a replacement read after it (default true)
 //!   "qServer": S, "properties": bool, "megaFromSlots": bool }
 //! { "kind": "deepenRun", "id": n, "ms": t?, "cells": c?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool?,                   // false: the lines of the last walk (default true)
@@ -36,7 +37,9 @@
 //! branches as if the bench were known (IKA-111's determinization).
 //!
 //! **One step** (`deepen._expand`): the turn resolved with every branch, the `branches`
-//! likeliest kept and renormalised, each live branch a child node: each side's `childWidth`
+//! likeliest kept and renormalised (IKA-476: a branch that owes a replacement after a faint is
+//! first replaced by the positions its replacement node's equilibrium plays, solved on the leaf,
+//! and the likeliest kept again), each live branch a child node: each side's `childWidth`
 //! best by the Q (the root's `q-nocover` without the cover, IKA-307's ``c<k>``; `deepen.py`'s
 //! default was `narrow`'s damage order, which is not in the port), the child's matrix on the
 //! inference server and its zero-sum LP. A finished branch is its result. The cell's value is
@@ -287,6 +290,13 @@ impl Pending {
     }
 }
 
+/// IKA-476: why a branch's replacement node gave no branches: the port refused it (the cell is
+/// refused, as a refused turn is), or the server failed (a fault: the read stops).
+enum Replacing {
+    Refused(String),
+    Fault(Value),
+}
+
 /// A `beliefNode` answer as the tree reads it: its notes, its wait on the server, and the
 /// matrices, a refusal (`Ok(Err)`) or a fault (`Err`).
 struct Filled {
@@ -310,6 +320,15 @@ struct Prep {
     level: usize,
     branches: Option<(Vec<(f64, Position)>, f64)>,
     notes: Vec<String>,
+    /// IKA-476: what the cell's replacements cost and counted, added when the cell is adopted
+    /// (a step cut by its budget counts none of the cells it left): the replacement nodes'
+    /// cells, the live branches kept, those still owing a replacement, the branches replaced.
+    replace_cells: u64,
+    live: u64,
+    owed: u64,
+    replaced: u64,
+    /// A fault met while replacing (the server failed): the read stops on it.
+    fault: Option<Value>,
 }
 
 /// The step's phases, in microseconds (`phaseUs`): picking, the turns, the children's menus,
@@ -390,6 +409,15 @@ struct Read {
     parallel_fills: u64,
     /// Steps the budget of counted cells stopped before their last picked cell (`cutSteps`).
     cut: u64,
+    /// IKA-476: the live branches the adopted cells kept (`liveBranches`), and those of them
+    /// still owing a replacement (`owedBranches`: with `replace` on, only a branch whose
+    /// replacement fainted again on entering, as hazards can do; the positive control).
+    live_branches: u64,
+    owed_branches: u64,
+    /// IKA-476: read a branch that owes a replacement after it (`replace`, default on).
+    replace: bool,
+    /// Branches read after their replacement (`replaced`).
+    replaced_count: u64,
 }
 
 thread_local! {
@@ -732,7 +760,7 @@ impl Read {
 
     /// A picked cell's turn (`deepen._expand`'s first half): its branches, the likeliest
     /// `branches` of them, or None where the cell is refused before its children.
-    fn prepare(&mut self, reg: &Reg, target: Target) -> Prep {
+    fn prepare(&mut self, reg: &Reg, encoder: &crate::encode::Encoder, target: Target) -> Prep {
         let (pos, pair, level) = match target {
             Target::Root((k, i, j)) => (self.root.comps[k].clone(), self.root.pair(i, j), 0),
             Target::Node(at, (i, j)) => {
@@ -740,7 +768,17 @@ impl Read {
                 (node.pos.clone(), [node.rows[i].clone(), node.cols[j].clone()], node.level)
             }
         };
-        let mut prep = Prep { target, level, branches: None, notes: Vec::new() };
+        let mut prep = Prep {
+            target,
+            level,
+            branches: None,
+            notes: Vec::new(),
+            replace_cells: 0,
+            live: 0,
+            owed: 0,
+            replaced: 0,
+            fault: None,
+        };
         let actions = [slot_actions(&pair[0]), slot_actions(&pair[1])];
         let result = match resolve_turn(reg, &pos, &actions, self.budget) {
             Ok(result) => result,
@@ -759,12 +797,106 @@ impl Read {
             branches.truncate(self.branches);
             prep.notes.push(format!("depth-2 kept the {} likeliest branches of a refined cell", self.branches));
         }
+        // IKA-476: a branch that owes a replacement (a faint at the end of the turn) is read after
+        // the replacement, as a game is played: the replacement node solved on the leaf, each
+        // pair of replacements a branch at the product of the two strategies' weights. Before,
+        // the child played its next turn with the fainted slot empty, and so did every node
+        // below it.
+        if self.replace {
+            let mut out: Vec<(f64, Position)> = Vec::with_capacity(branches.len());
+            for (p, b) in branches {
+                if b.ended || !crate::resolve::commands::replacements_needed(&b).iter().flatten().any(|o| *o) {
+                    out.push((p, b));
+                    continue;
+                }
+                match self.replaced(reg, encoder, &b) {
+                    Ok((list, cells)) => {
+                        prep.replaced += 1;
+                        prep.replace_cells += cells;
+                        out.extend(list.into_iter().map(|(w, after)| (p * w, after)));
+                    }
+                    Err(Replacing::Refused(why)) => {
+                        prep.notes.push(format!("a deepened cell's replacement was refused: {why}"));
+                        return prep;
+                    }
+                    Err(Replacing::Fault(fault)) => {
+                        prep.fault = Some(fault);
+                        return prep;
+                    }
+                }
+            }
+            out.sort_by(|a, b| b.0.total_cmp(&a.0));
+            out.truncate(self.branches);
+            branches = out;
+        }
         let total: f64 = branches.iter().map(|b| b.0).sum();
         if total <= 0.0 {
             return prep;
         }
+        for (_, b) in &branches {
+            if b.ended {
+                continue;
+            }
+            prep.live += 1;
+            if crate::resolve::commands::replacements_needed(b).iter().flatten().any(|o| *o) {
+                prep.owed += 1;
+            }
+        }
         prep.branches = Some((branches, total));
         prep
+    }
+
+    /// IKA-476: the replacement node of `pos` (an open position that owes a replacement) on the
+    /// leaf: each side's options (`replacephase::options_of`), every pair's phase scored on the
+    /// children's server, the zero-sum game solved, and each pair the equilibrium plays as the
+    /// position its phase ends in (a draw the phase opens read at its likeliest), at its weight;
+    /// and the node's cells (the caller counts them when it adopts the cell). The port refusing
+    /// a phase is a refusal; the server failing is a fault.
+    fn replaced(
+        &mut self,
+        reg: &Reg,
+        encoder: &crate::encode::Encoder,
+        pos: &Position,
+    ) -> Result<(Vec<(f64, Position)>, u64), Replacing> {
+        let refused = Replacing::Refused;
+        let needed = crate::resolve::commands::replacements_needed(pos);
+        let options = [crate::replacephase::options_of(pos, 0, &needed[0]), crate::replacephase::options_of(pos, 1, &needed[1])];
+        let (m, n) = (options[0].len(), options[1].len());
+        let pairs: Vec<[Vec<crate::resolve::SlotAction>; 2]> =
+            options[0].iter().flat_map(|a| options[1].iter().map(move |b| [a.clone(), b.clone()])).collect();
+        let server = crate::served::Server::from_json(&self.child_base["server"])
+            .map_err(|e| Replacing::Fault(json!({ "fault": e })))?;
+        let job = crate::replacenode::encode_job(reg, encoder, pos, &pairs, self.rules)
+            .map_err(|v| refused(v.to_string()))?;
+        let mut stats = crate::served::Stats::default();
+        let values = crate::replacenode::score_jobs(&server, &encoder.widths, &[&job], &mut stats)
+            .map_err(Replacing::Fault)?
+            .pop()
+            .ok_or_else(|| Replacing::Fault(json!({ "fault": "the replacement node was not scored" })))?;
+        self.wait_us += stats.wait_ns as f64 / 1e3;
+        let mut ended = 0u64;
+        let (cells, _) = crate::replacenode::job_matrix(&job, values, false, &mut ended, m, n)
+            .map_err(|v| refused(v.to_string()))?;
+        let eq = solve_zero(&cells, m, n).ok_or_else(|| refused("the replacement node's game was not solved".into()))?;
+        let mut out = Vec::new();
+        for (a, xa) in eq.x.iter().enumerate() {
+            for (b, yb) in eq.ys[0].iter().enumerate() {
+                let w = xa * yb;
+                if w <= SUPPORT {
+                    continue;
+                }
+                let chosen = [options[0][a].clone(), options[1][b].clone()];
+                let (after, _notes) = crate::resolve::commands::replacement_phase_drawn(reg, pos, chosen, |weights| {
+                    Ok(weights.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).map_or(0, |(i, _)| i))
+                })
+                .map_err(refused)?;
+                out.push((w, after));
+            }
+        }
+        if out.is_empty() {
+            return Err(refused("the replacement node's game has no support".into()));
+        }
+        Ok((out, (m * n) as u64))
     }
 
     /// One step's picked cells refined (IKA-467): their turns, the children's menus in one
@@ -779,7 +911,7 @@ impl Read {
         cells: Option<u64>,
     ) -> Result<(), Value> {
         let clock = Instant::now();
-        let mut preps: Vec<Prep> = targets.into_iter().map(|t| self.prepare(reg, t)).collect();
+        let mut preps: Vec<Prep> = targets.into_iter().map(|t| self.prepare(reg, encoder, t)).collect();
         // The root's cells once a step: the step solves the root once (`Cost.root`).
         self.root_sum += (self.root.comps.len() * self.root.m() * self.root.n()) as u64;
         let mut clock = self.phase(1, clock);
@@ -867,8 +999,14 @@ impl Read {
                 self.cut += 1;
                 break;
             }
+            if let Some(fault) = prep.fault {
+                return Err(fault);
+            }
             let target = prep.target;
-            self.spent += 1;
+            self.spent += 1 + prep.replace_cells;
+            self.live_branches += prep.live;
+            self.owed_branches += prep.owed;
+            self.replaced_count += prep.replaced;
             self.refines += 1;
             self.level_sum += prep.level as u64;
             self.notes.extend(prep.notes);
@@ -1397,7 +1535,7 @@ impl Read {
         let root = &self.root;
         let flat: Vec<f64> = root.prices.iter().flatten().copied().collect();
         let oracle = self.oracle.as_ref();
-        json!({
+        let mut out = json!({
             "own": codes(&root.own),
             "other": codes(&root.other),
             "x": root.eq.x,
@@ -1441,7 +1579,11 @@ impl Read {
             // what a page marks as a pair's reading (`progress.Reader`).
             "deep": root.children.keys().map(|&(k, i, j)| [k, i, j]).collect::<Vec<_>>(),
             "refusedCells": root.refused.iter().map(|&(k, i, j)| [k, i, j]).collect::<Vec<_>>(),
-        })
+        });
+        out["liveBranches"] = json!(self.live_branches);
+        out["owedBranches"] = json!(self.owed_branches);
+        out["replaced"] = json!(self.replaced_count);
+        out
     }
 
     /// Steps until the budget, the slice or the tree runs out: why it stopped.
@@ -1656,6 +1798,10 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
         phase_us: [0.0; 6],
         parallel_fills: 0,
         cut: 0,
+        live_branches: 0,
+        owed_branches: 0,
+        replace: value["replace"].as_bool().unwrap_or(true),
+        replaced_count: 0,
     };
     let (own, other) = (read.root.own.clone(), read.root.other.clone());
     read.root.prices = read.root_fill(reg, encoder, &own, &other)?;
