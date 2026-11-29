@@ -8,10 +8,19 @@ Supports both CTS (closed team sheets -- the default for ranked video recordings
   from the regulation's usage prior (`data/priors/`) and pool (`data/pool/`), then
   overrides every field observed in the kifu (moves used, revealed ability/item, Mega
   Evolution). Two analysis perspectives are available:
-  - ``live`` (default): each turn's opponent knowledge reflects only what had been shown up
-    to that turn, with unseen bench members left for `pokeuraou`'s hidden-bench belief.
-  - ``postgame``: everything observed by the end of the match is revealed from turn 1.
+  - ``live`` (default, label 「裏の種族を隠す」): only *which species* are known is per turn.
+    Each turn's ``shownIdentities`` lists the species seen up to that turn, so bench members
+    not yet seen are left to `pokeuraou`'s hidden-bench belief. The sets themselves (moves,
+    ability, item) are completed once from the whole match's observations, so a move first
+    used on turn 5 is already on the turn-1 sheet. This is not a true per-turn view.
+  - ``postgame`` (label 「事後公開」): everything observed by the end of the match is
+    revealed from turn 1.
 * **OTS mode** takes a PokePaste or Roster JSON for the opponent and uses it verbatim.
+
+The record's ``notes`` say where every guessed piece came from: which completion source
+(pool, usage prior, or fixed defaults) was available, which species were filled in without
+being observed, which choices were inferred from move names alone, and any structural
+problem `validate_position` found in a reconstructed position.
 """
 
 from __future__ import annotations
@@ -24,9 +33,9 @@ from typing import Any
 
 import numpy as np
 
-from .actions import side_actions
+from .actions import MoveAction, PassAction, side_actions
 from .pool import find_pool, load_pool
-from .position import Effect, Field, MoveSlot, Pokemon, Position, Side
+from .position import Effect, Field, MoveSlot, Pokemon, Position, Side, validate_position
 from .priors import MetagamePrior, SampledSet, find_cached_chaos, load_chaos
 from .regulation import STAT_IDS, Regulation, to_id
 from .selfplay import _set_json
@@ -167,10 +176,16 @@ class PriorCompleter:
 
     def __init__(self, reg: Regulation, *, pool_name: str = "regmc-matchupweb") -> None:
         self.reg = reg
+        self.pool_name = pool_name
+        #: Human-readable lines saying which completion sources loaded and which did not.
+        self.source_notes: list[str] = []
         self.prior: MetagamePrior | None = None
         chaos = find_cached_chaos(reg.meta.format_id)
         if chaos is not None:
             self.prior = load_chaos(chaos, reg)
+            self.source_notes.append(f"補完の元: 使用率 {chaos.name}")
+        else:
+            self.source_notes.append("補完の元: 使用率のデータが無い")
         # Pool sets indexed by species id (gives realistic Champions Reg M-C movesets & megas)
         self.pool_sets: dict[str, list[SampledSet]] = {}
         try:
@@ -178,8 +193,29 @@ class PriorCompleter:
             for team in pool.teams:
                 for s in team.sets:
                     self.pool_sets.setdefault(s.species, []).append(s)
-        except (FileNotFoundError, OSError, ValueError):
-            pass
+            self.source_notes.append(f"補完の元: プール {pool_name}（{len(pool.teams)} 構築）")
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            self.source_notes.append(f"補完の元: プール {pool_name} を読めなかった（{exc}）")
+        #: species id -> which source completed its set ("pool", "prior" or "default").
+        self.used: dict[str, str] = {}
+
+    def usage_order(self) -> list[str]:
+        """Team-legal non-mega species ids, most used first (by the usage prior if loaded)."""
+        legal = [sid for sid, sp in self.reg.species.items() if sp.team_legal and not sp.is_mega]
+        if self.prior is None:
+            return legal
+        rank = {s.species_id: i for i, s in enumerate(self.prior.by_usage())}
+        return sorted(legal, key=lambda sid: rank.get(sid, len(rank)))
+
+    def used_notes(self) -> list[str]:
+        """One line per completion source actually used, naming the species it filled."""
+        labels = {"pool": "プール", "prior": "使用率", "default": "既定値（プールにも使用率にも無い）"}
+        out = []
+        for kind in ("pool", "prior", "default"):
+            names = [sid for sid, k in self.used.items() if k == kind]
+            if names:
+                out.append(f"{labels[kind]}で補完した型: {', '.join(names)}")
+        return out
 
     def _base_species(self, sid: str) -> str:
         sp = self.reg.species.get(sid)
@@ -239,6 +275,7 @@ class PriorCompleter:
         # 2. Fall back to Smogon chaos prior
         sp_prior = self.prior.species.get(base_sid) if self.prior is not None else None
 
+        self.used[base_sid] = "pool" if template is not None else ("prior" if sp_prior else "default")
         if template is not None:
             ability = template.ability
             item = template.item
@@ -292,11 +329,8 @@ class PriorCompleter:
 
         # Adjust HP SP if exact ally maxhp was observed from the video
         if target_max_hp is not None:
-            base_hp = sp_obj.base_stats[0]
-            # Level 50 Champions formula: floor((2*base + 31)/2) + 60 + hp_sp
-            zero_hp = (2 * base_hp + 31) // 2 + 60
-            needed_sp = target_max_hp - zero_hp
-            if 0 <= needed_sp <= self.reg.meta.sp_per_stat_max:
+            needed_sp = _hp_sp_for_max_hp(self.reg, base_sid, target_max_hp, nature)
+            if needed_sp is not None:
                 sp["hp"] = needed_sp
                 # Keep total SP <= sp_limit
                 overflow = sum(sp.values()) - self.reg.meta.sp_limit
@@ -327,6 +361,19 @@ def _calc_max_hp(reg: Regulation, s: SampledSet) -> int:
     spread = np.array([[s.sp.get(k, 0) for k in STAT_IDS]], dtype=np.int64)
     stats = stats_from_sp(reg, base, spread, nature_multipliers(reg, [s.nature]), level=reg.meta.level)
     return int(stats[0, 0])
+
+
+def _hp_sp_for_max_hp(reg: Regulation, species_id: str, max_hp: int, nature: str) -> int | None:
+    """The HP stat points (0..max) giving exactly ``max_hp``, from `stats_from_sp`, or None."""
+    sp_obj = reg.species[species_id]
+    base = np.array(sp_obj.base_stats, dtype=np.int64)
+    top = reg.meta.sp_per_stat_max
+    spreads = np.zeros((top + 1, len(STAT_IDS)), dtype=np.int64)
+    spreads[:, 0] = np.arange(top + 1)
+    nat = nature if nature in reg.natures else "Serious"
+    hp = stats_from_sp(reg, base, spreads, nature_multipliers(reg, [nat]), level=reg.meta.level)[:, 0]
+    hits = np.flatnonzero(hp == max_hp)
+    return int(hits[0]) if hits.size else None
 
 
 def _make_pokemon(reg: Regulation, slot_idx: int, s: SampledSet) -> Pokemon:
@@ -369,6 +416,19 @@ def _apply_mega(reg: Regulation, mon: Pokemon) -> None:
         mon.is_mega = True
 
 
+def _tick_effects(effects: Sequence[Effect]) -> list[Effect]:
+    """One end-of-turn step: timed effects lose a turn and drop at 0; untimed ones stay."""
+    kept: list[Effect] = []
+    for eff in effects:
+        if eff.duration is None:
+            kept.append(eff)
+        elif eff.duration > 1:
+            nxt = eff.copy()
+            nxt.duration = eff.duration - 1
+            kept.append(nxt)
+    return kept
+
+
 def _percent_to_hp(pct: int, maxhp: int) -> int:
     if pct <= 0:
         return 0
@@ -381,8 +441,20 @@ def _ensure_four(
     reg: Regulation,
     selected: Sequence[str],
     roster_six: Sequence[SampledSet],
+    *,
+    fabricated: set[str] | frozenset[str] = frozenset(),
+    side_label: str = "",
+    notes: list[str] | None = None,
+    reveal: bool = False,
+    usage_order: Sequence[str] | None = None,
 ) -> list[SampledSet]:
-    """Order 4 SampledSets: observed/selected first, padded from the 6-mon roster to length 4."""
+    """Order 4 SampledSets: observed/selected first, padded from the 6-mon roster to length 4.
+
+    ``fabricated`` names roster species that were never observed (filled in to reach six).
+    Every pick that was not in ``selected`` is written to ``notes``. With ``reveal`` (the
+    postgame view, where all four are shown from turn 1) a fabricated species would be shown
+    as if it had been seen, so that raises ``ValueError`` instead.
+    """
     by_sp = {s.species: s for s in roster_six}
     picked: list[SampledSet] = []
     seen: set[str] = set()
@@ -392,28 +464,52 @@ def _ensure_four(
             seen.add(sid)
         if len(picked) == 4:
             return picked
+    guessed: list[str] = []
+    made_up: list[str] = []
     for s in roster_six:
+        if len(picked) == 4:
+            break
         if s.species not in seen:
             picked.append(s)
             seen.add(s.species)
-        if len(picked) == 4:
-            return picked
-    # Pad with legal dummy species from regulation if kifu saw < 4 and no 6-mon roster was given
-    for sid, sp in reg.species.items():
-        if sp.team_legal and not sp.is_mega and sid not in seen:
-            picked.append(
-                SampledSet(
-                    species=sid,
-                    ability=to_id(sp.abilities[0]) if sp.abilities else "",
-                    item=None,
-                    nature="Serious",
-                    sp={k: 0 for k in STAT_IDS},
-                    moves=["protect"] if "protect" in reg.moves else [next(iter(reg.moves))],
-                )
-            )
-            seen.add(sid)
+            (made_up if s.species in fabricated else guessed).append(s.species)
+    # Pad with legal species (most used first) if the roster itself had fewer than 4
+    order = list(usage_order) if usage_order is not None else [
+        sid for sid, sp in reg.species.items() if sp.team_legal and not sp.is_mega
+    ]
+    for sid in order:
         if len(picked) == 4:
             break
+        if sid in seen:
+            continue
+        sp = reg.species[sid]
+        picked.append(
+            SampledSet(
+                species=sid,
+                ability=to_id(sp.abilities[0]) if sp.abilities else "",
+                item=None,
+                nature="Serious",
+                sp={k: 0 for k in STAT_IDS},
+                moves=["protect"] if "protect" in reg.moves else [next(iter(reg.moves))],
+            )
+        )
+        seen.add(sid)
+        made_up.append(sid)
+    if made_up and reveal:
+        raise ValueError(
+            f"{side_label}: 観測した種族が 4 体に満たない（{len(selected)} 体）。事後公開の視点では"
+            f"観測していない種族 {', '.join(made_up)} を見えたものとして出してしまうので止める。"
+            "6 体（--own-team / --foe-six など）を渡すか、live の視点で変換する"
+        )
+    if notes is not None:
+        if guessed:
+            names = ", ".join(guessed)
+            notes.append(f"{side_label}の選出のうち {names} は観測しておらず、6 体の中から仮に置いた")
+        if made_up:
+            names = ", ".join(made_up)
+            notes.append(
+                f"{side_label}の選出に、観測していない種族 {names} を 4 体に足りない分として仮に置いた"
+            )
     return picked
 
 
@@ -426,19 +522,30 @@ def _build_roster_six(
     max_hp_map: dict[str, int] | None = None,
     name: str,
     roster_id: str,
-) -> Roster:
-    """Build a 6-member Roster from observed species + CTS prior completion."""
+    notes: list[str] | None = None,
+) -> tuple[Roster, set[str]]:
+    """Build a 6-member Roster from observed species + CTS prior completion.
+
+    Returns the roster and the set of species added only to reach six (never observed).
+    Those are the most used species not already on the team, and ``notes`` names them.
+    """
     seen: list[str] = []
     for sid in list(species_list) + list(observed.keys()):
         base = completer._base_species(sid)
         if base in reg.species and reg.species[base].team_legal and base not in seen:
             seen.append(base)
     # Pad to 6 if opponent had unseen bench members and no --foe-six was supplied
-    for sid, sp in reg.species.items():
+    fabricated: set[str] = set()
+    for sid in completer.usage_order():
         if len(seen) >= 6:
             break
-        if sp.team_legal and not sp.is_mega and sid not in seen:
+        if sid not in seen:
             seen.append(sid)
+            fabricated.add(sid)
+    if fabricated and notes is not None:
+        source = "使用率の上位" if completer.prior is not None else "レギュレーションの並び順"
+        filled = ", ".join(s for s in seen if s in fabricated)
+        notes.append(f"{name}: 6 体に足りない分を{source}から埋めた（観測していない種族: {filled}）")
     sets = []
     for sid in seen[:6]:
         obs = observed.get(sid) or {}
@@ -452,7 +559,7 @@ def _build_roster_six(
                 target_max_hp=(max_hp_map or {}).get(sid),
             )
         )
-    return Roster(
+    roster = Roster(
         id=roster_id,
         name=name,
         reg=reg,
@@ -460,6 +567,7 @@ def _build_roster_six(
         shown_stats=[None] * len(sets),
         source={"kind": "cts-inferred"},
     )
+    return roster, fabricated
 
 
 def _best_choice_string(
@@ -467,8 +575,15 @@ def _best_choice_string(
     pos: Position,
     side_idx: int,
     turn_events: Sequence[dict[str, Any]],
-) -> str | None:
-    """Best-effort reconstruction of the Showdown choice string played on this turn."""
+) -> tuple[str | None, bool]:
+    """Reconstruct the Showdown choice string played on this turn from the kifu's moves.
+
+    Returns ``(choice, inferred)``. A choice comes back only when every active slot used a
+    move the kifu saw (with the same Mega flag); a slot without an observed move (it
+    switched, was asleep, OCR missed the line) gives ``(None, False)`` rather than the
+    first legal action for that slot. The message log names moves but not targets, so when
+    several legal choices fit the moves, the first is returned with ``inferred=True``.
+    """
     side_name = "ally" if side_idx == 0 else "opponent"
     side = pos.sides[side_idx]
     actives = side.active_pokemon()
@@ -488,29 +603,35 @@ def _best_choice_string(
 
     legal = side_actions(reg, pos, side_idx)
     if not legal or not used_move:
-        return None
+        return None, False
 
-    # Score each legal SideAction by how many active slots match the observed move + mega
-    best_action = None
-    best_score = 0
+    # Keep the legal SideActions in which every active slot matches its observed move + mega
+    fits = []
     for act in legal:
-        score = 0
+        ok = True
         for slot_i, mon in enumerate(actives):
-            if mon is None or slot_i >= len(act.slots):
+            if slot_i >= len(act.slots):
+                ok = False
+                break
+            sa = act.slots[slot_i]
+            if mon is None or mon.fainted:
+                if not isinstance(sa, PassAction):
+                    ok = False
+                    break
                 continue
             obs = used_move.get(mon.base_species)
-            if obs is None:
-                continue
+            if obs is None or not isinstance(sa, MoveAction):
+                ok = False
+                break
             mv_id, did_mega = obs
-            sa = act.slots[slot_i]
-            if getattr(sa, "move_id", None) == mv_id:
-                score += 10
-                if bool(getattr(sa, "mega", False)) == did_mega:
-                    score += 2
-        if score > best_score:
-            best_score = score
-            best_action = act
-    return best_action.to_choice() if best_action is not None else None
+            if sa.move_id != mv_id or bool(sa.mega) != did_mega:
+                ok = False
+                break
+        if ok:
+            fits.append(act)
+    if not fits:
+        return None, False
+    return fits[0].to_choice(), len({a.to_choice() for a in fits}) > 1
 
 
 def kifu_to_record(
@@ -540,8 +661,10 @@ def kifu_to_record(
     foe_obs_all = foe_info.get("observed") or {}
 
     # 1. Build 6-member rosters for both sides
+    own_fabricated: set[str] = set()
+    foe_fabricated: set[str] = set()
     if own_roster is None:
-        own_roster = _build_roster_six(
+        own_roster, own_fabricated = _build_roster_six(
             reg,
             completer,
             ally_info.get("six") or ally_info.get("seen") or [],
@@ -549,18 +672,20 @@ def kifu_to_record(
             max_hp_map=ally_info.get("maxHp") or {},
             name="自分(推定)",
             roster_id="kifu-own",
+            notes=notes,
         )
         notes.append("味方パーティ未指定のため、棋譜と使用率から仮補完しました（--own-team で厳密指定可）")
 
     foe_is_ots = foe_roster is not None
     if foe_roster is None:
-        foe_roster = _build_roster_six(
+        foe_roster, foe_fabricated = _build_roster_six(
             reg,
             completer,
             foe_info.get("six") or foe_info.get("seen") or [],
             foe_obs_all,
             name="相手(CTS推定)",
             roster_id="kifu-foe",
+            notes=notes,
         )
         if len(foe_info.get("six") or []) < 6:
             notes.append(
@@ -583,10 +708,13 @@ def kifu_to_record(
         if k in t1_slots and t1_slots[k].get("species")
     ]
 
+    # ally.pick indexes ally.six (the screen's order), not the roster's file order, so go
+    # through the species.
+    ally_six_ids = list(ally_info.get("six") or [])
     ally_pick_species = list(ally_leads)
     for idx in ally_info.get("pick") or []:
-        if 0 <= idx < len(own_roster.sets):
-            sp = own_roster.sets[idx].species
+        if isinstance(idx, int) and 0 <= idx < len(ally_six_ids):
+            sp = completer._base_species(ally_six_ids[idx])
             if sp not in ally_pick_species:
                 ally_pick_species.append(sp)
     for sp in ally_info.get("seen") or []:
@@ -598,8 +726,31 @@ def kifu_to_record(
         if sp not in foe_pick_species:
             foe_pick_species.append(sp)
 
-    own_four = _ensure_four(reg, ally_pick_species, own_roster.sets)
-    foe_four = _ensure_four(reg, foe_pick_species, foe_roster.sets)
+    reveal = view == "postgame"
+    usage_order = completer.usage_order()
+    own_four = _ensure_four(
+        reg,
+        ally_pick_species,
+        own_roster.sets,
+        fabricated=own_fabricated,
+        side_label="自分",
+        notes=notes,
+        reveal=reveal,
+        usage_order=usage_order,
+    )
+    foe_four = _ensure_four(
+        reg,
+        foe_pick_species,
+        foe_roster.sets,
+        fabricated=foe_fabricated,
+        side_label="相手",
+        notes=notes,
+        reveal=reveal,
+        usage_order=usage_order,
+    )
+    if completer.used:
+        notes.extend(completer.source_notes)
+        notes.extend(completer.used_notes())
 
     # 3. Walk turns, maintaining live battle state & building canonical Position per turn
     own_mons = [_make_pokemon(reg, i, s) for i, s in enumerate(own_four)]
@@ -625,7 +776,9 @@ def kifu_to_record(
     endured_exact_one: set[tuple[int, str]] = set()
     decisions: list[dict[str, Any]] = []
 
-    def sync_active(side_obj: Side, left_sp: str | None, right_sp: str | None) -> None:
+    def sync_active(
+        side_obj: Side, left_sp: str | None, right_sp: str | None, *, t_num: int, label: str
+    ) -> None:
         by_sp = {m.base_species: m for m in side_obj.pokemon}
         for m in side_obj.pokemon:
             m.active_index = None
@@ -633,15 +786,28 @@ def kifu_to_record(
         for slot_i, sp in enumerate((left_sp, right_sp)):
             if sp and sp in by_sp:
                 mon = by_sp[sp]
+                if mon.slot in new_active:
+                    # OCR (or a loose name match) put the same Pokemon in both slots.
+                    notes.append(
+                        f"ターン{t_num}: {label}の左右の枠がどちらも {sp} と読めたので、右の枠を空けた"
+                    )
+                    continue
                 new_active[slot_i] = mon.slot
                 mon.active_index = slot_i
-        # Keep previous active if OCR missed one slot
+        # Keep previous active if OCR missed one slot (unless it now sits in the other slot)
         for slot_i in (0, 1):
             if new_active[slot_i] is None:
                 prev_idx = side_obj.active[slot_i]
-                if prev_idx is not None and not side_obj.pokemon[prev_idx].fainted:
-                    new_active[slot_i] = prev_idx
-                    side_obj.pokemon[prev_idx].active_index = slot_i
+                if prev_idx is None or side_obj.pokemon[prev_idx].fainted:
+                    continue
+                if prev_idx in new_active:
+                    notes.append(
+                        f"ターン{t_num}: {label}の{'左' if slot_i == 0 else '右'}の枠が読めず、"
+                        f"前のターンの {side_obj.pokemon[prev_idx].species} は反対の枠にいるので空けた"
+                    )
+                    continue
+                new_active[slot_i] = prev_idx
+                side_obj.pokemon[prev_idx].active_index = slot_i
         side_obj.active = new_active
 
     def set_side_cond(side_obj: Side, cid: str, active: bool, duration: int | None = None) -> None:
@@ -659,11 +825,15 @@ def kifu_to_record(
             own_side,
             (slots.get("ally_left") or {}).get("species"),
             (slots.get("ally_right") or {}).get("species"),
+            t_num=t_num,
+            label="自分",
         )
         sync_active(
             foe_side,
             (slots.get("opp_left") or {}).get("species"),
             (slots.get("opp_right") or {}).get("species"),
+            t_num=t_num,
+            label="相手",
         )
 
         for key, side_obj in (
@@ -725,10 +895,15 @@ def kifu_to_record(
             field=field_state.copy(),
             request_state="move",
         )
+        for problem in validate_position(pos, reg.meta.active_per_side):
+            notes.append(f"ターン{t_num}: 局面の検査で問題: {problem}")
 
         turn_events = turn_obj.get("events") or []
-        own_chosen = _best_choice_string(reg, pos, 0, turn_events)
-        foe_chosen = _best_choice_string(reg, pos, 1, turn_events)
+        own_chosen, own_inferred = _best_choice_string(reg, pos, 0, turn_events)
+        foe_chosen, foe_inferred = _best_choice_string(reg, pos, 1, turn_events)
+        if own_inferred or foe_inferred:
+            which = "・".join(n for n, f in (("自分", own_inferred), ("相手", foe_inferred)) if f)
+            notes.append(f"ターン{t_num}: {which}の行動は技名だけから推定した（対象は観測していない）")
 
         shown_snapshot = (
             [sorted(m.base_species for m in own_mons), sorted(m.base_species for m in foe_mons)]
@@ -747,6 +922,9 @@ def kifu_to_record(
                 "searchValue": None,
                 "ownChosen": own_chosen,
                 "foeChosen": foe_chosen,
+                # True when the choice was picked among several that fit the observed moves
+                # (the log names moves, not targets).
+                "chosenInferred": [own_inferred, foe_inferred],
                 "shownIdentities": shown_snapshot,
             }
         )
@@ -829,22 +1007,30 @@ def kifu_to_record(
                     mon.hp = min(mon.maxhp, max(0, int(ev["hp"])))
                 elif side_obj is foe_side and ev.get("hpPercent") is not None:
                     mon.hp = _percent_to_hp(int(ev["hpPercent"]), mon.maxhp)
+                # Keep `fainted == (hp == 0)` (validate_position): a 0 read is a faint.
+                mon.fainted = mon.hp <= 0
 
         # Decrement timed field/side durations at end of turn (overridden next turn if banner is visible)
         for side_obj in (own_side, foe_side):
-            kept = []
-            for cond in side_obj.side_conditions:
-                if cond.duration is not None:
-                    if cond.duration > 1:
-                        kept.append(Effect(id=cond.id, duration=cond.duration - 1))
-                else:
-                    kept.append(cond)
-            side_obj.side_conditions = kept
+            side_obj.side_conditions = _tick_effects(side_obj.side_conditions)
+        field_state.pseudo_weather = _tick_effects(field_state.pseudo_weather)
+        if field_state.weather is not None and field_state.weather_duration is not None:
+            if field_state.weather_duration > 1:
+                field_state.weather_duration -= 1
+            else:
+                field_state.weather = None
+                field_state.weather_duration = None
+        if field_state.terrain is not None and field_state.terrain_duration is not None:
+            if field_state.terrain_duration > 1:
+                field_state.terrain_duration -= 1
+            else:
+                field_state.terrain = None
+                field_state.terrain_duration = None
 
     result_map = {"win": 1.0, "lose": 0.0}
     outcome = result_map.get(str(kifu.get("result") or ""))
 
-    mode_tag = "OTS" if foe_is_ots else f"CTS/{'実戦視点' if view == 'live' else '事後公開'}"
+    mode_tag = "OTS" if foe_is_ots else f"CTS/{'裏の種族を隠す' if view == 'live' else '事後公開'}"
     source_name = label or str(kifu.get("sourceVideo") or "video")
     return {
         "kind": "pokecam-record",
@@ -994,14 +1180,16 @@ def pokecam_live_to_record(
         elif o.get("seen") and base_sid not in foe_seen_sps:
             foe_seen_sps.append(base_sid)
 
+    foe_fabricated: set[str] = set()
     if foe_roster is None:
-        foe_roster = _build_roster_six(
+        foe_roster, foe_fabricated = _build_roster_six(
             reg,
             completer,
             foe_species_order,
             foe_obs,
             name="相手(CTS推定)",
             roster_id="pokecam-foe",
+            notes=notes,
         )
         notes.append("相手シートは CTS モード（使用率仮定＋画面観測上書き）")
 
@@ -1025,8 +1213,27 @@ def pokecam_live_to_record(
             if base_sid not in ally_selected_sps:
                 ally_selected_sps.append(base_sid)
 
-    own_four = _ensure_four(reg, ally_active_sps + ally_selected_sps, own_roster.sets)
-    foe_four = _ensure_four(reg, foe_active_sps + foe_seen_sps + foe_species_order, foe_roster.sets)
+    usage_order = completer.usage_order()
+    own_four = _ensure_four(
+        reg,
+        ally_active_sps + ally_selected_sps,
+        own_roster.sets,
+        side_label="自分",
+        notes=notes,
+        usage_order=usage_order,
+    )
+    foe_four = _ensure_four(
+        reg,
+        foe_active_sps + foe_seen_sps + foe_species_order,
+        foe_roster.sets,
+        fabricated=foe_fabricated,
+        side_label="相手",
+        notes=notes,
+        usage_order=usage_order,
+    )
+    if completer.used:
+        notes.extend(completer.source_notes)
+        notes.extend(completer.used_notes())
 
     own_mons = [_make_pokemon(reg, i, s) for i, s in enumerate(own_four)]
     foe_mons = [_make_pokemon(reg, i, s) for i, s in enumerate(foe_four)]

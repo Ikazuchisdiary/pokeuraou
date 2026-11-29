@@ -27,7 +27,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -162,6 +162,10 @@ function Await($WinRtTask, $ResultType) {
 [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime] | Out-Null
 $language = New-Object Windows.Globalization.Language($Lang)
 $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language)
+if ($null -eq $ocrEngine) {
+    [Console]::Error.WriteLine("no WinRT OCR engine for language '$Lang' (install its OCR language pack)")
+    exit 1
+}
 $paths = Get-Content -Path $InputListPath -Encoding UTF8 | Where-Object { $_.Trim() -ne "" }
 $results = @{}
 foreach ($p in $paths) {
@@ -188,12 +192,23 @@ $json = $results | ConvertTo-Json -Depth 3 -Compress
 """
 
 
+#: Seconds allowed for one OCR batch: a fixed start-up allowance plus a per-image share.
+OCR_TIMEOUT_BASE = 60.0
+OCR_TIMEOUT_PER_IMAGE = 2.0
+
+
 def run_winrt_ocr_batch(paths: Sequence[Path], *, lang: str = "ja") -> dict[str, str]:
-    """Run Windows built-in WinRT OCR over a batch of image paths in one process."""
+    """Run Windows built-in WinRT OCR over a batch of image paths in one process.
+
+    Raises ``RuntimeError`` when the OCR engine for ``lang`` is missing (no language pack),
+    when PowerShell fails, or when the batch exceeds its timeout, instead of returning
+    empty strings that would read as "nothing on screen".
+    """
     if not paths:
         return {}
     if sys.platform != "win32":
         raise RuntimeError("WinRT OCR is only available on Windows")
+    timeout = OCR_TIMEOUT_BASE + OCR_TIMEOUT_PER_IMAGE * len(paths)
     with tempfile.TemporaryDirectory(prefix="pokeuraou_ocr_") as td:
         tmp = Path(td)
         ps1 = tmp / "ocr.ps1"
@@ -201,25 +216,34 @@ def run_winrt_ocr_batch(paths: Sequence[Path], *, lang: str = "ja") -> dict[str,
         out = tmp / "out.json"
         ps1.write_bytes(_WINOCR_SCRIPT.encode("utf-8"))
         lst.write_bytes(("\n".join(str(p) for p in paths) + "\n").encode("utf-8"))
-        subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ps1),
-                "-InputListPath",
-                str(lst),
-                "-OutputJsonPath",
-                str(out),
-                "-Lang",
-                lang,
-            ],
-            check=True,
-            capture_output=True,
-        )
-        raw = out.read_bytes().decode("utf-8")
+        cmd = [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps1),
+            "-InputListPath",
+            str(lst),
+            "-OutputJsonPath",
+            str(out),
+            "-Lang",
+            lang,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"WinRT OCR timed out after {timeout:.0f}s ({len(paths)} images)") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"WinRT OCR failed (exit {proc.returncode}, lang={lang}): {detail}")
+        raw = out.read_bytes().decode("utf-8") if out.is_file() else ""
         data = json.loads(raw) if raw.strip() else {}
         return {str(k): str(v) for k, v in data.items()}
 
@@ -238,21 +262,28 @@ class VlmClient(Protocol):
 DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5"
 
 
+#: Environment variable naming the Anthropic `ant` CLI. The CLI is never looked up on PATH:
+#: a bare ``ant`` there is as likely to be Apache Ant as the Anthropic tool.
+ANT_CLI_ENV = "POKEURAOU_ANT_CLI"
+ANT_CLI_TIMEOUT = 15.0
+
+
 def _find_ant_cli() -> str | None:
-    found = shutil.which("ant")
+    named = os.environ.get(ANT_CLI_ENV, "").strip()
+    if not named:
+        return None
+    found = shutil.which(named)
     if found:
         return found
-    for name in ("ant.exe", "ant"):
-        cand = Path.home() / "go" / "bin" / name
-        if cand.is_file():
-            return str(cand)
-    return None
+    return named if Path(named).is_file() else None
 
 
 def resolve_anthropic_auth(key_env: str = "ANTHROPIC_API_KEY") -> tuple[str, str]:
     """Resolve Anthropic credentials from env vars or `ant auth login` OAuth token.
 
-    Returns ``(kind, secret)`` where ``kind`` is ``"api_key"`` or ``"auth_token"``.
+    The `ant` CLI is asked only when ``POKEURAOU_ANT_CLI`` names it. Returns
+    ``(kind, secret)`` where ``kind`` is ``"api_key"`` or ``"auth_token"``, or ``("", "")``.
+    Call it outside any lock: the CLI can take seconds.
     """
     api_key = os.environ.get(key_env, "").strip()
     if api_key:
@@ -262,12 +293,17 @@ def resolve_anthropic_auth(key_env: str = "ANTHROPIC_API_KEY") -> tuple[str, str
         return "auth_token", env_token
     ant_bin = _find_ant_cli()
     if ant_bin:
-        res = subprocess.run(
-            [ant_bin, "auth", "print-credentials", "--access-token"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                [ant_bin, "auth", "print-credentials", "--access-token"],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=ANT_CLI_TIMEOUT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return "", ""
         token = (res.stdout or "").strip()
         if res.returncode == 0 and token:
             return "auth_token", token
@@ -282,8 +318,8 @@ class AnthropicVlm:
     (``auth_token``).
     """
 
-    api_key: str = ""
-    auth_token: str = ""
+    api_key: str = field(default="", repr=False)
+    auth_token: str = field(default="", repr=False)
     model: str = DEFAULT_ANTHROPIC_MODEL
     base_url: str = "https://api.anthropic.com"
     max_tokens: int = 1024
@@ -344,7 +380,7 @@ class OpenAICompatVlm:
 
     base_url: str
     model: str
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     timeout: float = 45.0
 
     def ask_image(self, png_bytes: bytes, prompt: str) -> str:
@@ -395,8 +431,6 @@ _OCR_CHAR_MAP = str.maketrans(
         "口": "ロ",
         "二": "ニ",
         "夕": "タ",
-        "ト": "ト",
-        "ー": "ー",
         "−": "ー",
         "-": "ー",
         "―": "ー",
@@ -986,9 +1020,10 @@ def parse_message_event(
         return []
 
     norm = normalize_ocr_ja(raw)
-    if "勝負に勝つた" in norm or "勝負に勝った" in compact or ("勝負" in compact and "勝" in compact):
+    # 「勝負に負けた」も「勝」と「負」を両方含むので、助詞「に」の後ろの 1 字で勝ち負けを分ける。
+    if "勝負に勝" in compact or "勝負に勝" in norm:
         return [{"t": t_sec, "kind": "match-end", "result": "win", "raw": raw}]
-    if "勝負" in compact and "負" in compact:
+    if "勝負に負" in compact or "勝負に負" in norm:
         return [{"t": t_sec, "kind": "match-end", "result": "lose", "raw": raw}]
 
     # Determine side from Japanese prefix
@@ -1065,7 +1100,16 @@ def parse_message_event(
         return facts
 
     # 3. Life Orb / Focus Sash / recoil / sturdy (must precede faint check!)
-    if "少し削られ" in compact or "すこしけすられ" in norm or "いのち" in norm or "命が" in compact:
+    # 「いのち」だけでは技の「いのちがけ」や「いのちのしずく」にも当たるので、珠の名前か
+    # 「命が少し」の形まで見る。
+    if (
+        "少し削られ" in compact
+        or "すこしけすられ" in norm
+        or "いのちのたま" in norm
+        or "命の珠" in compact
+        or "いのちかすこし" in norm
+        or "命が少し" in compact
+    ):
         if actor:
             facts.append(
                 {
@@ -1367,7 +1411,79 @@ def parse_preview_left(
     return six, flagged_picks[:4]
 
 
+def pick_rows_to_six(
+    rows: Sequence[dict[str, Any]], pick_rows: Sequence[int], six: Sequence[str]
+) -> list[int]:
+    """Turn `parse_preview_left`'s screen-row picks into indices of ``six``.
+
+    The kifu's ``ally.pick`` indexes ``ally.six``, whose order may differ from the screen
+    (a registered party keeps its file order) and which skips rows OCR could not read.
+    """
+    out: list[int] = []
+    for r in pick_rows:
+        sp = rows[r].get("species") if 0 <= r < len(rows) else None
+        if sp and sp in six:
+            idx = list(six).index(sp)
+            if idx not in out:
+                out.append(idx)
+    return out
+
+
 # ----------------------------------------------------------------------------- Main extraction pipeline
+
+
+#: Seconds to wait for ffmpeg to exit after its last frame.
+FFMPEG_EXIT_TIMEOUT = 60.0
+
+
+def iter_video_frames(video_path: Path, fps: float) -> Iterator[np.ndarray]:
+    """Yield 1920x1080 RGB frames of ``video_path`` sampled at ``fps`` via ffmpeg.
+
+    A non-zero ffmpeg exit raises ``RuntimeError`` with its stderr, so a truncated or
+    unreadable video is not mistaken for a short one. Closing the generator early (or an
+    exception in the consumer) kills ffmpeg and waits for it.
+    """
+    frame_bytes = W * H * 3
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(video_path),
+                "-vf",
+                f"fps={fps},scale={W}:{H}",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=err,
+        )
+        assert proc.stdout is not None
+        exited = False
+        try:
+            while True:
+                buf = proc.stdout.read(frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                yield np.frombuffer(buf, dtype=np.uint8).reshape((H, W, 3))
+            rc = proc.wait(timeout=FFMPEG_EXIT_TIMEOUT)
+            exited = True
+            if rc != 0:
+                err.seek(0)
+                detail = err.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"ffmpeg failed on {video_path} (exit {rc}): {detail}")
+        finally:
+            if not exited:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+            proc.stdout.close()
 
 
 def extract_video(
@@ -1388,25 +1504,7 @@ def extract_video(
     rdict = RegulationDict(reg)
     ocr = ocr_fn or (lambda paths, lang: run_winrt_ocr_batch(paths, lang=lang))
 
-    proc = subprocess.Popen(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            str(video_path),
-            "-vf",
-            f"fps={fps},scale={W}:{H}",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ],
-        stdout=subprocess.PIPE,
-    )
-    assert proc.stdout is not None
-    frame_bytes = W * H * 3
+    frames = iter_video_frames(video_path, fps)
 
     msg_tr = _SegmentTracker("msg", MSG_ROI, white_min=185, min_area=350)
     bl_tr = _SegmentTracker("banner_ally", BANNER_L_ROI, white_min=160, min_area=240, min_edge_ratio=0.11)
@@ -1428,114 +1526,111 @@ def extract_video(
     slot_streak: dict[str, int] = {s: 0 for s in SLOTS}
     slot_last_logged: dict[str, tuple[float, str] | None] = {s: None for s in SLOTS}
 
-    idx = 0
-    while True:
-        buf = proc.stdout.read(frame_bytes)
-        if len(buf) < frame_bytes:
-            break
-        t = idx / fps
-        frame = np.frombuffer(buf, dtype=np.uint8).reshape((H, W, 3))
-        idx += 1
+    n_frames = 0
+    try:
+        for idx, frame in enumerate(frames):
+            n_frames = idx + 1
+            t = idx / fps
 
-        tp = (not select_snaps) and is_team_preview(frame)
-        if tp:
-            if preview_has_names(frame):
-                preview_last_named = (t, frame.copy())
-            msg_tr.flush()
-            bl_tr.flush()
-            br_tr.flush()
-            continue
-
-        sel = is_select_screen(frame)
-        if sel:
-            if not in_select:
-                in_select = True
-                select_start = t
-                select_taken = False
-            # Capture one crisp frame ~0.75s into the select screen
-            if not select_taken and t - select_start >= 0.75:
-                # A real new turn happens only after battle messages played since the last select
-                # (multiple select screens within one turn for left/right mons have 0 battle msgs)
-                msgs_since = (
-                    len(msg_tr.segments) - last_select_msg_count if last_select_msg_count >= 0 else 99
-                )
-                is_new_turn = (not select_snaps) or (msgs_since >= 2) or (t - last_select_t >= 35.0)
-                plates_now = {}
-                for sname, sdef in SLOTS.items():
-                    if plate_present(frame, sdef["side"], sdef["hdr"]):
-                        pct, col = read_hp_bar(frame, sdef["bar"])
-                        plates_now[sname] = {
-                            "barPct": pct,
-                            "color": col,
-                            "nameCrop": frame[
-                                sdef["name"][1] : sdef["name"][3], sdef["name"][0] : sdef["name"][2]
-                            ].copy(),
-                            "hpCrop": frame[
-                                sdef["hp"][1] : sdef["hp"][3], sdef["hp"][0] : sdef["hp"][2]
-                            ].copy(),
-                        }
-                select_snaps.append(
-                    {
-                        "t": t,
-                        "startT": select_start,
-                        "isNewTurn": is_new_turn,
-                        "fieldCrop": frame[
-                            FIELD_BANNER_ROI[1] : FIELD_BANNER_ROI[3],
-                            FIELD_BANNER_ROI[0] : FIELD_BANNER_ROI[2],
-                        ].copy(),
-                        "plates": plates_now,
-                    }
-                )
-                select_taken = True
-                last_select_msg_count = len(msg_tr.segments)
-                last_select_t = t
-            msg_tr.flush()
-            bl_tr.flush()
-            br_tr.flush()
-            continue
-
-        in_select = False
-
-        # Battle frame: track messages, banners, and stabilized plate HP readings
-        msg_tr.step(t, frame, suppress=False)
-        bl_tr.step(t, frame, suppress=False)
-        br_tr.step(t, frame, suppress=False)
-
-        for sname, sdef in SLOTS.items():
-            if not plate_present(frame, sdef["side"], sdef["hdr"]):
-                slot_prev[sname] = None
-                slot_streak[sname] = 0
+            tp = (not select_snaps) and is_team_preview(frame)
+            if tp:
+                if preview_has_names(frame):
+                    preview_last_named = (t, frame.copy())
+                msg_tr.flush()
+                bl_tr.flush()
+                br_tr.flush()
                 continue
-            pct, col = read_hp_bar(frame, sdef["bar"])
-            cur = (pct, col)
-            prev = slot_prev[sname]
-            if prev is not None and abs(cur[0] - prev[0]) <= 1.0 and cur[1] == prev[1]:
-                slot_streak[sname] += 1
-            else:
-                slot_prev[sname] = cur
-                slot_streak[sname] = 1
-            if slot_streak[sname] == 2:
-                last = slot_last_logged[sname]
-                if last is None or abs(cur[0] - last[0]) >= 1.5 or cur[1] != last[1]:
-                    slot_last_logged[sname] = cur
-                    hp_snaps.append(
+
+            sel = is_select_screen(frame)
+            if sel:
+                if not in_select:
+                    in_select = True
+                    select_start = t
+                    select_taken = False
+                # Capture one crisp frame ~0.75s into the select screen
+                if not select_taken and t - select_start >= 0.75:
+                    # A real new turn happens only after battle messages played since the last select
+                    # (multiple select screens within one turn for left/right mons have 0 battle msgs)
+                    msgs_since = (
+                        len(msg_tr.segments) - last_select_msg_count if last_select_msg_count >= 0 else 99
+                    )
+                    is_new_turn = (not select_snaps) or (msgs_since >= 2) or (t - last_select_t >= 35.0)
+                    plates_now = {}
+                    for sname, sdef in SLOTS.items():
+                        if plate_present(frame, sdef["side"], sdef["hdr"]):
+                            pct, col = read_hp_bar(frame, sdef["bar"])
+                            plates_now[sname] = {
+                                "barPct": pct,
+                                "color": col,
+                                "nameCrop": frame[
+                                    sdef["name"][1] : sdef["name"][3], sdef["name"][0] : sdef["name"][2]
+                                ].copy(),
+                                "hpCrop": frame[
+                                    sdef["hp"][1] : sdef["hp"][3], sdef["hp"][0] : sdef["hp"][2]
+                                ].copy(),
+                            }
+                    select_snaps.append(
                         {
                             "t": t,
-                            "slotKey": sname,
-                            "side": sdef["side"],
-                            "slot": sdef["slot"],
-                            "barPct": pct,
-                            "color": col,
-                            "nameCrop": frame[
-                                sdef["name"][1] : sdef["name"][3], sdef["name"][0] : sdef["name"][2]
+                            "startT": select_start,
+                            "isNewTurn": is_new_turn,
+                            "fieldCrop": frame[
+                                FIELD_BANNER_ROI[1] : FIELD_BANNER_ROI[3],
+                                FIELD_BANNER_ROI[0] : FIELD_BANNER_ROI[2],
                             ].copy(),
-                            "hpCrop": frame[
-                                sdef["hp"][1] : sdef["hp"][3], sdef["hp"][0] : sdef["hp"][2]
-                            ].copy(),
+                            "plates": plates_now,
                         }
                     )
+                    select_taken = True
+                    last_select_msg_count = len(msg_tr.segments)
+                    last_select_t = t
+                msg_tr.flush()
+                bl_tr.flush()
+                br_tr.flush()
+                continue
 
-    proc.wait()
+            in_select = False
+
+            # Battle frame: track messages, banners, and stabilized plate HP readings
+            msg_tr.step(t, frame, suppress=False)
+            bl_tr.step(t, frame, suppress=False)
+            br_tr.step(t, frame, suppress=False)
+
+            for sname, sdef in SLOTS.items():
+                if not plate_present(frame, sdef["side"], sdef["hdr"]):
+                    slot_prev[sname] = None
+                    slot_streak[sname] = 0
+                    continue
+                pct, col = read_hp_bar(frame, sdef["bar"])
+                cur = (pct, col)
+                prev = slot_prev[sname]
+                if prev is not None and abs(cur[0] - prev[0]) <= 1.0 and cur[1] == prev[1]:
+                    slot_streak[sname] += 1
+                else:
+                    slot_prev[sname] = cur
+                    slot_streak[sname] = 1
+                if slot_streak[sname] == 2:
+                    last = slot_last_logged[sname]
+                    if last is None or abs(cur[0] - last[0]) >= 1.5 or cur[1] != last[1]:
+                        slot_last_logged[sname] = cur
+                        hp_snaps.append(
+                            {
+                                "t": t,
+                                "slotKey": sname,
+                                "side": sdef["side"],
+                                "slot": sdef["slot"],
+                                "barPct": pct,
+                                "color": col,
+                                "nameCrop": frame[
+                                    sdef["name"][1] : sdef["name"][3], sdef["name"][0] : sdef["name"][2]
+                                ].copy(),
+                                "hpCrop": frame[
+                                    sdef["hp"][1] : sdef["hp"][3], sdef["hp"][0] : sdef["hp"][2]
+                                ].copy(),
+                            }
+                        )
+    finally:
+        frames.close()
     msg_tr.flush()
     bl_tr.flush()
     br_tr.flush()
@@ -1628,7 +1723,7 @@ def extract_video(
                 badges.append(int(m.group(0)) if m else None)
             else:
                 badges.append(None)
-        parsed_rows, ally_pick_indices = parse_preview_left(
+        parsed_rows, pick_rows = parse_preview_left(
             row_texts, badges, rdict, has_badge=preview_row_has_badge
         )
         for row in parsed_rows:
@@ -1640,6 +1735,9 @@ def extract_video(
                 warnings.append(
                     f"選出画面の味方スロット {row['slot'] + 1} の種族を特定できませんでした: {row['raw']!r}"
                 )
+        # parse_preview_left numbers the screen rows; the kifu's pick indexes ally.six, which
+        # skips unreadable rows, so convert through the species.
+        ally_pick_indices = pick_rows_to_six(parsed_rows, pick_rows, ally_six)
 
     foe_six: list[str] = []
     if foe_six_hint:
@@ -1993,8 +2091,8 @@ def extract_video(
         "sourceVideo": video_path.name,
         "meta": {
             "fps": fps,
-            "framesScanned": idx,
-            "videoSeconds": round(idx / fps, 1),
+            "framesScanned": n_frames,
+            "videoSeconds": round(n_frames / fps, 1),
             "scanSeconds": round(t_scan, 2),
             "ocrSeconds": round(t_ocr, 2),
             "ocrEngine": "winrt",

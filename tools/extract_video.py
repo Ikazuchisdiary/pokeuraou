@@ -42,6 +42,36 @@ def _csv(raw: str | None) -> list[str] | None:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def build_vlm(args: argparse.Namespace) -> VlmClient | None:
+    """The VLM the flags name, or None. Only a named ``--vlm-provider`` sends images out."""
+    vlm: VlmClient | None = None
+    if args.vlm_provider == "anthropic":
+        key_env = args.vlm_key_env or "ANTHROPIC_API_KEY"
+        auth_kind, secret = resolve_anthropic_auth(key_env=key_env)
+        if not secret:
+            raise SystemExit(
+                f"--vlm-provider anthropic requires `ant auth login`, {key_env}, or ANTHROPIC_AUTH_TOKEN"
+            )
+        vlm = AnthropicVlm(
+            api_key=secret if auth_kind == "api_key" else "",
+            auth_token=secret if auth_kind == "auth_token" else "",
+            model=args.vlm_model or DEFAULT_ANTHROPIC_MODEL,
+            base_url=args.vlm_url or "https://api.anthropic.com",
+        )
+    elif args.vlm_provider == "openai":
+        if not args.vlm_url or not args.vlm_model:
+            raise SystemExit("--vlm-provider openai requires --vlm-url and --vlm-model")
+        # The key goes to whatever --vlm-url names, so it is read only from a named variable.
+        vlm = OpenAICompatVlm(
+            base_url=args.vlm_url,
+            model=args.vlm_model,
+            api_key=os.environ.get(args.vlm_key_env, "") if args.vlm_key_env else "",
+        )
+    elif args.vlm_url or args.vlm_model or args.vlm_key_env:
+        raise SystemExit("--vlm-url / --vlm-model / --vlm-key-env need --vlm-provider anthropic or openai")
+    return vlm
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("video", type=Path, help="recorded 1080p battle video (mp4/mkv/etc.)")
@@ -64,7 +94,8 @@ def main(argv: list[str] | None = None) -> None:
         "--auto-analyze",
         type=float,
         default=0.0,
-        help="with --save-match: auto-analyze every turn for N seconds (using hp-share proxy)",
+        help="with --save-match: auto-analyze every turn for N seconds with the hp-share proxy leaf "
+        "and refs2 menus (not the production leaf and Q; use tools/analyze.py --record for those)",
     )
     ap.add_argument("--regulation", default="gen9championsvgc2026regmc")
     ap.add_argument("--fps", type=float, default=DEFAULT_FPS, help="scan framerate (default 4.0)")
@@ -98,34 +129,13 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument(
         "--vlm-key-env",
         default=None,
-        help="env var holding the API key (default ANTHROPIC_API_KEY or OPENROUTER_API_KEY)",
+        help="env var holding the API key (anthropic: default ANTHROPIC_API_KEY; openai: no key "
+        "is sent unless this names one)",
     )
     args = ap.parse_args(argv)
 
     reg = load_regulation(args.regulation)
-    vlm: VlmClient | None = None
-    if args.vlm_provider == "anthropic":
-        key_env = args.vlm_key_env or "ANTHROPIC_API_KEY"
-        auth_kind, secret = resolve_anthropic_auth(key_env=key_env)
-        if not secret:
-            raise SystemExit(
-                f"--vlm-provider anthropic requires `ant auth login`, {key_env}, or ANTHROPIC_AUTH_TOKEN"
-            )
-        vlm = AnthropicVlm(
-            api_key=secret if auth_kind == "api_key" else "",
-            auth_token=secret if auth_kind == "auth_token" else "",
-            model=args.vlm_model or DEFAULT_ANTHROPIC_MODEL,
-            base_url=args.vlm_url or "https://api.anthropic.com",
-        )
-    elif args.vlm_provider == "openai" or (args.vlm_url and args.vlm_model):
-        if not args.vlm_url or not args.vlm_model:
-            raise SystemExit("--vlm-provider openai requires --vlm-url and --vlm-model")
-        key_env = args.vlm_key_env or "OPENROUTER_API_KEY"
-        vlm = OpenAICompatVlm(
-            base_url=args.vlm_url,
-            model=args.vlm_model,
-            api_key=os.environ.get(key_env, ""),
-        )
+    vlm = build_vlm(args)
 
     own_roster = load_team_any(args.own_team, reg) if args.own_team else None
     foe_roster = load_team_any(args.foe_ots, reg) if args.foe_ots else None
@@ -173,6 +183,12 @@ def main(argv: list[str] | None = None) -> None:
         print(f"統一棋譜(v2) 保存: {saved_path} (id={match['id']})", file=sys.stderr)
         if args.auto_analyze > 0:
             from pokeuraou import analysis
+
+            print(
+                "  注意: --auto-analyze は hp-share の代用の葉と refs2 の候補集合で読む"
+                "（本番の評価モデルと Q ではない）。本番の読みは tools/analyze.py --record で行う",
+                file=sys.stderr,
+            )
 
             analyzer = analysis.Analyzer(
                 reg, None, "hp-share", loc=loc, settings=analysis.Settings(rank_fill="refs2")

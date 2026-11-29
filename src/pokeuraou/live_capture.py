@@ -8,7 +8,9 @@ in `MatchStore`, with automatic post-game (and optional per-turn real-time) anal
 
 from __future__ import annotations
 
+import copy
 import json
+import queue
 import re
 import subprocess
 import tempfile
@@ -50,6 +52,7 @@ from .video_kifu import (
     parse_message_event,
     parse_opp_hp_percent,
     parse_preview_left,
+    pick_rows_to_six,
     plate_present,
     prepare_hp_digits,
     preview_has_names,
@@ -59,14 +62,26 @@ from .video_kifu import (
     upscale,
 )
 
+#: Seconds one frame's decode may take before ffmpeg is killed.
+DECODE_TIMEOUT = 30.0
+
 
 def decode_image_rgb(raw_bytes: bytes) -> np.ndarray:
-    """Decode JPEG/PNG/WebP image bytes into a 1920x1080 RGB uint8 array via ffmpeg."""
+    """Decode JPEG/PNG/WebP image bytes into a 1920x1080 RGB uint8 array via ffmpeg.
+
+    The bytes come from outside (HTTP), so ffmpeg reads them with the image-pipe demuxer
+    only and may open no protocol but the pipe: a playlist or concat file cannot make it
+    read local files or URLs.
+    """
     proc = subprocess.run(
         [
             "ffmpeg",
             "-v",
             "error",
+            "-protocol_whitelist",
+            "pipe",
+            "-f",
+            "image2pipe",
             "-i",
             "pipe:0",
             "-vf",
@@ -82,6 +97,7 @@ def decode_image_rgb(raw_bytes: bytes) -> np.ndarray:
         input=raw_bytes,
         capture_output=True,
         check=True,
+        timeout=DECODE_TIMEOUT,
     )
     expected = W * H * 3
     if len(proc.stdout) < expected:
@@ -115,10 +131,20 @@ class LiveCaptureSession:
         self.lock = threading.Lock()
         self.active = False
         self.analysis_mode = "postgame"  # "postgame" | "realtime"
-        self.use_vlm = True
+        #: Off unless `configure(use_vlm=True)`: the VLM sends a crop of the screen to an
+        #: outside API, which must never happen just because a key is in the environment.
+        self.use_vlm = False
         self.own_roster: Roster | None = None
         self.foe_roster: Roster | None = None
         self.vlm: VlmClient | None = None
+
+        #: Turn boundaries, battle-segment OCR and finishing run in this order on one worker
+        #: thread, so turns are appended in the order the frames came and a battle segment's
+        #: events land on the turn they belong to.
+        self._jobs: queue.Queue[tuple[str, Any, threading.Event | None, list[Any]]] = queue.Queue()
+        self._worker: threading.Thread | None = None
+        #: A finish is queued: the next team preview waits for it before starting a match.
+        self._finish_pending = False
 
         self._reset_match_state()
 
@@ -169,9 +195,19 @@ class LiveCaptureSession:
         party: list[dict[str, Any]] | None = None,
         foe_ots_text: str = "",
         analysis_mode: str = "postgame",
-        use_vlm: bool = True,
+        use_vlm: bool = False,
         vlm_model: str = DEFAULT_ANTHROPIC_MODEL,
     ) -> dict[str, Any]:
+        # Resolving credentials may run the `ant` CLI for seconds: do it before taking the lock.
+        vlm: VlmClient | None = None
+        if use_vlm:
+            kind, secret = resolve_anthropic_auth()
+            if secret:
+                vlm = AnthropicVlm(
+                    api_key=secret if kind == "api_key" else "",
+                    auth_token=secret if kind == "auth_token" else "",
+                    model=vlm_model,
+                )
         with self.lock:
             self.analysis_mode = "realtime" if analysis_mode == "realtime" else "postgame"
             self.use_vlm = bool(use_vlm)
@@ -201,15 +237,7 @@ class LiveCaptureSession:
             else:
                 self.foe_roster = None
 
-            self.vlm = None
-            if self.use_vlm:
-                kind, secret = resolve_anthropic_auth()
-                if secret:
-                    self.vlm = AnthropicVlm(
-                        api_key=secret if kind == "api_key" else "",
-                        auth_token=secret if kind == "auth_token" else "",
-                        model=vlm_model,
-                    )
+            self.vlm = vlm
 
             self.active = True
             self._reset_match_state()
@@ -261,6 +289,11 @@ class LiveCaptureSession:
                 if self.turns and self.phase != "finished":
                     prev_match_to_finalize = self.match_id
                     self.phase = "finished"
+                    self._finish_pending = True
+                elif self._finish_pending:
+                    # The previous match is still being finished on the worker; its turns
+                    # must not be reset under it. A later preview frame starts the match.
+                    pass
                 elif self.match_id is None or self.phase == "finished":
                     self._start_new_match_unlocked()
                     self.t0 = now
@@ -382,7 +415,7 @@ class LiveCaptureSession:
             snapshot_status = self.status_unlocked()
 
         if prev_match_to_finalize is not None:
-            self.finish()
+            self._submit("finish", None)
         if should_ocr_preview and self.preview_frame is not None:
             threading.Thread(
                 target=self._run_preview_ocr, args=(self.preview_frame.copy(),), daemon=True
@@ -392,11 +425,63 @@ class LiveCaptureSession:
                 target=self._run_preview_vlm, args=(self.preview_frame.copy(),), daemon=True
             ).start()
         if pending_select is not None:
-            threading.Thread(target=self._process_turn_boundary, args=(pending_select,), daemon=True).start()
+            self._submit("boundary", pending_select)
         elif should_flush_battle:
-            threading.Thread(target=self._process_battle_segments, daemon=True).start()
+            self._submit("battle", None)
 
         return snapshot_status
+
+    # ------------------------------------------------------------------ worker
+
+    def _ensure_worker(self) -> None:
+        with self.lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._work, name="live-capture", daemon=True)
+                self._worker.start()
+
+    def _submit(self, kind: str, arg: Any, *, wait: bool = False) -> Any:  # noqa: ANN401
+        """Queue one job for the worker; with ``wait``, block until it ran and return its value."""
+        self._ensure_worker()
+        done = threading.Event() if wait else None
+        box: list[Any] = []
+        self._jobs.put((kind, arg, done, box))
+        if done is None:
+            return None
+        done.wait()
+        if box and isinstance(box[0], BaseException):
+            raise box[0]
+        return box[0] if box else None
+
+    def _work(self) -> None:
+        while True:
+            kind, arg, done, box = self._jobs.get()
+            try:
+                if kind == "boundary":
+                    box.append(self._process_turn_boundary(arg))
+                elif kind == "battle":
+                    box.append(self._process_battle_segments())
+                elif kind == "finish":
+                    box.append(self._finish_now())
+            except Exception as exc:  # noqa: BLE001 -- the worker must outlive one bad job
+                # The error is not dropped: it goes to the log, to the match's warnings and,
+                # for a waiting caller, back as the raised exception.
+                msg = f"live capture {kind} failed: {type(exc).__name__}: {exc}"
+                self.say(msg)
+                with self.lock:
+                    self.warnings.append(msg)
+                    if kind == "battle":
+                        self._ocr_busy = False
+                    if kind == "finish":
+                        self._finish_pending = False
+                box[:] = [exc]
+            finally:
+                if done is not None:
+                    done.set()
+                self._jobs.task_done()
+
+    def drain(self) -> None:
+        """Block until every queued job has run (tests, and callers that need the store current)."""
+        self._jobs.join()
 
     def _run_preview_ocr(self, pframe: np.ndarray) -> None:
         try:
@@ -419,7 +504,8 @@ class LiveCaptureSession:
                 with self.lock:
                     if not self.ally_six:
                         self.ally_six = [r["species"] for r in rows if r["species"]]
-                    self.ally_pick = pick
+                    # `pick` numbers screen rows; the kifu's pick indexes ally_six.
+                    self.ally_pick = pick_rows_to_six(rows, pick, self.ally_six)
                     for r in rows:
                         if r["species"] and r["item"]:
                             self.ally_preview_items[r["species"]] = r["item"]
@@ -510,7 +596,7 @@ class LiveCaptureSession:
         for k, (st, _bt, _crop) in enumerate(msgs):
             raw = ja_map.get(("msg", k), "")
             for ev in parse_message_event(
-                raw, self.rdict, ally_roster=ally_six, opp_roster=foe_six, t_sec=round(st, 2)
+                raw, self.rdict, ally_roster=ally_six, foe_roster=foe_six, t_sec=round(st, 2)
             ):
                 events.append(ev)
         for k, (st, _bt, _crop) in enumerate(bls):
@@ -543,11 +629,14 @@ class LiveCaptureSession:
                 "barColor": snap["color"],
             }
             if side == "ally":
-                parsed = parse_ally_hp(raw_hp, bar_pct=snap["barPct"], max_hint=self.ally_max_hp.get(sid))
+                with self.lock:
+                    hint = self.ally_max_hp.get(sid)
+                parsed = parse_ally_hp(raw_hp, bar_pct=snap["barPct"], max_hint=hint)
                 if parsed is None:
                     continue
                 ev_hp["hp"], ev_hp["maxhp"] = parsed
-                self.ally_max_hp[sid] = parsed[1]
+                with self.lock:
+                    self.ally_max_hp[sid] = parsed[1]
             else:
                 ev_hp["hpPercent"] = parse_opp_hp_percent(
                     raw_hp, bar_pct=snap["barPct"], bar_color=snap["color"]
@@ -582,7 +671,8 @@ class LiveCaptureSession:
             with self.lock:
                 self._ocr_busy = False
         if match_ended:
-            self.finish()
+            # Already on the worker: finish in place (queueing it would wait on ourselves).
+            self._finish_now()
 
     def _process_turn_boundary(self, snap: dict[str, Any]) -> None:
         with self.lock:
@@ -659,18 +749,22 @@ class LiveCaptureSession:
                     "events": [],
                 }
             )
-            match = self._build_current_match_unlocked(
-                analysis_status="running" if self.analysis_mode == "realtime" else "pending"
-            )
-            match_id = str(match["id"])
-            dec_idx = len(match["decisions"]) - 1
+            kifu, match_id = self._snapshot_kifu_unlocked()
             mode = self.analysis_mode
 
-        self.store.save(match)
+        # Building the record (priors, pool, port verification) runs outside the session lock,
+        # so frames keep arriving meanwhile.
+        match = self._build_and_store(
+            kifu, match_id, analysis_status="running" if mode == "realtime" else "pending"
+        )
+        dec_idx = len(match["decisions"]) - 1
         if mode == "realtime" and self.on_turn_ready is not None and dec_idx >= 0:
             self.on_turn_ready(match_id, dec_idx)
 
-    def _build_current_match_unlocked(self, *, analysis_status: str) -> dict[str, Any]:
+    def _snapshot_kifu_unlocked(self) -> tuple[dict[str, Any], str]:
+        """A deep copy of the match so far as a kifu, and the match id (caller holds the lock)."""
+        if self.match_id is None:
+            self.match_id = make_match_id("live")
         observed: dict[str, dict[str, dict[str, Any]]] = {"ally": {}, "opponent": {}}
 
         def obs_entry(side: str, sid: str) -> dict[str, Any]:
@@ -732,11 +826,19 @@ class LiveCaptureSession:
                 "seen": foe_seen,
                 "observed": observed["opponent"],
             },
-            "turns": self.turns,
+            "turns": copy.deepcopy(self.turns),
             "warnings": list(self.warnings),
         }
-        # Preserve any per-turn analysis already computed during realtime mode
-        existing = self.store.get(self.match_id) if self.match_id else None
+        return kifu, self.match_id
+
+    def _build_and_store(
+        self, kifu: dict[str, Any], match_id: str, *, analysis_status: str
+    ) -> dict[str, Any]:
+        """Build the v2 record from ``kifu`` and save it, keeping per-turn analysis already stored.
+
+        The merge with the stored match runs inside `MatchStore.update`, under the store's
+        lock, so an analysis saved between the build and the save is not overwritten.
+        """
         match = build_match_v2(
             kifu,
             self.reg,
@@ -744,54 +846,66 @@ class LiveCaptureSession:
             foe_roster=self.foe_roster,
             view="live",
             pool_name=self.pool_name,
-            match_id=self.match_id or make_match_id("live"),
+            match_id=match_id,
             analysis_status=analysis_status,
             loc=self.loc,
         )
-        if existing is not None:
+
+        def keep_analysis(existing: dict[str, Any]) -> dict[str, Any]:
             old_decs = existing.get("decisions") or []
             for idx, dec in enumerate(match["decisions"]):
                 if idx < len(old_decs) and old_decs[idx].get("analysis") is not None:
-                    for key in (
-                        "searchValue",
-                        "ownActions",
-                        "ownPolicy",
-                        "foeActions",
-                        "foePolicy",
-                        "analysis",
-                    ):
+                    for key in _ANALYSIS_KEYS:
                         dec[key] = old_decs[idx].get(key)
-        return match
+            return match
+
+        return self.store.update(match_id, keep_analysis, create=match)
 
     def finish(self) -> dict[str, Any] | None:
-        """Finalize the current live match, save it to MatchStore, and trigger post-game analysis."""
-        with self.lock:
-            if not self.turns:
-                self.phase = "idle"
-                return None
-            self.msg_tr.flush()
-            self.bl_tr.flush()
-            self.br_tr.flush()
-            msgs, bls, brs, hps = self._ocr_pending_battle_unlocked_copy()
-            ally_six = list(self.ally_six)
-            foe_six = list(self.foe_six)
+        """Finalize the current live match, save it to MatchStore, and trigger post-game analysis.
 
-        tail_events = self._ocr_segments_to_events(msgs, bls, brs, hps, ally_six, foe_six)
-        with self.lock:
-            if self.turns and tail_events:
-                self.turns[-1]["events"].extend(tail_events)
-                for ev in tail_events:
-                    if ev.get("kind") == "match-end" and self.result is None:
-                        self.result = ev.get("result")
-            self.phase = "finished"
-            match = self._build_current_match_unlocked(analysis_status="pending")
-            match_id = str(match["id"])
+        Runs on the worker after every frame's queued job, and returns once the match is saved.
+        """
+        if self._worker is not None and threading.current_thread() is self._worker:
+            return self._finish_now()
+        return self._submit("finish", None, wait=True)
 
-        self.store.save(match)
-        self.say(f"試合を自動保存しました: {match_id} ({len(match['decisions'])} ターン, 結果={self.result})")
+    def _finish_now(self) -> dict[str, Any] | None:
+        try:
+            with self.lock:
+                if not self.turns:
+                    self.phase = "idle"
+                    return None
+                self.msg_tr.flush()
+                self.bl_tr.flush()
+                self.br_tr.flush()
+                msgs, bls, brs, hps = self._ocr_pending_battle_unlocked_copy()
+                ally_six = list(self.ally_six)
+                foe_six = list(self.foe_six)
+
+            tail_events = self._ocr_segments_to_events(msgs, bls, brs, hps, ally_six, foe_six)
+            with self.lock:
+                if self.turns and tail_events:
+                    self.turns[-1]["events"].extend(tail_events)
+                    for ev in tail_events:
+                        if ev.get("kind") == "match-end" and self.result is None:
+                            self.result = ev.get("result")
+                self.phase = "finished"
+                kifu, match_id = self._snapshot_kifu_unlocked()
+                result = self.result
+
+            match = self._build_and_store(kifu, match_id, analysis_status="pending")
+        finally:
+            with self.lock:
+                self._finish_pending = False
+        self.say(f"試合を自動保存しました: {match_id} ({len(match['decisions'])} ターン, 結果={result})")
         if self.on_match_finished is not None:
             self.on_match_finished(match_id)
         return match
+
+
+#: Decision keys that carry an analysis and survive rebuilding the record from the kifu.
+_ANALYSIS_KEYS = ("searchValue", "ownActions", "ownPolicy", "foeActions", "foePolicy", "analysis")
 
 
 __all__ = ["LiveCaptureSession", "decode_image_rgb"]

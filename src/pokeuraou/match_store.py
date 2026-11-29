@@ -22,8 +22,9 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -41,9 +42,32 @@ _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 
 def make_match_id(prefix: str = "match") -> str:
+    """A fresh id: local time to the microsecond plus 6 random hex digits, then the prefix.
+
+    Two ids made in the same second (two imports, or a live match and a video job) used to
+    collide and the later save overwrote the earlier match.
+    """
     now = datetime.now(UTC).astimezone()
     slug = _SAFE_ID_RE.sub("-", prefix).strip("-").lower()[:24] or "match"
-    return f"{now.strftime('%Y%m%d-%H%M%S')}-{slug}"
+    return f"{now.strftime('%Y%m%d-%H%M%S-%f')}-{secrets.token_hex(3)}-{slug}"
+
+
+def _end_reason(kifu: dict[str, Any], outcome: float | None) -> str | None:
+    """``wipeout`` only when the record shows all four of the loser's Pokemon fainting.
+
+    Otherwise the result came from the end-of-battle message alone (a forfeit, the timer, or
+    faint messages OCR missed), so the reason is ``unknown``.
+    """
+    if outcome is None:
+        return None
+    loser = "opponent" if outcome >= 0.5 else "ally"
+    fainted = {
+        ev.get("species")
+        for turn in kifu.get("turns") or []
+        for ev in turn.get("events") or []
+        if ev.get("kind") == "faint" and ev.get("side") == loser and ev.get("species")
+    }
+    return "wipeout" if len(fainted) >= 4 else "unknown"
 
 
 def _mega_target_id(reg: Regulation, base_sid: str) -> str:
@@ -359,6 +383,25 @@ def build_names_table(
     }
 
 
+def _own_pick_indices(ally_info: dict[str, Any], own_six: Sequence[str]) -> list[int]:
+    """The kifu's ``ally.pick`` (indices of ``ally.six``) re-based onto ``ownSix``.
+
+    ``ownSix`` follows the team sheet, whose order can differ from the screen's, so the
+    indices go through the species. Picks whose species is not on the sheet are dropped.
+    """
+    six = list(ally_info.get("six") or [])
+    out: list[int] = []
+    for idx in ally_info.get("pick") or []:
+        if not (isinstance(idx, int) and 0 <= idx < len(six)):
+            continue
+        sp = six[idx]
+        if sp in own_six:
+            j = list(own_six).index(sp)
+            if j not in out:
+                out.append(j)
+    return out
+
+
 def build_match_v2(
     kifu: dict[str, Any],
     reg: Regulation,
@@ -411,8 +454,8 @@ def build_match_v2(
         "analysisStatus": analysis_status,
         "ownSix": own_six,
         "foeSix": foe_six,
-        "ownPick": list(ally_info.get("pick") or []),
-        "endReason": "wipeout" if base.get("outcome") is not None else None,
+        "ownPick": _own_pick_indices(ally_info, own_six),
+        "endReason": _end_reason(kifu, base.get("outcome")),
         "observed": {
             "ally": ally_info.get("observed") or {},
             "opponent": foe_info.get("observed") or {},
@@ -608,7 +651,7 @@ def format_analysis_summary(
                     for r in row_choices
                 ]
                 matchup_matrix = {"rows": row_choices, "cols": col_choices, "values": values}
-        except Exception:  # noqa: BLE001
+        except (IndexError, KeyError, TypeError, ValueError):
             matchup_matrix = None
 
     stats = extract_search_stats(result)
@@ -660,16 +703,49 @@ class MatchStore:
             raise ValueError(f"invalid match id: {match_id!r}")
         return self.root / f"{safe}.json"
 
+    def _write_unlocked(self, target: Path, match: dict[str, Any]) -> None:
+        tmp = target.with_suffix(".json.tmp")
+        data = (json.dumps(match, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes(data)
+        tmp.replace(target)
+
     def save(self, match: dict[str, Any]) -> Path:
         match_id = str(match["id"])
         target = self._path(match_id)
-        tmp = target.with_suffix(".json.tmp")
-        data = (json.dumps(match, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         with self.lock:
-            self.root.mkdir(parents=True, exist_ok=True)
-            tmp.write_bytes(data)
-            tmp.replace(target)
+            self._write_unlocked(target, match)
         return target
+
+    def update(
+        self,
+        match_id: str,
+        fn: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        create: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read, change and save one match under the store's lock, and return it.
+
+        ``fn`` gets the stored match; it may change it in place (and return ``None``) or
+        return the dict to save. A missing match raises ``KeyError``, unless ``create`` is
+        given, in which case ``create`` is saved as-is and returned (``fn`` is not called).
+        Readers and writers that go through the store cannot interleave with the change.
+        """
+        target = self._path(match_id)
+        with self.lock:
+            if target.is_file():
+                current = json.loads(target.read_bytes().decode("utf-8"))
+                out = fn(current)
+                if out is None:
+                    out = current
+            elif create is not None:
+                out = create
+            else:
+                raise KeyError(match_id)
+            if str(out.get("id")) != match_id:
+                raise ValueError(f"update of {match_id!r} produced id {out.get('id')!r}")
+            self._write_unlocked(target, out)
+            return out
 
     def get(self, match_id: str) -> dict[str, Any] | None:
         try:
@@ -693,14 +769,17 @@ class MatchStore:
             return True
 
     def list_summaries(self) -> list[dict[str, Any]]:
+        # Read under the lock: on Windows a reader holding a file open makes a concurrent
+        # save's `os.replace` fail with PermissionError.
+        loaded: list[tuple[Path, dict[str, Any]]] = []
         with self.lock:
-            files = sorted(self.root.glob("*.json"))
+            for f in sorted(self.root.glob("*.json")):
+                try:
+                    loaded.append((f, json.loads(f.read_bytes().decode("utf-8"))))
+                except (OSError, ValueError):
+                    continue
         out: list[dict[str, Any]] = []
-        for f in files:
-            try:
-                m = json.loads(f.read_bytes().decode("utf-8"))
-            except (OSError, ValueError):
-                continue
+        for f, m in loaded:
             decs = m.get("decisions") or []
             win_rates = [
                 (round(float(d["searchValue"]), 4) if d.get("searchValue") is not None else None)
