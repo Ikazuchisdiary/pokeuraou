@@ -1201,6 +1201,8 @@ class Agent:
     replace: bool | None = None
     #: IKA-477: split knock-outs in the deepening's refined turns (None: the node's budget).
     knockouts: bool | None = None
+    #: IKA-477: the deepening's iterative reading (a level's share; None: off).
+    iterative: float | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1271,6 +1273,7 @@ def solve_move(
     batch: int | None = None,
     replace: bool | None = None,
     knockouts: bool | None = None,
+    iterative: float | None = None,
 ) -> SolvedMove:
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
@@ -1296,6 +1299,7 @@ def solve_move(
             reg, pos, me, list(ours), list(theirs), items, leaf, budget=budget, cells=cells,
             cost=cost, levels=levels, discount=discount, outside=outside, progress=progress,
             hidden=not exact, grow=grow, batch=batch, replace=replace, knockouts=knockouts,
+            iterative=iterative,
         )
         return SolvedMove(
             strategy=got.strategy, model=_averaged(got.replies, [item.weight for item in items]),
@@ -1781,7 +1785,7 @@ class HumanGame:
                 reg, pos, me, ours, theirs, spreads, agent.leaf, budget=budget, exact=exact,
                 cells=cells, cost=cost, levels=agent.max_levels,
                 outside=outside, progress=progress, batch=agent.batch, discount=agent.discount,
-                replace=agent.replace, knockouts=agent.knockouts,
+                replace=agent.replace, knockouts=agent.knockouts, iterative=agent.iterative,
             )
         except EquilibriumError:
             return None
@@ -2346,6 +2350,7 @@ def play(
         **({"discount": agent.discount} if agent.discount is not None else {}),
         **({"replace": agent.replace} if agent.replace is not None else {}),
         **({"knockouts": agent.knockouts} if agent.knockouts is not None else {}),
+        **({"iterative": agent.iterative} if agent.iterative is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

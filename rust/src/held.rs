@@ -118,6 +118,36 @@ pub fn keep(position: &Position) -> u64 {
     id
 }
 
+/// IKA-477: a position kept under a fresh (odd) number for one request of this process's own
+/// (a deepening's fill), not shared with `keep`'s equal positions; `drop_kept` lets it go. A
+/// read that kept every child's position with `keep` filled the store for as long as nobody
+/// sent `forget` -- a person's game, the analysis mode and the time match never do -- and a
+/// long match grew each port by gigabytes.
+pub fn keep_once(position: &Position) -> u64 {
+    let id = NEXT.with(|next| {
+        let id = next.get();
+        next.set(id + 2);
+        id
+    });
+    STORE.with(|store| store.borrow_mut().insert(id, position.clone()));
+    id
+}
+
+/// Lets go of the positions `keep_once` kept under `ids`.
+pub fn drop_kept(ids: &[u64]) {
+    STORE.with(|store| {
+        let mut store = store.borrow_mut();
+        for id in ids {
+            store.remove(id);
+        }
+    });
+}
+
+/// The positions this process holds (a test's and a measurement's count).
+pub fn held_count() -> usize {
+    STORE.with(|store| store.borrow().len())
+}
+
 /// `forget`: the decision is over.
 pub fn forget() {
     STORE.with(|store| store.borrow_mut().clear());

@@ -424,6 +424,16 @@ struct Read {
     replaced_count: u64,
     /// IKA-477: mid-turn replacements read on (`resumed`).
     resumed_count: u64,
+    /// IKA-477: the root's position, kept once for the read (`held::keep_once`) and let go
+    /// at `deepenEnd`.
+    root_id: u64,
+    /// IKA-477: the iterative reading (`iterative`: the share of a level's first priority below
+    /// which the level is spent), the level reached, that level's first priority, and the best
+    /// priority the guard held back at the last pick.
+    iterative: Option<f64>,
+    iter_levels: usize,
+    iter_ref: Option<f64>,
+    last_blocked: f64,
     /// IKA-477: the notes `resumed` and `replaced` met (the resumed turns' unmodelled effects,
     /// the replacement phases' notes), handed to the cell's notes by `prepare`.
     side_notes: Vec<String>,
@@ -534,7 +544,7 @@ fn filled(reg: &Reg, encoder: &crate::encode::Encoder, request: &Value) -> Fille
 /// this thread or written out for a cell thread, with the two lists.
 fn child_request(base: &Value, reg: &Reg, pos: &Position, rows: &[SideAct], cols: &[SideAct], held: bool) -> Value {
     let mut request = base.clone();
-    let id = if held { json!({ "held": crate::held::keep(pos) }) } else { pos.to_json() };
+    let id = if held { json!({ "held": crate::held::keep_once(pos) }) } else { pos.to_json() };
     request["position"] = id.clone();
     request["p0"] = id;
     request["jobs"][0]["pk"] = json!(pos.sides[1]
@@ -636,10 +646,15 @@ impl Read {
         let side = self.root.side;
         let (ours, theirs) = if side == 0 { (rows, cols) } else { (cols, rows) };
         let mut request = self.base.clone();
+        let mut kept: Vec<u64> = Vec::with_capacity(self.root.comps.len());
         for (k, pos) in self.root.comps.iter().enumerate() {
-            request[format!("p{k}")] = json!({ "held": crate::held::keep(pos) });
+            let id = crate::held::keep_once(pos);
+            kept.push(id);
+            request[format!("p{k}")] = json!({ "held": id });
         }
-        let flat = match self.node_fill(reg, encoder, request, ours, theirs)? {
+        let filled = self.node_fill(reg, encoder, request, ours, theirs);
+        crate::held::drop_kept(&kept);
+        let flat = match filled? {
             Ok(flat) => flat,
             Err(why) => return Err(json!({ "fault": format!("the root's fill: {why}") })),
         };
@@ -662,6 +677,23 @@ impl Read {
     /// The best unrefined cell with a positive priority, or None (`deepen._best`); the cells in
     /// `pending` are set aside.
     fn best(&mut self, pending: &Pending) -> Option<Target> {
+        self.best_scored(pending).map(|(_, t)| t)
+    }
+
+    /// The depth guard the read opens cells under: `levels`, or under the iterative reading
+    /// (IKA-477) the level it has reached so far.
+    fn guard(&self) -> usize {
+        if self.iterative.is_some() {
+            self.iter_levels.min(self.levels)
+        } else {
+            self.levels
+        }
+    }
+
+    /// `best` with the picked cell's priority; `last_blocked` keeps the best priority the guard
+    /// held back.
+    fn best_scored(&mut self, pending: &Pending) -> Option<(f64, Target)> {
+        let guard = self.guard();
         let mut best: Option<(f64, Target)> = None;
         let mut blocked: f64 = 0.0;
         let mut met = 0u64;
@@ -735,7 +767,7 @@ impl Read {
                             top = Some((*s, c));
                         }
                     }
-                    if node.level < self.levels {
+                    if node.level < guard {
                         if let Some((s, c)) = top {
                             if s > 0.0 && best.is_none_or(|(b, _)| s > b) {
                                 best = Some((s, Target::Node(at, (c / n, c % n))));
@@ -764,7 +796,8 @@ impl Read {
         if first && blocked > best.map_or(0.0, |(s, _)| s) {
             self.guarded += 1;
         }
-        best.map(|(_, t)| t)
+        self.last_blocked = blocked;
+        best
     }
 
     /// A picked cell's turn (`deepen._expand`'s first half): its branches, the likeliest
@@ -1227,7 +1260,11 @@ impl Read {
                     let mut fill = |pos: &Position, rows: &[SideAct], cols: &[SideAct]| -> ChildFill {
                         if lazy {
                             let request = child_request(&base, reg, pos, rows, cols, true);
-                            child_fill(reg, encoder, &request, rows.len(), cols.len())
+                            let got = child_fill(reg, encoder, &request, rows.len(), cols.len());
+                            if let Some(id) = crate::held::held_id(&request["position"]) {
+                                crate::held::drop_kept(&[id]);
+                            }
+                            got
                         } else {
                             ready.next().expect("a fill per live branch")
                         }
@@ -1795,6 +1832,7 @@ impl Read {
         out["owedBranches"] = json!(self.owed_branches);
         out["replaced"] = json!(self.replaced_count);
         out["resumed"] = json!(self.resumed_count);
+        out["iterLevels"] = json!(self.iterative.map(|_| self.iter_levels));
         out
     }
 
@@ -1836,17 +1874,48 @@ impl Read {
                 }
             }
             let clock = Instant::now();
-            let Some(first) = self.best(&Pending::default()) else {
+            let picked = self.best_scored(&Pending::default());
+            // IKA-477's iterative reading: the guard starts at the root's cells alone and goes
+            // one level deeper once this level has no cell left whose priority is at least
+            // `iterative` times the first one it opened with (or none at all under the guard
+            // while deeper ones wait), so wherever the read stops its tree is even to a depth.
+            if let Some(frac) = self.iterative {
+                let spent_level = match picked {
+                    None => self.last_blocked > 0.0,
+                    Some((s, _)) => self.iter_ref.is_some_and(|r| s < frac * r),
+                };
+                if spent_level && self.iter_levels < self.levels {
+                    // Raising the guard refines nothing: it is not a step of the read.
+                    self.iter_levels += 1;
+                    self.iter_ref = None;
+                    taken -= 1;
+                    self.steps -= 1;
+                    STEPS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    self.phase(0, clock);
+                    continue;
+                }
+                if self.iter_ref.is_none() {
+                    self.iter_ref = picked.map(|(s, _)| s);
+                }
+            }
+            let Some((_, first)) = picked else {
                 self.phase(0, clock);
                 self.exhausted = true;
                 break "exhausted";
             };
             let want = self.step_size(cap);
+            let floor = match (self.iterative, self.iter_ref) {
+                (Some(frac), Some(r)) if self.iter_levels < self.levels => frac * r,
+                _ => 0.0,
+            };
             let mut pending = Pending::default();
             pending.add(first);
             let mut targets = vec![first];
             while targets.len() < want {
-                let Some(next) = self.best(&pending) else { break };
+                let Some((s, next)) = self.best_scored(&pending) else { break };
+                if s < floor {
+                    break;
+                }
                 pending.add(next);
                 targets.push(next);
             }
@@ -1862,6 +1931,25 @@ impl Read {
     /// between the picked cells as they are adopted (`step`).
     fn step_size(&self, cap: Option<usize>) -> usize {
         self.batch.min(cap.unwrap_or(usize::MAX)).max(1)
+    }
+}
+
+/// IKA-477: a position `held::keep_once` kept, let go when this is dropped unless the read
+/// that needs it took it over (`take`): a `deepenStart` that fails after keeping its root's
+/// position leaves nothing in the store.
+struct KeptOnce(Option<u64>);
+
+impl KeptOnce {
+    fn take(&mut self) -> u64 {
+        self.0.take().expect("a kept position")
+    }
+}
+
+impl Drop for KeptOnce {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            crate::held::drop_kept(&[id]);
+        }
     }
 }
 
@@ -1902,7 +1990,8 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
     base["jobs"] = Value::Array(kept_jobs);
     base["hidden"][side] = json!([]);
     let root_pos = crate::held::position(&node["position"]);
-    base["position"] = json!({ "held": crate::held::keep(&root_pos) });
+    let mut root_kept = KeptOnce(Some(crate::held::keep_once(&root_pos)));
+    base["position"] = json!({ "held": root_kept.0 });
     let weights: Vec<f64> = value["weights"]
         .as_array()
         .ok_or_else(|| fault("deepenStart without weights".into()))?
@@ -2024,6 +2113,11 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
         replace: value["replace"].as_bool().unwrap_or(true),
         replaced_count: 0,
         resumed_count: 0,
+        root_id: 0,
+        iterative: value["iterative"].as_f64().filter(|f| *f > 0.0 && *f < 1.0),
+        iter_levels: 1,
+        iter_ref: None,
+        last_blocked: 0.0,
         side_notes: Vec::new(),
     };
     let (own, other) = (read.root.own.clone(), read.root.other.clone());
@@ -2033,6 +2127,7 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
         return Err(fault("the depth-1 game was not solved".into()));
     }
     read.elapsed = started.elapsed();
+    read.root_id = root_kept.take();
     let id = NEXT.with(|next| {
         let id = next.get();
         next.set(id + 1);
@@ -2121,8 +2216,11 @@ pub fn deepen_run(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) ->
 /// `deepenEnd`.
 pub fn deepen_end(value: &Value) -> Value {
     let id = value["id"].as_u64().unwrap_or(0);
-    let had = READS.with(|reads| reads.borrow_mut().remove(&id)).is_some();
-    json!({ "ended": had })
+    let had = READS.with(|reads| reads.borrow_mut().remove(&id));
+    if let Some(read) = &had {
+        crate::held::drop_kept(&[read.root_id]);
+    }
+    json!({ "ended": had.is_some() })
 }
 
 /// `deepenCounts`: the positive control.
@@ -2131,6 +2229,8 @@ pub fn counts() -> Value {
         "started": STARTED.load(std::sync::atomic::Ordering::Relaxed),
         "steps": STEPS.load(std::sync::atomic::Ordering::Relaxed),
         "held": READS.with(|reads| reads.borrow().len()),
+        // IKA-477: the positions this thread holds by number (a read's own are let go).
+        "heldPositions": crate::held::held_count(),
     })
 }
 

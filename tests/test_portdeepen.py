@@ -419,6 +419,51 @@ def test_a_read_is_let_go_however_it_ends(pool, served) -> None:  # noqa: ANN001
         assert int(after["held"]) == 0, f"a read raised at {kind!r} was held"
 
 
+def test_the_iterative_reading_goes_a_level_deeper_as_its_budget_grows(pool, served) -> None:  # noqa: ANN001, F811
+    """IKA-477: the iterative reading (``iterative``, a level's share) opens the root's cells
+    first and goes one level deeper once a level is spent, so a larger budget reaches a deeper
+    level (``iterLevels``) and never a shallower one. The positive control: without it the read
+    reports no level (``iterLevels`` is None)."""
+    levels = {}
+    for cells in (600, 4000):
+        reached = []
+        for pos in _positions(pool, 2, seed=47):
+            _got, snap = _last_snapshot(pool, pos, 0, served, cells, iterative=0.1, discount=None)
+            reached.append(int(snap["iterLevels"]))
+        levels[cells] = reached
+    assert all(a <= b for a, b in zip(levels[600], levels[4000], strict=True)), levels
+    assert sum(levels[4000]) > sum(levels[600]), levels
+    _got, plain = _last_snapshot(pool, _positions(pool, 1, seed=47)[0], 0, served, 600)
+    assert plain["iterLevels"] is None
+
+
+def test_a_read_lets_go_of_the_positions_it_kept(pool, served) -> None:  # noqa: ANN001, F811
+    """IKA-477: a read keeps its root's and its children's positions in the port's store by
+    number only while it needs them, so the store holds as many positions after the reads as
+    before. Nothing sends `forget` in a person's game, the analysis mode or the time match, and
+    a read that kept every child's position grew each port by gigabytes over a long match. The
+    positive control is the count while a read is held: its root is kept until `deepenEnd`."""
+    from pokeuraou import port as port_mod
+
+    def held() -> int:
+        got = port_mod.ask(pool.reg, lambda node: node._exchange({"kind": "deepenCounts"}))  # noqa: SLF001
+        return int(got["heldPositions"])
+
+    positions = _positions(pool, 2, seed=23)
+    _read(pool, positions[0], 0, served, 300, levels=4)
+    before = held()
+    for pos in positions:
+        for me in (0, 1):
+            got = _read(pool, pos, me, served, 1500, levels=4)
+            assert got.deepened.expanded > 0
+    assert held() == before
+
+    seen: list[int] = []
+    _read(pool, positions[0], 0, served, 300, levels=4, progress=lambda step: seen.append(held()))
+    assert seen and max(seen) > before, (seen, before)
+    assert held() == before
+
+
 def test_the_lines_are_walked_now_and_then_and_at_the_end(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
     """The port walks its tree for the lines (the guard's count) at most every
     `LINES_EVERY_MS`; a read whose last slice did not walk asks for one walk at the end, so
