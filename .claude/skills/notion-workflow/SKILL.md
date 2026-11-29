@@ -9,7 +9,7 @@ description: >-
 # Notion 運用手順（pokeuraou）
 
 Notion ページ「pokeuraou」配下のデータベースを参照・更新するときだけ使用する。
-なお、書き込み前の別サブエージェントレビューや外部ハッシュ検証は不要（用語は `writing-and-records` の要点と `tools/check_terms.py` で確認する）。
+日本語本文の作成・更新は原則 **Gemini** が担当する。書き込み前の別サブエージェントレビューや外部ハッシュ検証は不要（用語は `writing-and-records` の要点と `tools/check_terms.py` で確認する）。
 
 ---
 
