@@ -85,9 +85,10 @@ def main(argv: list[str] | None = None) -> None:
                     help=f"the deepening's depth guard (default {humanplay.PLAY_MAX_LEVELS or MAX_LEVELS}: "
                     "humanplay.PLAY_MAX_LEVELS, the person's game's, else deepen.MAX_LEVELS; "
                     "IKA-307: long reads meet it)")
-    ap.add_argument("--depth-discount", type=float, default=None,
+    ap.add_argument("--depth-discount", type=float, default=humanplay.PLAY_DISCOUNT,
                     help="the deepening's depth discount a ply (a label's d<P> as P / 100, "
-                    "IKA-342); default none")
+                    f"IKA-342); default {humanplay.PLAY_DISCOUNT} (humanplay.PLAY_DISCOUNT, IKA-477); "
+                    "1 or more reads without one")
     ap.add_argument("--open", action="store_true",
                     help="read with the opponent's bench open (the recorded position whole)")
     ap.add_argument("--threads", type=int, default=humanplay.default_threads(),
@@ -167,7 +168,8 @@ def main(argv: list[str] | None = None) -> None:
 
     settings = analysis.Settings(
         width=args.width, oracle=_oracle_width(args.oracle), levels=args.max_levels,
-        discount=args.depth_discount, rank_fill=fill, bench_drop=args.bench_drop, open_information=args.open,
+        discount=None if args.depth_discount is None or args.depth_discount >= 1 else args.depth_discount,
+        rank_fill=fill, bench_drop=args.bench_drop, open_information=args.open,
         interval_ms=args.interval_ms,
     )
     analyzer = analysis.Analyzer(reg, evaluate, name, loc=loc, settings=settings)

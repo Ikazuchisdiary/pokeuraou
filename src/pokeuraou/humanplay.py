@@ -470,6 +470,14 @@ CLOCKS = ("wall", "count")
 #: turns) it asks nothing; it matters where the legal list is longer than the width.
 PLAY_ORACLE = ALL_ACTIONS
 
+#: The deepening's depth discount for a person's game, the analysis mode and the time match: a
+#: cell below the root inherits its parent's priority times 0.3 a ply, so the read widens near
+#: the root before it digs. IKA-477 (1 thread, 4 s a move): 0.3 against none +17.7 Elo
+#: [+1.6, +33.9] over 646 pairs (SPRT(0, 10) undecided), 4 s against 1 s at 0.3 SPRT(0, 10) H1
+#: (+33.3 [+13.1, +53.8]; at none -0.6), 0.5 against 0.3 -34.9 [-69.6, -0.8], 0.1 against 0.3
+#: +2.9 [-31.9, +37.7] (count clock). The user's decision (11/29), on those numbers.
+PLAY_DISCOUNT: float | None = 0.3
+
 #: The deepening's depth guard for a person's game and the analysis mode (None would be
 #: `deepen.MAX_LEVELS`, 8). IKA-342: 16, measured on Python's deepening. On 16 recorded
 #: M-C positions read for 7.5 to 60 s of the count clock, the answer at guard 16 lost less
@@ -1188,9 +1196,11 @@ class Agent:
     #: The cells a step of the deepening refines (IKA-467), or None: `portdeepen.BATCH`.
     batch: int | None = None
     #: The deepening's depth discount, a factor a ply (IKA-342's ``d<P>``), or None: none.
-    discount: float | None = None
+    discount: float | None = PLAY_DISCOUNT
     #: IKA-476: read a child that owes a replacement after it (None: `portdeepen.REPLACE`).
     replace: bool | None = None
+    #: IKA-477: split knock-outs in the deepening's refined turns (None: the node's budget).
+    knockouts: bool | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1260,6 +1270,7 @@ def solve_move(
     grow: Any = None,  # noqa: ANN401 - deepen.Grow
     batch: int | None = None,
     replace: bool | None = None,
+    knockouts: bool | None = None,
 ) -> SolvedMove:
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
@@ -1284,7 +1295,7 @@ def solve_move(
         got = portdeepen.deepen_move(
             reg, pos, me, list(ours), list(theirs), items, leaf, budget=budget, cells=cells,
             cost=cost, levels=levels, discount=discount, outside=outside, progress=progress,
-            hidden=not exact, grow=grow, batch=batch, replace=replace,
+            hidden=not exact, grow=grow, batch=batch, replace=replace, knockouts=knockouts,
         )
         return SolvedMove(
             strategy=got.strategy, model=_averaged(got.replies, [item.weight for item in items]),
@@ -1770,7 +1781,7 @@ class HumanGame:
                 reg, pos, me, ours, theirs, spreads, agent.leaf, budget=budget, exact=exact,
                 cells=cells, cost=cost, levels=agent.max_levels,
                 outside=outside, progress=progress, batch=agent.batch, discount=agent.discount,
-                replace=agent.replace,
+                replace=agent.replace, knockouts=agent.knockouts,
             )
         except EquilibriumError:
             return None
@@ -2334,6 +2345,7 @@ def play(
         "batch": portdeepen.BATCH if agent.batch is None else agent.batch,
         **({"discount": agent.discount} if agent.discount is not None else {}),
         **({"replace": agent.replace} if agent.replace is not None else {}),
+        **({"knockouts": agent.knockouts} if agent.knockouts is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

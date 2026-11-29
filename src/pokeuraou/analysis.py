@@ -67,6 +67,7 @@ from .equilibrium import EquilibriumError
 from .hidden import DEFAULT_BENCH_DROP, completions, seen_slots
 from .humanplay import (
     BELIEF_EPSILON,
+    PLAY_DISCOUNT,
     board_view,
     sheet_view,
     solve_entry,
@@ -632,8 +633,9 @@ class Settings:
     width: int = DEFAULT_WIDTH
     oracle: int | None = DEFAULT_ORACLE
     levels: int = MAX_LEVELS
-    #: The depth discount (``d<P>``, IKA-342), a factor a ply, or None: none.
-    discount: float | None = None
+    #: The depth discount (``d<P>``, IKA-342), a factor a ply, or None: none. The default is
+    #: a person's game's (`humanplay.PLAY_DISCOUNT`, IKA-477).
+    discount: float | None = PLAY_DISCOUNT
     #: The menus' fill (`search.parse_rank_fill`). Unnamed (None), a leaf-ranked menu takes
     #: `search.SHIPPED_RANK_FILL` and needs the process's Q (IKA-341); `tools/analyze.py`
     #: always names one -- q-nocover by the Q, else refs2 with a note, as play_human does.

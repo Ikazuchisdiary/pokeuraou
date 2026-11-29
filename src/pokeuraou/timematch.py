@@ -95,10 +95,13 @@ class Condition:
     selection_seconds: float | None = None
     #: The cells a step of the deepening refines (IKA-467), or None: `portdeepen.BATCH`.
     batch: int | None = None
-    #: The deepening's depth discount a ply (``discount=P``, 0 < P < 1), or None: none.
-    discount: float | None = None
+    #: The deepening's depth discount a ply (``discount=P``, 0 < P < 1; ``discount=none``: none),
+    #: by default a person's game's (`humanplay.PLAY_DISCOUNT`, IKA-477).
+    discount: float | None = humanplay.PLAY_DISCOUNT
     #: IKA-476: ``replace=off`` reads a child with its fainted slot empty, as before IKA-476.
     replace: bool | None = None
+    #: IKA-477: split knock-outs in the deepening's refined turns (``knockouts=on``).
+    knockouts: bool | None = None
 
     @property
     def price_cores(self) -> int:
@@ -125,6 +128,7 @@ class Condition:
             + (f", {self.batch} cell(s) a step" if self.batch is not None else "")
             + (f", depth discount {self.discount:g}" if self.discount is not None else "")
             + (f", replace {'on' if self.replace else 'off'}" if self.replace is not None else "")
+            + (f", knock-outs {'on' if self.knockouts else 'off'}" if self.knockouts is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -137,7 +141,7 @@ class Condition:
 #: The keys a condition is written with, and what each one parses.
 CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "width_only",
                   "width", "selection",
-                  "selection_seconds", "batch", "discount", "replace")
+                  "selection_seconds", "batch", "discount", "replace", "knockouts")
 
 
 def _oracle(spec: str) -> int | None:
@@ -202,6 +206,8 @@ def parse_condition(spec: str) -> Condition:
             if int(value) < 1:
                 raise ValueError(f"batch is a count of cells, 1 or more, not {value!r}")
             got[key] = int(value)
+        elif key == "discount" and value == "none":
+            got[key] = None
         elif key == "discount":
             if not 0.0 < float(value) < 1.0:
                 raise ValueError(f"discount is a factor a ply, between 0 and 1, not {value!r}")
@@ -508,7 +514,7 @@ class Match:
             # Off, as a person's game plays by default (the module's docstring).
             ponder=False, ponder_seconds=humanplay.PLAY_PONDER_SECONDS,
             batch=condition.batch, discount=condition.discount,
-            replace=condition.replace,
+            replace=condition.replace, knockouts=condition.knockouts,
         )
 
 

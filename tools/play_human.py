@@ -488,6 +488,7 @@ def main(argv: list[str] | None = None) -> None:
     say(f"agent: leaf {name} / menus {fill}" + (f" ({', '.join(q_files)})" if q_files else "")
         + f" / {args.seconds:g} s a move on {cores} core(s), {args.clock} clock, {threads} thread(s)"
         + f" / oracle {args.oracle} / guard {args.max_levels or MAX_LEVELS}"
+        + (f" / depth discount {agent.discount:g}" if agent.discount is not None else "")
         + (" / width only" if args.width_only else "")
         + (f" / ponder (up to {args.ponder_seconds:g} s)" if args.ponder == "on" else "")
         + " / bench hidden")

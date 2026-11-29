@@ -136,12 +136,15 @@ def test_a_batch_reads_the_same_tree_on_one_thread_and_on_several(pool, served) 
     assert one["rootSolves"] == one["expanded"] + 1
 
 
-def test_a_batch_on_counted_cells_stops_near_its_budget(pool, served) -> None:  # noqa: ANN001, F811
+def test_a_batch_on_counted_cells_stops_near_its_budget(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
     """IKA-467: on a budget of counted cells a step adopts its picked cells until the budget is
     spent, so a read of 8 cells a step passes its budget by one refined cell at most (its turn
     and its children: 1 + BRANCHES x CHILD_WIDTH^2 cells), as a read of one cell a step does.
     The positive control: steps were cut (``cutSteps``), and they are what keeps the bound: a
-    whole last step of 8 refined cells passes it."""
+    whole last step of 8 refined cells passes it. ``REPLACE`` is off: with it on, a refined
+    cell's children are not ``BRANCHES`` at most (a replacement splits a branch, IKA-477), so
+    one cell's cells have no fixed bound; the budget's stopping is the same either way."""
+    monkeypatch.setattr(portdeepen, "REPLACE", False)
     budget = 3000
     one_cell = 1 + portdeepen.BRANCHES * portdeepen.CHILD_WIDTH ** 2
     over: dict[int, list] = {1: [], 8: []}
@@ -257,6 +260,38 @@ def test_a_child_is_read_after_its_replacement(pool, served, monkeypatch) -> Non
                 replaced[flag] += int(snap["replaced"])
     assert owed[False] > 0 and replaced[False] == 0, (owed, replaced)
     assert owed[True] == 0 and replaced[True] > 0, (owed, replaced)
+
+
+def _parting_shot_positions(pool, count: int, seed: int) -> list:  # noqa: ANN001, F811
+    """Positions where side 1 leads Incineroar, whose Parting Shot pauses the turn for a
+    mid-turn replacement (a self-switch)."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(count):
+        ours = list(pool.teams[0].sets)[:4]
+        sets = list(pool.teams[0].sets)  # Charizard, Venusaur, Garchomp, Sylveon, Toxapex, Incineroar
+        four = [sets[5], sets[4], sets[2], sets[3]]
+        out.append(position_from_sets(pool.reg, ours, four, rng=rng))
+    return out
+
+
+def test_a_mid_turn_replacement_is_read_on(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
+    """IKA-477: a refined cell whose turn pauses for a mid-turn replacement (Parting Shot) is
+    read on with the option the owing side's leaf values best (``resumed``), as the depth-1
+    fill folds it. The positive control is the read before (``REPLACE`` off) on the same
+    positions: it refuses such cells and reads none on."""
+    resumed = {}
+    refused = {}
+    for flag in (False, True):
+        monkeypatch.setattr(portdeepen, "REPLACE", flag)
+        resumed[flag] = refused[flag] = 0
+        for pos in _parting_shot_positions(pool, 2, seed=43):
+            for me in (0, 1):
+                _got, snap = _last_snapshot(pool, pos, me, served, 1500)
+                resumed[flag] += int(snap["resumed"])
+                refused[flag] += int(snap["refused"])
+    assert resumed[False] == 0 and refused[False] > 0, (resumed, refused)
+    assert resumed[True] > 0 and refused[True] < refused[False], (resumed, refused)
 
 
 def test_a_read_widened_mid_way_keeps_its_tree(pool, served) -> None:  # noqa: ANN001, F811
