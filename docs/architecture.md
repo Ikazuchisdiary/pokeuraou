@@ -1,0 +1,64 @@
+# アーキテクチャ（現行仕様）
+
+複数ファイルにまたがる責務境界と、探索・選出・取り込みの現行仕様をまとめる。削除された旧経路の経緯は `records/`（主に IKA-212, IKA-458, IKA-460, IKA-463, IKA-464）を参照する。
+
+---
+
+## 1. Showdown → sim-bridge → Rust port → Python
+
+| 層 | パス | 責務 |
+|---|---|---|
+| Showdown（固定 submodule） | `vendor/pokemon-showdown` | 規則の正本。`packages/sim-bridge` だけが参照する |
+| sim-bridge（TypeScript） | `packages/sim-bridge` | 1. dex からレギュレーションダンプ生成<br>2. 局面正規形の定義（`position.ts` ⇔ `src/pokeuraou/position.py`）<br>3. 乱数固定の決定論オラクル（JSONL over stdio） |
+| Rust port | `rust/` | 1 ターン解決、ノード評価、LP 均衡、深掘り、選出、自己対戦・対戦評価ワーカー、GPU 推論サーバ |
+| Python ソルバ・UI・ツール | `src/pokeuraou/`, `tools/` | 局面表現、対人戦進行（`humanplay.HumanGame`）、検討 UI、Studio API、学習・分析ツール |
+
+### port が扱わない規則の扱い
+- **注記:** 答えを返しつつ unmodelled の注記を出す。
+- **拒否:** `PortRefused` で止める。`port` が `fault` を返した要求は `portlp.PortFault` で文を出して局を止め、Python 側で解き直さない。
+- **門:** `rust/src/resolve.rs` の `UNHANDLED_MOVE_FIELDS` はレギュレーションダンプに出ているフィールドしか検査できない。ダンプに無いフィールドは素通りする（IKA-235・IKA-246）。
+- **生成表:** `rust/src/inert.rs`（port が名前を出さず通してよい id）と `rust/src/modelled.rs`（注記を出さない id）は、dex の `customHooks` と port のソースから `tools/port_coverage.py` で生成する。
+
+### 試合進行と乱数再現
+- 試合を進める exact 解決は重みだけを返す。Python 側（対人戦など）が自分の numpy 乱数で 1 分岐を引き、その局面を取得することで、同じ乱数種の対局をビット単位で再現できる。
+- 自己対戦・対戦評価の 1 局ループはすべて Rust ワーカー（`playGame`）で実行する。Python 側に残る局の進行は対人戦用の `humanplay.HumanGame` のみ。
+- `playGame` が返す `handoff`（裏がシートで説明できない、候補集合が空など）は異常ではなく、Rust ワーカーは記録せず件数だけ出力する。
+
+---
+
+## 2. 探索・均衡・深掘り
+
+### 深さ 1 のノードと候補集合
+- `search.py` が `narrow` と葉の順位付けで候補集合を作り、行列を評価する。
+- 裏非公開の局面も開いた局面も、深さ 1 のノードは port の `beliefNode` で解く（`search.belief_solve`。開いた局面は各側の裏の決定化を 1 つにする）。
+- 裏非公開ノードの制御は `beliefnode.py` / `hidden.py` が担う。葉は推論サーバの葉（`inference.RemoteValue`）のみを前提とし、それ以外は `beliefnode.UnservedLeaf` で止める。
+- `search.search`（開いた局面の深さ 1 を Python LP で解く経路）は研究用ツールとテストのみが呼び、本番経路では使わない。
+
+### 均衡 LP（`equilibrium.py`）
+- 本番の深さ 1 ノード、選出（`selection.solve_selection`）、選出の深い読みの 90×90 ゲーム、交代ノード（`replacenode.solve`）はすべて port 側（HiGHS）で解く。
+- Python 側の `equilibrium.solve` / `solve_bayesian` を呼ぶのは `search.search`、1 手番解析 CLI（`pokeuraou` / `cli.py`）、`tools/q_train.py`、`tools/why_action.py` のみ。
+
+### 深掘り（対人戦・検討・時間制対戦評価）
+- port の `deepenStart` / `deepenRun` / `deepenEnd` のみを使う（`portdeepen.py`, `rust/src/deepen.rs`）。探索木は port プロセス内に保持し、Python は区切りごとに計算予算を管理する。
+- **バッチ展開:** 1 手で広げるセル数は `portdeepen.BATCH`（既定 8）。K 個のセルの子の行列評価をスレッドで並列実行し、根を 1 回解き直す。
+- **子の候補集合:** 推論サーバの Q 上位 8 手を使うため、深掘りには Q が必須（未設定なら起動時に停止。`--width-only` は深掘りしない）。テスト時は代役 Q（`standin.stub_q`、`tests/conftest.py`）を使う。
+- **ひんし後の交代（`portdeepen.REPLACE`、既定 on）:** 広げたセルの枝がひんし後の交代を残す場合、交代局面を葉で解き、均衡が選ぶ交代後の局面を子にする（IKA-476）。
+- **途中交代（とんぼがえり等）:** 交代側が葉の値で最善候補を選んで最大 4 段まで読み進める（深さ 1 の行列評価と同じ fold。IKA-477）。割引は既定 `0.3`（`humanplay.PLAY_DISCOUNT`）。
+- `deepen.py` に残る責務は予算管理（`Cost` / `COSTS` / `cells_for_seconds` / `_Meter`）、報告型（`Deepened` / `_lost_options` / `Step` / `Root` / `Grow`）、定数（`MAX_LEVELS` / `ALL_ACTIONS` / `DEFAULT_DEEPEN`）。画面の主な手の組は根の組のみで、深く読んだ根のセルに `deep` が付く。
+
+---
+
+## 3. 選出（6→4）
+
+- 順序付き 90×90 のベイズ型ゼロ和ゲームとして解く（`selection.py`）。
+- **葉で解く選出（`selection.solve_selection`）:** port の `selectionSolve` 1 要求で処理し、Rust ワーカーがキャッシュ（`selection-solved/`）へ書き出す処理と同一の計算を行う（`rust/src/selection.rs`）。テスト時の代役葉は `standin.RowStub`。
+- **対人戦の深い選出読み（`selection_deep.py`）:** 90 秒・全コアで答えに関わるセルを深さ 1 で読み直す（`humanplay.PLAY_SELECTION_READING`、`--selection-reading default`）。
+- 自己対戦データ生成と対戦評価の選出は、事前に解いた store（`selection-solved/`）を使う。
+
+---
+
+## 4. 動画・ライブ取り込みと Studio API
+
+- `tools/analyze.py --live` は外部キャプチャツールが送るフレームと局面を `/api/*` で受信する。受信した局は記録 v2（`match_store.py` の `pokeuraou-match-v2`）として保存し、試合後に自動分析する。
+- 記録 v2 は `GameRecord` の全項目を含むため `--record` でも読み込める。録画からの棋譜化は `tools/extract_video.py` を使う。
+- Studio API（`studio_api.py`）は動画取り込み・AI 同士対局の閲覧・what-if 解析を HTTP で提供する。行動ごとの期待値損失と利得行列は `solve_move(include_payoff=True)` のときだけ計算し、対人戦・対戦評価では計算しない。
