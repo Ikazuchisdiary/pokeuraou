@@ -113,6 +113,10 @@ DECIDED = 1e-6
 #: H2's eager child oracle left out of a read (`ChildOracle`; None: a child is each side's
 #: `CHILD_WIDTH` best by the Q, as before).
 CHILD_ORACLE: ChildOracle | None = None
+#: H5: a read's child cache (`deepen.rs`' ``childCache``): a child met again in the read, at a
+#: position the read has already ranked and filled, is a copy of the first, at no cell. Off by
+#: default (a read without it is the read before it, to the bit).
+CHILD_CACHE = False
 #: A slice of wall time between two readings of the move's budget, in milliseconds.
 SLICE_MS = 250.0
 #: Steps in a slice where the budget is read off counted work (a `deepen.Cost`).
@@ -279,6 +283,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     iterative: float | None = None,
     decided: float | None = None,
     child_oracle: ChildOracle | None = None,
+    child_cache: bool | None = None,
     outside: tuple[Sequence[SideAction], Sequence[SideAction]] | None = None,
     progress: Callable[[Step], None] | None = None,
     hidden: bool = True,
@@ -290,7 +295,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     ``cells`` read by ``cost`` as `deepen._Meter` reads it (None: counted cells). ``grow``
     (`deepen.Grow`, IKA-354) is asked before each slice for actions to add to the root.
     ``batch`` is the cells a step refines (None: `BATCH`). ``child_oracle`` is H2's eager
-    child oracle (None: `CHILD_ORACLE`, off by default)."""
+    child oracle (None: `CHILD_ORACLE`, off by default); ``child_cache`` H5's child cache (None:
+    `CHILD_CACHE`, off by default)."""
     from .beliefnode import _encoder_for, node_request, served_leaf  # noqa: PLC2701
     from .deepen import MAX_LEVELS
     from .encode import rules_of
@@ -324,6 +330,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     oracle = CHILD_ORACLE if child_oracle is None else child_oracle
     if oracle is not None:
         start["childOracle"] = oracle.to_port()
+    if CHILD_CACHE if child_cache is None else child_cache:
+        start["childCache"] = True
     answer = engine.ask(reg, lambda node: node._exchange(start))  # noqa: SLF001
     if "fault" in answer or "serverError" in answer or "tooBig" in answer:
         raise engine_lp.EngineFault("deepenStart", str(answer))
@@ -485,5 +493,5 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
     )
 
 
-__all__ = ["BATCH", "BRANCHES", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SLICE_MS", "Answer",
+__all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SLICE_MS", "Answer",
            "ChildOracle", "deepen_move"]

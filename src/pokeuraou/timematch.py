@@ -111,6 +111,9 @@ class Condition:
     #: H2: the deepening's eager child oracle (``coracle=6:12:1``, ``base:pool:rounds[:tol]``;
     #: ``coracle=off``), or None: `engine_deepen.CHILD_ORACLE`.
     child_oracle: engine_deepen.ChildOracle | None = None
+    #: H5: the deepening's child cache (``ccache=on``; ``ccache=off``), or None:
+    #: `engine_deepen.CHILD_CACHE` (off).
+    child_cache: bool | None = None
 
     @property
     def price_cores(self) -> int:
@@ -139,6 +142,7 @@ class Condition:
             + (f", iterative reading {self.iterative:g}" if self.iterative is not None else "")
             + (f", decided below {self.decided:g}" if self.decided is not None else "")
             + (f", child oracle {self.child_oracle.label()}" if self.child_oracle is not None else "")
+            + (f", child cache {'on' if self.child_cache else 'off'}" if self.child_cache is not None else "")
             + (f", replace {'on' if self.replace else 'off'}" if self.replace is not None else "")
             + (f", knock-outs {'on' if self.knockouts else 'off'}" if self.knockouts is not None else "")
         )
@@ -154,7 +158,7 @@ class Condition:
 CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "width_only",
                   "width", "selection",
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
-                  "decided", "coracle")
+                  "decided", "coracle", "ccache")
 
 
 def _oracle(spec: str) -> int | None:
@@ -225,6 +229,8 @@ def parse_condition(spec: str) -> Condition:
             got[key] = float(value)
         elif key == "coracle":
             got["child_oracle"] = engine_deepen.ChildOracle.parse(value)
+        elif key == "ccache":
+            got["child_cache"] = _flag(value)
         elif key == "iterative":
             if not 0.0 < float(value) < 1.0:
                 raise ValueError(f"iterative is a level's share, between 0 and 1, not {value!r}")
@@ -599,6 +605,7 @@ class Match:
             batch=condition.batch, discount=condition.discount,
             replace=condition.replace, knockouts=condition.knockouts, iterative=condition.iterative,
             decided=condition.decided, child_oracle=condition.child_oracle,
+            child_cache=condition.child_cache,
         )
 
 

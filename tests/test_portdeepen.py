@@ -823,3 +823,79 @@ def test_the_child_oracle_adds_what_the_base_missed(pool, served) -> None:  # no
         moved += alone["prices"] != grown["prices"] or alone["value"] != grown["value"]
         assert grown["cells"] >= 2000
     assert added > 0 and probed > 0 and moved > 0, (added, probed, moved)
+
+
+# ----------------------------------------------------------------------------- H5's child cache
+
+_TIME_KEYS = {"elapsedMs", "phaseUs", "waitUs", "id", "stopped", "linesFresh", "parallelFills"}
+
+
+def test_a_read_without_the_child_cache_is_the_read_before_it(pool, served) -> None:  # noqa: ANN001, F811
+    """H5: ``child_cache`` False (and None, `CHILD_CACHE`'s off) is the read without it, to the bit,
+    and its snapshot says nothing of a cache. The positive control: the cache on names what it
+    did, every child a miss or a hit, and a read that meets a child twice (seed 5's second
+    position) charged it once and saved the copy's cells."""
+    assert engine_deepen.CHILD_CACHE is False
+    pos = _positions(pool, 2, seed=5)[1]
+    for oracle in (None, engine_deepen.ChildOracle(3, 8, 1)):
+        _a, plain = _last_snapshot(pool, pos, 0, served, 3000, batch=8, child_oracle=oracle)
+        _b, off = _last_snapshot(pool, pos, 0, served, 3000, batch=8, child_oracle=oracle,
+                                 child_cache=False)
+        _c, on = _last_snapshot(pool, pos, 0, served, 3000, batch=8, child_oracle=oracle,
+                                child_cache=True)
+        assert "childCache" not in plain and "childCache" not in off
+        assert ({k: v for k, v in plain.items() if k not in _TIME_KEYS}
+                == {k: v for k, v in off.items() if k not in _TIME_KEYS})
+        cache = on["childCache"]
+        assert cache["hits"] > 0 and cache["savedCells"] > 0, cache
+        # No child here is refused: each one adopted is a node, a hit or a miss.
+        assert on["refused"] == 0 and cache["hits"] + cache["misses"] == on["nodes"], cache
+
+
+def test_a_cached_child_is_its_position_filled_afresh(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
+    """H5: under the child cache, every child of a position the read met before is the first
+    one's copy: the same menus, matrix and equilibrium, to the bit; each is the matrix one fill of
+    its menus gives (`deepenRun`'s ``fill``, the ``beliefNode`` road) and its value; and a
+    position the read without the cache also made a child of has the same child there. On 1 and
+    3 threads, which read the same tree. The positive control: the read met a position twice."""
+    import json
+
+    oracle = engine_deepen.ChildOracle(3, 8, 1)
+    pos = _positions(pool, 2, seed=5)[1]
+    store: list = []
+    _capture_children(monkeypatch, store, oracle.base)
+    snaps = {}
+    try:
+        for threads in (1, 3):
+            humanplay.use_threads(threads)
+            for cache in (True, False):
+                _read(pool, pos, 0, served, 1500, levels=1, batch=8, child_oracle=oracle,
+                      child_cache=cache)
+                snaps[threads, cache] = store[-1]
+    finally:
+        humanplay.use_threads(1)
+    one, three = snaps[1, True][3], snaps[3, True][3]
+    assert ({k: v for k, v in one.items() if k not in _TIME_KEYS}
+            == {k: v for k, v in three.items() if k not in _TIME_KEYS})
+    assert one["childCache"]["hits"] > 0, one["childCache"]
+    met: dict[str, dict] = {}
+    twice = 0
+    for nodes, whole, _base, _last in (snaps[1, True], snaps[3, True]):
+        for node, fill in zip(nodes, whole, strict=True):
+            assert not node["refined"], "a level-1 child was refined under levels=1"
+            assert fill["payoff"] == node["payoff"] and fill["value"] == node["value"]
+            key = json.dumps(node["position"], sort_keys=True)
+            mine = {k: node[k] for k in ("rows", "cols", "payoff", "value", "x", "y")}
+            if key in met:
+                assert met[key] == mine
+            met[key] = mine
+        keys = [json.dumps(n["position"], sort_keys=True) for n in nodes]
+        twice += len(keys) - len(set(keys))
+    assert twice > 0, "no position was met twice"
+    shared = 0
+    for node in snaps[1, False][0]:
+        key = json.dumps(node["position"], sort_keys=True)
+        if key in met:
+            shared += 1
+            assert met[key] == {k: node[k] for k in ("rows", "cols", "payoff", "value", "x", "y")}
+    assert shared > 0
