@@ -583,7 +583,7 @@ def test_a_list_of_servers_gives_worker_k_the_kth() -> None:
 
 def test_a_condition_names_the_decided_stop() -> None:
     """``decided=T`` is the deepening's decided-root threshold (0 turns the stop off); left out,
-    the condition reads `portdeepen.DECIDED` (None) and its echo says nothing of it."""
+    the condition reads `engine_deepen.DECIDED` (None) and its echo says nothing of it."""
     off = parse_condition("off:seconds=4,clock=count,decided=0")
     assert off.decided == 0.0 and "decided below 0" in off.describe()
     assert parse_condition("on:seconds=4,clock=count").decided is None

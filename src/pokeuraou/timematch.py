@@ -105,7 +105,7 @@ class Condition:
     #: IKA-477: the iterative reading (``iterative=0.01``), or None: off.
     iterative: float | None = None
     #: The deepening's decided-root threshold (``decided=0`` turns the stop off), or None:
-    #: `portdeepen.DECIDED`.
+    #: `engine_deepen.DECIDED`.
     decided: float | None = None
 
     @property

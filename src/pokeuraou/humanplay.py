@@ -1203,7 +1203,7 @@ class Agent:
     knockouts: bool | None = None
     #: IKA-477: the deepening's iterative reading (a level's share; None: off).
     iterative: float | None = None
-    #: The deepening's decided-root threshold (None: `portdeepen.DECIDED`; 0: off).
+    #: The deepening's decided-root threshold (None: `engine_deepen.DECIDED`; 0: off).
     decided: float | None = None
 
     def __post_init__(self) -> None:
