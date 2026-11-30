@@ -22,7 +22,7 @@
 //!
 //! ```text
 //! pokeuraou-engine pool-match-worker --config C --inference HOST:PORT [--baseline-inference HOST:PORT]
-//!     --games-out FILE [--out FILE] (--queue HOST:PORT | --first-index K --indices N)
+//!     --games-out FILE [--out FILE] (--queue HOST:PORT | --first-index K --indices N) [--compact]
 //! ```
 
 use crate::advance::Pcg64;
@@ -31,7 +31,7 @@ use crate::hiddenbench::{identity, insert_game, shown_species, Game, Prior, Shee
 use crate::position::Position;
 use crate::prep::{mixture, start_position, stored, Entry, Stored};
 use crate::reg::{to_id, Reg};
-use crate::selection::{solve_pair, TeamOf};
+use crate::selection::{solve_pair, PairLock, TeamOf};
 use crate::served::Server;
 use crate::shm::Shared;
 use crate::worker::{arg, ordered, ordered_raw, self_switch_decision, teams_of, Queue, Team};
@@ -71,6 +71,8 @@ struct Stats {
     solves: u64,
     loaded: u64,
     reused: u64,
+    /// Pairs another worker was solving when this one met them, read once it had written them.
+    waited: u64,
     solve_seconds: f64,
     solved_here: HashSet<(usize, usize, usize)>,
     moves: u64,
@@ -94,6 +96,9 @@ fn run(args: &[String]) -> Result<(), String> {
     let baseline_address = arg(args, "--baseline-inference").unwrap_or_else(|| address.clone());
     let games_out = arg(args, "--games-out").ok_or("--games-out is required")?;
     let summary_out = arg(args, "--out");
+    // Records without each decision's `position` (the bulk of a record); everything a match's
+    // readers take (`sprt.PairTail`, `tools/paired_result.py`, `tools/ratings.py`) is kept.
+    let compact = args.iter().any(|a| a == "--compact");
     let config: Value = serde_json::from_slice(&std::fs::read(&config_path).map_err(|e| format!("{config_path}: {e}"))?)
         .map_err(|e| format!("{config_path}: {e}"))?;
     let regulation = config["regulation"].as_str().ok_or("the config has no regulation")?.to_string();
@@ -269,11 +274,12 @@ fn run(args: &[String]) -> Result<(), String> {
         number += 1;
         let began = Instant::now();
         let which = (index % 2) as usize;
-        if let Some(line) = play_one(&ctx, index, number, &mut stats)? {
-            out.write_all(line.as_bytes())
-                .and_then(|()| out.write_all(b"\n"))
-                .and_then(|()| out.flush())
-                .map_err(|e| format!("{games_out}: {e}"))?;
+        if let Some(mut line) = play_one(&ctx, index, number, compact, &mut stats)? {
+            // One write of the whole line, newline included: a worker stopped from outside
+            // (`run_workers` ending a decided match) leaves at most a torn last line, never a
+            // record without its newline that the next append would run into.
+            line.push('\n');
+            out.write_all(line.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("{games_out}: {e}"))?;
             stats.seats[which].3 += began.elapsed().as_secs_f64();
         }
         if let Some(q) = queue.as_mut() {
@@ -347,33 +353,48 @@ fn entry_of(ctx: &Run, arm_index: usize, a: usize, b: usize, stats: &mut Stats) 
     let Some((store, tag, model)) = &arm.store else { return Ok(None) };
     let (lo, hi) = (a.min(b), a.max(b));
     let key = (arm_index, lo, hi);
-    let entry = match stored(POOL, lo, hi, store, tag)? {
-        Stored::Entry(entry, read) => {
+    let mut waited = false;
+    let entry = loop {
+        if let Stored::Entry(entry, read) = stored(POOL, lo, hi, store, tag)? {
+            if waited {
+                stats.waited += 1;
+            }
             if read && !stats.solved_here.contains(&key) {
                 stats.loaded += 1;
             } else {
                 stats.reused += 1;
             }
-            entry
+            break entry;
         }
-        Stored::Unsolved => {
-            let team = |t: usize| TeamOf {
-                id: &ctx.teams[t].id,
-                name: &ctx.teams[t].name,
-                sets: &ctx.teams[t].sets,
-                book_sets: &ctx.teams[t].book_sets,
-            };
-            let solved = solve_pair(
-                ctx.reg, ctx.encoder, &ctx.leaf_servers[arm.leaf], &team(lo), &team(hi), lo, hi, store, tag, model,
-                &ctx.config["notes"],
-            )?;
-            stats.solves += 1;
-            stats.solve_seconds += solved.seconds;
-            stats.solved_here.insert(key);
-            match stored(POOL, lo, hi, store, tag)? {
-                Stored::Entry(entry, _) => entry,
-                Stored::Unsolved => return Err(format!("the pair {lo}-{hi} was solved and written but is not in {store}")),
-            }
+        // Unsolved. The two seats of a game are handed to two workers at once, and both meet the
+        // pair unsolved: one solves it, the other waits for its file and reads the same solve.
+        let Some(lock) = PairLock::try_acquire(store, lo, hi)? else {
+            waited = true;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            continue;
+        };
+        // Solved by the holder we waited on, between the look above and the lock.
+        if let Stored::Entry(..) = stored(POOL, lo, hi, store, tag)? {
+            drop(lock);
+            continue;
+        }
+        let team = |t: usize| TeamOf {
+            id: &ctx.teams[t].id,
+            name: &ctx.teams[t].name,
+            sets: &ctx.teams[t].sets,
+            book_sets: &ctx.teams[t].book_sets,
+        };
+        let solved = solve_pair(
+            ctx.reg, ctx.encoder, &ctx.leaf_servers[arm.leaf], &team(lo), &team(hi), lo, hi, store, tag, model,
+            &ctx.config["notes"],
+        )?;
+        drop(lock);
+        stats.solves += 1;
+        stats.solve_seconds += solved.seconds;
+        stats.solved_here.insert(key);
+        match stored(POOL, lo, hi, store, tag)? {
+            Stored::Entry(entry, _) => break entry,
+            Stored::Unsolved => return Err(format!("the pair {lo}-{hi} was solved and written but is not in {store}")),
         }
     };
     Ok(Some(Oriented { entry, flipped: a > b }))
@@ -450,7 +471,7 @@ fn draw_side(ctx: &Run, entry: Option<&Oriented>, side: usize, rng: &mut Pcg64, 
     Ok(entry.entry.selections[at].clone())
 }
 
-fn play_one(ctx: &Run, index: u64, number: u64, stats: &mut Stats) -> Result<Option<String>, String> {
+fn play_one(ctx: &Run, index: u64, number: u64, compact: bool, stats: &mut Stats) -> Result<Option<String>, String> {
     let reg = ctx.reg;
     let which = (index % 2) as usize;
     let game_index = index / 2;
@@ -615,6 +636,13 @@ fn play_one(ctx: &Run, index: u64, number: u64, stats: &mut Stats) -> Result<Opt
         stats.seats[which].2 += 1;
         return Ok(None);
     };
+    if compact {
+        for decision in &mut decisions {
+            if let Some(map) = decision.as_object_mut() {
+                map.remove("position");
+            }
+        }
+    }
     let turns = played["turns"].as_i64().unwrap_or(0);
     let tested_won = if which == 0 { outcome > 0.5 } else { outcome < 0.5 };
     stats.seats[which].0 += u64::from(tested_won);
@@ -717,8 +745,8 @@ fn report(ctx: &Run, stats: &Stats, label: &str, elapsed: f64, out: Option<&str>
     }
     eprintln!(
         "  rust pool-match worker: {elapsed:.1}s; move nodes {} ({} with each side's own node), replacements {}, \
-         self-switches {}, handoffs {} (not written); selection: {} solved here ({:.1}s), {} read, {} reused; \
-         requests to other executables {}",
+         self-switches {}, handoffs {} (not written); selection: {} solved here ({:.1}s), {} read, {} reused, \
+         {} waited for another worker's solve; requests to other executables {}",
         stats.moves,
         stats.split,
         stats.replacements,
@@ -728,6 +756,7 @@ fn report(ctx: &Run, stats: &Stats, label: &str, elapsed: f64, out: Option<&str>
         stats.solve_seconds,
         stats.loaded,
         stats.reused,
+        stats.waited,
         crate::candidate_exe::ASKED.load(std::sync::atomic::Ordering::Relaxed),
     );
     Ok(())

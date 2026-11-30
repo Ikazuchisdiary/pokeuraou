@@ -400,8 +400,9 @@ def board_config(  # noqa: PLR0913 - the board's settings
 
 def board_command(config: Path, inference: str, games_out: Path, summary: Path, *,
                   baseline_inference: str | None = None, queue: str | None = None,
-                  first_index: int = 0, indices: int = 0) -> list[str]:
-    """The board worker's command line: the queue's indices, or ``indices`` from ``first_index``."""
+                  first_index: int = 0, indices: int = 0, compact: bool = False) -> list[str]:
+    """The board worker's command line: the queue's indices, or ``indices`` from ``first_index``.
+    ``compact`` drops each decision's position from the records (`match_queue.py --compact`)."""
     from .engine_client import binary_path, require_current_binary
 
     require_current_binary()
@@ -409,7 +410,8 @@ def board_command(config: Path, inference: str, games_out: Path, summary: Path, 
             else ["--first-index", str(first_index), "--indices", str(indices)])
     return [str(binary_path()), BOARD_SUBCOMMAND, "--config", str(config), "--inference", inference,
             *(["--baseline-inference", baseline_inference] if baseline_inference else []),
-            "--games-out", str(games_out), "--out", str(summary), *tail]
+            "--games-out", str(games_out), "--out", str(summary), *tail,
+            *(["--compact"] if compact else [])]
 
 
 def write_config(config: dict[str, Any], path: Path) -> None:

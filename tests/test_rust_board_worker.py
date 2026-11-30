@@ -431,3 +431,152 @@ def test_each_side_plays_its_arm_s_leaf_and_width(pool, split, tmp_path) -> None
     before = leaves["baseline"].rows
     _rust_board(_flags(Path(pool.path), address, tmp_path / "o", "same"), tmp_path / "o", address)
     assert leaves["baseline"].rows == before
+
+
+# ------------------------------------------- compact records and one solve per unseen pair
+
+
+def _config(flags: list[str], tmp: Path) -> tuple[Path, dict]:
+    """`tools/pool_match.py`'s worker config for `flags`, without playing."""
+    config = tmp / "worker-config.json"
+    made = subprocess.run(  # noqa: S603
+        [sys.executable, str(ROOT / "tools" / "pool_match.py"), *flags,
+         "--games-out", str(tmp / "rust.jsonl"), "--rust-config", str(config)],
+        capture_output=True, text=True, timeout=300, check=False, cwd=str(ROOT),
+    )
+    assert made.returncode == 0, made.stderr
+    return config, json.loads(config.read_bytes())
+
+
+def _worker(config: Path, address: str, out: Path, first: int, count: int, *,
+            compact: bool = False) -> subprocess.Popen:
+    return subprocess.Popen(  # noqa: S603
+        rustworker.board_command(config, address, out, out.with_suffix(".summary"),
+                                 first_index=first, indices=count, compact=compact),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def _selection_counts(stderr: str) -> tuple[int, int, int, int]:
+    """(solved here, read, reused, waited) from a board worker's last line."""
+    found = re.search(r"selection: (\d+) solved here \([\d.]+s\), (\d+) read, (\d+) reused, "
+                      r"(\d+) waited", stderr)
+    assert found, stderr
+    return tuple(int(g) for g in found.groups())  # type: ignore[return-value]
+
+
+def _without_clock(record: dict) -> dict:
+    return {k: v for k, v in record.items() if k != "searchSeconds"}
+
+
+def test_compact_records_drop_only_the_decisions_positions(pool, served, tmp_path) -> None:  # noqa: ANN001, F811
+    """`--compact`: every key of the record is there and the same, each decision without its
+    position; `sprt.PairTail` and `tools/sprt_replay.py` read the same pairs from both."""
+    from pokeuraou import sprt
+
+    config, _ = _config(_flags(Path(pool.path), served, tmp_path, "leaves"), tmp_path)
+    runs = {}
+    for compact in (False, True):
+        folder = tmp_path / ("compact" if compact else "full")
+        folder.mkdir()
+        worker = _worker(config, served, folder / "games-worker0.jsonl", 0, 2 * GAMES, compact=compact)
+        _, stderr = worker.communicate(timeout=900)
+        assert worker.returncode == 0, stderr
+        runs[compact] = folder
+    full = _records(runs[False] / "games-worker0.jsonl")
+    small = _records(runs[True] / "games-worker0.jsonl")
+    assert sorted(full) == sorted(small) == [(g, s) for g in range(GAMES) for s in (0, 1)]
+    for key, record in full.items():
+        assert all("position" in d for d in record["decisions"]), "the control: full records hold it"
+        stripped = _without_clock(record)
+        stripped["decisions"] = [{k: v for k, v in d.items() if k != "position"}
+                                 for d in record["decisions"]]
+        assert _without_clock(small[key]) == stripped, key
+    sizes = {c: (runs[c] / "games-worker0.jsonl").stat().st_size for c in runs}
+    print(f"records: full {sizes[False]} bytes, compact {sizes[True]} bytes")
+    assert sizes[True] < sizes[False]
+    tails = {}
+    for compact, folder in runs.items():
+        tail = sprt.PairTail(folder)
+        assert tail.poll() == 2 * GAMES
+        tails[compact] = tail.complete()
+    assert tails[True] == tails[False] and len(tails[True]) == GAMES
+    replays = []
+    for folder in runs.values():
+        done = subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "tools" / "sprt_replay.py"), str(folder)],
+            capture_output=True, text=True, timeout=300, check=False, cwd=str(ROOT),
+        )
+        assert done.returncode == 0, done.stderr
+        replays.append(done.stdout.replace(str(folder), "<dir>").replace(folder.name, "<dir>"))
+    assert replays[0] == replays[1] and replays[0].strip()
+
+
+def test_two_workers_meeting_an_unseen_pair_solve_it_once(pool, served, tmp_path) -> None:  # noqa: ANN001, F811
+    """The two seats of a game handed to two workers at once: one solves each arm's selection,
+    the other reads it, and both play the games one worker would have played."""
+    alone, _ = _config(_flags(Path(pool.path), served, tmp_path / "alone", "leaves"), tmp_path / "alone")
+    worker = _worker(alone, served, tmp_path / "alone" / "games.jsonl", 0, 2)
+    _, stderr = worker.communicate(timeout=900)
+    assert worker.returncode == 0, stderr
+    assert _selection_counts(stderr)[0] == 2, "the control: one worker solves both arms' pair"
+    reference = _records(tmp_path / "alone" / "games.jsonl")
+
+    config, _ = _config(_flags(Path(pool.path), served, tmp_path / "both", "leaves"), tmp_path / "both")
+    workers = [_worker(config, served, tmp_path / "both" / f"games{k}.jsonl", k, 1) for k in (0, 1)]
+    counts = []
+    for worker in workers:
+        _, stderr = worker.communicate(timeout=900)
+        assert worker.returncode == 0, stderr
+        counts.append(_selection_counts(stderr))
+    print(f"two workers: (solved, read, reused, waited) {counts}")
+    assert sum(c[0] for c in counts) == 2, f"a pair was solved twice: {counts}"
+    assert not list((tmp_path / "both").glob("store-*/*.lock")), "a lock was left behind"
+    together = {**_records(tmp_path / "both" / "games0.jsonl"),
+                **_records(tmp_path / "both" / "games1.jsonl")}
+    assert sorted(together) == sorted(reference) == [(0, 0), (0, 1)]
+    for key in reference:
+        for field in ("ownPick", "foePick", "outcome", "decisions", "pool"):
+            assert together[key][field] == reference[key][field], (key, field)
+
+
+def _lock_every_pair(config: dict, holder: int) -> list[Path]:
+    locks = []
+    for arm in config["arms"]:
+        store = Path(arm["store"])
+        store.mkdir(parents=True, exist_ok=True)
+        for a, b in config["pool"]["pairs"]:
+            lock = store / f"{min(a, b):03}-{max(a, b):03}.json.lock"
+            lock.write_bytes(str(holder).encode())
+            locks.append(lock)
+    return locks
+
+
+def test_a_pair_locked_by_a_live_process_is_waited_for(pool, served, tmp_path) -> None:  # noqa: ANN001, F811
+    """A lock whose holder runs (this test) holds the worker off the solve until it goes."""
+    import os
+    import time
+
+    config, values = _config(_flags(Path(pool.path), served, tmp_path, "leaves"), tmp_path)
+    locks = _lock_every_pair(values, os.getpid())
+    worker = _worker(config, served, tmp_path / "games.jsonl", 0, 1)
+    time.sleep(3.0)
+    assert worker.poll() is None, "the worker finished past a live lock"
+    assert not list(tmp_path.glob("store-*/*.json")), "a pair was solved under another's lock"
+    for lock in locks:
+        lock.unlink()
+    _, stderr = worker.communicate(timeout=900)
+    assert worker.returncode == 0, stderr
+    assert _selection_counts(stderr)[0] == 2
+
+
+def test_a_lock_left_by_a_dead_process_is_taken_over(pool, served, tmp_path) -> None:  # noqa: ANN001, F811
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])  # noqa: S603
+    gone.wait(timeout=60)
+    config, values = _config(_flags(Path(pool.path), served, tmp_path, "leaves"), tmp_path)
+    _lock_every_pair(values, gone.pid)
+    worker = _worker(config, served, tmp_path / "games.jsonl", 0, 1)
+    _, stderr = worker.communicate(timeout=900)
+    assert worker.returncode == 0, stderr
+    assert _selection_counts(stderr)[0] == 2
+    assert len(_records(tmp_path / "games.jsonl")) == 1

@@ -173,6 +173,10 @@ def pool_file(tmp_path: Path) -> str:
     return str(_write_pool(tmp_path / "pool.json", _variants()))
 
 
+#: The keyword arguments `match_queue` gave `run_workers` in the last `_run`, and its build.
+_LAST_RUN: dict = {}
+
+
 def _run(monkeypatch, out: Path, pool: str, *argv: str, config: bytes = b'{"k": 1}\n'):  # noqa: ANN001, ANN202
     """`match_queue.main` with stand-in servers to its `run_workers`; (exit code, jobs or
     None when no worker would have started, the monitor)."""
@@ -181,9 +185,11 @@ def _run(monkeypatch, out: Path, pool: str, *argv: str, config: bytes = b'{"k": 
     match_queue = load_tool("match_queue")
     seen: dict = {}
 
-    def fake_run_workers(indices, build, *, monitor, **_kwargs) -> int:  # noqa: ANN001
+    def fake_run_workers(indices, build, *, monitor, **kwargs) -> int:  # noqa: ANN001
         seen["jobs"] = list(indices)
         seen["monitor"] = monitor
+        _LAST_RUN.clear()
+        _LAST_RUN.update(kwargs, build=build)
         return 0
 
     def fake_config(command, **_kwargs):  # noqa: ANN001, ANN202
@@ -312,3 +318,38 @@ def test_a_test_is_not_registered_after_games_exist(monkeypatch, tmp_path: Path,
                          "--resume")
     assert "not fixed in advance" in str(code) and jobs is None
     assert not (out / "sprt.json").exists()
+
+
+def test_a_decided_match_ends_its_games_in_flight(monkeypatch, tmp_path: Path, pool_file: str) -> None:  # noqa: ANN001
+    """With a test registered the board ends the games in flight once it decides, cuts torn
+    lines off the games files, and looks every two seconds; --drain-on-stop keeps the old
+    wait, and a match without a test has nothing to stop it."""
+    from pokeuraou.workqueue import DEFAULT_POLL
+
+    assert DEFAULT_POLL == 2.0
+    code, _, _ = _run(monkeypatch, tmp_path / "a", pool_file, "--games", "3", "--sprt", "0", "10")
+    assert code == 0
+    assert _LAST_RUN["cancel_on_stop"] is True and _LAST_RUN["poll"] == DEFAULT_POLL
+    assert tuple(_LAST_RUN["torn_patterns"]) == sprt.GAME_FILES
+    code, _, _ = _run(monkeypatch, tmp_path / "b", pool_file, "--games", "3", "--sprt", "0", "10",
+                      "--drain-on-stop", "--poll", "7")
+    assert code == 0 and _LAST_RUN["cancel_on_stop"] is False and _LAST_RUN["poll"] == 7.0
+    code, _, _ = _run(monkeypatch, tmp_path / "c", pool_file, "--games", "3")
+    assert code == 0 and _LAST_RUN["cancel_on_stop"] is False
+
+
+def test_compact_reaches_every_worker(monkeypatch, tmp_path: Path, pool_file: str) -> None:  # noqa: ANN001
+    from pokeuraou import engine_client, rustworker
+
+    monkeypatch.setattr(engine_client, "require_current_binary", lambda: None)
+    for flags, wanted in (((), False), (("--compact",), True)):
+        out = tmp_path / ("compact" if wanted else "full")
+        code, _, _ = _run(monkeypatch, out, pool_file, "--games", "2", *flags)
+        assert code == 0
+        command = _LAST_RUN["build"](3, "127.0.0.1:9")
+        assert ("--compact" in command) is wanted
+        assert command[command.index("--games-out") + 1].endswith("games-worker3.jsonl")
+        manifest = json.loads((out / "run.json").read_bytes())
+        assert json.dumps(manifest).count('"compact": ' + json.dumps(wanted)) == 1
+    assert "--compact" in rustworker.board_command(
+        Path("c.json"), "h:1", Path("g.jsonl"), Path("s.jsonl"), queue="h:2", compact=True)

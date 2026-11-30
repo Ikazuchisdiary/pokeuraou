@@ -338,18 +338,153 @@ pub fn solve_pair(
 }
 
 /// `SolvedSelections._write`: atomically, and another worker's file of the same pair kept.
+///
+/// On Windows a rename onto a file another process is reading can be refused for a moment
+/// (`PermissionDenied`); the rename is retried briefly, and once the pair's file exists another
+/// writer's copy is kept and ours dropped.
 fn write(store: &str, lo: usize, hi: usize, payload: &Value) -> Result<(), String> {
     let dir = std::path::Path::new(store);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("{lo:03}-{hi:03}.json"));
     let temporary = dir.join(format!("{lo:03}-{hi:03}.json.{}.tmp", std::process::id()));
     std::fs::write(&temporary, payload.to_string().as_bytes()).map_err(|e| format!("{}: {e}", temporary.display()))?;
-    match std::fs::rename(&temporary, &path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && path.exists() => {
-            let _ = std::fs::remove_file(&temporary);
-            Ok(())
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(&temporary, &path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                if path.exists() {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Ok(());
+                }
+                attempt += 1;
+                if attempt >= 50 {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(format!("{}: {error}", path.display()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(format!("{}: {error}", path.display()));
+            }
         }
-        Err(error) => Err(format!("{}: {error}", path.display())),
     }
+}
+
+/// A claim on solving one pair of a store, so that two workers handed the two seats of one game
+/// at once do not both solve it: the first takes `NNN-MMM.json.lock` (created exclusively), the
+/// other waits for the pair's file. The lock names its holder's process; a lock whose holder is
+/// gone (killed mid-solve) or older than `STALE` is taken over. Removed when dropped.
+pub(crate) struct PairLock {
+    path: std::path::PathBuf,
+}
+
+impl PairLock {
+    /// A lock older than this is taken over whoever holds it: a selection solve takes seconds.
+    const STALE: std::time::Duration = std::time::Duration::from_secs(1800);
+    /// An empty lock this old lost its holder between creating it and writing the process id
+    /// (a worker killed by `cancel_on_stop`).
+    const STALE_EMPTY: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn path(store: &str, lo: usize, hi: usize) -> std::path::PathBuf {
+        std::path::Path::new(store).join(format!("{lo:03}-{hi:03}.json.lock"))
+    }
+
+    /// The lock, or None while another live process holds it.
+    pub(crate) fn try_acquire(store: &str, lo: usize, hi: usize) -> Result<Option<PairLock>, String> {
+        let dir = std::path::Path::new(store);
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = Self::path(store, lo, hi);
+        let (mut takeovers, mut denied) = (0, 0);
+        while takeovers < 2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    let _ = file.write_all(std::process::id().to_string().as_bytes());
+                    return Ok(Some(PairLock { path }));
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        || error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    // Refused with no lock there: a delete still pending (brief), or a
+                    // directory we cannot write to (permanent, so give up with the error).
+                    if error.kind() == std::io::ErrorKind::PermissionDenied && !path.exists() {
+                        denied += 1;
+                        if denied >= 50 {
+                            return Err(format!("{}: {error}", path.display()));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                    if !Self::stale(&path) {
+                        return Ok(None);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                    takeovers += 1;
+                }
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the lock at `path` is left over: its holder is not running, or it is too old.
+    fn stale(path: &std::path::Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else { return false };
+        let limit = if meta.len() == 0 { Self::STALE_EMPTY } else { Self::STALE };
+        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > limit) {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else { return false };
+        match text.trim().parse::<u32>() {
+            Ok(pid) => !process_alive(pid),
+            // Just created and not yet written by its holder: give it the benefit of the doubt.
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for PairLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Whether a process with this id is running.
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(process: *mut std::ffi::c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    // SAFETY: plain kernel32 calls on a handle this function opens and closes.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            // A process we may not query is still a process.
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok == 0 || code == STILL_ACTIVE
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_alive(_pid: u32) -> bool {
+    true
 }

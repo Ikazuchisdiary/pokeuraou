@@ -68,9 +68,11 @@ from pokeuraou import analysis, humanplay, qrank, timematch  # noqa: E402
 from pokeuraou.hidden import DEFAULT_BENCH_DROP, parse_bench_drop  # noqa: E402
 from pokeuraou.selfplay import MAX_TURNS  # noqa: E402
 from pokeuraou.sprt import Sprt  # noqa: E402
-from pokeuraou.workqueue import WorkClient, run_workers  # noqa: E402
+from pokeuraou.workqueue import DEFAULT_POLL, WorkClient, cut_torn_tails, run_workers  # noqa: E402
 
 GAME_FILES = "games-*worker*.jsonl"
+#: Every file a worker appends to: cut of a torn last line after a stop or before a resume.
+WRITTEN_FILES = (GAME_FILES, "transcripts-worker*.jsonl")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -84,7 +86,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--sprt", type=float, nargs=2, default=None, metavar=("ELO0", "ELO1"))
     ap.add_argument("--sprt-alpha", type=float, default=0.05)
     ap.add_argument("--sprt-beta", type=float, default=0.05)
-    ap.add_argument("--parallel", type=int, default=2, help="games at once, one process each")
+    ap.add_argument("--parallel", default="2",
+                    help="games at once, one process each (default 2: a person's game shape on "
+                    "the wall clock). 'auto': on the count clock (both conditions), one process "
+                    "for every `threads` logical cores -- a count-clock game is the same game "
+                    "however busy the machine is, so it may fill it; on the wall clock, 2")
     ap.add_argument("--cpu-sets", default=None,
                     help="each process's logical cores, ';' between processes (e.g. 0-7;8-15), "
                     "or none. Default: the machine split evenly when --parallel > 1, else none")
@@ -129,7 +135,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="go on after the memory watch stopped a move's deepening (by default a "
                     "process whose pair had one fails, and the run stops: that move was not the "
                     "condition's)")
-    ap.add_argument("--poll", type=float, default=15.0, help="seconds between the SPRT's looks")
+    ap.add_argument("--poll", type=float, default=DEFAULT_POLL,
+                    help="seconds between the SPRT's looks (default %(default)s; the games files "
+                    "are read incrementally)")
+    ap.add_argument("--drain-on-stop", action="store_true",
+                    help="when the SPRT decides, let the pairs in flight finish and be written. "
+                    "Default: their processes are ended at once (the test decided on the pairs "
+                    "before them in order, so the answer is the same); a torn last line is cut "
+                    "off and kept as .torn")
     ap.add_argument("--port-threads", type=int, default=None,
                     help="the port's cell threads in every read, whatever the conditions' threads "
                     "(node-time runs only: their games do not depend on it; IKA-362)")
@@ -158,7 +171,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--worker", type=int, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--address", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--cpus", default="", help=argparse.SUPPRESS)
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    args.parallel = resolve_parallel(args.parallel, args.arm)
+    return args
+
+
+def resolve_parallel(value: str, arms: list[str]) -> int:
+    """``--parallel``: a count, or 'auto' (the machine's logical cores over the conditions'
+    threads when both read on the count clock, else 2)."""
+    if value != "auto":
+        try:
+            count = int(value)
+        except ValueError:
+            raise SystemExit(f"--parallel: a count or 'auto', not {value!r}") from None
+        if count < 1:
+            raise SystemExit("--parallel must be at least 1")
+        return count
+    try:
+        parsed = [timematch.parse_condition(spec) for spec in arms]
+    except ValueError as problem:
+        raise SystemExit(f"--arm: {problem}") from problem
+    if not parsed or any(c.clock != "count" for c in parsed):
+        return 2
+    return max(1, (os.cpu_count() or 1) // max(c.threads for c in parsed))
 
 
 def conditions(args: argparse.Namespace) -> tuple[timematch.Condition, timematch.Condition]:
@@ -447,6 +482,32 @@ def read_lines(out: Path) -> list[dict]:
     return lines
 
 
+class LineTail:
+    """The games lines of a run directory, read incrementally: each call parses only the
+    complete lines appended since the last, so a long run's look does not re-read every file
+    from its first byte. A half-written last line is left for the next call."""
+
+    def __init__(self, out: Path) -> None:
+        self.out = out
+        self.lines: list[dict] = []
+        self._offsets: dict[Path, int] = {}
+
+    def __call__(self) -> list[dict]:
+        for path in sorted(self.out.glob(GAME_FILES)):
+            offset = self._offsets.get(path, 0)
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read()
+            end = chunk.rfind(b"\n")
+            if end < 0:
+                continue
+            for raw in chunk[:end].split(b"\n"):
+                if raw.strip():
+                    self.lines.append(json.loads(raw))
+            self._offsets[path] = offset + end + 1
+        return self.lines
+
+
 class Monitor:
     """Feeds the SPRT the pairs in index order, each once the queue has resolved it."""
 
@@ -459,10 +520,12 @@ class Monitor:
         self.trail: list[float] = []
         self.skipped: dict[int, str] = {}
         self.stopped_at: int | None = None
+        self._tail = LineTail(out)
+        self._reported: tuple[int, int] | None = None
 
     def __call__(self, queue) -> str | None:  # noqa: ANN001
         resolved = queue.resolved() | self.before
-        scores, left = timematch.pair_scores(read_lines(self.out))
+        scores, left = timematch.pair_scores(self._tail())
         while self.next in resolved:
             pair = self.next
             self.next += 1
@@ -481,6 +544,10 @@ class Monitor:
                     f"{self.test.decision} after {self.test.pairs} pairs, LLR {self.test.llr:+.3f}"
                 )
         done = [scores[p] for p in sorted(scores)]
+        if (len(done), self.next) == self._reported:
+            # Nothing new since the last look (a look is every couple of seconds).
+            return None
+        self._reported = (len(done), self.next)
         got = timematch.elo_interval(done)
         print(
             f"  {len(done)} pairs scored: tested {got.get('elo', '-')} Elo "
@@ -560,6 +627,9 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
                          if k not in (*chunk, "chunks") and old.get(k) != fixed.get(k))
         if differs:
             raise SystemExit(f"--resume with other settings than {out}'s: {', '.join(differs)}")
+        for path, cut in cut_torn_tails(out, WRITTEN_FILES):
+            print(f"  {path.name}: cut a torn last line ({cut} bytes, kept in {path.name}.torn)",
+                  file=sys.stderr, flush=True)
         before = {int(ln["pair"]) for ln in read_lines(out)}
         overlap = sorted(before & set(range(args.start, args.start + args.pairs)))
         if overlap:
@@ -667,6 +737,8 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
             range(args.start, args.start + args.pairs), command, workers=args.parallel,
             out_dir=out, env=env, label="time match", monitor=monitor,
             poll=args.poll, max_failures=0, outcome=outcome,
+            cancel_on_stop=test is not None and not args.drain_on_stop,
+            torn_patterns=WRITTEN_FILES,
         )
     finally:
         for proc in (server, *extra_servers):

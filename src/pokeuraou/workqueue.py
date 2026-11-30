@@ -27,6 +27,7 @@ closes, which is exactly the event the queue needs to hear about.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -56,6 +57,10 @@ RUN_RECORD = "workers.json"
 #: What an inference server prints for every out-of-memory reply it sends (IKA-336), so a
 #: driver can count them in the server's log. The Rust server writes it.
 SERVER_OOM_MARK = "out-of-memory reply"
+
+#: Seconds between a monitor's looks. Reading a match's progress is incremental (`sprt.PairTail`),
+#: so a look costs little; 20 s used to leave a decided match running for up to 20 s more.
+DEFAULT_POLL = 2.0
 
 #: The last line of a Python traceback: an exception's (dotted) name, then its message.
 _EXCEPTION_LINE = re.compile(
@@ -183,6 +188,15 @@ class WorkQueue:
             self.dropped.extend(dropped)
             return len(dropped)
 
+    def drop_held(self) -> int:
+        """After `close`, counts what the workers still hold as dropped: the run cancelled them
+        (`run_workers(cancel_on_stop=True)`) and nobody will finish them. Returns how many."""
+        with self._lock:
+            held = [index for indices in self._held.values() for index in indices]
+            self._held.clear()
+            self.dropped.extend(held)
+            return len(held)
+
     def resolved(self) -> set[int]:
         """Indices that will not change again: finished, or abandoned after `MAX_ATTEMPTS`.
 
@@ -242,7 +256,85 @@ def serve(queue: WorkQueue, on_return=None) -> tuple[_Server, str]:
     return server, f"{host}:{port}"
 
 
-def run_workers(
+def cut_torn_tails(directory: Path, patterns: Iterable[str]) -> list[tuple[Path, int]]:
+    """Cuts a torn last line (a writer stopped mid-write) off every file matching `patterns`,
+    keeping the torn bytes beside it as `<name>.torn`, which no reader globs. Returns (file,
+    bytes cut) for each file repaired."""
+    repaired = []
+    seen: set[Path] = set()
+    for pattern in patterns:
+        for path in sorted(Path(directory).glob(pattern)):
+            if path in seen:
+                continue
+            seen.add(path)
+            size = path.stat().st_size
+            if size == 0:
+                continue
+            with path.open("rb") as handle:
+                handle.seek(size - 1)
+                if handle.read(1) == b"\n":
+                    continue
+                # The torn tail is shorter than the file; find the last newline from the end.
+                step = 1 << 20
+                position = size
+                last_newline = -1
+                while position > 0 and last_newline < 0:
+                    start = max(0, position - step)
+                    handle.seek(start)
+                    block = handle.read(position - start)
+                    found = block.rfind(b"\n")
+                    if found >= 0:
+                        last_newline = start + found
+                    position = start
+                keep = last_newline + 1
+                handle.seek(keep)
+                torn = handle.read()
+            with path.with_name(path.name + ".torn").open("ab") as kept:
+                kept.write(torn)
+            os.truncate(path, keep)
+            repaired.append((path, len(torn)))
+    return repaired
+
+
+def terminate_tree(process: subprocess.Popen) -> None:
+    """Ends a worker and every process it started (a port, a selection reader): killing the
+    worker alone would leave its children running, holding cores and memory."""
+    if process.poll() is not None:
+        return
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            parent = psutil.Process(process.pid)
+            children = parent.children(recursive=True)
+        except psutil.NoSuchProcess:
+            return
+        for member in (parent, *children):
+            # One process we may not kill must not stop the others being ended.
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                member.kill()
+        # The direct child is left to `Popen.wait` below, which must be the one to reap it.
+        psutil.wait_procs(children, timeout=10)
+    elif sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],  # noqa: S607
+                       capture_output=True, check=False)
+    else:
+        process.kill()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            process.kill()
+    if sys.platform.startswith("linux"):
+        # A Rust worker's shared blocks are `/dev/shm` files it removes when it ends normally.
+        for block in Path("/dev/shm").glob(f"pokeuraou_b{process.pid}_*"):
+            with contextlib.suppress(OSError):
+                block.unlink()
+
+
+def run_workers(  # noqa: PLR0913, PLR0915 - the driver's settings
     indices: Iterable[int],
     build_command: Callable[[int, str], Sequence[str]],
     *,
@@ -253,10 +345,12 @@ def run_workers(
     label: str = "run",
     counts: Callable[[], int] | None = None,
     monitor: Callable[[WorkQueue], str | None] | None = None,
-    poll: float = 20.0,
+    poll: float = DEFAULT_POLL,
     max_failures: int | None = 0,
     server_logs: Sequence[Path] = (),
     outcome: dict | None = None,
+    cancel_on_stop: bool = False,
+    torn_patterns: Sequence[str] = (),
 ) -> int:
     """Serves a queue, runs `workers` processes against it, and reports what happened.
 
@@ -275,6 +369,14 @@ def run_workers(
     the run early and on purpose: the queue is closed, the games in flight finish and are
     written, and the rest are recorded as dropped rather than as work left undone. It is
     how a match stops the moment a sequential test has decided (`pokeuraou.sprt`).
+
+    With `cancel_on_stop` a monitor's stop does not wait for the games in flight: their
+    workers (and whatever those started) are killed at once and the games they held are
+    counted as dropped. A monitor that consumes results in index order, only once the queue
+    has resolved them (`sprt.StopWhenDecided`), has decided on a prefix the cancelled games
+    are not part of, so the answer is the same and only the wait goes. A worker killed while
+    writing leaves a torn last line; every file matching `torn_patterns` has it cut off (kept
+    as `<name>.torn`) before this returns, so every reader sees whole lines only.
 
     A worker that fails (exits non-zero) is named on the spot with the line that says why --
     the CUDA OOM line first when there is one -- and counted (IKA-336). Once more than
@@ -299,6 +401,10 @@ def run_workers(
     stopped: list[str] = []
     broken: list[BaseException] = []
     finished = threading.Event()
+    #: Set once a monitor's stop has begun killing the workers (`cancel_on_stop`).
+    cancelling = threading.Event()
+    cancelled: list[int] = []
+    running: list[tuple[int, subprocess.Popen, object]] = []
 
     def look() -> str | None:
         assert monitor is not None
@@ -324,6 +430,18 @@ def run_workers(
             if reason:
                 stopped.append(reason)
                 dropped = queue.close()
+                if cancel_on_stop:
+                    in_flight = queue.remaining
+                    cancelling.set()
+                    print(
+                        f"  {reason}\n  stopping: {dropped} job(s) not handed out, the "
+                        f"{in_flight} in flight cancelled (their workers are ended now)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    for _worker, process, _log in running:
+                        terminate_tree(process)
+                    return
                 print(
                     f"  {reason}\n  stopping: {dropped} job(s) not handed out, the "
                     f"{queue.remaining} in flight finish and are written",
@@ -343,7 +461,6 @@ def run_workers(
     server, address = serve(queue, on_return=note_return)
     (out_dir / "logs").mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
-    running = []
     for worker in range(workers):
         log = (out_dir / "logs" / f"worker{worker}.log").open("w", encoding="utf-8")
         running.append((
@@ -383,6 +500,7 @@ def run_workers(
                     "dropped": len(queue.dropped),
                     "replayed": len(returned),
                     "monitorStop": stopped[0] if stopped else None,
+                    "cancelledWorkers": len(cancelled),
                     "serverOutOfMemory": server_ooms(server_logs),
                     "seconds": round(time.perf_counter() - started, 1),
                 })
@@ -399,6 +517,11 @@ def run_workers(
         # Work nobody holds. A worker leaving while others still hold jobs has run out of
         # queue, which is what is supposed to happen at the end.
         left = queue.pending
+        if process.returncode != 0 and cancelling.is_set():
+            # Ended by the stop itself (`cancel_on_stop`), not a failure.
+            with record_lock:
+                cancelled.append(worker)
+            return
         if process.returncode == 0:
             if left:
                 print(
@@ -466,9 +589,18 @@ def run_workers(
             if reason:
                 stopped.append(reason)
                 print(f"  {reason} (on the last results)", file=sys.stderr, flush=True)
+    in_flight_cancelled = 0
+    if cancelling.is_set():
+        # The killed workers' connections may not have been seen to drop yet: what they held
+        # is dropped now, so it is not reported as work left undone.
+        in_flight_cancelled = queue.drop_held()
     for _worker, _process, log in running:
         log.close()
     server.shutdown()
+    if torn_patterns:
+        for path, cut in cut_torn_tails(out_dir, torn_patterns):
+            print(f"  {path.name}: cut a torn last line ({cut} bytes, kept in {path.name}.torn)",
+                  file=sys.stderr, flush=True)
 
     elapsed = time.perf_counter() - started
     order = sorted(finished_at.values())
@@ -485,6 +617,8 @@ def run_workers(
         + (f", {queue.remaining} left unplayed" if queue.remaining else "")
         + (f", {len(queue.abandoned)} abandoned" if queue.abandoned else "")
         + (f", {len(queue.dropped)} not played because the run was stopped" if queue.dropped else "")
+        + (f" ({in_flight_cancelled} cancelled in flight, {len(cancelled)} worker(s) ended)"
+           if cancelling.is_set() else "")
         + (f", {len(returned)} replayed after a worker went away" if returned else "")
         # Always said, 0 included (IKA-336): a count that is only printed when it is not
         # zero cannot be told apart from a tool that does not count.

@@ -51,7 +51,12 @@ sys.path.insert(0, str(ROOT / "src"))
 from pokeuraou import runmanifest, shipped  # noqa: E402
 from pokeuraou.benchflags import add_bench_flags, bench_argv, require_bench  # noqa: E402
 from pokeuraou.sprt import GAME_FILES, Sprt, StopWhenDecided, fields_of_line  # noqa: E402
-from pokeuraou.workqueue import RUN_RECORD, run_workers  # noqa: E402
+from pokeuraou.workqueue import (  # noqa: E402
+    DEFAULT_POLL,
+    RUN_RECORD,
+    cut_torn_tails,
+    run_workers,
+)
 
 #: The files this driver's workers write their games to.
 WORKER_GAMES = "games-worker*.jsonl"
@@ -91,36 +96,7 @@ def repair_torn_lines(directory: Path) -> list[tuple[Path, int]]:
     """Cuts a torn last line (a worker killed mid-write) off every game file, keeping the
     torn bytes beside it as `<name>.torn`, which no reader globs (as `queue_restart.py`).
     Returns (file, bytes cut) for each file repaired."""
-    repaired = []
-    for pattern in GAME_FILES:
-        for path in sorted(Path(directory).glob(pattern)):
-            size = path.stat().st_size
-            if size == 0:
-                continue
-            with path.open("rb") as handle:
-                # The torn tail is shorter than the file; find the last newline from the end.
-                step = 1 << 20
-                position = size
-                last_newline = -1
-                handle.seek(size - 1)
-                if handle.read(1) == b"\n":
-                    continue
-                while position > 0 and last_newline < 0:
-                    start = max(0, position - step)
-                    handle.seek(start)
-                    block = handle.read(position - start)
-                    found = block.rfind(b"\n")
-                    if found >= 0:
-                        last_newline = start + found
-                    position = start
-                keep = last_newline + 1
-                handle.seek(keep)
-                torn = handle.read()
-            with path.with_name(path.name + ".torn").open("ab") as kept:
-                kept.write(torn)
-            os.truncate(path, keep)
-            repaired.append((path, len(torn)))
-    return repaired
+    return cut_torn_tails(directory, GAME_FILES)
 
 
 def completed_seats(directory: Path) -> set[int]:
@@ -179,7 +155,8 @@ def run_manifest(args: argparse.Namespace, extra: list[str]) -> dict:
         q_models=qs or None,
         extra={"resume": bool(args.resume), "sprt": args.sprt, "gate": args.gate,
                "baselineHpShare": bool(args.baseline_hp_share), "workers": args.workers,
-               "servers": args.servers, "rest": list(extra)},
+               "servers": args.servers, "compact": bool(getattr(args, "compact", False)),
+               "rest": list(extra)},
     )
 
 
@@ -349,6 +326,29 @@ def main() -> None:
         "(sprt.json) is checked against this one and replayed over the records first -- a "
         "run already decided exits without starting a worker. Pass the same flags as the "
         "first run; a different worker config is refused.",
+    )
+    ap.add_argument(
+        "--poll",
+        type=float,
+        default=DEFAULT_POLL,
+        help="seconds between the SPRT's looks at the records (default %(default)s; they are "
+        "read incrementally, so a look is cheap)",
+    )
+    ap.add_argument(
+        "--drain-on-stop",
+        action="store_true",
+        help="when the SPRT decides, let the games in flight finish and be written (the old "
+        "behaviour). Default: their workers are ended at once -- the decision is on the pairs "
+        "before them in index order, so it is the same, and the board is free sooner; a torn "
+        "last line is cut off (kept as .torn)",
+    )
+    ap.add_argument(
+        "--compact",
+        action="store_true",
+        help="records without each decision's position (most of a record's bytes). The "
+        "outcome, the indices, the provenance and the rest stay, so tools/sprt_replay.py, "
+        "tools/paired_result.py and tools/ratings.py read them the same; a record cannot be "
+        "replayed position by position. Default: off",
     )
     ap.add_argument(
         "--max-worker-failures",
@@ -651,6 +651,7 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
             config, served_at[worker % len(served_at)],
             out_dir / f"games-worker{worker}.jsonl", out_dir / f"worker{worker}.jsonl",
             baseline_inference=baseline_server, queue=address,
+            compact=bool(getattr(args, "compact", False)),
         )
 
     written = LineCounter(out_dir)
@@ -670,6 +671,9 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
         max_failures=None if args.max_worker_failures < 0 else args.max_worker_failures,
         server_logs=server_logs,
         outcome=outcome,
+        poll=getattr(args, "poll", DEFAULT_POLL),
+        cancel_on_stop=monitor is not None and not getattr(args, "drain_on_stop", False),
+        torn_patterns=GAME_FILES,
     )
     if outcome.get("stoppedForFailures"):
         # Before the SPRT's line, which would otherwise read "ran to --games" (IKA-336).
