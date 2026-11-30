@@ -200,6 +200,9 @@ fn run(args: &[String]) -> Result<(), String> {
     let max_turns = config["maxTurns"].as_u64().ok_or("the config has no maxTurns")?;
     let epsilon = config["epsilon"].as_f64().ok_or("the config has no epsilon")?;
     let temperature = config["temperature"].as_f64().ok_or("the config has no temperature")?;
+    // `--keyed-rng`: each turn's draws from streams of their own (`playgame`'s `KeyedRng`), so
+    // the two seats of a game share them turn by turn. Absent: the one generator, as before.
+    let keyed_rng = config.get("keyedRng").and_then(Value::as_bool).unwrap_or(false);
     let ctx = Run {
         reg: &reg,
         encoder: &encoder,
@@ -216,6 +219,7 @@ fn run(args: &[String]) -> Result<(), String> {
         max_turns,
         epsilon,
         temperature,
+        keyed_rng,
     };
 
     let mut queue = match arg(args, "--queue") {
@@ -236,9 +240,10 @@ fn run(args: &[String]) -> Result<(), String> {
         .open(&games_out)
         .map_err(|e| format!("{games_out}: {e}"))?;
     eprintln!(
-        "rust pool-match worker (IKA-458 stage 3.7): pool {} ({} teams), seed {seed}, {label}",
+        "rust pool-match worker (IKA-458 stage 3.7): pool {} ({} teams), seed {seed}, {label}, rng {}",
         pool_value["id"].as_str().unwrap_or("?"),
-        teams.len()
+        teams.len(),
+        if keyed_rng { "keyed" } else { "sequential" }
     );
     for (k, arm) in arms.iter().enumerate() {
         eprintln!(
@@ -317,6 +322,7 @@ struct Run<'a> {
     max_turns: u64,
     epsilon: f64,
     temperature: f64,
+    keyed_rng: bool,
 }
 
 /// A solve read with the seat-0 team as the row player (`SolvedSelections.entry`, `transposed`).
@@ -553,7 +559,7 @@ fn play_one(ctx: &Run, index: u64, number: u64, compact: bool, stats: &mut Stats
         "leaf": [ctx.arms[at_side[0]].leaf, ctx.arms[at_side[1]].leaf],
         "hidden": { "game": number, "seen": [[], []], "leads": leads },
     });
-    let play = json!({
+    let mut play = json!({
         "kind": "playGame",
         "position": start.to_json(),
         "rng": rng.to_json_full(),
@@ -562,6 +568,10 @@ fn play_one(ctx: &Run, index: u64, number: u64, compact: bool, stats: &mut Stats
         "exactBudget": ctx.config["exactBudget"],
         "steps": ctx.max_turns * 2,
     });
+    if ctx.keyed_rng {
+        // Keyed by the game, not the seat: both seats of the game draw turn t from the same streams.
+        play["keyed"] = json!({ "seed": ctx.seed, "game": game_index });
+    }
     let played = crate::playgame::play_game(reg, ctx.encoder, &play);
     if let Some(fault) = played.get("fault") {
         return Err(format!("playGame: {fault}"));

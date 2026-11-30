@@ -126,6 +126,40 @@ impl Pcg64 {
     }
 }
 
+/// Where a step's draws come from: each side's policy draw and the chance draws of what the
+/// chosen actions did. One `Pcg64` is all three, in the order they are made (numpy's one
+/// generator); `Keyed` gives each its own stream (`playgame`'s `--keyed-rng`).
+pub(crate) trait Draws {
+    fn policy(&mut self, side: usize) -> &mut Pcg64;
+    fn chance(&mut self) -> &mut Pcg64;
+}
+
+impl Draws for Pcg64 {
+    fn policy(&mut self, _side: usize) -> &mut Pcg64 {
+        self
+    }
+
+    fn chance(&mut self) -> &mut Pcg64 {
+        self
+    }
+}
+
+/// A step's draws from three streams of their own: side 0's policy, side 1's, and chance.
+pub(crate) struct Keyed {
+    pub(crate) policy: [Pcg64; 2],
+    pub(crate) chance: Pcg64,
+}
+
+impl Draws for Keyed {
+    fn policy(&mut self, side: usize) -> &mut Pcg64 {
+        &mut self.policy[side]
+    }
+
+    fn chance(&mut self) -> &mut Pcg64 {
+        &mut self.chance
+    }
+}
+
 /// numpy's `SeedSequence(entropy).generate_state(4, np.uint64)`: the entropy's 32-bit words
 /// (little end first; 0 is one word) mixed into a pool of four, then four words made from it.
 fn seed_sequence_state(entropy: &[u64]) -> [u64; 4] {

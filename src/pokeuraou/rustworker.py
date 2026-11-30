@@ -365,7 +365,7 @@ def board_config(  # noqa: PLR0913 - the board's settings
         return {"species": s.species, "ability": s.ability, "item": s.item, "nature": s.nature,
                 "sp": dict(s.sp), "moves": list(s.moves)}
 
-    return {
+    config = {
         "mode": "board",
         "regulation": str(repo_root() / "configs" / "regulations" / f"{reg.meta.format_id}.json"),
         "seed": int(args.seed),
@@ -396,6 +396,11 @@ def board_config(  # noqa: PLR0913 - the board's settings
         "exactBudget": exact_budget(),
         "records": [_board_template(which, arms, arm_label, pool, args, q_record) for which in (0, 1)],
     }
+    if getattr(args, "keyed_rng", False):
+        # Only when asked: a config without the key is byte for byte the one before it, so a
+        # run resumed across this change is not refused.
+        config["keyedRng"] = True
+    return config
 
 
 def board_command(config: Path, inference: str, games_out: Path, summary: Path, *,

@@ -580,3 +580,59 @@ def test_a_lock_left_by_a_dead_process_is_taken_over(pool, served, tmp_path) -> 
     assert worker.returncode == 0, stderr
     assert _selection_counts(stderr)[0] == 2
     assert len(_records(tmp_path / "games.jsonl")) == 1
+
+
+# ------------------------------------------------------------- --keyed-rng (common random numbers)
+
+
+def _keyed_draws(records: dict, seed: int) -> tuple[int, int]:
+    """(reproduced, not) over every move's and replacement's two policy draws: the chosen action
+    is numpy's `choice` from `default_rng([seed, game, 2, turn, side])` for a move and
+    `[seed, game, 4, turn, k, side]` for the k-th replacement phase met at a turn
+    (`playgame.rs`'s `KeyedRng`)."""
+    ok = bad = 0
+    for (game, _seat), record in records.items():
+        met: dict[int, int] = {}
+        for d in record["decisions"]:
+            if d.get("kind") not in ("move", "replacement"):
+                continue
+            turn = int(d["turn"])
+            if d["kind"] == "move":
+                keys = [[seed, game, 2, turn, side] for side in (0, 1)]
+            else:
+                k = met.get(turn, 0)
+                met[turn] = k + 1
+                keys = [[seed, game, 4, turn, k, side] for side in (0, 1)]
+            for side, (actions, policy, chosen) in enumerate((
+                (d["ownActions"], d["ownPolicy"], d["ownChosen"]),
+                (d["foeActions"], d["foePolicy"], d["foeChosen"]),
+            )):
+                p = np.asarray(policy, dtype=np.float64)
+                at = int(np.random.default_rng(keys[side]).choice(len(p), p=p / p.sum()))
+                ok, bad = (ok + 1, bad) if actions[at] == chosen else (ok, bad + 1)
+    return ok, bad
+
+
+def test_keyed_rng_draws_each_turn_from_its_own_stream(pool, served, tmp_path) -> None:  # noqa: ANN001, F811
+    """`--keyed-rng`: every policy draw of both seats is the first `random()` of the stream named
+    by (seed, game, turn, side), so the two seats of a game draw turn t alike whatever they drew
+    before; the same seed plays the same games. The control: the one generator's draws (no
+    flag, and no `keyedRng` in the config) are not those."""
+    keyed_flags = [*_flags(Path(pool.path), served, tmp_path / "k", "leaves"), "--keyed-rng"]
+    keyed, config, stderr = _rust_board(keyed_flags, _mkdir(tmp_path / "k"), served)
+    assert config["keyedRng"] is True and "rng keyed" in stderr, stderr
+    ok, bad = _keyed_draws(keyed, 4581)
+    assert ok > 0 and bad == 0, (ok, bad)
+    again, _, _ = _rust_board(keyed_flags, _mkdir(tmp_path / "k2"), served)
+    for key, record in keyed.items():
+        assert _without_clock(again[key]) == _without_clock(record), key
+
+    plain, config, stderr = _rust_board(_flags(Path(pool.path), served, tmp_path / "p", "leaves"),
+                                        _mkdir(tmp_path / "p"), served)
+    assert "keyedRng" not in config and "rng sequential" in stderr, stderr
+    assert _keyed_draws(plain, 4581)[1] > 0
+
+
+def _mkdir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path

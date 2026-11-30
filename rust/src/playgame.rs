@@ -27,8 +27,17 @@
 //! step is one the port does not do the way Python does (`handoff`, with the reason). A handoff
 //! is made before the step draws anything or records anything, so the caller plays that step
 //! itself from the same state, its generator exactly where the steps before left it.
+//!
+//! `"keyed": { "seed": S, "game": G }` (a board's `--keyed-rng`) replaces the one generator with
+//! streams named by what they draw (`KeyedRng`): turn `t`'s policy draw of side `s` from
+//! `default_rng([S, G, 2, t, s])`, its chance draws (the turn and any self-switch chain in it)
+//! from `[S, G, 3, t]`; the `k`-th replacement phase met at turn `t` from `[S, G, 4, t, k, s]`
+//! and `[S, G, 5, t, k]`. Each draw is still uniform and independent of everything drawn before
+//! it, so one game is distributed as before; what changes is that two games of one board pair
+//! whose earlier turns drew differently still draw turn `t` from the same streams (common random
+//! numbers). The generator handed over is then neither read nor moved.
 
-use crate::advance::{advance_sampled, choice, Pcg64};
+use crate::advance::{advance_sampled, choice, Draws, Keyed, Pcg64};
 use crate::encode::Encoder;
 use crate::hiddenbench::{step_of, Item};
 use crate::legal;
@@ -50,6 +59,61 @@ pub fn play_game(reg: &Reg, encoder: &Encoder, value: &Value) -> Value {
     match run(reg, encoder, value) {
         Ok(answer) | Err(answer) => answer,
     }
+}
+
+/// The streams of `--keyed-rng` (the module's doc): a step's draws named by the board's seed, the
+/// game, what is drawn and when, never by how many draws came before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyedRng {
+    pub(crate) seed: u64,
+    pub(crate) game: u64,
+}
+
+impl KeyedRng {
+    const MOVE_POLICY: u64 = 2;
+    const MOVE_CHANCE: u64 = 3;
+    const PHASE_POLICY: u64 = 4;
+    const PHASE_CHANCE: u64 = 5;
+
+    fn from_json(value: &Value) -> Result<Option<KeyedRng>, String> {
+        match value.get("keyed").filter(|k| !k.is_null()) {
+            None => Ok(None),
+            Some(k) => Ok(Some(KeyedRng {
+                seed: k["seed"].as_u64().ok_or("`keyed` without a seed")?,
+                game: k["game"].as_u64().ok_or("`keyed` without a game")?,
+            })),
+        }
+    }
+
+    fn stream(&self, parts: &[u64]) -> Pcg64 {
+        let mut entropy = vec![self.seed, self.game];
+        entropy.extend_from_slice(parts);
+        Pcg64::seeded(&entropy)
+    }
+
+    /// The move node of turn `turn`: each side's policy draw, and the turn's chance.
+    pub(crate) fn move_draws(&self, turn: u64) -> Keyed {
+        Keyed {
+            policy: [self.stream(&[Self::MOVE_POLICY, turn, 0]), self.stream(&[Self::MOVE_POLICY, turn, 1])],
+            chance: self.stream(&[Self::MOVE_CHANCE, turn]),
+        }
+    }
+
+    /// The `k`-th replacement phase met at turn `turn` (0 the first).
+    pub(crate) fn phase_draws(&self, turn: u64, k: u64) -> Keyed {
+        Keyed {
+            policy: [
+                self.stream(&[Self::PHASE_POLICY, turn, k, 0]),
+                self.stream(&[Self::PHASE_POLICY, turn, k, 1]),
+            ],
+            chance: self.stream(&[Self::PHASE_CHANCE, turn, k]),
+        }
+    }
+}
+
+/// A position's turn as a stream's key (a turn is never negative).
+fn turn_key(pos: &Position) -> u64 {
+    pos.turn.max(0) as u64
 }
 
 /// Why a step is left to the caller, and the answer that says so.
@@ -222,6 +286,9 @@ fn solved_side(answer: &Value, side: usize) -> Result<(Vec<f64>, f64), String> {
 fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
     let fault = |e: String| json!({ "fault": e });
     let mut rng = Pcg64::from_json(&value["rng"]).ok_or_else(|| fault("playGame without a PCG64 state".into()))?;
+    let keyed = KeyedRng::from_json(value).map_err(fault)?;
+    // (turn, replacement phases met at it so far): the `k` of a phase's keyed streams.
+    let mut phases: (u64, u64) = (u64::MAX, 0);
     let mut context = Context::from_json(&value["context"]).map_err(fault)?;
     let hidden = context.hidden.as_ref().ok_or_else(|| fault("playGame without a hidden bench".into()))?;
     // IKA-458 stage 3.7 (boards): `nodes` is each side's own node -- its leaf, its Q, its executable
@@ -258,7 +325,17 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
         }
         crate::held::forget_kept();
         let deciding = if joint { Deciding::Joint(&args, &bases[0]) } else { Deciding::Sides(&sides) };
-        match one_step(reg, encoder, &mut context, deciding, &exact, game, &leads, &mut pos, &mut seen, &mut rng) {
+        let draws = match keyed {
+            None => StepDraws::One(&mut rng),
+            Some(k) => {
+                let turn = turn_key(&pos);
+                if phases.0 != turn {
+                    phases = (turn, 0);
+                }
+                StepDraws::Keyed(k, &mut phases.1)
+            }
+        };
+        match one_step(reg, encoder, &mut context, deciding, &exact, game, &leads, &mut pos, &mut seen, draws) {
             Ok(Done::Event(event, advanced)) => {
                 if advanced {
                     turns = Some(pos.turn);
@@ -295,6 +372,13 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
         "seen": seen,
         "rng": rng.to_json_full(),
     }))
+}
+
+/// Where one step draws from: the game's one generator (moved on only when the step is taken),
+/// or the keyed streams with the count of replacement phases already met at this turn.
+enum StepDraws<'r> {
+    One(&'r mut Pcg64),
+    Keyed(KeyedRng, &'r mut u64),
 }
 
 enum Done {
@@ -367,7 +451,7 @@ fn one_step(
     leads: &[Option<Vec<String>>; 2],
     pos: &mut Position,
     seen: &mut [Vec<String>; 2],
-    rng: &mut Pcg64,
+    draws: StepDraws,
 ) -> Result<Done, Handoff> {
     #[cfg(feature = "count-resolves")]
     crate::dupcount::next_decision();
@@ -380,9 +464,17 @@ fn one_step(
     }
     let owed = replacements_needed(pos);
     if owed.iter().flatten().any(|o| *o) {
-        let mut trial = rng.clone();
-        let (answer, after) = crate::replacephase::phase_core(reg, encoder, context, pos, &mut trial, &step)
-            .map_err(|failed| Handoff::of(format!("replacement: {failed}")))?;
+        let phased = match &draws {
+            StepDraws::One(rng) => {
+                let mut trial = (**rng).clone();
+                crate::replacephase::phase_core(reg, encoder, context, pos, &mut trial, &step).map(|got| (got, Some(trial)))
+            }
+            StepDraws::Keyed(keyed, met) => {
+                let mut streams = keyed.phase_draws(turn_key(pos), **met);
+                crate::replacephase::phase_core(reg, encoder, context, pos, &mut streams, &step).map(|got| (got, None))
+            }
+        };
+        let ((answer, after), trial) = phased.map_err(|failed| Handoff::of(format!("replacement: {failed}")))?;
         let decision = replacement_decision(pos, &step, &answer)
             .map_err(|why| Handoff::of(format!("replacement record: {why}")))?;
         let event = json!({
@@ -392,7 +484,10 @@ fn one_step(
             "answer": answer,
             "decision": decision,
         });
-        *rng = trial;
+        match draws {
+            StepDraws::One(rng) => *rng = trial.expect("the one generator's trial"),
+            StepDraws::Keyed(_, met) => *met += 1,
+        }
         *seen = [step.seen[0].clone(), step.seen[1].clone()];
         *pos = after;
         lap(1, &mut lapped);
@@ -423,13 +518,21 @@ fn one_step(
     }
 
     // `_sample_index` of side 0's strategy, then side 1's; a draw numpy would not make is Python's.
-    let mut trial = rng.clone();
     if sum_f64(&own_strategy) <= 0.0 || sum_f64(&foe_strategy) <= 0.0 {
         return Err(Handoff::of("a strategy with no mass"));
     }
-    let own_at = choice(&own_strategy, &mut trial).map_err(Handoff::of)?;
+    let (mut one, mut streams) = match &draws {
+        StepDraws::One(rng) => (Some((**rng).clone()), None),
+        StepDraws::Keyed(keyed, _) => (None, Some(keyed.move_draws(turn_key(pos)))),
+    };
+    let trial: &mut dyn Draws = match (&mut one, &mut streams) {
+        (Some(rng), _) => rng,
+        (None, Some(keyed)) => keyed,
+        (None, None) => unreachable!("one source of draws"),
+    };
+    let own_at = choice(&own_strategy, trial.policy(0)).map_err(Handoff::of)?;
     #[allow(unused_mut)]
-    let mut foe_at = choice(&foe_strategy, &mut trial).map_err(Handoff::of)?;
+    let mut foe_at = choice(&foe_strategy, trial.policy(1)).map_err(Handoff::of)?;
     if cfg!(feature = "ika458-play-control") {
         foe_at = (foe_at + 1) % kept[1].len();
     }
@@ -442,7 +545,7 @@ fn one_step(
     // IKA-469: the turn is drawn chance by chance along one path, and only that path is
     // resolved (`resolve::sample_turn`). Before, every branch was built and one drawn.
     lap(3, &mut lapped);
-    let advanced = advance_sampled(reg, encoder, pos, &chosen, *exact, Some(context), &mut trial)
+    let advanced = advance_sampled(reg, encoder, pos, &chosen, *exact, Some(context), trial.chance())
         .map_err(|failed| Handoff::of(format!("advance: {failed}")))?;
     lap(4, &mut lapped);
     MOVES.fetch_add(1, Ordering::Relaxed);
@@ -500,7 +603,9 @@ fn one_step(
     if let Some(chain) = &advanced.chain {
         event["chain"] = chain.to_json();
     }
-    *rng = trial;
+    if let (StepDraws::One(rng), Some(moved)) = (draws, one) {
+        *rng = moved;
+    }
     *seen = [step.seen[0].clone(), step.seen[1].clone()];
     lap(5, &mut lapped);
     match advanced.position {
@@ -735,4 +840,63 @@ fn decide_sides(
         used,
         side_seconds,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// numpy 2.x: `default_rng(key)`'s first two `random()`s for each key the streams use.
+    #[test]
+    fn keyed_streams_are_numpy_s_default_rng_of_their_key() {
+        let keyed = KeyedRng { seed: 4581, game: 7 };
+        let two = |rng: &mut Pcg64| [rng.next_double(), rng.next_double()];
+        let mut moved = keyed.move_draws(3);
+        assert_eq!(two(&mut moved.policy[0]), [0.5533695901333773, 0.37175984856853417]);
+        assert_eq!(two(&mut moved.policy[1]), [0.7898453384773773, 0.6314386652672469]);
+        assert_eq!(two(&mut moved.chance), [0.2874240662886842, 0.25353454682828036]);
+        let mut phased = keyed.phase_draws(3, 1);
+        assert_eq!(two(&mut phased.policy[0]), [0.16440321159336446, 0.7058759457669712]);
+        assert_eq!(two(&mut phased.chance), [0.949631798632332, 0.3702299513787455]);
+    }
+
+    /// The point of the keys: turn t's streams are the same however many draws came before,
+    /// and every (what, when) names a stream of its own.
+    #[test]
+    fn a_turn_s_streams_do_not_depend_on_earlier_draws_and_never_repeat() {
+        let keyed = KeyedRng { seed: 77, game: 12 };
+        let first = |rng: &Pcg64| rng.clone().next_double();
+        let mut drawn = Vec::new();
+        for turn in 0..30 {
+            let mut early = keyed.move_draws(turn);
+            for _ in 0..(turn * 7) {
+                early.chance.next_double();
+            }
+            let again = keyed.move_draws(turn);
+            assert_eq!(first(&again.chance), first(&keyed.move_draws(turn).chance));
+            drawn.extend([first(&again.policy[0]), first(&again.policy[1]), first(&again.chance)]);
+            for k in 0..3 {
+                let phase = keyed.phase_draws(turn, k);
+                drawn.extend([first(&phase.policy[0]), first(&phase.policy[1]), first(&phase.chance)]);
+            }
+        }
+        let mut sorted = drawn.clone();
+        sorted.sort_by(f64::total_cmp);
+        sorted.dedup();
+        assert_eq!(sorted.len(), drawn.len(), "two keys gave one stream");
+        // The control: another game's streams are other streams.
+        let other = KeyedRng { seed: 77, game: 13 };
+        assert_ne!(first(&other.move_draws(5).chance), first(&keyed.move_draws(5).chance));
+    }
+
+    #[test]
+    fn keyed_is_read_only_when_given() {
+        assert_eq!(KeyedRng::from_json(&json!({})).unwrap(), None);
+        assert_eq!(KeyedRng::from_json(&json!({ "keyed": null })).unwrap(), None);
+        assert_eq!(
+            KeyedRng::from_json(&json!({ "keyed": { "seed": 5, "game": 9 } })).unwrap(),
+            Some(KeyedRng { seed: 5, game: 9 })
+        );
+        assert!(KeyedRng::from_json(&json!({ "keyed": { "seed": 5 } })).is_err());
+    }
 }

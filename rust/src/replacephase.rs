@@ -87,7 +87,7 @@ pub(crate) fn phase_core(
     encoder: &Encoder,
     context: &Context,
     pos: &Position,
-    rng: &mut Pcg64,
+    rng: &mut impl crate::advance::Draws,
     step: &crate::hiddenbench::Step,
 ) -> Result<(Value, Position), Value> {
     let fault = |e: String| json!({ "fault": e });
@@ -170,7 +170,7 @@ pub(crate) fn phase_core(
         if sum_f64(&strategies[side]) <= 0.0 {
             return Err(fault("a strategy with no mass".into()));
         }
-        picked[side] = choice(&strategies[side], rng).map_err(fault)?;
+        picked[side] = choice(&strategies[side], rng.policy(side)).map_err(fault)?;
     }
     if cfg!(feature = "ika458-phase-control") {
         for side in 0..2 {
@@ -183,7 +183,7 @@ pub(crate) fn phase_core(
     let (after, notes) = replacement_phase_drawn(reg, pos, chosen, |weights| {
         let total = sum_of(weights.iter().copied());
         let p: Vec<f64> = weights.iter().map(|w| w / total).collect();
-        choose_p(&p, &mut *rng)
+        choose_p(&p, rng.chance())
     })
     .map_err(fault)?;
     PHASES.fetch_add(1, Ordering::Relaxed);
@@ -201,7 +201,7 @@ pub(crate) fn phase_core(
         "position": after.to_json(),
         "needed": replacements_needed(&after),
         "notes": notes.into_iter().collect::<Vec<_>>(),
-        "rng": rng.to_json_full(),
+        "rng": rng.chance().to_json_full(),
         "fills": fills,
         "lps": lps,
         "served": stats

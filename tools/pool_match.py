@@ -231,6 +231,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--seed", type=int, default=77)
     ap.add_argument("--games", type=int, default=100, help="games per seat (not in the config)")
     ap.add_argument("--max-turns", type=int, default=MAX_TURNS)
+    ap.add_argument("--keyed-rng", action="store_true",
+                    help="common random numbers across a game's two seats: each turn's policy "
+                    "draws and chance draws come from streams named by (seed, game, turn, side), "
+                    "not from one generator whose position depends on every earlier draw. A "
+                    "single game is distributed as before; the two seats stay coupled after they "
+                    "first play differently. Default: off (the one generator)")
     ap.add_argument("--games-out", type=Path, default=None,
                     help="where the games go; only places the default selection stores")
     ap.add_argument("--rust-config", type=Path, required=True,
