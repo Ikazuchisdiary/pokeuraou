@@ -1,4 +1,4 @@
-//! IKA-461: the inference server in Rust (`pokeuraou-damage inference-server`).
+//! IKA-461: the inference server in Rust (`pokeuraou-engine inference-server`).
 //!
 //! It answers the protocol of `tools/inference_server.py` / `src/pokeuraou/inference.py`:
 //! one JSON line per request over a socket, the arrays and the answers in a named shared

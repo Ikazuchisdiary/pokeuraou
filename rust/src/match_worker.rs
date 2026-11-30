@@ -1,4 +1,4 @@
-//! IKA-458 stage 3.7: the board's worker as this executable (`pokeuraou-damage pool-match-worker`).
+//! IKA-458 stage 3.7: the board's worker as this executable (`pokeuraou-engine pool-match-worker`).
 //!
 //! `tools/pool_match.py` played a board's games in Python: per queue index `i` it played game
 //! `i // 2` with the tested arm at side `i % 2` (`poolplay.pool_match_game`), each arm with its own
@@ -21,7 +21,7 @@
 //! queue, the inference servers, the games file and the summary file.
 //!
 //! ```text
-//! pokeuraou-damage pool-match-worker --config C --inference HOST:PORT [--baseline-inference HOST:PORT]
+//! pokeuraou-engine pool-match-worker --config C --inference HOST:PORT [--baseline-inference HOST:PORT]
 //!     --games-out FILE [--out FILE] (--queue HOST:PORT | --first-index K --indices N)
 //! ```
 
@@ -244,7 +244,7 @@ fn run(args: &[String]) -> Result<(), String> {
             arm.limit,
             if arm.store.is_some() { "solved" } else { "uniform" },
             if arm.store.is_some() { "solved" } else { "uniform" },
-            arm.node["binary"].as_str().map(|b| format!(" / port {}", crate::armexe::fingerprint(b))).unwrap_or_default(),
+            arm.node["binary"].as_str().map(|b| format!(" / port {}", crate::candidate_exe::fingerprint(b))).unwrap_or_default(),
         );
     }
 
@@ -728,7 +728,7 @@ fn report(ctx: &Run, stats: &Stats, label: &str, elapsed: f64, out: Option<&str>
         stats.solve_seconds,
         stats.loaded,
         stats.reused,
-        crate::armexe::ASKED.load(std::sync::atomic::Ordering::Relaxed),
+        crate::candidate_exe::ASKED.load(std::sync::atomic::Ordering::Relaxed),
     );
     Ok(())
 }

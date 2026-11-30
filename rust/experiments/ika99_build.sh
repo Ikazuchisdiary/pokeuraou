@@ -9,7 +9,7 @@
 #   native    -C target-cpu=native (znver5 on this machine: AVX-512)
 #   introll   --features int-rolls (the 16 rolls without the f64 round trip)
 #
-# Each arm lands at <out-dir>/pokeuraou-damage-<arm>[.exe]. The out dir is the caller's so
+# Each arm lands at <out-dir>/pokeuraou-engine-<arm>[.exe]. The out dir is the caller's so
 # that nothing here writes rust/target, which the node bridge and other sessions read.
 set -euo pipefail
 
@@ -42,6 +42,6 @@ for arm in "$@"; do
     RUSTFLAGS="$flags" cargo build --release --quiet \
         --manifest-path "$rust/Cargo.toml" \
         --target-dir "$out/target-$arm" "${features[@]}"
-    cp "$out/target-$arm/release/pokeuraou-damage$exe" "$out/pokeuraou-damage-$arm$exe"
+    cp "$out/target-$arm/release/pokeuraou-engine$exe" "$out/pokeuraou-engine-$arm$exe"
 done
-ls -l "$out"/pokeuraou-damage-*
+ls -l "$out"/pokeuraou-engine-*

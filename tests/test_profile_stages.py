@@ -65,9 +65,9 @@ def test_process_role_reads_the_command_line(tool: Any) -> None:
         == "inference_server.py"
     assert tool.process_role("python.exe", ["python", "/x/tools/selfplay.py", "--queue"]) \
         == "selfplay.py"
-    assert tool.process_role("pokeuraou-damage.exe", []) == "pokeuraou-damage.exe"
+    assert tool.process_role("pokeuraou-engine.exe", []) == "pokeuraou-engine.exe"
     # IKA-461: the same exe as the inference server is its own role.
-    assert tool.process_role("pokeuraou-damage.exe", ["x/pokeuraou-damage.exe", "inference-server"]) \
+    assert tool.process_role("pokeuraou-engine.exe", ["x/pokeuraou-engine.exe", "inference-server"]) \
         == "rust-inference-server"
     assert tool.process_role("python.exe", ["python", "-c", "pass"]) == "python.exe"
 
@@ -303,13 +303,13 @@ def test_steady_reads_between_the_shares(tool: Any) -> None:
     """A start-up of 10 s with nothing written, then 10 games a second at 2 CPU s a game."""
     trace = [(float(t), 0, {"selfplay.py": 1.0 * t}) for t in range(11)]
     trace += [
-        (10.0 + t, 10 * t, {"selfplay.py": 10.0 + 20.0 * t, "pokeuraou-damage.exe": 5.0 * t})
+        (10.0 + t, 10 * t, {"selfplay.py": 10.0 + 20.0 * t, "pokeuraou-engine.exe": 5.0 * t})
         for t in range(1, 11)
     ]
     found = tool.steady(trace)
     assert found["games_per_minute"] == pytest.approx(600.0)
     assert found["cpu_per_game"]["selfplay.py"] == pytest.approx(2.0)
-    assert found["cpu_per_game"]["pokeuraou-damage.exe"] == pytest.approx(0.5)
+    assert found["cpu_per_game"]["pokeuraou-engine.exe"] == pytest.approx(0.5)
     assert found["busy_cores"] == pytest.approx(25.0)
     # Control: read over the whole run, the start-up drags the rate down -- which is what
     # the 10%..90% window is for.

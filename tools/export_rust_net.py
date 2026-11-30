@@ -1,6 +1,6 @@
 """Writes trained value nets (`.pt`) as the `.rnet` files the Rust inference server reads.
 
-IKA-461. The Rust server (`pokeuraou-damage inference-server`) has its own forward pass, so
+IKA-461. The Rust server (`pokeuraou-engine inference-server`) has its own forward pass, so
 the weights cross as raw float32 and a header (`pokeuraou.rustnet`). One file in, one file
 out; an existing output whose source hash is the input's is left alone.
 

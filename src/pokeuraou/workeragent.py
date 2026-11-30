@@ -38,7 +38,7 @@ ROOT = repo_root()
 #: server's role between the two inference addresses of a board): not part of the agent.
 PER_RUN = ("address", "shm", "role")
 #: The node keys the Rust workers set or change after reading a config (`worker.rs` sets the
-#: servers' addresses and blocks; `boardworker.rs` sets the servers, the widths and an arm's
+#: servers' addresses and blocks; `match_worker.rs` sets the servers, the widths and an arm's
 #: other executable). `rust_node_writes` looks for others in the sources, as a marker only.
 RUST_NODE_FILLS = frozenset({"server", "qServer", "widths", "binary", "regulation"})
 #: The keys compared nowhere, each with why. Everything else of both configs is compared.
@@ -257,7 +257,7 @@ def generation_view(generation: dict[str, Any]) -> dict[str, Any]:
 
 def board_view(board: dict[str, Any], k: int) -> dict[str, Any]:
     """Board arm ``k`` in generation's shape: the board's keys without those compared nowhere, per
-    side the servers `boardworker.rs` hands `playGame` (the config's servers, the arm's leaf; the
+    side the servers `match_worker.rs` hands `playGame` (the config's servers, the arm's leaf; the
     leaf's buffer as `value`, the arm's Q server as `q`), the arm's node filled as the worker fills
     it (its leaf's and Q's servers, its width in both seats; the leaf server without
     `netScoresEnds` and `encoding`, which the worker drops), and the arm's selection store and tag.
@@ -277,7 +277,7 @@ def board_view(board: dict[str, Any], k: int) -> dict[str, Any]:
     node = dict(arm.get("node") or {})
     server = _server(leaf_server)
     if isinstance(server, dict):
-        # `boardworker.rs` drops these two from the leaf server it puts into the node.
+        # `match_worker.rs` drops these two from the leaf server it puts into the node.
         server = {key: v for key, v in server.items() if key not in ("netScoresEnds", "encoding")}
     node["server"] = server
     node["qServer"] = _server(q_server)
@@ -334,10 +334,10 @@ def rust_node_writes(texts: dict[str, str] | None = None) -> list[str]:
     """Node keys the Rust workers write that are not in `RUST_NODE_FILLS`, as problems. A marker,
     not a proof: it reads the source text, so a write through an alias, `get_mut`, `pointer_mut` or
     a node built elsewhere is found only where it names `node` or `nodes` as below. ``texts``
-    stands in for the sources (a control); None reads worker.rs and boardworker.rs."""
+    stands in for the sources (a control); None reads worker.rs and match_worker.rs."""
     if texts is None:
         texts = {name: (ROOT / "rust" / "src" / name).read_bytes().decode("utf-8")
-                 for name in ("worker.rs", "boardworker.rs")}
+                 for name in ("worker.rs", "match_worker.rs")}
     problems = []
     write = r'\bnode\s*\[\s*"(\w+)"\s*\](?:\s*\[[^\]]*\])*\s*=(?!=)'
     for name, text in texts.items():

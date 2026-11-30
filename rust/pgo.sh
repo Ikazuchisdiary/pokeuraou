@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# IKA-100: a profile-guided build of pokeuraou-damage on this machine. Off by default --
-# nothing reads what this writes unless it is pointed at with POKEURAOU_RUST_NODE_BIN.
+# IKA-100: a profile-guided build of pokeuraou-engine on this machine. Off by default --
+# nothing reads what this writes unless it is pointed at with POKEURAOU_ENGINE_BIN.
 #
 #     PYTHON=<interpreter> rust/pgo.sh <out-dir> [turns.json] [games-dir] [train-positions]
 #
@@ -13,10 +13,10 @@
 # llvm-tools`, the same LLVM as rustc, so it reads the .profraw this rustc writes.
 #
 # Three binaries land in <out-dir>:
-#   pokeuraou-damage-llvm.exe     gnullvm, no PGO: the control, so the target change alone
+#   pokeuraou-engine-llvm.exe     gnullvm, no PGO: the control, so the target change alone
 #                                 is measured apart from the profile
-#   pokeuraou-damage-pgogen.exe   instrumented; writes <out-dir>/profraw/*.profraw
-#   pokeuraou-damage-pgo.exe      built with the merged profile
+#   pokeuraou-engine-pgogen.exe   instrumented; writes <out-dir>/profraw/*.profraw
+#   pokeuraou-engine-pgo.exe      built with the merged profile
 #
 # Training: every case of turns.json once, then the first [train-positions] (36) recorded
 # nodes of [games-dir] at width 12 through the node process (tools/bench_ika99.py train).
@@ -57,7 +57,7 @@ build() {
     echo "== $name  RUSTFLAGS='$flags'"
     RUSTFLAGS="$flags" cargo build --release --quiet \
         --manifest-path "$rust/Cargo.toml" --target "$target" --target-dir "$out/target-$name"
-    cp "$out/target-$name/$target/release/pokeuraou-damage.exe" "$out/pokeuraou-damage-$name.exe"
+    cp "$out/target-$name/$target/release/pokeuraou-engine.exe" "$out/pokeuraou-engine-$name.exe"
 }
 
 build llvm ""
@@ -69,13 +69,13 @@ reg="$repo/configs/regulations/$format.json"
 echo "== training: $turns ($format)"
 # In a scratch directory: `turns` writes refused.json into its cwd.
 mkdir -p "$out/train-cwd"
-(cd "$out/train-cwd" && "$out/pokeuraou-damage-pgogen.exe" turns "$reg" "$turns" | tail -1)
+(cd "$out/train-cwd" && "$out/pokeuraou-engine-pgogen.exe" turns "$reg" "$turns" | tail -1)
 echo "== training: $train nodes of $games"
 PYTHONPATH="$repo/src" "$python" "$repo/tools/bench_ika99.py" train \
-    --arm "pgogen=$outw/pokeuraou-damage-pgogen.exe" \
+    --arm "pgogen=$outw/pokeuraou-engine-pgogen.exe" \
     --games-dir "$games" --train-positions "$train"
 
 "$profdata" merge -o "$outw/pgo.profdata" "$outw/profraw"
 ls -l "$out/profraw" "$out/pgo.profdata"
 build pgo "-Cprofile-use=$outw/pgo.profdata"
-ls -l "$out"/pokeuraou-damage-*.exe
+ls -l "$out"/pokeuraou-engine-*.exe

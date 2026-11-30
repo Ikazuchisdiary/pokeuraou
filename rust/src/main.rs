@@ -67,8 +67,8 @@ mod replacenode;
 mod replacephase;
 mod resolve;
 mod resolvebench;
-mod armexe;
-mod boardworker;
+mod candidate_exe;
+mod match_worker;
 mod qfeatures;
 mod qmenus;
 mod score;
@@ -149,7 +149,7 @@ fn main() {
         // IKA-458 stage 3.7: the generation worker.
         Some("selfplay-worker") => worker::main(&args[2..]),
         // The board's worker (`tools/match_queue.py --pool`).
-        Some("pool-match-worker") => boardworker::main(&args[2..]),
+        Some("pool-match-worker") => match_worker::main(&args[2..]),
         #[cfg(feature = "lp-dump")]
         Some("lp-bench") => lpbench::main(&args[2..]),
         #[cfg(feature = "lp-dump")]

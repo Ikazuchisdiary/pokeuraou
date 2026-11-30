@@ -23,7 +23,7 @@ particles, so the function only has to answer "who wins from here", and asking i
 represent our uncertainty would duplicate machinery that exists and is tested.
 
 IKA-463 removed this module's game loop (`play_game`): generation's and the board's games are
-the Rust workers' (`rust/src/worker.rs`, `boardworker.rs`). What is left is the record
+the Rust workers' (`rust/src/worker.rs`, `match_worker.rs`). What is left is the record
 (`GameRecord`, `Decision`), the turn-1 position, and the nodes a person's game asks
 (`humanplay`): the menus, the belief, the self-switch and the replacement.
 """

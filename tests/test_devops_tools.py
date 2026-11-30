@@ -66,7 +66,7 @@ def test_priors_fetch_propagates_other_errors(monkeypatch) -> None:
 def test_sources_newer_than_binary(tmp_path: Path, monkeypatch, relative: str) -> None:
     rust = tmp_path / "rust"
     (rust / "src").mkdir(parents=True)
-    binary = rust / "target" / "release" / "pokeuraou-damage"
+    binary = rust / "target" / "release" / "pokeuraou-engine"
     binary.parent.mkdir(parents=True)
     for name in ("src/main.rs", "src/infer.cu", "src/lib_part.rs", "build.rs", "Cargo.toml", "Cargo.lock"):
         (rust / name).write_bytes(b"x\n")
@@ -78,6 +78,7 @@ def test_sources_newer_than_binary(tmp_path: Path, monkeypatch, relative: str) -
     os.utime(binary, (old + 10, old + 10))
 
     monkeypatch.delenv(rustnode.ENV_BINARY, raising=False)
+    monkeypatch.delenv(rustnode.ENV_BINARY_LEGACY, raising=False)
     monkeypatch.setattr(rustnode, "repo_root", lambda: tmp_path)
     monkeypatch.setattr(rustnode, "binary_path", lambda: binary)
     assert rustnode.sources_newer_than_binary() == []

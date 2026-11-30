@@ -1,4 +1,4 @@
-"""IKA-458 stage 3.7: the board's worker is `pokeuraou-damage pool-match-worker`.
+"""IKA-458 stage 3.7: the board's worker is `pokeuraou-engine pool-match-worker`.
 
 The board's Python loop (`tools/pool_match.py`'s, over `poolplay.pool_match_game`) was removed,
 so these tests hold the Rust board worker by itself, on the tests' own inference server (two
@@ -218,7 +218,7 @@ def test_the_records_keys_are_per_game_or_named_static(pool, served, tmp_path) -
     assert board["arms"][0]["node"] == same
     assert board["exactBudget"] == generation["exactBudget"]
     assert board["maxTurns"] == generation["maxTurns"]
-    per_game = _per_game("boardworker.rs")
+    per_game = _per_game("match_worker.rs")
     for template in board["records"]:
         keys = {k for k, _ in template}
         assert per_game <= keys

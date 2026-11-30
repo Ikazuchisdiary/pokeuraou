@@ -100,7 +100,7 @@ runs:
       id: port
       uses: actions/cache/restore@v4
       with:
-        path: rust/target/release/pokeuraou-damage
+        path: rust/target/release/pokeuraou-engine
         key: ${{ steps.keys.outputs.port }}
     # `rustnode` refuses a binary older than `rust/src` (IKA-212), and the checkout wrote
     # the sources just now. The key says the binary is this source's, so it is touched.
@@ -108,7 +108,7 @@ runs:
       if: steps.port.outputs.cache-hit == 'true'
       shell: bash
       run: |
-        touch rust/target/release/pokeuraou-damage
+        touch rust/target/release/pokeuraou-engine
         echo "the port and its cargo test came from the run that saved ${{ steps.keys.outputs.port }}"
     - uses: Swatinem/rust-cache@v2
       if: steps.port.outputs.cache-hit != 'true'
@@ -132,5 +132,5 @@ runs:
         && inputs.save-cache == 'true' && inputs.run-cargo-test == 'true'
       uses: actions/cache/save@v4
       with:
-        path: rust/target/release/pokeuraou-damage
+        path: rust/target/release/pokeuraou-engine
         key: ${{ steps.keys.outputs.port }}

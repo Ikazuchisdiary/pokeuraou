@@ -1,8 +1,8 @@
-"""Writes the config of an M-C board's worker, `pokeuraou-damage pool-match-worker` (IKA-259, IKA-458).
+"""Writes the config of an M-C board's worker, `pokeuraou-engine pool-match-worker` (IKA-259, IKA-458).
 
 M-C has no own side: generation draws both seats from the pool's 65 teams and solves each
 pair's selection with the leaf where the game starts (IKA-81). A board is that game with two
-agents in it. The games are played by the Rust worker (`rust/src/boardworker.rs`);
+agents in it. The games are played by the Rust worker (`rust/src/match_worker.rs`);
 `tools/match_queue.py` runs this once per board to turn the flags into the JSON every worker
 reads (`pokeuraou.rustworker.board_config`). The Python loop that played them here was
 removed in IKA-458 stage 3.7, with the research flags only it played (a leaf loaded here, the

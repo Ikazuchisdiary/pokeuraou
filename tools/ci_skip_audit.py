@@ -67,8 +67,8 @@ def _oracle_built() -> bool:
 
 def _rust_built() -> bool:
     release = ROOT / "rust" / "target" / "release"
-    return (release / "pokeuraou-damage").exists() or (
-        release / "pokeuraou-damage.exe"
+    return (release / "pokeuraou-engine").exists() or (
+        release / "pokeuraou-engine.exe"
     ).exists()
 
 
@@ -139,7 +139,7 @@ CLASSES: tuple[Class, ...] = (
         re.compile(
             r"no Rust binary at|the shared path is only taken with the port"
         ),
-        "rust/target/release/pokeuraou-damage; `cargo build --release`. Since IKA-210 the "
+        "rust/target/release/pokeuraou-engine; `cargo build --release`. Since IKA-210 the "
         "suite fails instead of skipping without it, so a match here is a test that still "
         "skips -- it should fail -- and the class cannot be declared absent",
         probe=_rust_built,

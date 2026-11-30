@@ -83,7 +83,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pokeuraou-damage"
+name = "pokeuraou-engine"
 version = "0.1.0"
 dependencies = [
  "cc",

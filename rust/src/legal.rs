@@ -87,7 +87,7 @@ impl Act {
         }
     }
 
-    /// `to_json` read back (IKA-458: the menus another executable built, `armexe.rs`).
+    /// `to_json` read back (IKA-458: the menus another executable built, `candidate_exe.rs`).
     pub fn from_json(value: &serde_json::Value) -> Option<Act> {
         let slot = value.get(1)?.as_u64()? as usize;
         match value.get(0)?.as_str()? {

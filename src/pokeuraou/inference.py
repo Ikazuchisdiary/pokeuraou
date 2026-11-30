@@ -179,7 +179,7 @@ def start_server(
 ) -> tuple[Any, str]:
     """Start the inference server as a child process: (the process, its address).
 
-    It is `pokeuraou-damage inference-server` (`rustnet.server_command`: the nets exported as
+    It is `pokeuraou-engine inference-server` (`rustnet.server_command`: the nets exported as
     `.rnet` files beside ``log``, run on the card by cudarc, IKA-461). It needs a CUDA card; the
     Python server (`tools/inference_server.py`) is gone (IKA-460). For a tool that wants one
     server for its own processes (`time_match --served`). The address is

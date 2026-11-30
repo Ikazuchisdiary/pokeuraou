@@ -1,4 +1,4 @@
-//! IKA-458 stage 3.7: the generation worker as this executable (`pokeuraou-damage selfplay-worker`).
+//! IKA-458 stage 3.7: the generation worker as this executable (`pokeuraou-engine selfplay-worker`).
 //!
 //! `tools/selfplay.py --pool` was a Python process that, for each game the queue handed it,
 //! asked a port process to prepare the game (`prepGame`), solved a pair's selection game with
@@ -15,7 +15,7 @@
 //! the command line: the queue, the inference server and the output file.
 //!
 //! ```text
-//! pokeuraou-damage selfplay-worker --config C --inference HOST:PORT --out FILE
+//! pokeuraou-engine selfplay-worker --config C --inference HOST:PORT --out FILE
 //!     (--queue HOST:PORT | --first-game K --games N) [--threads T]
 //! ```
 //!

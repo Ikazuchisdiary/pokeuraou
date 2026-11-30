@@ -17,7 +17,7 @@ choice, and which volatiles the encoder did not recognise. A volatile in the `ot
 bucket is a feature the network cannot see, so the count is worth reading rather than
 discovering later as unexplained error.
 
-The per-game loop runs in the port (`pokeuraou-damage encode-games`, IKA-347): reading the
+The per-game loop runs in the port (`pokeuraou-engine encode-games`, IKA-347): reading the
 JSON, rebuilding the positions and encoding them were 85% of the 225 seconds
 `data/selfplay-mc0` took here, and the arrays it hands back are the same bytes this file's
 own loop writes (`--engine python`, kept as the reference the port is compared against).

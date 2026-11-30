@@ -586,7 +586,7 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
         print(f"  inference: {', '.join(served_at)} (workers hold no model)",
               file=sys.stderr, flush=True)
 
-    # IKA-458 stage 3.7: the workers are `pokeuraou-damage pool-match-worker`. The flags are read
+    # IKA-458 stage 3.7: the workers are `pokeuraou-engine pool-match-worker`. The flags are read
     # once, by tools/pool_match.py, into the config every worker reads. Which worker lands on
     # which server does not affect any answer: requests are never merged.
     if not served_at:
@@ -641,7 +641,7 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
             print(f"  the earlier run's {runmanifest.MANIFEST} -> {archived.name}",
                   file=sys.stderr, flush=True)
     runmanifest.write_manifest(out_dir, manifest)
-    print(f"  workers: pokeuraou-damage {rustworker.BOARD_SUBCOMMAND} (config {config})",
+    print(f"  workers: pokeuraou-engine {rustworker.BOARD_SUBCOMMAND} (config {config})",
           file=sys.stderr, flush=True)
     baseline_server = (extra[extra.index("--baseline-inference") + 1]
                        if "--baseline-inference" in extra else None)

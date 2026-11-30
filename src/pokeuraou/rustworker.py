@@ -1,7 +1,7 @@
 """IKA-458 stage 3.7: the generation and board workers are the port's executable
-(`rust/src/worker.rs`, `rust/src/boardworker.rs`).
+(`rust/src/worker.rs`, `rust/src/match_worker.rs`).
 
-`pokeuraou-damage selfplay-worker` plays a queue's games itself: per game it prepares the game
+`pokeuraou-engine selfplay-worker` plays a queue's games itself: per game it prepares the game
 (`prepGame`), solves a new pair's selection with the leaf, plays it (`playGame`), writes the
 record and tells the queue. The Python loop that did this (`poolplay.generate_pool`,
 `tools/pool_match.py`'s) was removed in stage 3.7. Python keeps what is the same for the whole
@@ -230,7 +230,7 @@ def build_config(  # noqa: PLR0913 - the run's settings
     }
 
 
-#: The board's worker (`rust/src/boardworker.rs`).
+#: The board's worker (`rust/src/match_worker.rs`).
 BOARD_SUBCOMMAND = "pool-match-worker"
 
 
@@ -256,7 +256,7 @@ def _board_template(  # noqa: PLR0913 - one seat's record
     args: Any, q_record: dict[str, Any],  # noqa: ANN401
 ) -> list[list[Any]]:
     """The record `tools/pool_match.py` wrote for a game with the tested arm at side ``which``, in
-    `write_game`'s order, with placeholders for the per-game fields (`boardworker.rs`'s `PER_GAME`)."""
+    `write_game`'s order, with placeholders for the per-game fields (`match_worker.rs`'s `PER_GAME`)."""
     from .payoff import HP_SHARE
     from .poolplay import SOLVED
     from .provenance import provenance

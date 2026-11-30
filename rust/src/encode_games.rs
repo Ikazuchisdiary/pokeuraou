@@ -29,7 +29,7 @@
 //! was for). Anywhere else it stops the run: Python would have read a `NaN` that serde
 //! refuses, and a silently skipped game would be a different dataset.
 //!
-//!     pokeuraou-damage encode-games <regulation.json> [--jobs N] [--limit N]
+//!     pokeuraou-engine encode-games <regulation.json> [--jobs N] [--limit N]
 //!         [--kind K ...] -- <file.jsonl> ...
 //!
 //! Output on stdout: one JSON header line, then the arrays as raw little-endian buffers in

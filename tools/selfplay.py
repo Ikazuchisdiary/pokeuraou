@@ -1,4 +1,4 @@
-"""Writes the config of M-C generation's worker, `pokeuraou-damage selfplay-worker` (IKA-458).
+"""Writes the config of M-C generation's worker, `pokeuraou-engine selfplay-worker` (IKA-458).
 
 `--pool regmc-matchupweb` has no own side: both seats are drawn from the pool's 65 teams
 as a uniform pair of the 2,145 (mirrors included) with a coin for the seats, and each
@@ -222,7 +222,7 @@ def main() -> None:
         "--rust-config",
         type=Path,
         required=True,
-        help="write the config `pokeuraou-damage selfplay-worker` reads for these flags "
+        help="write the config `pokeuraou-engine selfplay-worker` reads for these flags "
         "(IKA-458 stage 3.7; tools/generate_queue.py does this once a run)",
     )
     args = ap.parse_args()

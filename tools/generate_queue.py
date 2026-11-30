@@ -313,7 +313,7 @@ def main() -> None:
         # case of what `match_queue.py` does.
         numbers = range(args.first_game, args.first_game + args.games)
 
-        # IKA-458 stage 3.7: the workers are `pokeuraou-damage selfplay-worker`. The flags are read
+        # IKA-458 stage 3.7: the workers are `pokeuraou-engine selfplay-worker`. The flags are read
         # once, by tools/selfplay.py, into the config every worker reads. Which worker lands on which
         # server changes no answer: requests are never merged.
         from pokeuraou import rustworker
@@ -326,7 +326,7 @@ def main() -> None:
         )
         if made.returncode != 0:
             raise SystemExit(f"the Rust worker's config was not written:\n{made.stdout}")
-        print(f"  workers: pokeuraou-damage {rustworker.SUBCOMMAND} (config {config})",
+        print(f"  workers: pokeuraou-engine {rustworker.SUBCOMMAND} (config {config})",
               file=sys.stderr, flush=True)
         # Provenance for `queue_restart.py merge`: pool, seed and model digests.
         runmanifest.write_manifest(out_dir, runmanifest.build_manifest(

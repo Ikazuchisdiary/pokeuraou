@@ -174,7 +174,7 @@ def test_every_key_but_the_named_ones_is_compared() -> None:
 def test_a_rust_node_write_outside_the_fills_is_marked() -> None:
     """A marker, not a proof (records/IKA-458.md section 19.2): the forms it reads, and one it
     cannot read is still marked."""
-    text = (ROOT / "rust" / "src" / "boardworker.rs").read_bytes().decode("utf-8")
+    text = (ROOT / "rust" / "src" / "match_worker.rs").read_bytes().decode("utf-8")
     line = 'node["widths"] = widths.clone();'
     assert line in text
     for extra, said in (
@@ -187,7 +187,7 @@ def test_a_rust_node_write_outside_the_fills_is_marked() -> None:
         ('node.pointer_mut("/budget");', "cannot read"),
     ):
         changed = text.replace(line, f"{line}\n            {extra}")
-        assert any(said in p for p in rust_node_writes({"boardworker.rs": changed})), extra
+        assert any(said in p for p in rust_node_writes({"match_worker.rs": changed})), extra
     assert {"server", "qServer", "widths"} <= RUST_NODE_FILLS
 
 

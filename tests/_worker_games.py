@@ -1,7 +1,7 @@
 """Games for the tests that read a game record: the Rust generation worker's, on the stand-in server.
 
 Until IKA-463 these tests made their games with `selfplay.play_game`. The Rust worker
-(`pokeuraou-damage selfplay-worker`) is the only loop that plays generation's games now, so its
+(`pokeuraou-engine selfplay-worker`) is the only loop that plays generation's games now, so its
 records are the records the readers (the encoder, the game page, `final_position`, ...) meet.
 
 `worker_games` plays ``games`` games of the three-team test pool (`test_poolplay._variants`) on a

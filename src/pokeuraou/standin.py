@@ -52,7 +52,7 @@ def _views(buffer: memoryview, layout: Sequence[dict[str, Any]]) -> dict[str, np
 
 class _Handler(socketserver.StreamRequestHandler):
     """One connection of the stand-in server: the protocol of the Rust inference server
-    (`pokeuraou-damage inference-server`) as a test needs it. The Python server this was cut
+    (`pokeuraou-engine inference-server`) as a test needs it. The Python server this was cut
     from (IKA-460 step 2) is gone; its ``merge`` road and its CUDA graphs never were the Rust
     server's."""
 

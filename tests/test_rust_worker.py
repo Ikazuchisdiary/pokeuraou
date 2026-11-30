@@ -1,4 +1,4 @@
-"""IKA-458 stage 3.7: the generation worker is `pokeuraou-damage selfplay-worker`.
+"""IKA-458 stage 3.7: the generation worker is `pokeuraou-engine selfplay-worker`.
 
 The Python loop that played generation's games (`poolplay.generate_pool`) was removed, so these
 tests hold the Rust worker's games by themselves, on the tests' own inference server (a leaf and

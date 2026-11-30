@@ -1,6 +1,6 @@
 """IKA-461: the Rust inference server answers what torch answers, to within float32 noise.
 
-A server of `pokeuraou-damage inference-server` is started on nets with random weights
+A server of `pokeuraou-engine inference-server` is started on nets with random weights
 (`rustnet.write_net`), and a request goes to it the way `RemoteValue` sends one. Every kernel
 has its own check against torch through the op `stages`, which hands back the first net's
 activations after each step; the end-to-end checks ask through `RemoteValue.from_encoded`.

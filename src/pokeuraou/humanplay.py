@@ -554,7 +554,7 @@ def inference_address(given: str | None = None) -> str | None:
     except (OSError, ValueError) as problem:
         raise SystemExit(
             f"no inference server answers at {address!r} ({problem}); start one "
-            f"(`pokeuraou-damage inference-server`, IKA-461) or leave --inference out"
+            f"(`pokeuraou-engine inference-server`, IKA-461) or leave --inference out"
         ) from None
     return address
 

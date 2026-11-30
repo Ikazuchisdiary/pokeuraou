@@ -5,7 +5,7 @@
 #         [reps] [positions] [cases.json ...]
 #
 # <out-dir> is what ika99_build.sh and pgo.sh were given: the four target-cpu / integer arms
-# at <out-dir>/pokeuraou-damage-<arm>.exe and the two PGO arms under <out-dir>/pgo/. An arm
+# at <out-dir>/pokeuraou-engine-<arm>.exe and the two PGO arms under <out-dir>/pgo/. An arm
 # whose binary is missing is left out. The node positions are the ones after the 36 that
 # pgo.sh trained on. Idle machine only: run it under the machine lock.
 set -euo pipefail
@@ -23,11 +23,11 @@ python="${PYTHON:-python}"
 
 arms=()
 for arm in base v3 native introll; do
-    bin="$out/pokeuraou-damage-$arm.exe"
+    bin="$out/pokeuraou-engine-$arm.exe"
     [ -e "$bin" ] && arms+=(--arm "$arm=$bin")
 done
 for arm in llvm pgo; do
-    bin="$out/pgo/pokeuraou-damage-$arm.exe"
+    bin="$out/pgo/pokeuraou-engine-$arm.exe"
     [ -e "$bin" ] && arms+=(--arm "$arm=$bin")
 done
 cases=()

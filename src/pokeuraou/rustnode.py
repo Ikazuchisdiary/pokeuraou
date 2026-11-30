@@ -27,7 +27,8 @@ On by default since IKA-209: the port is the only resolver the production roads 
 so a missing or stale binary stops them (`require_node`) rather than falling back::
 
     POKEURAOU_RUST_NODE=0                      # off: every road stops (PortUnavailable)
-    POKEURAOU_RUST_NODE_BIN=/path/to/binary    # defaults to rust/target/release/
+    POKEURAOU_ENGINE_BIN=/path/to/binary       # defaults to rust/target/release/
+                                               # (POKEURAOU_RUST_NODE_BIN: the old name, still read)
     POKEURAOU_RUST_NODE_SHM_MB=512             # the largest block; 0 keeps the pipe
 
 `available()` answers without raising (it was for resolve.py's `batched_payoffs`, which had
@@ -67,7 +68,9 @@ from .regulation import Regulation, repo_root
 NODE_TIMEOUT = float(os.environ.get("POKEURAOU_RUST_NODE_TIMEOUT", "300"))
 
 ENV_ENABLE = "POKEURAOU_RUST_NODE"
-ENV_BINARY = "POKEURAOU_RUST_NODE_BIN"
+ENV_BINARY = "POKEURAOU_ENGINE_BIN"
+#: The binary's variable before the crate was renamed `pokeuraou-engine`; read when the new one is unset.
+ENV_BINARY_LEGACY = "POKEURAOU_RUST_NODE_BIN"
 ENV_SHM_MB = "POKEURAOU_RUST_NODE_SHM_MB"
 
 #: The largest block a process will hold for an encoded node's arrays; zero keeps the pipe.
@@ -91,11 +94,16 @@ def _release(block: Any) -> None:
         block.unlink()
 
 
+def binary_override() -> str | None:
+    """The binary named by the environment, `POKEURAOU_ENGINE_BIN` first, else the old name."""
+    return os.environ.get(ENV_BINARY) or os.environ.get(ENV_BINARY_LEGACY) or None
+
+
 def binary_path() -> Path:
-    override = os.environ.get(ENV_BINARY)
+    override = binary_override()
     if override:
         return Path(override)
-    name = "pokeuraou-damage.exe" if sys.platform == "win32" else "pokeuraou-damage"
+    name = "pokeuraou-engine.exe" if sys.platform == "win32" else "pokeuraou-engine"
     return repo_root() / "rust" / "target" / "release" / name
 
 
@@ -132,12 +140,12 @@ def binary_fingerprint(path: Path | str | None = None) -> dict[str, Any]:
 def sources_newer_than_binary() -> list[str]:
     """Rust sources edited since the binary was built, newest first.
 
-    Empty when the binary is current, when it cannot be told (`POKEURAOU_RUST_NODE_BIN`
-    points somewhere of the caller's choosing), or when there is no binary at all -- the
-    caller has a better message for that one.
+    Empty when the binary is current, when it cannot be told (`POKEURAOU_ENGINE_BIN` or
+    `POKEURAOU_RUST_NODE_BIN` points somewhere of the caller's choosing), or when there is no
+    binary at all -- the caller has a better message for that one.
     """
     path = binary_path()
-    if os.environ.get(ENV_BINARY) or not path.exists():
+    if binary_override() or not path.exists():
         return []
     built = path.stat().st_mtime
     rust = repo_root() / "rust"

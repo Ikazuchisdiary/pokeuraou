@@ -676,7 +676,7 @@ fn decide_sides(
                 asked["v0"] = node.views[0].to_json();
                 asked["v1"] = node.views[1].to_json();
                 asked["same"] = json!(node.same);
-                let answer = crate::armexe::ask(exe, regulation, &asked)
+                let answer = crate::candidate_exe::ask(exe, regulation, &asked)
                     .map_err(|why| Handoff(format!("{FATAL}the executable {exe}: {why}")))?;
                 if let Some(error) = answer.get("fault").or_else(|| answer.get("error")) {
                     return Err(Handoff(format!("{FATAL}the executable {exe}: {error}")));

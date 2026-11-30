@@ -2,7 +2,7 @@
 
 M-C generation and boards play two teams of one `pool.Pool` against each other, neither of
 them "ours" (IKA-77). The games are played by the Rust workers (`rust/src/worker.rs`,
-`rust/src/boardworker.rs`, IKA-458 stage 3.7), which solve and store the selections the same
+`rust/src/match_worker.rs`, IKA-458 stage 3.7), which solve and store the selections the same
 way (`rust/src/selection.rs`); the Python game loops (`generate_pool`, `pool_match_game`) were
 removed then. What stays here is the selection solve and its shared store, which the human
 play, the analysis tools and the stores' readers use, and a board arm's settings (`PoolArm`).

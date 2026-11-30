@@ -1,6 +1,6 @@
 """IKA-461: a trained value net as the one file the Rust inference server reads (`.rnet`).
 
-Training stays in torch; the Rust server (`pokeuraou-damage inference-server`) has its own
+Training stays in torch; the Rust server (`pokeuraou-engine inference-server`) has its own
 forward pass, so the weights cross as raw float32 and a header that says how the net reads
 a row. The layout is
 
@@ -209,7 +209,7 @@ def server_command(
     out_dir: str | Path,
     hp_arms: Sequence[str] = (),
 ) -> list[str]:
-    """The command of one `pokeuraou-damage inference-server`, the nets exported first.
+    """The command of one `pokeuraou-engine inference-server`, the nets exported first.
 
     `arms` maps an arm's name to its `.pt` files (several: an ensemble, logits averaged);
     `q_arms` maps a Q arm's name to its `.pt`; `hp_arms` names arms with no net, which answer
@@ -227,9 +227,10 @@ def server_command(
 
     # Not `rustnode`: importing it makes a launcher write a timing report of its own.
     exe = Path(
-        os.environ.get("POKEURAOU_RUST_NODE_BIN")
+        os.environ.get("POKEURAOU_ENGINE_BIN")
+        or os.environ.get("POKEURAOU_RUST_NODE_BIN")
         or repo_root() / "rust" / "target" / "release"
-        / ("pokeuraou-damage.exe" if sys.platform == "win32" else "pokeuraou-damage")
+        / ("pokeuraou-engine.exe" if sys.platform == "win32" else "pokeuraou-engine")
     )
     if not exe.exists():
         raise SystemExit(f"{exe} is not built: cd rust && cargo build --release")

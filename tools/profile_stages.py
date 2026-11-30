@@ -49,7 +49,7 @@ and everything below it. Two numbers come back for every stage:
 
 The CPU seconds of the process tree are polled here rather than taken from the reports,
 because a report is written at exit and a child that has already been reaped reports
-nothing. Polling also separates `python.exe` from `pokeuraou-damage.exe`, which is the
+nothing. Polling also separates `python.exe` from `pokeuraou-engine.exe`, which is the
 distinction that made "Rust 84% / Python 4%" read as a CPU split when it was a wall-clock
 one.
 """
@@ -107,7 +107,7 @@ ROLE_SCRIPTS = (
 )
 
 #: The Rust child, by the name its executable has.
-DAMAGE_EXE = "pokeuraou-damage.exe"
+ENGINE_EXE = "pokeuraou-engine.exe"
 
 #: Above this share of the workers' wall clock *either way*, the rest's slope on the
 #: decisions says the untimed work is too large, or too lumpy, for the table to be read as
@@ -126,7 +126,7 @@ def process_role(name: str, cmdline: list[str]) -> str:
         base = str(item).replace("\\", "/").rsplit("/", 1)[-1]
         if base in ROLE_SCRIPTS:
             return base
-    if name.lower().startswith("pokeuraou-damage"):
+    if name.lower().startswith("pokeuraou-engine"):
         # IKA-461: the Rust inference server is the same exe with another command.
         if "inference-server" in [str(item) for item in cmdline]:
             return "rust-inference-server"
@@ -135,7 +135,7 @@ def process_role(name: str, cmdline: list[str]) -> str:
             return "rust-selfplay-worker"
         if "pool-match-worker" in [str(item) for item in cmdline]:
             return "rust-pool-match-worker"
-        return DAMAGE_EXE
+        return ENGINE_EXE
     return name
 
 #: A stage added to `timing.STAGES` and not to a group above still prints, under the
