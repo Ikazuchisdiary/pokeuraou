@@ -19,7 +19,7 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -30,6 +30,61 @@ from .deepen import Deepened, Root, Step, _lost_options, _Meter
 from .equilibrium import BayesianEquilibrium
 from .position import Position
 from .regulation import Regulation
+
+
+@dataclass(frozen=True)
+class ChildOracle:
+    """H2's eager child oracle (`deepen.rs`' ``childOracle``): a refined cell's child starts
+    from each side's ``base`` best by the Q; up to ``rounds`` times, the actions the Q ranks
+    ``base`` to ``pool`` are probed against the other side's support, and the row and the
+    column that gain more than ``tol`` join the child. The Q's one ranking serves both (no
+    request more); the read counts every cell it evaluated, probes included, each once.
+
+    Written ``base:pool:rounds[:tol]`` (``6:12:1``, ``6:16:1:0.002``); ``off`` is False, the
+    oracle turned off whatever `CHILD_ORACLE` says (None, a setting left out, reads it).
+    """
+
+    base: int
+    pool: int
+    rounds: int = 1
+    tol: float = 1e-3
+
+    def __post_init__(self) -> None:
+        if self.base < 1 or self.pool < self.base or self.rounds < 1 or not self.tol >= 0.0:
+            raise ValueError(
+                "a child oracle wants base >= 1, pool >= base, rounds >= 1 and tol >= 0, not "
+                f"{self.base}:{self.pool}:{self.rounds}:{self.tol}")
+
+    @classmethod
+    def parse(cls, spec: str) -> ChildOracle | Literal[False]:
+        """``base:pool:rounds[:tol]``, or ``off`` (False: off, not left out)."""
+        if spec.strip() == "off":
+            return False
+        parts = spec.strip().split(":")
+        if len(parts) not in (3, 4):
+            raise ValueError(f"a child oracle is base:pool:rounds[:tol] or off, not {spec!r}")
+        try:
+            base, pool, rounds = (int(p) for p in parts[:3])
+            tol = float(parts[3]) if len(parts) == 4 else 1e-3
+        except ValueError as e:
+            raise ValueError(f"a child oracle is base:pool:rounds[:tol] or off, not {spec!r}") from e
+        if not math.isfinite(tol):
+            raise ValueError(f"a child oracle's tol is a finite number, not {spec!r}")
+        return cls(base, pool, rounds, tol)
+
+    def label(self) -> str:
+        """The spec `parse` reads back."""
+        return f"{self.base}:{self.pool}:{self.rounds}" + (f":{self.tol:g}" if self.tol != 1e-3 else "")
+
+    def to_port(self) -> dict[str, Any]:
+        return {"base": self.base, "pool": self.pool, "rounds": self.rounds, "tol": self.tol}
+
+    def child_cells(self) -> int:
+        """A child's cells at most, about: the final menus' matrix and one round's probes of
+        a support of ``base`` (the first step's price, which has no refined cell to read)."""
+        grown = self.base + self.rounds
+        return grown * grown + 2 * (self.pool - self.base) * self.base * self.rounds
+
 
 #: Each side's menu in a refined cell's child: the Q's best (IKA-322 §18 measured half the
 #: NashConv of `narrow`'s 8 at the same width).
@@ -56,6 +111,36 @@ REPLACE = True
 #: read that widens its root as it goes (``grow``, the analysis mode) does not stop: a row or
 #: a column it adds may undo the decision.
 DECIDED = 1e-6
+#: H2's eager child oracle left out of a read (`ChildOracle`; None: a child is each side's
+#: `CHILD_WIDTH` best by the Q, as before).
+CHILD_ORACLE: ChildOracle | None = None
+#: A read's own child oracle setting: an oracle, False (off, whatever `CHILD_ORACLE` says), or
+#: None (left out: `CHILD_ORACLE`). As ``decided`` 0 turns the decided stop off and None reads
+#: `DECIDED`, and as ``child_cache`` False turns the cache off and None reads `CHILD_CACHE`.
+ChildOracleSetting = ChildOracle | Literal[False] | None
+
+
+def child_oracle_label(setting: ChildOracle | Literal[False]) -> str:
+    """A set child oracle as `ChildOracle.parse` reads it back: its spec, or ``off``."""
+    return "off" if setting is False else setting.label()
+
+
+def child_settings(child_oracle: ChildOracleSetting, child_cache: bool | None) -> dict[str, Any]:
+    """`deepenStart`'s child oracle and child cache entries of a read's own settings: each
+    left out (None) reads its module default (`CHILD_ORACLE`, `CHILD_CACHE`); an explicit off
+    (False) is off whatever the default says. An oracle or cache that is off sends nothing."""
+    oracle = CHILD_ORACLE if child_oracle is None else child_oracle
+    cache = CHILD_CACHE if child_cache is None else child_cache
+    out: dict[str, Any] = {}
+    if isinstance(oracle, ChildOracle):
+        out["childOracle"] = oracle.to_port()
+    if cache:
+        out["childCache"] = True
+    return out
+#: H5: a read's child cache (`deepen.rs`' ``childCache``): a child met again in the read, at a
+#: position the read has already ranked and filled, is a copy of the first, at no cell. Off by
+#: default (a read without it is the read before it, to the bit).
+CHILD_CACHE = False
 #: A slice of wall time between two readings of the move's budget, in milliseconds.
 SLICE_MS = 250.0
 #: Steps in a slice where the budget is read off counted work (a `deepen.Cost`).
@@ -221,6 +306,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     knockouts: bool | None = None,
     iterative: float | None = None,
     decided: float | None = None,
+    child_oracle: ChildOracleSetting = None,
+    child_cache: bool | None = None,
     outside: tuple[Sequence[SideAction], Sequence[SideAction]] | None = None,
     progress: Callable[[Step], None] | None = None,
     hidden: bool = True,
@@ -231,7 +318,9 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     other side's completions ``items`` (one exact item for an open node), the budget
     ``cells`` read by ``cost`` as `deepen._Meter` reads it (None: counted cells). ``grow``
     (`deepen.Grow`, IKA-354) is asked before each slice for actions to add to the root.
-    ``batch`` is the cells a step refines (None: `BATCH`)."""
+    ``batch`` is the cells a step refines (None: `BATCH`). ``child_oracle`` is H2's eager
+    child oracle (None: `CHILD_ORACLE`, off by default; False: off); ``child_cache`` H5's child
+    cache (None: `CHILD_CACHE`, off by default; False: off). See `child_settings`."""
     from .beliefnode import _encoder_for, node_request, served_leaf  # noqa: PLC2701
     from .deepen import MAX_LEVELS
     from .encode import rules_of
@@ -262,6 +351,9 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         "batch": max(1, int(BATCH if batch is None else batch)),
         **_q_server(reg),
     }
+    children = child_settings(child_oracle, child_cache)
+    start.update(children)
+    oracle = ChildOracle(**children["childOracle"]) if "childOracle" in children else None
     answer = engine.ask(reg, lambda node: node._exchange(start))  # noqa: SLF001
     if "fault" in answer or "serverError" in answer or "tooBig" in answer:
         raise engine_lp.EngineFault("deepenStart", str(answer))
@@ -269,7 +361,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     ident = int(answer["id"])
     try:
         return _run(reg, ident, answer, me, ours, theirs, items, weights, cells=cells, cost=cost,
-                    levels=levels, outside=outside, progress=progress, hidden=hidden, grow=grow)
+                    levels=levels, outside=outside, progress=progress, hidden=hidden, grow=grow,
+                    child_cells=CHILD_WIDTH ** 2 if oracle is None else oracle.child_cells())
     finally:
         # Whatever stopped the read, the port lets it go (`deepenCounts.held` back to 0).
         engine.ask(reg, lambda node: node._exchange({"kind": "deepenEnd", "id": ident}))  # noqa: SLF001
@@ -280,6 +373,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
     theirs: list[SideAction], items: list[Any], weights: np.ndarray, *, cells: float,
     cost: Any, levels: int | None, outside: Any, progress: Any, hidden: bool,  # noqa: ANN401
     grow: Any,  # noqa: ANN401
+    child_cells: int = CHILD_WIDTH ** 2,
 ) -> Answer:
     """`deepen_move`'s slices on the read ``ident`` the port holds, and its report."""
     from .engine_candidates import _action  # noqa: PLC2701
@@ -364,12 +458,14 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
             else:
                 # The first step has no refined cell to read: one priced refinement of a full
                 # child (a fill, its cells) and the root's cells solved again, in units, at
-                # the prices the readings wrap (`_prices`; none: the step is not capped).
+                # the prices the readings wrap (`_prices`; none: the step is not capped). A
+                # child is one fill under the child oracle too (`deepen.rs` counts one a child,
+                # its probes in its cells), so ``child_cells`` alone carries the oracle.
                 prices = _prices(cost)
                 per = None
                 if prices is not None:
                     root_cells = len(snap["own"]) * len(snap["other"]) * max(1, int(snap["classes"]))
-                    ms = prices.ms(1, 1, 1 + CHILD_WIDTH ** 2) + prices.root * root_cells
+                    ms = prices.ms(1, 1, 1 + child_cells) + prices.root * root_cells
                     per = ms / prices.cell
             if per is not None:
                 run["batch"] = max(1, math.ceil((float(cells) - spent) / max(per, 1e-9)))
@@ -420,4 +516,5 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
     )
 
 
-__all__ = ["BATCH", "BRANCHES", "CHILD_WIDTH", "COUNTS", "SLICE_MS", "Answer", "deepen_move"]
+__all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SLICE_MS", "Answer",
+           "ChildOracle", "ChildOracleSetting", "child_oracle_label", "child_settings", "deepen_move"]

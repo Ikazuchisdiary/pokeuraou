@@ -57,7 +57,7 @@ from typing import Any
 
 import numpy as np
 
-from . import engine_client, humanplay, luck, selection_deep
+from . import engine_client, engine_deepen, humanplay, luck, selection_deep
 from .deepen import ALL_ACTIONS, MAX_LEVELS
 from .selfplay import _do_self_switch_node, _sample_index
 from .sprt import CorrectedPair, corrected_pair, elo_of
@@ -108,6 +108,13 @@ class Condition:
     #: The deepening's decided-root threshold (``decided=0`` turns the stop off), or None:
     #: `engine_deepen.DECIDED`.
     decided: float | None = None
+    #: H2: the deepening's eager child oracle (``coracle=6:12:1``, ``base:pool:rounds[:tol]``),
+    #: False (``coracle=off``: off whatever `engine_deepen.CHILD_ORACLE` says), or None:
+    #: `engine_deepen.CHILD_ORACLE`.
+    child_oracle: engine_deepen.ChildOracleSetting = None
+    #: H5: the deepening's child cache (``ccache=on``; ``ccache=off``), or None:
+    #: `engine_deepen.CHILD_CACHE` (off).
+    child_cache: bool | None = None
 
     @property
     def price_cores(self) -> int:
@@ -135,6 +142,9 @@ class Condition:
             + (f", depth discount {self.discount:g}" if self.discount is not None else "")
             + (f", iterative reading {self.iterative:g}" if self.iterative is not None else "")
             + (f", decided below {self.decided:g}" if self.decided is not None else "")
+            + (f", child oracle {engine_deepen.child_oracle_label(self.child_oracle)}"
+               if self.child_oracle is not None else "")
+            + (f", child cache {'on' if self.child_cache else 'off'}" if self.child_cache is not None else "")
             + (f", replace {'on' if self.replace else 'off'}" if self.replace is not None else "")
             + (f", knock-outs {'on' if self.knockouts else 'off'}" if self.knockouts is not None else "")
         )
@@ -150,7 +160,7 @@ class Condition:
 CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "width_only",
                   "width", "selection",
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
-                  "decided")
+                  "decided", "coracle", "ccache")
 
 
 def _oracle(spec: str) -> int | None:
@@ -219,6 +229,10 @@ def parse_condition(spec: str) -> Condition:
             if not 0.0 <= float(value) < 0.25:
                 raise ValueError(f"decided is a d(1 - d) threshold, 0 or more and under 0.25, not {value!r}")
             got[key] = float(value)
+        elif key == "coracle":
+            got["child_oracle"] = engine_deepen.ChildOracle.parse(value)
+        elif key == "ccache":
+            got["child_cache"] = _flag(value)
         elif key == "iterative":
             if not 0.0 < float(value) < 1.0:
                 raise ValueError(f"iterative is a level's share, between 0 and 1, not {value!r}")
@@ -592,7 +606,8 @@ class Match:
             ponder=False, ponder_seconds=humanplay.PLAY_PONDER_SECONDS,
             batch=condition.batch, discount=condition.discount,
             replace=condition.replace, knockouts=condition.knockouts, iterative=condition.iterative,
-            decided=condition.decided,
+            decided=condition.decided, child_oracle=condition.child_oracle,
+            child_cache=condition.child_cache,
         )
 
 

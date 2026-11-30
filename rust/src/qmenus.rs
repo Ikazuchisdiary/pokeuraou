@@ -233,6 +233,11 @@ pub(crate) struct QMenus {
 /// cell's children): each side's `width` best by the Q solved over both legal pools, no
 /// cover, one `q_batch` request per `chunk` positions. A failure comes back as the answer's
 /// fields (`invalid`, `tooBig` or `serverError`).
+///
+/// Each menu is in rank order (best first, ties by choice text), so a menu of `width` W is the
+/// first W of a menu of any larger width over the same request: H2's child oracle
+/// (`deepen.rs`' `childOracle`) asks for its `pool` and starts from the first `base`, with no
+/// request more than the `base` menus' own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn menus_of(
     reg: &Reg,

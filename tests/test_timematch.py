@@ -596,3 +596,78 @@ def test_a_condition_names_the_decided_stop() -> None:
     match = Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None, leaf_name="x",
                   rank_fill="q-nocover", bench_drop="none", tested=off, other=on, seed=0, max_turns=1)
     assert match.agent(off).decided == 0.0 and match.agent(on).decided is None
+
+
+def test_a_condition_names_the_child_oracle() -> None:
+    """H2: ``coracle=base:pool:rounds[:tol]`` is the deepening's eager child oracle, ``off``
+    False (off whatever `engine_deepen.CHILD_ORACLE` says, and the echo says so); left out, the
+    condition reads `engine_deepen.CHILD_ORACLE` (None) and its echo says nothing of it. A bad
+    spec is refused before a game starts."""
+    from pokeuraou.engine_deepen import ChildOracle
+
+    on = parse_condition("on:seconds=4,clock=count,coracle=6:12:1")
+    assert on.child_oracle == ChildOracle(6, 12, 1, 1e-3)
+    assert "child oracle 6:12:1" in on.describe()
+    assert on.to_json()["child_oracle"] == {"base": 6, "pool": 12, "rounds": 1, "tol": 1e-3}
+    tol = parse_condition("t:seconds=4,coracle=6:16:2:0.002")
+    assert tol.child_oracle == ChildOracle(6, 16, 2, 0.002) and "6:16:2:0.002" in tol.describe()
+    off = parse_condition("off:seconds=4,clock=count,coracle=off")
+    plain = parse_condition("plain:seconds=4,clock=count")
+    assert off.child_oracle is False and plain.child_oracle is None
+    assert "child oracle off" in off.describe() and off.to_json()["child_oracle"] is False
+    assert "child oracle" not in plain.describe()
+    for bad in ("6:5:1", "0:4:1", "6:12:0", "6:12", "six:12:1", "6:12:1:-0.1", "6:12:1:nan"):
+        with pytest.raises(ValueError, match="child oracle"):
+            parse_condition(f"bad:seconds=4,coracle={bad}")
+    from pokeuraou.regulation import load_regulation
+
+    match = Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None, leaf_name="x",
+                  rank_fill="q-nocover", bench_drop="none", tested=on, other=plain, seed=0,
+                  max_turns=1)
+    assert match.agent(on).child_oracle == ChildOracle(6, 12, 1)
+    assert match.agent(plain).child_oracle is None
+    assert match.agent(off).child_oracle is False
+
+
+def test_an_explicit_off_overrides_a_default_that_is_on(monkeypatch) -> None:  # noqa: ANN001
+    """H2 and H5: ``coracle=off`` and ``ccache=off`` turn the child oracle and the child cache off
+    even where `engine_deepen.CHILD_ORACLE` and `engine_deepen.CHILD_CACHE` are on, as
+    ``decided=0`` does `DECIDED`; left out, a condition reads the defaults (here on). Read where
+    the read is asked for (`engine_deepen.child_settings`, ``deepenStart``'s entries)."""
+    from pokeuraou import engine_deepen
+    from pokeuraou.engine_deepen import ChildOracle, child_settings
+
+    assert child_settings(None, None) == {}, "the defaults are off"
+    monkeypatch.setattr(engine_deepen, "CHILD_ORACLE", ChildOracle(2, 8, 1))
+    monkeypatch.setattr(engine_deepen, "CHILD_CACHE", True)
+    on = {"childOracle": {"base": 2, "pool": 8, "rounds": 1, "tol": 1e-3}, "childCache": True}
+    assert child_settings(None, None) == on
+    off = parse_condition("off:seconds=4,clock=count,coracle=off,ccache=off")
+    plain = parse_condition("plain:seconds=4,clock=count")
+    assert child_settings(off.child_oracle, off.child_cache) == {}
+    assert child_settings(plain.child_oracle, plain.child_cache) == on
+    assert child_settings(False, None) == {"childCache": True}
+    assert child_settings(None, False) == {"childOracle": on["childOracle"]}
+    assert child_settings(ChildOracle(6, 12, 1), None)["childOracle"]["base"] == 6
+
+
+def test_a_condition_names_the_child_cache() -> None:
+    """H5: ``ccache=on`` turns the deepening's child cache on, ``ccache=off`` off; left out, the
+    condition reads `engine_deepen.CHILD_CACHE` (off) and its echo says nothing of it. A value
+    that is not a switch is refused before a game starts."""
+    on = parse_condition("on:seconds=4,clock=count,ccache=on,coracle=6:16:1")
+    assert on.child_cache is True and "child cache on" in on.describe()
+    assert on.to_json()["child_cache"] is True
+    off = parse_condition("off:seconds=4,clock=count,ccache=off")
+    plain = parse_condition("plain:seconds=4,clock=count")
+    assert off.child_cache is False and "child cache off" in off.describe()
+    assert plain.child_cache is None and "child cache" not in plain.describe()
+    with pytest.raises(ValueError, match="switch"):
+        parse_condition("bad:seconds=4,ccache=maybe")
+    from pokeuraou.regulation import load_regulation
+
+    match = Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None, leaf_name="x",
+                  rank_fill="q-nocover", bench_drop="none", tested=on, other=plain, seed=0,
+                  max_turns=1)
+    assert match.agent(on).child_cache is True and match.agent(plain).child_cache is None
+    assert match.agent(off).child_cache is False

@@ -1205,6 +1205,11 @@ class Agent:
     iterative: float | None = None
     #: The deepening's decided-root threshold (None: `engine_deepen.DECIDED`; 0: off).
     decided: float | None = None
+    #: H2: the deepening's eager child oracle (`engine_deepen.ChildOracle`; False: off; None:
+    #: `engine_deepen.CHILD_ORACLE`, off).
+    child_oracle: Any = None
+    #: H5: the deepening's child cache (None: `engine_deepen.CHILD_CACHE`, off).
+    child_cache: bool | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1341,6 +1346,8 @@ def solve_move(
     iterative: float | None = None,
     include_payoff: bool = False,
     decided: float | None = None,
+    child_oracle: Any = None,  # noqa: ANN401 - engine_deepen.ChildOracleSetting
+    child_cache: bool | None = None,
 ) -> SolvedMove:
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
@@ -1369,7 +1376,8 @@ def solve_move(
             reg, pos, me, list(ours), list(theirs), items, leaf, budget=budget, cells=cells,
             cost=cost, levels=levels, discount=discount, outside=outside, progress=progress,
             hidden=not exact, grow=grow, batch=batch, replace=replace, knockouts=knockouts,
-            iterative=iterative, decided=decided,
+            iterative=iterative, decided=decided, child_oracle=child_oracle,
+            child_cache=child_cache,
         )
         ev_loss: list[float] | None = None
         foe_ev_loss: list[float] | None = None
@@ -1895,7 +1903,8 @@ class HumanGame:
                 cells=cells, cost=cost, levels=agent.max_levels,
                 outside=outside, progress=progress, batch=agent.batch, discount=agent.discount,
                 replace=agent.replace, knockouts=agent.knockouts, iterative=agent.iterative,
-                decided=agent.decided,
+                decided=agent.decided, child_oracle=agent.child_oracle,
+                child_cache=agent.child_cache,
             )
         except EquilibriumError:
             return None
@@ -2465,6 +2474,9 @@ def play(
         **({"knockouts": agent.knockouts} if agent.knockouts is not None else {}),
         **({"iterative": agent.iterative} if agent.iterative is not None else {}),
         **({"decided": agent.decided} if agent.decided is not None else {}),
+        **({"childOracle": "off" if agent.child_oracle is False else agent.child_oracle.label()}
+           if agent.child_oracle is not None else {}),
+        **({"childCache": agent.child_cache} if agent.child_cache is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

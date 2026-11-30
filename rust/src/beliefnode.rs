@@ -89,7 +89,7 @@ impl Spans {
     }
 
     /// Span `s` against `values` (the block it reads): `values[indices] @ weights`, as numpy.
-    fn dot(&self, s: usize, values: &[f64]) -> Result<f64, String> {
+    pub(crate) fn dot(&self, s: usize, values: &[f64]) -> Result<f64, String> {
         let (start, end) = (self.starts[s], self.starts[s] + self.lengths[s]);
         let mut xs = Vec::with_capacity(end - start);
         for &leaf in &self.indices[start..end] {
@@ -385,9 +385,9 @@ fn copy_of(e: &Encoded) -> Encoded {
     }
 }
 
-/// Keep a fill under `ticket` (`clear` first drops every one held: a node's reference fill
-/// starts the node). `header` is the fill's own header, whose `decided` says which leaves ended.
-pub fn hold(ticket: u64, clear: bool, encoded: &Encoded, header: &Value) {
+/// Which of a fill's leaves the battle ended in, by its header's `decided` (NaN where it did
+/// not, as `Encoded.decided`).
+pub(crate) fn decided_of(header: &Value) -> Vec<f64> {
     let rows = header["leaves"].as_u64().unwrap_or(0) as usize;
     let mut decided = vec![f64::NAN; rows];
     for pair in header["decided"].as_array().map(Vec::as_slice).unwrap_or_default() {
@@ -397,6 +397,13 @@ pub fn hold(ticket: u64, clear: bool, encoded: &Encoded, header: &Value) {
             }
         }
     }
+    decided
+}
+
+/// Keep a fill under `ticket` (`clear` first drops every one held: a node's reference fill
+/// starts the node). `header` is the fill's own header, whose `decided` says which leaves ended.
+pub fn hold(ticket: u64, clear: bool, encoded: &Encoded, header: &Value) {
+    let decided = decided_of(header);
     HELD.with(|h| {
         let mut h = h.borrow_mut();
         if clear {
@@ -408,15 +415,7 @@ pub fn hold(ticket: u64, clear: bool, encoded: &Encoded, header: &Value) {
 
 /// `hold` for a fill the port made itself (stage 1.4): the arrays moved in, not copied.
 pub(crate) fn hold_owned(ticket: u64, clear: bool, encoded: Encoded, header: &Value) {
-    let rows = header["leaves"].as_u64().unwrap_or(0) as usize;
-    let mut decided = vec![f64::NAN; rows];
-    for pair in header["decided"].as_array().map(Vec::as_slice).unwrap_or_default() {
-        if let (Some(i), Some(v)) = (pair.get(0).and_then(Value::as_u64), pair.get(1).and_then(Value::as_f64)) {
-            if (i as usize) < rows {
-                decided[i as usize] = v;
-            }
-        }
-    }
+    let decided = decided_of(header);
     HELD.with(|h| {
         let mut h = h.borrow_mut();
         if clear {
