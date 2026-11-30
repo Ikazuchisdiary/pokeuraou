@@ -140,13 +140,15 @@ def sources_newer_than_binary() -> list[str]:
     if os.environ.get(ENV_BINARY) or not path.exists():
         return []
     built = path.stat().st_mtime
+    rust = repo_root() / "rust"
+    # Everything cargo compiles or resolves: the sources, the CUDA kernel build.rs compiles,
+    # the build script itself, and the manifest and lockfile.
+    candidates = [*(rust / "src").glob("*.rs"), *(rust / "src").glob("*.cu")]
+    candidates += [rust / "build.rs", rust / "Cargo.toml", rust / "Cargo.lock"]
     sources = sorted(
-        (p for p in (repo_root() / "rust" / "src").glob("*.rs") if p.stat().st_mtime > built),
+        (p for p in candidates if p.exists() and p.stat().st_mtime > built),
         key=lambda p: -p.stat().st_mtime,
     )
-    manifest = repo_root() / "rust" / "Cargo.toml"
-    if manifest.exists() and manifest.stat().st_mtime > built:
-        sources.append(manifest)
     return [p.name for p in sources]
 
 

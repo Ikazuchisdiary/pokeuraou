@@ -1,7 +1,7 @@
 #!/bin/sh
 # IKA-66 の2番目 —— 3腕を等時間に揃えて切り出し、符号化して、それぞれ2シードで学習させる。
 #
-#   sh tools/ika66_train.sh <N_A> <N_B>
+#   sh tools/oneshot/ika66_train.sh <N_A> <N_B>
 #
 #     N_A  A腕（幅24）から取る局数   = 19800 * 等時間 / A腕の実測壁時計
 #     N_B  B腕（幅48）から取る局数   =  8400 * 等時間 / B腕の実測壁時計
@@ -20,11 +20,11 @@
 # 止まる。動かすのは `--seed` だけ（0 と 1）—— 同じ設定の6シードが保留AUC 0.024 に散り、
 # 設定差は 0.004 なので、単独1本はシード運を測ってしまう。
 set -e
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 N_A="$1"; N_B="$2"
 [ -n "$N_A" ] && [ -n "$N_B" ] || { echo "usage: $0 <N_A> <N_B>" >&2; exit 2; }
-TRUNC=tools/ika66_truncate.py
+TRUNC=tools/oneshot/ika66_truncate.py
 
 echo "=== 等時間に揃えて切り出す ==="
 uv run python "$TRUNC" --src data/ika66/w24 --out data/ika66/armA --games "$N_A"

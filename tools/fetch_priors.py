@@ -11,7 +11,10 @@ redistributed.
 from __future__ import annotations
 
 import argparse
+import shutil
+import subprocess
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -21,6 +24,36 @@ from pokeuraou.priors import priors_dir  # noqa: E402
 
 BASE = "https://www.smogon.com/stats"
 USER_AGENT = "pokeuraou/0.0 (Champions doubles solver; monthly usage-stats fetch)"
+
+
+def download(url: str) -> bytes:
+    """GET over TLS, falling back to curl when Python's local CA store is stale.
+
+    Same contract as `tools/fetch_standings.py`'s `fetch`: only a certificate-verification
+    failure falls back, and curl runs with verification still on. Any other error raises.
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310
+            return resp.read()
+    except urllib.error.URLError as error:
+        if "CERTIFICATE_VERIFY_FAILED" not in str(error.reason):
+            raise
+        curl = shutil.which("curl")
+        if curl is None:
+            raise SystemExit(
+                f"TLS verification failed ({error.reason}) and curl is not available. "
+                "Update the local CA store rather than disabling verification."
+            ) from error
+        print(f"  urllib: {error.reason}; retrying with curl (verification still on)")
+        done = subprocess.run(  # noqa: S603
+            [curl, "-fsSL", "--max-time", "180", "-A", USER_AGENT, url],
+            capture_output=True,
+            check=False,
+        )
+        if done.returncode != 0:
+            raise SystemExit(f"curl failed: {done.stderr.decode(errors='replace')}") from error
+        return done.stdout
 
 
 def fetch(month: str, format_id: str, cutoff: int, *, force: bool = False) -> Path:
@@ -33,9 +66,7 @@ def fetch(month: str, format_id: str, cutoff: int, *, force: bool = False) -> Pa
 
     url = f"{BASE}/{month}/chaos/{format_id}-{cutoff}.json.gz"
     print(f"GET {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310
-    with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310
-        payload = resp.read()
+    payload = download(url)
     out.write_bytes(payload)
     print(f"wrote {out} ({len(payload) / 1e6:.2f} MB)")
     return out

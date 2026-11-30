@@ -9,7 +9,8 @@ Default mode runs fast checks (a few seconds):
     - tests/test_no_machine_specific_paths.py
     - tools/check_terms.py --diff
 
-Use `--full` to also run `cargo test --release`, `pytest`, and `tools/ci_skip_audit.py`.
+Use `--full` to also run `cargo test --release`, `pytest`, and `tools/ci_skip_audit.py`,
+plus `tools/ci_torch_tests.py --check` when torch is absent (as CI's `suite` job does).
 
 Usage:
     uv run python tools/check.py
@@ -42,6 +43,14 @@ class Step:
     name: str
     cmd: list[str]
     cwd: Path = ROOT
+
+
+def _torch_absent() -> bool:
+    try:
+        import torch  # noqa: F401
+    except Exception:
+        return True
+    return False
 
 
 def _detect_local_absent(overrides: list[str]) -> list[str]:
@@ -114,6 +123,19 @@ def _build_steps(args: argparse.Namespace) -> list[Step]:
                 ),
             ]
         )
+        if _torch_absent():
+            # Every torch skip must sit in a file the `learn` job runs (IKA-465).
+            steps.append(
+                Step(
+                    "ci-torch-tests",
+                    [
+                        py,
+                        "tools/ci_torch_tests.py",
+                        "--check",
+                        JUNIT_PATH.relative_to(ROOT).as_posix(),
+                    ],
+                )
+            )
     return steps
 
 
@@ -155,6 +177,11 @@ def main(argv: list[str] | None = None) -> int:
             results.append((step.name, False, 0.0))
             if args.fail_fast:
                 break
+            continue
+        if step.name == "ci-torch-tests" and not JUNIT_PATH.exists():
+            # Only meaningful against a report; ci-skip-audit already failed on its absence.
+            print("==> ci-torch-tests", flush=True)
+            print("    SKIP (reports/pytest.xml not produced by pytest)", flush=True)
             continue
 
         print(f"==> {step.name}", flush=True)

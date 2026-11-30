@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -110,10 +111,22 @@ def _cuda_present() -> bool:
 CLASSES: tuple[Class, ...] = (
     Class(
         "oracle",
-        re.compile(r"oracle not built"),
+        re.compile(r"oracle not built|needs node and the built sim-bridge"),
         "the TypeScript bridge to Showdown; `npm ci && npm run build`, and Showdown "
         "itself has to be built inside vendor/ first",
         probe=_oracle_built,
+    ),
+    Class(
+        "node",
+        re.compile(r"node is not on the path|no node on PATH"),
+        "a node executable on PATH; the oracle and the Showdown commit check run it",
+        probe=lambda: shutil.which("node") is not None,
+    ),
+    Class(
+        "git",
+        re.compile(r"no git on PATH"),
+        "a git executable on PATH; the tracked-file checks list files with it",
+        probe=lambda: shutil.which("git") is not None,
     ),
     Class(
         "regulation",
@@ -183,6 +196,15 @@ CLASSES: tuple[Class, ...] = (
         re.compile(r"the thread cycle clock exists on Windows only"),
         "tests of the Windows thread cycle clock (IKA-454); the GitHub runner is Linux, "
         "where the stages read `time.thread_time`, so these skip there by design",
+        environment=False,
+    ),
+    Class(
+        "openblas",
+        re.compile(
+            r"numpy has no OpenBLAS this test can ask|one core: OpenBLAS takes one thread anyway"
+        ),
+        "the OpenBLAS thread-cap test needs a numpy linked to OpenBLAS and more than one "
+        "core; a build without it, or a one-core runner, has nothing to cap",
         environment=False,
     ),
     # Below here: the data's contents decide, not the machine. Counted, never pinned.

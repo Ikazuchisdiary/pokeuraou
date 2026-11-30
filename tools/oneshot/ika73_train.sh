@@ -1,7 +1,7 @@
 #!/bin/sh
 # IKA-73 —— 狭い幅の腕を2通りに切り出し、符号化して、それぞれ2シードで学習させる。
 #
-#   sh tools/ika73_train.sh <幅> <N_equal_time> <N_equal_games>
+#   sh tools/oneshot/ika73_train.sh <幅> <N_equal_time> <N_equal_games>
 #
 #     armD   幅W・等時間ぶん   = 実測レート × armA の壁時計 6,022秒
 #     armDg  幅W・等局数ぶん   = 19,800局（armA と同じ）
@@ -12,14 +12,14 @@
 #
 # 学習設定は IKA-66 の3腕と同一（既定のまま、--seed 0 と 1 だけ動かす）。
 set -e
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 W="$1"; NT="$2"; NG="$3"
 [ -n "$W" ] && [ -n "$NT" ] && [ -n "$NG" ] || { echo "usage: $0 <width> <N equal-time> <N equal-games>" >&2; exit 2; }
 
 echo "=== 切り出す ==="
-uv run python tools/ika66_truncate.py --src "data/ika73/w$W" --out data/ika73/armD  --games "$NT"
-uv run python tools/ika66_truncate.py --src "data/ika73/w$W" --out data/ika73/armDg --games "$NG"
+uv run python tools/oneshot/ika66_truncate.py --src "data/ika73/w$W" --out data/ika73/armD  --games "$NT"
+uv run python tools/oneshot/ika66_truncate.py --src "data/ika73/w$W" --out data/ika73/armDg --games "$NG"
 
 for ARM in armD armDg; do
   echo "=== encode $ARM ==="
