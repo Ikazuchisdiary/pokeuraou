@@ -590,3 +590,9 @@ def test_a_condition_names_the_decided_stop() -> None:
     assert "decided" not in parse_condition("on:seconds=4,clock=count").describe()
     with pytest.raises(ValueError, match="decided"):
         parse_condition("bad:seconds=4,decided=0.3")
+    from pokeuraou.regulation import load_regulation
+
+    on = parse_condition("on:seconds=4,clock=count")
+    match = Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None, leaf_name="x",
+                  rank_fill="q-nocover", bench_drop="none", tested=off, other=on, seed=0, max_turns=1)
+    assert match.agent(off).decided == 0.0 and match.agent(on).decided is None

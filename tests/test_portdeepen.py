@@ -709,11 +709,14 @@ def test_the_decided_stop_leaves_an_undecided_read_as_it_was(pool, served, monke
         assert snap_on["cells"] == snap_off["cells"]
 
 
-def test_a_move_names_its_own_decided_threshold(pool, served) -> None:  # noqa: ANN001, F811
+def test_a_move_names_its_own_decided_threshold(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
     """`solve_move`'s ``decided`` (a time match's per-condition knob) replaces
-    `portdeepen.DECIDED` for that read: 0.26 stops the read at once, 0 lets it refine."""
+    `portdeepen.DECIDED` for that read: 0.26 stops the read at once where the module's value
+    (0) would not, and 0 lets it refine where the module's value (0.26) would stop it."""
     pos = _positions(pool, 1, seed=31)[0]
+    monkeypatch.setattr(portdeepen, "DECIDED", 0.0)
     _stopped, snap = _last_snapshot(pool, pos, 0, served, 3000, decided=0.26)
     assert snap["expanded"] == 0 and snap["decided"] is True
+    monkeypatch.setattr(portdeepen, "DECIDED", 0.26)
     _read_on, plain = _last_snapshot(pool, pos, 0, served, 3000, decided=0.0)
     assert plain["expanded"] > 0 and plain["decided"] is False
