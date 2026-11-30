@@ -47,6 +47,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from pokeuraou import runmanifest  # noqa: E402
 from pokeuraou.benchflags import add_bench_flags, bench_argv, require_bench  # noqa: E402
 from pokeuraou.workqueue import run_workers  # noqa: E402
 
@@ -327,6 +328,15 @@ def main() -> None:
             raise SystemExit(f"the Rust worker's config was not written:\n{made.stdout}")
         print(f"  workers: pokeuraou-damage {rustworker.SUBCOMMAND} (config {config})",
               file=sys.stderr, flush=True)
+        # Provenance for `queue_restart.py merge`: pool, seed and model digests.
+        runmanifest.write_manifest(out_dir, runmanifest.build_manifest(
+            "generation", sys.argv,
+            pool=args.pool, seed=args.seed, games=args.games,
+            value_models=[args.value],
+            q_models={"q": str(args.q_model)} if args.q_model else None,
+            extra={"firstGame": args.first_game, "limit": args.limit,
+                   "workers": args.workers, "servers": args.servers, "rest": list(extra)},
+        ))
 
         def build(worker: int, address: str) -> list[str]:
             return rustworker.command(

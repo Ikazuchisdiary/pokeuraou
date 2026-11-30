@@ -200,12 +200,14 @@ def read_games(
     # Keyed by the directory relative to `root`, because a replay's two runs are told
     # apart by it: the one that failed is not the one kept.
     failed: dict[str, str] = {}
-    for marker in sorted(root.glob("**/DONE")):
+    # `tools/run_job.py` writes its failure as a FAILED marker instead of inside DONE.
+    for marker in sorted([*root.glob("**/DONE"), *root.glob("**/FAILED")]):
         try:
             said = marker.read_text(encoding="utf-8")
         except OSError:
             continue
-        if "FAIL" in said.upper():
+        if marker.name == "FAILED" or "FAIL" in said.upper():
+            said = said if said.strip() else "FAILED"
             where = str(marker.parent.relative_to(root)).replace("\\", "/")
             failed[where] = f"{marker.parent.name}: {said.strip().splitlines()[0]}"
     # Both layouts. A match dealt in fixed blocks names its files by seed and a queued one

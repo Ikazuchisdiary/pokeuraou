@@ -64,6 +64,9 @@ import numpy as np  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from pokeuraou.atomicfile import write_bytes_atomic  # noqa: E402
+from pokeuraou.runmanifest import file_sha256_or_none  # noqa: E402
+
 ENCODED = ("species", "ability", "item", "moves", "mon", "mask", "side", "field")
 
 
@@ -118,7 +121,7 @@ def run_index(args: argparse.Namespace) -> None:
         skip_lines=np.array(args.skip_lines),
         seed=np.array(args.seed),
     )
-    Path(args.out).write_bytes(buffer.getvalue())
+    write_bytes_atomic(Path(args.out), buffer.getvalue())
     print(f"{len(table)} move decisions from {len(files)} files -> {args.out}")
 
 
@@ -415,13 +418,39 @@ def write_shard(path: Path, rows: list[dict[str, Any]], notes: dict[str, int], m
         arrays["spread_n"] = np.concatenate([r["spread"][2].ravel() for r in rows]).astype(np.int16)
     buffer = io.BytesIO()
     np.savez(buffer, **arrays)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(buffer.getvalue())
-    os.replace(tmp, path)
+    write_bytes_atomic(path, buffer.getvalue())
 
 
 def shard_path(out: Path, start: int) -> Path:
     return out / f"shard-{start:07d}.npz"
+
+
+def shard_meta(args: argparse.Namespace, pool_id: str, pool_sha256: str) -> dict[str, Any]:
+    """A shard's provenance. The leaf's files and digests are kept when it is served too:
+    the servers load the same `--value` files the worker is handed."""
+    served = bool(args.inference)
+    return {
+        "value": [Path(p).name for p in args.value],
+        "value_sha256": [file_sha256_or_none(p) for p in args.value],
+        "served": served,
+        "device": "served" if served else args.device,
+        "pool": pool_id,
+        "pool_sha256": pool_sha256,
+        "worker": args.worker,
+    }
+
+
+def stop_servers(processes: list[Any], timeout: float = 30.0) -> None:  # noqa: ANN401
+    """Ends child processes (inference servers, workers) still running; waits, then kills."""
+    for process in processes:
+        if process.poll() is None:
+            process.terminate()
+    for process in processes:
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def run_worker(args: argparse.Namespace) -> None:
@@ -443,13 +472,7 @@ def run_worker(args: argparse.Namespace) -> None:
         "spread": args.branch_spread,
     }
     out = Path(args.out)
-    meta = {
-        "value": [Path(p).name for p in args.value] if not args.inference else "served",
-        "device": args.device if not args.inference else "served",
-        "pool": pool.id,
-        "pool_sha256": pool.sha256,
-        "worker": args.worker,
-    }
+    meta = shard_meta(args, pool.id, pool.sha256)
     stop = min(args.stop, len(index))
     for start in range(args.start, stop, args.shard):
         path = shard_path(out, start)
@@ -488,9 +511,26 @@ def run_fill(args: argparse.Namespace) -> None:
     env["POKEURAOU_RUST_NODE"] = "1"
     env["PYTHONPATH"] = str(ROOT / "src")
     servers: list[subprocess.Popen] = []
-    addresses: list[str] = []
+    procs: list[subprocess.Popen] = []
+    # From the first server on, every way out (an error, Ctrl-C, the run's end) ends the
+    # servers and any worker still running: a leftover server holds VRAM.
+    try:
+        codes = _serve_and_fill(args, out, env, servers, procs)
+    finally:
+        stop_servers(procs)
+        stop_servers(servers)
+    if any(codes):
+        raise SystemExit(1)
+
+
+def _serve_and_fill(
+    args: argparse.Namespace, out: Path, env: dict[str, str],
+    servers: list[subprocess.Popen], procs: list[subprocess.Popen],
+) -> list[int]:
+    """Starts the servers and the workers into the caller's lists; the workers' exit codes."""
     from pokeuraou.inference import start_server
 
+    addresses: list[str] = []
     for s in range(args.served):
         # IKA-461: the Rust server.
         process, address = start_server(
@@ -526,20 +566,16 @@ def run_fill(args: argparse.Namespace) -> None:
     ]
     if args.games_dir:
         base += ["--games-dir", str(args.games_dir)]
-    procs = []
     for w in range(args.jobs):
         extra = ["--inference", addresses[w % len(addresses)]] if addresses else []
         procs.append(subprocess.Popen([*base, "--worker", str(w), *extra], env=env))  # noqa: S603
     codes = [p.wait() for p in procs]
-    for server in servers:
-        server.terminate()
     print(
         f"fill [{args.start}, {args.stop}) with {args.jobs} jobs: {time.perf_counter() - started:.1f}s, "
         f"exit codes {codes}",
         flush=True,
     )
-    if any(codes):
-        raise SystemExit(1)
+    return codes
 
 
 # --------------------------------------------------------------------------------------
@@ -640,9 +676,7 @@ def run_features(args: argparse.Namespace) -> None:
             seconds=np.asarray(seconds),
             refused=np.array(refused),
         )
-        tmp = feature_path(shard).with_suffix(".tmp")
-        tmp.write_bytes(buffer.getvalue())
-        os.replace(tmp, feature_path(shard))
+        write_bytes_atomic(feature_path(shard), buffer.getvalue())
         print(
             f"  [{worker}] {shard.name}: {len(ks)} views, {sum(seconds):.1f}s, refused {refused}", flush=True
         )
@@ -691,7 +725,7 @@ def run_menus(args: argparse.Namespace) -> None:
             rows.append({"k": k, "side": side, "view": view.side, "same": ok})
     print(json.dumps({"same": same, "differ": differ, "hidden_views": hidden}))
     if args.out:
-        Path(args.out).write_bytes((json.dumps(rows) + "\n").encode("utf-8"))
+        write_bytes_atomic(Path(args.out), (json.dumps(rows) + "\n").encode("utf-8"))
 
 
 # --------------------------------------------------------------------------------------

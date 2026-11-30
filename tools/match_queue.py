@@ -48,7 +48,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from pokeuraou import shipped  # noqa: E402
+from pokeuraou import runmanifest, shipped  # noqa: E402
 from pokeuraou.benchflags import add_bench_flags, bench_argv, require_bench  # noqa: E402
 from pokeuraou.sprt import GAME_FILES, Sprt, StopWhenDecided, fields_of_line  # noqa: E402
 from pokeuraou.workqueue import RUN_RECORD, run_workers  # noqa: E402
@@ -153,6 +153,34 @@ def archive_run_record(directory: Path) -> Path | None:
         n += 1
     record.replace(target)
     return target
+
+
+def archive_manifest(directory: Path) -> Path | None:
+    """Moves an earlier run's `run.json` aside as `run.resumeN.json` (as `archive_run_record`)."""
+    manifest = Path(directory) / runmanifest.MANIFEST
+    if not manifest.exists():
+        return None
+    n = 1
+    while (target := manifest.with_name(f"run.resume{n}.json")).exists():
+        n += 1
+    manifest.replace(target)
+    return target
+
+
+def run_manifest(args: argparse.Namespace, extra: list[str]) -> dict:
+    """This match's `run.json` (`pokeuraou.runmanifest`)."""
+    qs = {name: str(model) for name, model in args.q_model_named}
+    if args.q_model is not None:
+        qs["q"] = str(args.q_model)
+    return runmanifest.build_manifest(
+        "match", sys.argv,
+        pool=args.pool, seed=args.seed, games=args.games,
+        value_models=list(args.value), baseline_models=list(args.baseline or ()),
+        q_models=qs or None,
+        extra={"resume": bool(args.resume), "sprt": args.sprt, "gate": args.gate,
+               "baselineHpShare": bool(args.baseline_hp_share), "workers": args.workers,
+               "servers": args.servers, "rest": list(extra)},
+    )
 
 
 def check_other_arm(args: argparse.Namespace, extra: list[str]) -> None:
@@ -595,11 +623,24 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
             "--resume: these flags give another worker config than the run being resumed "
             f"(kept: {config}; this one: worker-config.resume.json). Pass the first run's flags."
         )
+    manifest = run_manifest(args, extra)
     if args.resume:
         archived = archive_run_record(out_dir)
         if archived is not None:
             print(f"  the earlier run's {RUN_RECORD} -> {archived.name}",
                   file=sys.stderr, flush=True)
+        earlier_manifest = out_dir / runmanifest.MANIFEST
+        if earlier_manifest.exists():
+            # The worker config check above is the gate; this only reports drift in files.
+            for reason in runmanifest.compare_manifests(
+                    json.loads(earlier_manifest.read_bytes().decode("utf-8")), manifest):
+                print(f"  warning: run.json differs from the run being resumed: {reason}",
+                      file=sys.stderr, flush=True)
+        archived = archive_manifest(out_dir)
+        if archived is not None:
+            print(f"  the earlier run's {runmanifest.MANIFEST} -> {archived.name}",
+                  file=sys.stderr, flush=True)
+    runmanifest.write_manifest(out_dir, manifest)
     print(f"  workers: pokeuraou-damage {rustworker.BOARD_SUBCOMMAND} (config {config})",
           file=sys.stderr, flush=True)
     baseline_server = (extra[extra.index("--baseline-inference") + 1]

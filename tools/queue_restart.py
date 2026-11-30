@@ -14,7 +14,9 @@ past the first gap is at most about one game per worker.
 `where` also drops a torn last line (a worker killed mid-write) and keeps the torn bytes
 beside the file as `<name>.jsonl.torn`, which no reader globs. `merge` moves the resume
 run's files in as `games-<tag>-workerN.jsonl` and keeps the dropped duplicates in
-`<resume dir>/dropped-duplicates.jsonl`. Nothing is deleted.
+`<resume dir>/dropped-duplicates.jsonl`. Nothing is deleted. When both directories hold a
+`run.json` (`pokeuraou.runmanifest`), `merge` first refuses a resume whose pool, seed or
+model digests differ from the run's, unless `--allow-mismatch`.
 """
 
 from __future__ import annotations
@@ -87,8 +89,33 @@ def _move_rank_files(out: Path, resume: Path, tag: str) -> None:
         print(f"moved {len(sources)} rank files into {out}")
 
 
-def merge(out: Path, resume: Path, tag: str) -> int:
+def check_manifests(out: Path, resume: Path, *, allow_mismatch: bool = False) -> list[str]:
+    """Differences between the two runs' `run.json` (pool, seed, model digests).
+
+    Stops unless `allow_mismatch`; with either manifest missing there is nothing to compare.
+    """
+    from pokeuraou.runmanifest import MANIFEST, compare_manifests
+
+    base, other = out / MANIFEST, resume / MANIFEST
+    if not (base.exists() and other.exists()):
+        return []
+    reasons = compare_manifests(
+        json.loads(base.read_bytes().decode("utf-8")),
+        json.loads(other.read_bytes().decode("utf-8")),
+    )
+    if reasons and not allow_mismatch:
+        raise SystemExit(
+            f"{resume / MANIFEST} differs from {base}: " + "; ".join(reasons)
+            + ". The resume was not started like the run; pass --allow-mismatch to merge anyway."
+        )
+    for reason in reasons:
+        print(f"  manifest mismatch allowed: {reason}")
+    return reasons
+
+
+def merge(out: Path, resume: Path, tag: str, *, allow_mismatch: bool = False) -> int:
     """Moves `resume`'s games into `out`, dropping indices `out` already has."""
+    check_manifests(out, resume, allow_mismatch=allow_mismatch)
     have = {
         _index(raw, path)
         for path in out.glob("*.jsonl")
@@ -133,11 +160,13 @@ def main() -> None:
     m.add_argument("out", type=Path)
     m.add_argument("resume", type=Path)
     m.add_argument("tag", help="file prefix for the moved files, e.g. r1")
+    m.add_argument("--allow-mismatch", action="store_true",
+                   help="merge even when the two run.json differ in pool, seed or models")
     args = ap.parse_args()
     if args.command == "where":
         where(args.out, args.games)
     else:
-        merge(args.out, args.resume, args.tag)
+        merge(args.out, args.resume, args.tag, allow_mismatch=args.allow_mismatch)
 
 
 if __name__ == "__main__":
