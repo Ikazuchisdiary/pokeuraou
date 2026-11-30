@@ -16,7 +16,7 @@ cd vendor/pokemon-showdown && npm ci && node build decl && cd -
 # 2. TypeScript オラクル（packages/sim-bridge）のビルド
 npm install && npm run build
 
-# 3. Rust port（解決器・ワーカー・推論サーバ）のビルド
+# 3. Rust エンジン（解決器・ワーカー・推論サーバ: pokeuraou-engine）のビルド
 #    ※ cmake と C++ コンパイラが必要（Windows の設定は rust/README.md 参照）
 cd rust && cargo build --release && cd -
 
@@ -42,7 +42,7 @@ uv run python tools/play.py -- --human-team 3 --agent-team 17 --human-side 1
 
 - **対局画面**（`http://127.0.0.1:8332/`）: 盤面・混合戦略・評価値推移・読み筋・控えの推定を表示しながら対戦する。
 - **検討モード**（`http://127.0.0.1:8337/`）: 進行中の対局や記録済みの対局を、時間を決めずに止めるまで追探索する。
-- **既定のエージェント:** まず探索幅を広げ、残り時間で port の追探索（`rust/src/deepen.rs`、`BATCH=8`、ひんし後交代・途中交代 4 段まで読み進め、割引 0.3、探索深さ上限 16）を行う。選出は 90 秒・全コアで深さ 1 の再評価を行う（`--selection-reading none` で無効化可）。
+- **既定のエージェント:** まず探索幅を広げ、残り時間で Rust エンジンの追探索（`rust/src/deepen.rs`、`BATCH=8`、ひんし後交代・途中交代 4 段まで読み進め、割引 0.3、探索深さ上限 16）を行う。選出は 90 秒・全コアで深さ 1 の再評価を行う（`--selection-reading none` で無効化可）。
 - **決定的な再現:** 実時間の対局は計算速度で手が変わる。同じシードと入力で再現したいときは `--clock count`（ノード時間）を指定する。
 
 ### 記録の再生・検討・動画/ライブ取り込み
@@ -66,20 +66,20 @@ uv run python tools/extract_video.py --help
 
 ## アーキテクチャ概要
 
-検証の単一基準は **Showdown → Rust port の 1 段**のみ。`vendor/pokemon-showdown` に触れるのは `packages/sim-bridge` に限定している。
+検証の単一基準は **Showdown → Rust エンジンの 1 段**のみ。`vendor/pokemon-showdown` に触れるのは `packages/sim-bridge` に限定している。
 
 ```text
 vendor/pokemon-showdown/   固定 submodule（規則の正本）
 packages/sim-bridge/       TypeScript（レギュレーションダンプ・局面正規形・決定論オラクル）
-rust/                      Rust port（1 ターン解決・ノード評価・HiGHS LP・追探索・選出・ワーカー・GPU 推論サーバ）
-src/pokeuraou/             Python（局面・信念・対人戦進行・検討 UI・Studio API・学習モデル）
+rust/                      Rust エンジン pokeuraou-engine（1 ターン解決・ノード評価・HiGHS LP・追探索・選出・ワーカー・GPU 推論サーバ）
+src/pokeuraou/             Python（局面・信念・対人戦進行・検討 UI・Studio API・学習モデル・エンジン IPC）
 tools/                     生成・学習・対戦評価・SPRT 昇格・差分検証・分析ツール群
 configs/                   本番レジストリ（shipped.json）・レギュレーションダンプ・実チーム・語彙・日本語名表
 records/                   課題ごとの検証・作業記録（IKA-NNN.md）
 ```
 
 詳細は以下を参照する：
-- 探索・追探索・選出・port 境界・動画/ライブ取り込み: [docs/architecture.md](docs/architecture.md)
+- 探索・追探索・選出・Rust エンジン境界・動画/ライブ取り込み: [docs/architecture.md](docs/architecture.md)
 - 本番モデル管理・自己対戦・学習レシピ・SPRT ゲート・昇格: [docs/training-pipeline.md](docs/training-pipeline.md)
 - Rust 移植の設計・検証記録: [rust/README.md](rust/README.md)
 
@@ -108,9 +108,9 @@ uv run python tools/worktree.py list
 uv run python tools/worktree.py prune-merged
 ```
 
-- Rust ソース（`rust/`）を変更したら `cargo build --release` で再ビルドする（古い exe は `rustnode.PortUnavailable` で停止する）。
+- Rust ソース（`rust/`）を変更したら `cargo build --release` で再ビルドする（古い exe は `engine_client.EngineUnavailable` で停止する）。
 - `packages/sim-bridge/src/` を変更したら `npm run build` で `dist/` を作り直す。
-- 対応ガードや特性表を変更したら `uv run python tools/port_coverage.py --rust` / `--rust-modelled` で生成表を更新する。
+- 対応ガードや特性表を変更したら `uv run python tools/engine_coverage.py --rust` / `--rust-modelled` で生成表を更新する。
 
 ---
 
@@ -120,7 +120,7 @@ uv run python tools/worktree.py prune-merged
 |---|---|
 | [AGENTS.md](AGENTS.md) | 開発・AI エージェント共通のルールと不変条件（`CLAUDE.md` は `@AGENTS.md` を参照） |
 | [configs/shipped.json](configs/shipped.json) | 本番 Value / Q モデル・プール・SPRT 採用ゲートの単一正本 |
-| [docs/architecture.md](docs/architecture.md) | 探索・port・選出・取り込みの現行仕様 |
+| [docs/architecture.md](docs/architecture.md) | 探索・Rust エンジン・選出・取り込みの現行仕様 |
 | [docs/training-pipeline.md](docs/training-pipeline.md) | 自己対戦・学習・SPRT 評価・昇格パイプライン |
 | [GENERATIONS.md](GENERATIONS.md) | 世代ごとの生成・学習・レーティング台帳 |
 | [records/README.md](records/README.md) | 課題ごとの作業記録（`records/IKA-NNN.md`）の書き方・検索方法 |

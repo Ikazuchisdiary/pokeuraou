@@ -15,7 +15,7 @@ Pokémon Champions（VGC 2026 Reg M-C）のダブルバトル検討ソルバ。�
 git submodule update --init
 cd vendor/pokemon-showdown && npm ci && node build decl && cd -
 npm install && npm run build                       # packages/sim-bridge/dist（オラクル）
-cd rust && cargo build --release && cd -           # rust/target/release/pokeuraou-damage.exe
+cd rust && cargo build --release && cd -           # rust/target/release/pokeuraou-engine.exe
 uv sync                                            # Value / Q モデルの学習・対人戦には uv sync --group learn
 ```
 
@@ -44,9 +44,9 @@ uv run python tools/run_job.py --out <dir> -- <command...>
 
 ### 生成物と再ビルドの約束
 
-- **Rust (`rust/`) を変更したら必ず `cargo build --release` で再ビルドする。** exe が無い・ソース（`*.rs`, `*.cu`, `build.rs`, `Cargo.toml`, `Cargo.lock`）より古い場合、テストも本番経路も skip せず `rustnode.PortUnavailable` で止まる。
+- **Rust (`rust/`) を変更したら必ず `cargo build --release` で再ビルドする。** exe が無い・ソース（`*.rs`, `*.cu`, `build.rs`, `Cargo.toml`, `Cargo.lock`）より古い場合、テストも本番経路も skip せず `engine_client.EngineUnavailable` で止まる。
 - **`packages/sim-bridge/src/` を変更したら `npm run build` で `dist/` を作り直す**（`dist/` は git 管理外）。レギュレーションダンプ（`configs/regulations/*.json`）は `npm run dump-regulation` の生成物でコミット対象。
-- **対応ガードや特性表を変更したら `uv run python tools/port_coverage.py --rust` / `--rust-modelled` で `rust/src/inert.rs`・`modelled.rs` を再生成する。**
+- **対応ガードや特性表を変更したら `uv run python tools/engine_coverage.py --rust` / `--rust-modelled` で `rust/src/inert.rs`・`modelled.rs` を再生成する。**
 - **本番モデルの正本は `configs/shipped.json`。** モデル・プール・SPRT ゲートの既定値はここに集約し、昇格は `tools/promote.py` で行う。
 
 ---
@@ -54,10 +54,10 @@ uv run python tools/run_job.py --out <dir> -- <command...>
 ## 守るべき不変条件
 
 ### 検証の単一基準とアーキテクチャ境界
-- **検証の単一基準は Showdown → Rust port の 1 段のみ。** `vendor/pokemon-showdown` に触れるのは `packages/sim-bridge` だけ。1 ターンの解決はすべて `rust/` が担う。
-- **port に規則を足すときの検証:** `tests/test_*_oracle.py`（port 対 Showdown）を追加し、修正前の exe で落ちることを失敗確認テストとして示す。広域確認は `tools/diff_turn.py` と `tools/diverge_report.py` を使う。
-- **未対応規則の扱い:** port は「注記を出して答える」か「`PortRefused` で拒否して止める」のいずれかを選ぶ。`rust/src/resolve.rs` の `UNHANDLED_MOVE_FIELDS` はダンプに存在するフィールドしか検査しないため、ダンプ漏れによる素通りに注意する。
-- **Python (`src/pokeuraou/`) と port の境界はノード単位。** 局面と両側の行動リストを渡し、利得行列や決定論的結果を受け取る。
+- **検証の単一基準は Showdown → Rust エンジンの 1 段のみ。** `vendor/pokemon-showdown` に触れるのは `packages/sim-bridge` だけ。1 ターンの解決はすべて `rust/` が担う。
+- **Rust エンジンに規則を足すときの検証:** `tests/test_*_oracle.py`（Rust エンジン対 Showdown）を追加し、修正前の exe で落ちることを失敗確認テストとして示す。広域確認は `tools/diff_turn.py` と `tools/diverge_report.py` を使う。
+- **未対応規則の扱い:** Rust エンジンは「注記を出して答える」か「`EngineRefused` で拒否して止める」のいずれかを選ぶ。`rust/src/resolve.rs` の `UNHANDLED_MOVE_FIELDS` はダンプに存在するフィールドしか検査しないため、ダンプ漏れによる素通りに注意する。
+- **Python (`src/pokeuraou/`) と Rust エンジンの境界はノード単位。** 局面と両サイドの行動リストを渡し、利得行列や決定論的結果を受け取る。
 
 ### 決定性・性能・採用判定
 - **決定性は検証の道具であり製品制約ではない。** 純粋な高速化・リファクタは「同じシードでビット一致すること」でバグを検知する。浮動小数の加算順や並列化で対局が僅かに変わる高速化は一致しないだけで捨てず、変化の大きさを記録して同一計算コストで判定する。テスト・A/B 評価用にノード時間・固定スレッドの決定的な経路は残し、対人戦・検討では実時間・全コア・非決定並列を使ってよい。
@@ -90,7 +90,7 @@ uv run python tools/run_job.py --out <dir> -- <command...>
 
 | 目的 | 参照先 |
 |---|---|
-| 探索・追探索・選出・port・動画/ライブ取り込みの現行仕様 | `docs/architecture.md` |
+| 探索・追探索・選出・Rust エンジン・動画/ライブ取り込みの現行仕様 | `docs/architecture.md` |
 | 本番モデル管理（`shipped.json`）・自己対戦・学習・SPRT 採用ゲート・昇格 | `docs/training-pipeline.md` |
 | `master` 統合前のチェック・コードレビュー手順 | `.claude/skills/pre-merge-review/SKILL.md` |
 | 記録（`records/IKA-NNN.md`）・標準用語ガイド・読みやすい日本語ルール | `.claude/skills/writing-and-records/SKILL.md` |
