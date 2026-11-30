@@ -74,12 +74,12 @@ uv run python tools/run_job.py --out <dir> -- <command...>
 
 ---
 
-## マルチエージェント協業（Gemini オーケストレータ ＋ Claude 実装者）
+## マルチエージェント協業（Gemini オーケストレータ ＋ Claude 実装・調査担当）
 
 - **単一情報源:** ルールは本ファイル（Claude は `CLAUDE.md` の `@AGENTS.md` 経由）、手順は `.claude/skills/`（Antigravity は `.agents/skills.json` 経由）を共有する。
-- **役割分担（日本語執筆は Gemini 担当）:**
-  - **Gemini（オーケストレータ）:** 設計・タスク分割・差分レビューに加え、**日本語の文章作成・清書全般**（`README.md`・`docs/`・`records/IKA-NNN.md`・`GENERATIONS.md`・Notion・ユーザー報告・日本語コミットメッセージ）を担当する。
-  - **Claude（実装担当）:** コード実装・テスト・実測に集中し、結果の一次事実（変更点・数値・コマンド・検証ログ）をオーケストレータへ返す。日本語ドキュメントや作業記録は直接清書せず、コード内コメントや docstring も英語で簡潔に書いてよい。
+- **役割分担（調査・実装は Claude CLI、統括・日本語執筆は Gemini）:**
+  - **Gemini（オーケストレータ）:** 方針決定・タスク分割・最終判断に加え、**日本語の文章作成・清書全般**（`README.md`・`docs/`・`records/IKA-NNN.md`・`GENERATIONS.md`・Notion・ユーザー報告・日本語コミットメッセージ）を担当する。クォータ温存のため、広いコードベース調査やログ分析は Gemini サブエージェントではなく Claude CLI へ委譲する。
+  - **Claude CLI（調査・実装担当）:** コードベース調査・ログ/記録の分析・コード実装・テスト・実測・差分レビューを担当し、結果の一次事実（変更点・数値・コマンド・検証ログ）をオーケストレータへ返す。タスクの重さに応じて Sonnet / Opus（middle / high）を使い分ける。日本語ドキュメントや作業記録は直接清書せず、コード内コメントや docstring も英語で簡潔に書いてよい。
 - **受け渡しゲート:** 実装担当は完了時に `uv run python tools/check.py`（コード変更時は関連テスト／`--full`）を通し、オーケストレータまたは別エージェントが差分を確認してから `master` へ統合する。
 
 ---
