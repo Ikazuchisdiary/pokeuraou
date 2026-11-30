@@ -260,9 +260,9 @@ def test_the_port_threads_leave_a_node_time_pair_as_it_was(pool, monkeypatch) ->
     one = timematch.play_pair(_match(pool, a, b), 4, teams)
     monkeypatch.setattr(timematch, "PORT_THREADS", 3)
     three = timematch.play_pair(_match(pool, a, b), 4, teams)
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
-    assert rustnode.port_threads() == 3
+    assert engine_client.port_threads() == 3
     assert json.dumps(_timeless(three)) == json.dumps(_timeless(one))
     monkeypatch.setattr(timematch, "PORT_THREADS", None)
     timematch.spread_threads(pool.reg, 1)

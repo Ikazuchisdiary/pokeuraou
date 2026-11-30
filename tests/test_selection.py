@@ -207,7 +207,7 @@ def test_the_port_s_solve_is_the_python_solve_it_replaced(roster) -> None:  # no
     for the other moves them, and the equilibrium is mixed."""
     import dataclasses
 
-    from pokeuraou import portlp
+    from pokeuraou import engine_lp
 
     reg = roster.reg
     scores = {m.species: float(i) * 1.1 for i, m in enumerate(roster.sets)}
@@ -222,9 +222,9 @@ def test_the_port_s_solve_is_the_python_solve_it_replaced(roster) -> None:  # no
     stub = RowStub(reg, score)
     moved = tuple(dataclasses.replace(s, sp={"hp": 32, "def": 32, "spd": 2}) for s in roster.sets)
     classes = [SpreadClass(0.3, tuple(roster.sets), "sheet"), SpreadClass(0.7, moved, "moved")]
-    before = portlp.COUNTS["crossings"]
+    before = engine_lp.COUNTS["crossings"]
     analysis = solve_selection(reg, roster.sets, classes, stub)
-    assert portlp.COUNTS["crossings"] == before + 1
+    assert engine_lp.COUNTS["crossings"] == before + 1
     matrices, reference = _python_solve(reg, roster.sets, classes, stub)
     assert float(np.max(np.abs(matrices[0] - matrices[1]))) > 0.01
     for got, want in zip(analysis.matrices, matrices, strict=True):

@@ -368,17 +368,17 @@ def _bridged_scores(
     back which target each move hit and for how much rather than the readable line, so the
     line is still written here and still says the same thing.
     """
-    from . import rustnode
+    from . import engine_client
 
-    if not rustnode.available():
+    if not engine_client.available():
         return None
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     if node is None:
         return None
     try:
         scored = node.score(pos, side, pool)
     except Exception as exc:  # noqa: BLE001 - a broken bridge must not fail the run
-        rustnode.disable(str(exc))
+        engine_client.disable(str(exc))
         return None
     if scored is None:
         return None
@@ -399,19 +399,19 @@ def _bridged_scores_many(
 ) -> list[list[Candidate] | None]:
     """`_bridged_scores` of many pools in one crossing (IKA-295): the same candidates each,
     and None where the port declined one (or all of them, where `_bridged_scores` would)."""
-    from . import rustnode
+    from . import engine_client
 
     if not asks:
         return []
-    if not rustnode.available():
+    if not engine_client.available():
         return [None] * len(asks)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     if node is None:
         return [None] * len(asks)
     try:
         answers = node.score_many(asks)
     except Exception as exc:  # noqa: BLE001 - a broken bridge must not fail the run
-        rustnode.disable(str(exc))
+        engine_client.disable(str(exc))
         return [None] * len(asks)
     out: list[list[Candidate] | None] = []
     for (_pos, _side, pool), scored in zip(asks, answers, strict=True):

@@ -34,7 +34,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import SideAction, side_actions, switch_actions_after_faint
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -330,13 +330,13 @@ def test_a_replacement_after_u_turn_traces_in_each_outcome(reg, oracle: Oracle) 
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 def test_the_port_keeps_light_clay_screens_eight_turns(
@@ -361,7 +361,7 @@ def test_the_port_keeps_light_clay_screens_eight_turns(
         next(a for a in side_actions(reg, pos, 0) if a.to_choice() == "move 1, move 1"),
         next(a for a in side_actions(reg, pos, 1) if a.to_choice() == "move 1, move 1"),
     ]
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(pos, actions, BUDGET, select=0)
     assert there is not None and there.position is not None

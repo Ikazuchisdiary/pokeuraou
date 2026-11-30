@@ -18,7 +18,7 @@ import itertools
 
 import pytest
 
-from pokeuraou import port
+from pokeuraou import engine
 from pokeuraou.actions import side_actions
 from pokeuraou.budget import Budget
 from pokeuraou.damage import register_mega_stones
@@ -78,7 +78,8 @@ def test_the_completions_do_not_grow_when_a_lead_mega_evolves(
 
     ours = next(a for a in side_actions(mreg, position, 0) if not a.declares_mega)
     theirs = next(a for a in side_actions(mreg, position, 1) if a.declares_mega)
-    after_position = port.turn(mreg, position, [ours, theirs], Budget.exact(), full=True).outcomes[0].position
+    answer = engine.turn(mreg, position, [ours, theirs], Budget.exact(), full=True)
+    after_position = answer.outcomes[0].position
     mega = after_position.sides[1].pokemon[0]
     assert mega.is_mega and mega.species == mreg.mega_target(species, sheet[0].item), "no Mega"
 

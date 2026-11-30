@@ -1,9 +1,9 @@
 """The best-first deepening's shared pieces: its budget, its report and its progress steps.
 
-The deepening itself is the port's (`portdeepen`, `rust/src/deepen.rs`, IKA-464): a move's
+The deepening itself is the port's (`engine_deepen`, `rust/src/deepen.rs`, IKA-464): a move's
 root is the depth-1 node, and a budget of further cells is spent a step at a time, best
 first over the whole tree (IKA-33), the root re-solved after every step, so wherever the
-budget stops the last equilibrium is an answer. A step refines the `portdeepen.BATCH` best
+budget stops the last equilibrium is an answer. A step refines the `engine_deepen.BATCH` best
 cells (IKA-467; one cell before it). The tree, the priorities (``bern/gap``,
 IKA-281), the depth guard (IKA-307), the depth discount (IKA-342), the root's swap oracle
 (IKA-293/310), the Bayesian root where a bench is hidden (IKA-294), the children's menus by
@@ -69,7 +69,7 @@ class Cost:
     level: float = 0.0
     #: Each cell of the root's game, a step (IKA-342): the root's LP is solved again after
     #: every step, and a wide Bayesian root (menus x completions) is most of a step. Since
-    #: IKA-467 a step refines `portdeepen.BATCH` cells and the port counts the root's cells
+    #: IKA-467 a step refines `engine_deepen.BATCH` cells and the port counts the root's cells
     #: once a step; before, a step was one refinement.
     root: float = 0.0
 
@@ -111,10 +111,10 @@ class Cost:
 #: / 2.18 (guard 8 / 32) to 0.87 / 0.95.
 #:
 #: These prices were measured on Python's deepening (before IKA-464). The port's deepening
-#: reads its budget in the same units (`portdeepen`), so a count-clock move stops where the
+#: reads its budget in the same units (`engine_deepen`), so a count-clock move stops where the
 #: same work would have; how many cells the port reads in those milliseconds of wall time
 #: was not measured again. They were fitted on steps of one cell; a step of
-#: `portdeepen.BATCH` cells (IKA-467) solves the root once for all of them and fills their
+#: `engine_deepen.BATCH` cells (IKA-467) solves the root once for all of them and fills their
 #: children at once, and the prices were not fitted again for it.
 COSTS: dict[tuple[str, int], Cost] = {
     ("local", 1): Cost(fill=4.925, refine=1.494, cell=0.0286, level=0.36, root=0.00052),
@@ -153,7 +153,7 @@ class _Meter:
 
     Without a `Cost` the budget counts cells as IKA-33 did (a refined cell's own turn is
     one); with one, each fill and refinement is charged its price in cells as well.
-    `portdeepen` reads the port's counts into one before every step.
+    `engine_deepen` reads the port's counts into one before every step.
     """
 
     def __init__(self, cost: Any) -> None:  # noqa: ANN401 - a Cost or a clock in its place

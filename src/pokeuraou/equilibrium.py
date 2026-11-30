@@ -238,7 +238,7 @@ def assemble(
     a: np.ndarray, value_row: float, value_col: float, x: np.ndarray, y: np.ndarray
 ) -> Equilibrium:
     """`solve`'s answer from its two LPs' values and cleaned strategies (IKA-381: the port
-    solves them, `portlp`, and this builds the rest here, as `solve` does)."""
+    solves them, `engine_lp`, and this builds the rest here, as `solve` does)."""
     value = 0.5 * (value_row + value_col)
 
     row_ev = a @ y
@@ -382,7 +382,7 @@ def bayesian_inputs(
     matrices: list[np.ndarray], weights: np.ndarray
 ) -> tuple[list[np.ndarray], np.ndarray]:
     """`solve_bayesian`'s matrices as float64 and its weights normalised, or its ValueError
-    (IKA-387: `portlp` checks a game here before the port solves it)."""
+    (IKA-387: `engine_lp` checks a game here before the port solves it)."""
     if not matrices:
         raise ValueError("no matrices to solve")
     mats = [np.asarray(mat, dtype=np.float64) for mat in matrices]
@@ -405,7 +405,7 @@ def assemble_bayesian(
     x: np.ndarray, ys: tuple[np.ndarray, ...],
 ) -> BayesianEquilibrium:
     """`solve_bayesian`'s answer from its two LPs' values and cleaned strategies (IKA-387:
-    the port solves them, `portlp`, and this builds the rest here, as `solve_bayesian`
+    the port solves them, `engine_lp`, and this builds the rest here, as `solve_bayesian`
     does). ``w`` normalised (`bayesian_inputs`)."""
     value = 0.5 * (value_row + value_col)
 

@@ -33,7 +33,7 @@ import os
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import ally_targets, side_actions, switch_actions_after_faint
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -338,13 +338,13 @@ def _actions(reg, pos: Position, choices: list[str]) -> list:  # noqa: ANN001
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 def play(reg, oracle: Oracle, name: str) -> tuple[dict, dict, tuple[str, ...]]:  # noqa: ANN001

@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from pokeuraou import port, regulation, rustnode, timing
+from pokeuraou import engine, engine_client, regulation, timing
 from pokeuraou.actions import side_actions
 from pokeuraou.budget import Budget
 from pokeuraou.cli import _modal, build_beliefs
@@ -34,14 +34,14 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scenario-turn5.jso
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.hold_positions(False)
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.hold_positions(False)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 def _node():  # noqa: ANN202
@@ -53,7 +53,7 @@ def _node():  # noqa: ANN202
     return reg, pos
 
 
-def _lines(node: rustnode.RustNode) -> list[bytes]:
+def _lines(node: engine_client.RustNode) -> list[bytes]:
     """Every line this node writes to its child, from here on."""
     sent: list[bytes] = []
     real = node._process.stdin
@@ -84,25 +84,25 @@ def test_a_held_position_is_named_by_number(bridged: None) -> None:
     request = {"kind": "needed", "position": pos.to_json(), "side": 1}
     before = json.dumps(request, ensure_ascii=False).encode("utf-8")
 
-    rustnode.hold_positions()
-    held = rustnode._position(pos)
-    assert isinstance(held, rustnode._Stored)
-    assert rustnode._position(pos) is held, "the same object was written twice"
+    engine_client.hold_positions()
+    held = engine_client._position(pos)
+    assert isinstance(held, engine_client._Stored)
+    assert engine_client._position(pos) is held, "the same object was written twice"
     assert held.json_text() == json.dumps(pos.to_json(), ensure_ascii=False)
-    line = rustnode._payload({"kind": "needed", "position": held, "side": 1})
+    line = engine_client._payload({"kind": "needed", "position": held, "side": 1})
     assert line == _named(request, held.key)
     # Another object with the same content shares the number (the line is the same).
-    assert rustnode._position(pos.copy()).key == held.key
+    assert engine_client._position(pos.copy()).key == held.key
     edited = pos.copy()
     edited.turn += 1
-    assert rustnode._position(edited).key != held.key, "control: other content, other number"
+    assert engine_client._position(edited).key != held.key, "control: other content, other number"
 
     timing.decided("move")  # a decision ends: the memo goes with it
-    assert rustnode._position(pos) is not held
+    assert engine_client._position(pos) is not held
 
-    rustnode.hold_positions(False)
-    assert isinstance(rustnode._position(pos), dict)
-    assert rustnode._payload(request) == before
+    engine_client.hold_positions(False)
+    assert isinstance(engine_client._position(pos), dict)
+    assert engine_client._payload(request) == before
 
 
 def test_the_switch_is_what_keeps_an_edited_position_honest(bridged: None) -> None:
@@ -111,23 +111,23 @@ def test_the_switch_is_what_keeps_an_edited_position_honest(bridged: None) -> No
     is sent)."""
     _reg, pos = _node()
     mon = pos.sides[0].pokemon[pos.sides[0].active[0]]
-    rustnode.hold_positions()
-    first = rustnode._position(pos).json_text()
+    engine_client.hold_positions()
+    first = engine_client._position(pos).json_text()
     mon.hp = max(1, mon.hp - 1)
-    assert rustnode._position(pos).json_text() == first
-    rustnode.hold_positions(False)
-    assert rustnode._position(pos) != json.loads(first)
+    assert engine_client._position(pos).json_text() == first
+    engine_client.hold_positions(False)
+    assert engine_client._position(pos) != json.loads(first)
 
 
 def test_a_repeated_score_is_answered_from_the_first(bridged: None) -> None:
     """The same `score` request twice in a decision crosses once and answers the same; the
     next decision asks again (control), and so does a node that is not holding."""
     reg, pos = _node()
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     sent = _lines(node)
 
-    rustnode.hold_positions()
+    engine_client.hold_positions()
     first = narrow(reg, pos, 1, limit=6)
     second = narrow(reg, pos, 1, limit=6)
     scores = [line for line in sent if b'"kind": "score"' in line]
@@ -139,7 +139,7 @@ def test_a_repeated_score_is_answered_from_the_first(bridged: None) -> None:
     narrow(reg, pos, 1, limit=6)
     assert len([line for line in sent if b'"kind": "score"' in line]) == 2
 
-    rustnode.hold_positions(False)
+    engine_client.hold_positions(False)
     narrow(reg, pos, 1, limit=6)
     narrow(reg, pos, 1, limit=6)
     assert len([line for line in sent if b'"kind": "score"' in line]) == 4
@@ -157,31 +157,31 @@ def test_a_score_request_is_the_line_json_dumps_wrote(bridged: None) -> None:
             "kind": "score",
             "position": pos.to_json(),
             "side": side,
-            "candidates": [[rustnode._action_number(a) for a in c.slots] for c in pool],
+            "candidates": [[engine_client._action_number(a) for a in c.slots] for c in pool],
         }
         for c in pool:
             for a in c.slots:
-                assert rustnode._ACTION_BY_NUMBER[rustnode._action_number(a)] == json.dumps(
-                    rustnode.dump_action(a), ensure_ascii=False
+                assert engine_client._ACTION_BY_NUMBER[engine_client._action_number(a)] == json.dumps(
+                    engine_client.dump_action(a), ensure_ascii=False
                 )
         before = json.dumps(numbered, ensure_ascii=False).encode("utf-8")
-        texted = {**numbered, "candidates": rustnode._candidates(pool)}
-        assert rustnode._payload(texted) == before
+        texted = {**numbered, "candidates": engine_client._candidates(pool)}
+        assert engine_client._payload(texted) == before
         # Twice: the second is written from the kept numbers.
-        assert rustnode._payload({**numbered, "candidates": rustnode._candidates(pool)}) == before
-        rustnode.hold_positions()
-        stored = rustnode._position(pos)
+        assert engine_client._payload({**numbered, "candidates": engine_client._candidates(pool)}) == before
+        engine_client.hold_positions()
+        stored = engine_client._position(pos)
         held = {**texted, "position": stored}
-        assert isinstance(stored, rustnode._Stored)
-        assert rustnode._payload(held) == _named(numbered, stored.key)
-        rustnode.hold_positions(False)
+        assert isinstance(stored, engine_client._Stored)
+        assert engine_client._payload(held) == _named(numbered, stored.key)
+        engine_client.hold_positions(False)
 
 
 def test_the_detail_written_when_read_is_the_detail_written_before(bridged: None) -> None:
     """IKA-321: a candidate's detail lines, written when first read, are the lines the port's
     parts gave when `narrow` wrote them itself; ranked, the leaf's line comes first."""
     reg, pos = _node()
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     for side in (0, 1):
         got = narrow(reg, pos, side, limit=6)
@@ -216,17 +216,17 @@ def test_the_branch_after_the_weights_is_the_branch_a_fresh_port_gives(bridged: 
     chosen, other = [row[0], col[0]], [row[1], col[1]]
     budget = Budget.exact()
 
-    weights = port.weights(reg, pos, chosen, budget)
+    weights = engine.weights(reg, pos, chosen, budget)
     assert len(weights.branches) > 1, "want a turn with more than one branch"
     last = len(weights.branches) - 1
-    kept = [port.branch(reg, pos, chosen, budget, k).to_json() for k in (0, last)]
+    kept = [engine.branch(reg, pos, chosen, budget, k).to_json() for k in (0, last)]
 
-    rustnode.reset()
-    fresh = [port.branch(reg, pos, chosen, budget, k).to_json() for k in (0, last)]
+    engine_client.reset()
+    fresh = [engine.branch(reg, pos, chosen, budget, k).to_json() for k in (0, last)]
     assert kept == fresh
     # And with another turn in between, which replaces the kept one.
-    port.weights(reg, pos, other, budget)
-    assert port.branch(reg, pos, chosen, budget, last).to_json() == fresh[1]
+    engine.weights(reg, pos, other, budget)
+    assert engine.branch(reg, pos, chosen, budget, last).to_json() == fresh[1]
     assert kept[0] != kept[1], "control: two branches of the turn are different positions"
 
 
@@ -236,18 +236,18 @@ def test_a_position_crosses_once_a_decision(bridged: None) -> None:
     number; a decision's end sends `forget` ahead of the next request, and the position
     goes again. The answers are the ones the position itself gets (control: not held)."""
     reg, pos = _node()
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     plain = [node.replacements_needed(pos), narrow(reg, pos, 0, limit=6).actions]
     sent = _lines(node)
-    rustnode.hold_positions()
+    engine_client.hold_positions()
     held = [node.replacements_needed(pos), narrow(reg, pos, 0, limit=6).actions]
     assert held == plain
     whole = json.dumps(pos.to_json(), ensure_ascii=False).encode("utf-8")
     lines = b"".join(sent).splitlines()
     holds = [line for line in lines if line.startswith(b'{"kind": "hold"')]
     assert len(holds) == 1 and holds[0].endswith(b'"position": ' + whole + b"}")
-    key = rustnode._position(pos).key
+    key = engine_client._position(pos).key
     # The slot actions' numbers (IKA-350) went before, with the first score: not asked.
     asked = [
         line for line in lines
@@ -272,17 +272,17 @@ def test_a_turns_branches_are_named_by_the_port(bridged: None) -> None:
     row = narrow(reg, pos, 0, limit=3).actions
     col = narrow(reg, pos, 1, limit=3).actions
     asks = [(pos, [a, b]) for a in row for b in col]
-    plain = port.turns(reg, asks, Budget.matrix())
+    plain = engine.turns(reg, asks, Budget.matrix())
     branches = [o.position for t in plain for o in t.outcomes]
     want = [narrow(reg, b, 1, limit=4).actions for b in branches if not b.ended]
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     sent = _lines(node)
-    rustnode.hold_positions()
-    turns = port.turns(reg, asks, Budget.matrix())
+    engine_client.hold_positions()
+    turns = engine.turns(reg, asks, Budget.matrix())
     held = [o.position for t in turns for o in t.outcomes]
     assert [b.to_json() for b in held] == [b.to_json() for b in branches]
-    keys = [rustnode._position(b).key for b in held]
+    keys = [engine_client._position(b).key for b in held]
     assert all(k % 2 == 1 for k in keys), "the port numbered every branch"
     texts = [json.dumps(b.to_json(), sort_keys=True) for b in held]
     assert len(set(keys)) == len(set(texts)), "equal branches share a number, others not"
@@ -304,9 +304,9 @@ def test_the_repository_root_is_found_once() -> None:
 
 def test_a_binary_once_found_is_not_looked_for_again(tmp_path: Path) -> None:
     missing = tmp_path / "nothing.exe"
-    assert not rustnode._binary_found(missing)
+    assert not engine_client._binary_found(missing)
     missing.write_bytes(b"")
-    assert rustnode._binary_found(missing)
+    assert engine_client._binary_found(missing)
     missing.unlink()
-    assert rustnode._binary_found(missing), "found once, kept"
-    assert not rustnode._binary_found(tmp_path / "other.exe")
+    assert engine_client._binary_found(missing), "found once, kept"
+    assert not engine_client._binary_found(tmp_path / "other.exe")

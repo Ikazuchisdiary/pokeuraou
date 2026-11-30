@@ -45,7 +45,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.encode import ENCODING_REVISION, Encoded, Encoder
 from pokeuraou.packed import AsType, NpzMember
 from pokeuraou.payoff import HP_SHARE
@@ -187,9 +187,9 @@ def _read_rust(
         f"encoding for {encoder.vocab.format_id} "
         f"(vocab {encoder.vocab.fingerprint()}), widths {encoder.widths}"
     )
-    rustnode.require_current_binary()
+    engine_client.require_current_binary()
     command = [
-        str(rustnode.binary_path()),
+        str(engine_client.binary_path()),
         "encode-games",
         str(reg.source),
         "--jobs",

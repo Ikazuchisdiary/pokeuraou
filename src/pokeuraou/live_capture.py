@@ -22,11 +22,11 @@ from typing import Any
 
 import numpy as np
 
+from .engine_client import EngineUnavailable
 from .kifu_to_record import _party_entries_to_roster, parse_pokepaste
 from .match_store import MatchStore, build_match_v2, make_match_id
 from .names import Localiser
 from .regulation import Regulation
-from .rustnode import PortUnavailable
 from .teams import Roster
 from .video_kifu import (
     _PREVIEW_OPP_PROMPT,
@@ -131,7 +131,7 @@ class LiveCaptureSession:
 
         self.lock = threading.Lock()
         self.active = False
-        #: Set when the port is missing or stale (`PortUnavailable`): the capture stops and
+        #: Set when the port is missing or stale (`EngineUnavailable`): the capture stops and
         #: takes no more frames, as every other path stops (CLAUDE.md).
         self.port_error: str | None = None
         self.analysis_mode = "postgame"  # "postgame" | "realtime"
@@ -285,7 +285,7 @@ class LiveCaptureSession:
 
         with self.lock:
             if self.port_error is not None:
-                raise PortUnavailable(self.port_error)
+                raise EngineUnavailable(self.port_error)
             if not self.active:
                 self.active = True
             if self.t0 is None:
@@ -472,7 +472,7 @@ class LiveCaptureSession:
                     box.append(self._process_battle_segments())
                 elif kind == "finish":
                     box.append(self._finish_now())
-            except PortUnavailable as exc:
+            except EngineUnavailable as exc:
                 # No port, no record: stop taking frames instead of dropping every turn.
                 msg = f"live capture stopped: the port is unavailable: {exc}"
                 self.say(msg)

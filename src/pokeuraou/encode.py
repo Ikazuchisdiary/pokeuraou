@@ -219,7 +219,7 @@ class EncodingRules:
     * `mega_from_slots` -- IKA-121 undone. `can_mega` reads `mon.slot in
       side.mega_capable_slots` and `mega_available` reads "that list is non-empty", as
       revision 1 did. The Rust encoder applies the same rule when the node request asks
-      (`rustnode.fill_encoded(..., rules=...)`).
+      (`engine_client.fill_encoded(..., rules=...)`).
     * `patch_shares_side` -- IKA-119 undone. `beliefnode._patched` hands every completion
       the true position's side vector and copies the bench rows' `can_mega` from the
       completion's root without ANDing the leaf's `mega_used`.
@@ -778,7 +778,7 @@ class Encoder:
         for once. The key is object identity, held for this call, so it never joins two
         positions that differ.
         """
-        from . import port
+        from . import engine
 
         keys: dict[tuple, int] = {}
         which = np.empty(len(positions), dtype=np.int64)
@@ -801,7 +801,7 @@ class Encoder:
                 found = keys[key] = len(asked)
                 asked.append(position)
             which[b] = found
-        mon_rows, side_rows = port.bind_columns(self.reg, asked)
+        mon_rows, side_rows = engine.bind_columns(self.reg, asked)
         k_mon, k_side = len(BIND_MON_FEATURES), len(BIND_SIDE_FEATURES)
         m = self.mons_per_side
         mon[..., mon.shape[-1] - k_mon :] = mon_rows.reshape(len(asked), 2, m, k_mon)[which]

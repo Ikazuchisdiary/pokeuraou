@@ -1,7 +1,7 @@
 """The fold: a turn's leaves and the tree that turns their values into the turn's value.
 
 Chance is an `Average` and a mid-turn replacement a `BestOf` (`pokeuraou.fold`). The port
-builds the tree (`port.turn_leaves`, and the folds it sends with an encoded node); these
+builds the tree (`engine.turn_leaves`, and the folds it sends with an encoded node); these
 tests hold what it builds to what the search needs of it. Moved from test_resolve.py, where
 they folded Python's resolver's turns (IKA-210).
 """

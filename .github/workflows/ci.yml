@@ -89,7 +89,7 @@ jobs:
       # generation's cells for an effect it had implemented. Source scanning only -- no
       # cargo, no node, no data -- which is why it belongs in this job.
       - name: what the Rust port's gates pass, and what they refuse that it implements
-        run: uv run python tools/port_gate_audit.py --check
+        run: uv run python tools/engine_gate_audit.py --check
 
       # `rust/src/inert.rs` says it must be regenerated when the engine learns an effect,
       # and nothing checked that it had been: its header was reworded by hand after it was
@@ -98,7 +98,7 @@ jobs:
       # writes neither, and fails on any byte that differs. It reads the engine's Python
       # source and the committed regulation dump -- no submodule, no cargo, no data.
       - name: whether the generated Rust lists are what the engine's source says
-        run: uv run python tools/port_coverage.py --check
+        run: uv run python tools/engine_coverage.py --check
 
       # The one test that reads prose: every tracked file is LF. Here because a prose-only
       # push runs no `suite` (IKA-465), and a CRLF record is exactly what such a push holds.

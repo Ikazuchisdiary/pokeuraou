@@ -6,14 +6,14 @@ board game or a generated one (`pool_match` / `poolplay` records) -- or the move
 a game still being played (``play_human --current-out``) is read from one side's view: its
 bench belief (the other side's completions of its unseen bench, weighted by the selection
 solve as `humanplay` weighs them), its menus at a fixed width, and then the best-first
-deepening in the port (`portdeepen`, IKA-464) with the root's swap oracle, as IKA-307
+deepening in the port (`engine_deepen`, IKA-464) with the root's swap oracle, as IKA-307
 recommends for a long read: width first, the rest to deepening with the oracle. The
 deepening is anytime, so the answer after every step is an answer, and the screen of
 IKA-332 shows it as it forms.
 
 **No budget.** The deepening is handed `ENDLESS` cells and a `StopCost` that reads the wall
 clock until a `threading.Event` is set, and the budget's full value after it: the read
-stops at the end of its slice of wall time (`portdeepen.SLICE_MS`, a quarter second). The
+stops at the end of its slice of wall time (`engine_deepen.SLICE_MS`, a quarter second). The
 event is set by the page's Stop button, by ``max_seconds``, by ``max_steps`` (a slice is
 then one step, and the read stops after that many steps -- the same position, settings and
 step count give the same answer, bit for bit, whatever the machine and its load or the
@@ -111,7 +111,7 @@ class StopCost:
     and `ENDLESS` -- the whole budget -- once it is; the counts are not read.
 
     ``wall`` (a read no step count stops): the port's deepening reads it as the wall clock,
-    in slices of wall time (`portdeepen.SLICE_MS`), so a stop set inside a slice (the page, a
+    in slices of wall time (`engine_deepen.SLICE_MS`), so a stop set inside a slice (the page, a
     timer, the memory watch) ends the read after that slice. Not ``wall`` (``max_steps``):
     a slice is one step, and the read stops after the step it was told to, on any machine."""
 
@@ -497,15 +497,15 @@ def process_rss_gb(pid: int | None = None) -> float | None:
 
 def tree_rss_gb() -> float | None:
     """This process's resident memory with its live worker processes' and its port
-    processes' (`rustnode.PORT_PIDS`: the port's deepening keeps its tree there, IKA-464)."""
+    processes' (`engine_client.PORT_PIDS`: the port's deepening keeps its tree there, IKA-464)."""
     import multiprocessing
 
-    from . import rustnode
+    from . import engine_client
 
     own = process_rss_gb()
     if own is None:
         return None
-    pids = {child.pid for child in multiprocessing.active_children()} | set(rustnode.PORT_PIDS)
+    pids = {child.pid for child in multiprocessing.active_children()} | set(engine_client.PORT_PIDS)
     for pid in sorted(p for p in pids if p is not None):
         got = process_rss_gb(pid)
         if got is not None:
@@ -1336,14 +1336,14 @@ class Service:
 
         A read stopped by a newer request (``halt("new")``: the person's ``analyze``, a new
         live turn) is not saved: the request goes back on the queue. Anything the read
-        raises but `PortUnavailable` (which stops the service, as everywhere) marks the
+        raises but `EngineUnavailable` (which stops the service, as everywhere) marks the
         match ``error``, is said, and is shown on the page; the loop goes on."""
-        from .rustnode import PortUnavailable
+        from .engine_client import EngineUnavailable
 
         match_id = str(message.get("matchId") or "")
         try:
             return self._analyze_match_turn(message)
-        except PortUnavailable:
+        except EngineUnavailable:
             raise
         except Exception as problem:  # noqa: BLE001 - said, marked and shown; the loop goes on
             text = f"{type(problem).__name__}: {problem}"
@@ -1654,12 +1654,12 @@ class Service:
         if method == "POST" and path == "/api/capture/frame":
             if not body:
                 return 400, {"ok": False, "error": "フレームが空です"}
-            from .rustnode import PortUnavailable
+            from .engine_client import EngineUnavailable
 
             try:
                 frame = decode_image_rgb(body)
                 st = self.capture.ingest_frame(frame)
-            except PortUnavailable as exc:
+            except EngineUnavailable as exc:
                 return 503, {"ok": False, "error": str(exc), "portError": str(exc)}
             except (ValueError, TypeError, OSError, RuntimeError) as exc:
                 return 400, {"ok": False, "error": str(exc)}

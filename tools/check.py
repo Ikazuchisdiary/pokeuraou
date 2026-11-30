@@ -3,8 +3,8 @@
 Default mode runs fast checks (a few seconds):
     - ruff check .
     - tools/agent_drift.py --check
-    - tools/port_gate_audit.py --check
-    - tools/port_coverage.py --check
+    - tools/engine_gate_audit.py --check
+    - tools/engine_coverage.py --check
     - tests/test_line_endings.py
     - tests/test_no_machine_specific_paths.py
     - tools/check_terms.py --diff
@@ -92,8 +92,8 @@ def _build_steps(args: argparse.Namespace) -> list[Step]:
     steps: list[Step] = [
         Step("ruff", [py, "-m", "ruff", "check", "."]),
         Step("agent-drift", [py, "tools/agent_drift.py", "--check"]),
-        Step("port-gate-audit", [py, "tools/port_gate_audit.py", "--check"]),
-        Step("port-coverage", [py, "tools/port_coverage.py", "--check"]),
+        Step("engine-gate-audit", [py, "tools/engine_gate_audit.py", "--check"]),
+        Step("engine-coverage", [py, "tools/engine_coverage.py", "--check"]),
         Step("line-endings", [py, "-m", "pytest", "tests/test_line_endings.py", "-n", "0"]),
         Step(
             "no-machine-paths",

@@ -811,8 +811,8 @@ def simulate_what_if(
     *,
     loc: Localiser | None = None,
 ) -> dict[str, Any]:
-    """Run Rust `port.turn` on one `(ownChoice, foeChoice)` pair for instant what-if preview."""
-    from . import port
+    """Run Rust `engine.turn` on one `(ownChoice, foeChoice)` pair for instant what-if preview."""
+    from . import engine
     from .actions import side_actions
     from .budget import Budget
     from .humanplay import parse_choice
@@ -821,7 +821,7 @@ def simulate_what_if(
     pos = Position.from_json(position_dict)
     own_act = parse_choice(own_choice, side_actions(reg, pos, 0))
     foe_act = parse_choice(foe_choice, side_actions(reg, pos, 1))
-    res = port.turn(reg, pos, [own_act, foe_act], Budget(), full=True)
+    res = engine.turn(reg, pos, [own_act, foe_act], Budget(), full=True)
     if not res.outcomes:
         raise ValueError("シミュレーション結果が空でした")
 

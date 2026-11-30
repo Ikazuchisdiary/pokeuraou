@@ -14,10 +14,10 @@ import numpy as np
 import pytest
 
 from pokeuraou.damage import register_mega_stones
+from pokeuraou.engine import batched_payoff
 from pokeuraou.equilibrium import solve
 from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
-from pokeuraou.port import batched_payoff
 from pokeuraou.position import Position
 from pokeuraou.search import leaf_ranking, search
 from pokeuraou.selfplay import position_from_sets

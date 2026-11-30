@@ -173,10 +173,10 @@ def test_rebuilding_keeps_a_cts_override_and_its_belief(
 
 def test_a_missing_port_stops_the_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Before the follow-up fix the worker logged the error and kept taking frames.
-    from pokeuraou.rustnode import PortUnavailable
+    from pokeuraou.engine_client import EngineUnavailable
 
     def no_port(*args: object, **kwargs: object) -> None:
-        raise PortUnavailable("no exe")
+        raise EngineUnavailable("no exe")
 
     monkeypatch.setattr(live_capture, "run_winrt_ocr_batch", _fake_ocr(""))
     session = _session(tmp_path)
@@ -189,7 +189,7 @@ def test_a_missing_port_stops_the_capture(tmp_path: Path, monkeypatch: pytest.Mo
     assert status["portError"] == "no exe"
     import numpy as np
 
-    with pytest.raises(PortUnavailable):
+    with pytest.raises(EngineUnavailable):
         session.ingest_frame(np.zeros((1080, 1920, 3), dtype=np.uint8), 5.0)
     # A new start tries the port again instead of reporting active with a port error.
     started = session.configure()

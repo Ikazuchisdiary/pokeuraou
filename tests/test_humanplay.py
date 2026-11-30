@@ -322,7 +322,7 @@ def test_the_agent_s_replacement_is_the_port_s_replacement_node(  # noqa: ANN001
     noisy leaf a third of these 2 x 2 Bayesian games are mixed, at both seats, so a seat or
     a bench taken for the other's moves the answer away from the reference (IKA-463 record,
     section 10, gives the broken versions this test failed on)."""
-    from pokeuraou import portlp, replacenode
+    from pokeuraou import engine_lp, replacenode
     from pokeuraou.hidden import identity
 
     asked: list[tuple[int, ...]] = []
@@ -348,7 +348,7 @@ def test_the_agent_s_replacement_is_the_port_s_replacement_node(  # noqa: ANN001
 
     monkeypatch.setattr(replacenode, "solve", counting)
     monkeypatch.setattr(humanplay.HumanGame, "_replacement_mixture", checked)
-    before = portlp.COUNTS["replaced"]
+    before = engine_lp.COUNTS["replaced"]
     for seed in range(16):
         rng = np.random.default_rng(seed)
         picks = tuple(tuple(int(x) for x in rng.permutation(6)[:4]) for _ in (0, 1))
@@ -393,7 +393,7 @@ def test_the_agent_s_replacement_is_the_port_s_replacement_node(  # noqa: ANN001
         assert value == pytest.approx(ref_value, abs=VALUE_TOL)
         assert bayesian_row_guarantee(games, weights, np.asarray(policy)) >= raw_value - GUARD_TOL
     # One request a phase, the agent's own game only.
-    assert len(asked) == len(compared) and portlp.COUNTS["replaced"] - before == len(asked)
+    assert len(asked) == len(compared) and engine_lp.COUNTS["replaced"] - before == len(asked)
     assert asked == [(c[0],) for c in compared]
 
 
@@ -403,7 +403,7 @@ def test_the_open_node_is_the_port_s_belief_node(pool, noisy_leaf) -> None:  # n
     its model of the other side and its value are those of the search it replaced
     (`search.search`: the port's fill and Python's LP), at both seats, on mixed games (IKA-463
     record, section 11, gives the broken versions this test failed on)."""
-    from pokeuraou import portlp
+    from pokeuraou import engine_lp
     from pokeuraou.budget import Budget
     from pokeuraou.narrow import narrow
     from pokeuraou.search import search
@@ -422,10 +422,10 @@ def test_the_open_node_is_the_port_s_belief_node(pool, noisy_leaf) -> None:  # n
         theirs = narrow(reg, pos, 1, limit=6).actions
         old = search(reg, pos, ours, theirs, noisy_leaf, budget=Budget.matrix()).equilibrium
         for me in (0, 1):
-            before = portlp.COUNTS["exact"]
+            before = engine_lp.COUNTS["exact"]
             new = humanplay.solve_move(reg, pos, me, list(ours), list(theirs), None, noisy_leaf,
                                        budget=Budget.matrix(), exact=True)
-            assert portlp.COUNTS["exact"] == before + 1
+            assert engine_lp.COUNTS["exact"] == before + 1
             want = old.row_strategy if me == 0 else old.col_strategy
             model = old.col_strategy if me == 0 else old.row_strategy
             np.testing.assert_allclose(new.strategy, want, atol=1e-9)
@@ -531,17 +531,17 @@ def test_the_memory_brake_stops_the_deepening_and_changes_nothing_unset(pool) ->
 
 
 def test_the_oracle_game_is_the_same_at_any_thread_count(pool) -> None:  # noqa: ANN001
-    from pokeuraou import portdeepen, rustnode
+    from pokeuraou import engine_client, engine_deepen
     from pokeuraou.deepen import ALL_ACTIONS
 
     agent = _agent(pool, oracle=ALL_ACTIONS)
     one, _, _ = _play(pool, PolicyPerson("random", 9), seed=9, agent=agent)
     try:
         humanplay.use_threads(3)
-        threads = rustnode.port_threads()
-        before = portdeepen.COUNTS["reads"]
+        threads = engine_client.port_threads()
+        before = engine_deepen.COUNTS["reads"]
         three, _, _ = _play(pool, PolicyPerson("random", 9), seed=9, agent=agent)
-        reads = portdeepen.COUNTS["reads"] - before
+        reads = engine_deepen.COUNTS["reads"] - before
     finally:
         humanplay.use_threads(1)
     assert json.dumps(three, ensure_ascii=False) == json.dumps(one, ensure_ascii=False)

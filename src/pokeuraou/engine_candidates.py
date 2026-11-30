@@ -4,7 +4,7 @@ The port writes an action of a side as a list of slot codes (`legal::Act::to_jso
 ``["m", slot, move index, move id, target, mega]``, ``["s", slot, party index, species]`` or
 ``["p", slot]``. `_action` reads one back, kept by its code, so the same code is the same
 object. The menus the port builds (`rootmenus`), the port's deepening's root and its grown
-menus (`portdeepen`) and the legal pools the port lists read their actions here.
+menus (`engine_deepen`) and the legal pools the port lists read their actions here.
 
 IKA-389 built a depth-2 read's children's menus by the Q in the port here too (`q_menus`,
 behind ``POKEURAOU_LADDER_PORT_MENUS``) beside the Python road (`child_menus`); IKA-464 removed

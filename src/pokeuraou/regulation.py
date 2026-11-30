@@ -23,7 +23,7 @@ BOOST_INDEX: dict[str, int] = {s: i for i, s in enumerate(BOOST_IDS)}
 @cache
 def repo_root() -> Path:
     # Once a process (IKA-264): `resolve()` is a realpath, 0.1 ms, and narrow asked
-    # for it on every pool through `rustnode.available()`.
+    # for it on every pool through `engine_client.available()`.
     return Path(__file__).resolve().parents[2]
 
 

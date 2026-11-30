@@ -31,7 +31,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from pokeuraou import rustnode  # noqa: E402
+from pokeuraou import engine_client  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.encode import Encoded, Encoder  # noqa: E402
 from pokeuraou.inference import ARRAYS, RemoteValue, _plan  # noqa: E402
@@ -116,7 +116,7 @@ class RustServer:
         hp_arms: tuple[str, ...] = (),
         env: dict[str, str] | None = None,
     ) -> None:
-        exe = rustnode.binary_path()
+        exe = engine_client.binary_path()
         assert exe.exists(), f"{exe} is not built: cd rust && cargo build --release"
         dlls = Path(torch.__file__).parent / "lib"
         command = [

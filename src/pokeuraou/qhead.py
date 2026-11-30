@@ -283,19 +283,19 @@ def port_features(
     `RustNode.qfeatures`); `json_answer` asks for the old JSON answer, which only the test
     holding the two to the same bits does.
     """
-    from . import rustnode
+    from . import engine_client
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     if node is None:
-        raise rustnode.PortUnavailable("no Rust node for the candidate features")
+        raise engine_client.EngineUnavailable("no Rust node for the candidate features")
     if not json_answer:
         return node.qfeatures(pos, pools, FEATURE_WIDTH)
     response = node._exchange(  # noqa: SLF001 - one request, the same pipe `score` takes
         {
             "kind": "qfeatures",
-            "position": rustnode._position(pos),  # noqa: SLF001
+            "position": engine_client._position(pos),  # noqa: SLF001
             "candidates": [
-                [[rustnode.dump_action(a) for a in c.slots] for c in pools[side]] for side in (0, 1)
+                [[engine_client.dump_action(a) for a in c.slots] for c in pools[side]] for side in (0, 1)
             ],
         }
     )

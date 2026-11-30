@@ -55,7 +55,7 @@ def _slot_leaf(reg):  # noqa: ANN001, ANN202
 
 def _self_switch_pause(reg, sheet, *, both: bool):  # noqa: ANN001, ANN202
     """Turn 1's pause after our U-turn; with `both`, side 1 U-turns later in the turn."""
-    from pokeuraou import port
+    from pokeuraou import engine
     from pokeuraou.budget import Budget
     from pokeuraou.position import MoveSlot
 
@@ -66,7 +66,7 @@ def _self_switch_pause(reg, sheet, *, both: bool):  # noqa: ANN001, ANN202
         turn[1] = "move 1 1, move 4"
     chosen = [_action(reg, start, side, turn[side]) for side in (0, 1)]
     # The port's pause: the self-switch node carries it on over there (IKA-209).
-    truth = port.turn(reg, start, chosen, Budget.deterministic(8), full=True)
+    truth = engine.turn(reg, start, chosen, Budget.deterministic(8), full=True)
     assert len(truth.pauses) == 1, "the U-turn has to pause the turn once"
     return truth.pauses[0]
 
@@ -100,7 +100,7 @@ def _node_both_ways(reg, sheet, pause):  # noqa: ANN001, ANN202
 
 def _share_everything(reg, pause, other, alternatives, slots):  # noqa: ANN001, ANN202, ARG001
     """The shared path with its checks removed: every option's true plan, in every world."""
-    from pokeuraou.port import turn_leaves
+    from pokeuraou.engine import turn_leaves
 
     return [turn_leaves(reg, resumed) for _option, resumed in alternatives]
 
@@ -113,7 +113,7 @@ def test_the_shared_self_switch_is_the_definition(setup) -> None:  # noqa: ANN00
     to the bit. And it must actually be the shared path: both options are vouched for
     here, or the comparison would be the definition against itself.
     """
-    from pokeuraou.port import resume_alternatives
+    from pokeuraou.engine import resume_alternatives
     from pokeuraou.selfplay import _shared_self_switch_plans
 
     reg, roster = setup
@@ -143,7 +143,7 @@ def test_an_option_that_reaches_their_bench_is_resolved_per_completion(
     the checks catch.
     """
     from pokeuraou import selfplay
-    from pokeuraou.port import resume_alternatives
+    from pokeuraou.engine import resume_alternatives
 
     reg, roster = setup
     sheet = _sheet(roster)

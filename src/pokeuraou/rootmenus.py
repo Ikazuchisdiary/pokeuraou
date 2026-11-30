@@ -13,7 +13,7 @@ Only where the Q is the inference server's (`qrank.RemoteQ`), its encoder is `en
 and numpy's BLAS is an OpenBLAS the port can load; the fill is a ``q-nocover`` one; and no
 wider menu is asked for. Anything else and an empty pool leave the
 menus to Python (`selfplay._menus`'s own ranking: the damage order, the leaf's, a wider menu).
-A fault from the port is `portlp.PortFault`. A binary that predates the request stops, as the
+A fault from the port is `engine_lp.EngineFault`. A binary that predates the request stops, as the
 other requests do.
 
 `Plan` holds the request and reads the answer. The Rust worker sends the same request as the
@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from . import port, portlp, portmenus, qrank, rustnode, timing
+from . import engine, engine_candidates, engine_client, engine_lp, qrank, timing
 from .actions import SideAction
 from .narrow import note_coverless_count
 from .position import Position
@@ -58,9 +58,9 @@ class Plan:
         self.rank_fill = rank_fill
         self.model = model
         self.request: dict[str, Any] = {
-            "position": rustnode._position(pos),  # noqa: SLF001
-            "v0": rustnode._position(views[0]),  # noqa: SLF001
-            "v1": rustnode._position(views[1]),  # noqa: SLF001
+            "position": engine_client._position(pos),  # noqa: SLF001
+            "v0": engine_client._position(views[0]),  # noqa: SLF001
+            "v1": engine_client._position(views[1]),  # noqa: SLF001
             "same": views[0] is views[1],
             **static_request(model, limits, server_key),
         }
@@ -75,7 +75,7 @@ class Plan:
         served = answer.get("served") or {}
         waited = float(served.get("waitUs", 0.0)) / 1e6
         # The server's share of the port's answer is the Q's clock, as it was on the Python road.
-        rustnode.PORT_WAITED[0] -= waited
+        engine_client.PORT_WAITED[0] -= waited
         model.waited += waited
         model.calls += int(answer.get("requests", 0))
         model.trips += int(served.get("requests", 0))
@@ -104,8 +104,8 @@ class Plan:
             timing.count("q.solve.shared")
         # `Encoder.encode_positions`' own count, one position a request as `_pool_arrays` encodes.
         encoder.note("python can_mega=" + ("slots" if encoder.rules.mega_from_slots else "holder"), asked)
-        portlp.COUNTS["menus"] += 1
-        first, second = ([portmenus._action(a) for a in side] for side in answer["menus"])  # noqa: SLF001
+        engine_lp.COUNTS["menus"] += 1
+        first, second = ([engine_candidates._action(a) for a in side] for side in answer["menus"])  # noqa: SLF001
         self.menus = (first, second)
 
 
@@ -143,10 +143,10 @@ def menus(  # noqa: PLR0913 - the node's pieces
     if planned is None:
         return None
     request = {"kind": "rootMenus", **planned.request}
-    answer = port.ask(reg, lambda node: node.root_menus(request))
-    portlp.COUNTS["crossings"] += 1
-    portlp.COUNTS["lps"] += int(answer.get("lps", 0))
+    answer = engine.ask(reg, lambda node: node.root_menus(request))
+    engine_lp.COUNTS["crossings"] += 1
+    engine_lp.COUNTS["lps"] += int(answer.get("lps", 0))
     if "fault" in answer:
-        raise portlp.PortFault("rootMenus", str(answer["fault"]))
+        raise engine_lp.EngineFault("rootMenus", str(answer["fault"]))
     planned.finish(answer)
     return planned.menus

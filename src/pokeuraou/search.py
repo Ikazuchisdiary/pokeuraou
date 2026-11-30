@@ -1,10 +1,10 @@
 """The search's depth-1 node and the menus' leaf ranking.
 
-`search` fills one turn's matrix over two menus (`port.batched_payoff`, the leaf at each
+`search` fills one turn's matrix over two menus (`engine.batched_payoff`, the leaf at each
 resolved cell) and solves the zero-sum LP (`equilibrium.solve`): the open depth-1 node, for
 research tools and tests (`tools/q_teach.py`'s check, `tools/human_baseline.py`,
 `tools/why_action.py`). The roads of a game solve their nodes in the port (`beliefnode`,
-`search.belief_solve`, `portdeepen`). `leaf_ranking` and `believed_ranking` rank a menu's
+`search.belief_solve`, `engine_deepen`). `leaf_ranking` and `believed_ranking` rank a menu's
 candidates by the leaf (the ``refs<N>`` fills, IKA-268), and `resolve_rank_fill` names the
 fill a menu reads (IKA-338, IKA-341).
 
@@ -24,12 +24,12 @@ from typing import Any
 import numpy as np
 
 from . import deepen as _deepen
-from . import portlp, rank_scores, timing
+from . import engine_lp, rank_scores, timing
 from .actions import SideAction
 from .budget import Budget
+from .engine import batched_payoff
 from .equilibrium import Equilibrium, solve
 from .narrow import narrow
-from .port import batched_payoff
 from .position import Position
 from .regulation import Regulation
 
@@ -248,7 +248,7 @@ def search(
 
     The fixed depth-2 read (``depth=2``) was removed in IKA-463, and the best-first
     deepening (``deepen``, IKA-33) in IKA-464: a move is deepened in the port
-    (`portdeepen`, through `humanplay.solve_move`).
+    (`engine_deepen`, through `humanplay.solve_move`).
     """
     row = list(ours)
     col = list(theirs)
@@ -368,7 +368,7 @@ def belief_solve(
     of each (IKA-282). With one leaf the shared node is built as before, whichever side is
     asked for, so self-play is unchanged; only the unread LP is skipped.
 
-    A side's deepened answer is the port's (`portdeepen`, IKA-464), from the same node.
+    A side's deepened answer is the port's (`engine_deepen`, IKA-464), from the same node.
 
     `progress` is called with the depth-1 answer of every wanted side (`deepen.Step`'s
     ``start`` and ``done``, IKA-332; the step's root says which side). It changes nothing
@@ -414,11 +414,11 @@ def belief_solve(
     # IKA-455 stage 1.2: the games the port solved with the node's fold.
     ported.update({side: nodes[side].solved[side] for side in wanted if side in nodes[side].solved})
     # IKA-455: the other sides' games in one crossing to the port, each `solve_bayesian`'s
-    # answer (`portlp`); a fault of the port is `portlp.PortFault` (IKA-460).
+    # answer (`engine_lp`); a fault of the port is `engine_lp.EngineFault` (IKA-460).
     rest = [side for side in wanted if side not in ported]
     if rest:
         with timing.region("lp.side"), timing.stage("lp"):
-            got = portlp.solve_bayesian_many(reg, [games[side] for side in rest])
+            got = engine_lp.solve_bayesian_many(reg, [games[side] for side in rest])
         ported.update(zip(rest, got, strict=True))
     # The first error is the one the loop below meets first.
     for side in wanted:

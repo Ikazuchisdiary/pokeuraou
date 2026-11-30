@@ -40,7 +40,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -278,19 +278,19 @@ def _actions(reg, pos: Position, choices: list[str]) -> list:  # noqa: ANN001
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str) -> None:  # noqa: ANN001
     before, choices, theirs, _log = _play(oracle, name)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     actions = _actions(reg, before, choices)
     there = node.resolve(before, actions, BUDGET)
@@ -313,7 +313,7 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
 
 @pytest.mark.parametrize("move", IDS)
 def test_the_moves_are_no_longer_reported(reg, oracle: Oracle, bridged: None, move: str) -> None:  # noqa: ANN001
-    """`modelled::damaging_move_is_unmodelled` no longer lists them (`tools/port_coverage.py`
+    """`modelled::damaging_move_is_unmodelled` no longer lists them (`tools/engine_coverage.py`
     reads the names in `move_hooks.rs`), so using one notes nothing."""
     mine = [_mon("Kangaskhan", "Inner Focus", [move, "protect"], 10, atk=32),
             _mon("Swampert", "Damp", ["protect", "earthquake"], 0)]

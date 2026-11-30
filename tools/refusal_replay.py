@@ -34,7 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pokeuraou import rustnode  # noqa: E402
+from pokeuraou import engine_client  # noqa: E402
 from pokeuraou.actions import side_actions  # noqa: E402
 from pokeuraou.budget import Budget  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
@@ -134,7 +134,7 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    build = rustnode.require_current_binary()
+    build = engine_client.require_current_binary()
     print(f"binary {build['sha256']} built {build['built']}  ({build['path']})")
     decisions = sample(args)
 
@@ -151,7 +151,7 @@ def main() -> None:
             reg = load_regulation(fmt)
             register_mega_stones(reg)
             regs[fmt] = reg
-            nodes[fmt] = rustnode.RustNode(reg)
+            nodes[fmt] = engine_client.RustNode(reg)
         reg, node = regs[fmt], nodes[fmt]
         pos = Position.from_json(raw)
         ours = menu(reg, pos, 0, decision.get("ownActions") or [])

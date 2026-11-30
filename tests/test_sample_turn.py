@@ -29,11 +29,11 @@ from typing import Any
 import numpy as np
 import pytest
 
-from pokeuraou import port
+from pokeuraou import engine
 from pokeuraou.actions import side_actions
 from pokeuraou.budget import Budget
+from pokeuraou.engine_client import _candidates, _position, dump_budget
 from pokeuraou.position import Position
-from pokeuraou.rustnode import _candidates, _position, dump_budget
 
 from ._worker_games import worker_games
 
@@ -80,7 +80,7 @@ def _check(  # noqa: ANN001
             "seed": seed,
         })
 
-    answer = port.ask(reg, call)
+    answer = engine.ask(reg, call)
     assert "fault" not in answer and "refused" not in answer, answer
     return answer
 

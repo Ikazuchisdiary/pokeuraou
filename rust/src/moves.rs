@@ -96,7 +96,7 @@ pub(crate) fn do_move<'a>(
     // confirms it (Hyper Beam stays at 7 of 8 across the recharge turn). Truant is not
     // modelled; the volatile's `duration: 2` is not tracked either, since the only way to
     // hold it past this point is to be forced out, and a switch clears volatiles anyway.
-    // (Showdown's quoted ids are left unquoted here on purpose: `tools/port_coverage.py`
+    // (Showdown's quoted ids are left unquoted here on purpose: `tools/engine_coverage.py`
     // reads a quoted id anywhere in the port as the port naming it.)
     if move_id.as_str() == RECHARGE {
         if let Some(mon) = turn.mon_at_mut(action.side, action.slot) {

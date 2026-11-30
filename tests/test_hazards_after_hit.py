@@ -46,7 +46,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import MoveAction, SideAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -281,13 +281,13 @@ def _budget_and_branch(name: str, turn: int) -> tuple[Budget, int, int]:
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 def _clear_stats(pos: Position) -> Position:
@@ -303,7 +303,7 @@ def _clear_stats(pos: Position) -> Position:
 def test_the_port_plays_showdowns_turns(reg, oracle: Oracle, bridged: None, name: str) -> None:  # noqa: ANN001
     """The port plays the same turns and matches Showdown."""
     showdown = _play(oracle, name)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     mine = [_clear_stats(showdown[0])]
     for turn, choices in enumerate(CASES[name].turns):

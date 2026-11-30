@@ -775,10 +775,10 @@ fn answer<R: BufRead, W: Write>(
         // IKA-429: the bind columns of positions, for `encode.py` (which has no calculator).
         Ok(value) if value["kind"].as_str() == Some("bind") => bind_command(reg, encoder, &value),
         Ok(value) if value["kind"].as_str() == Some("many") => many(reg, &value),
-        // IKA-381: games solved here (HiGHS), for `portlp.py`.
+        // IKA-381: games solved here (HiGHS), for `engine_lp.py`.
         Ok(value) if value["kind"].as_str() == Some("lp") => crate::lp::lp_command(&value),
         // IKA-455: a belief node's matrices folded from the fills' span blocks and the values,
-        // and its Bayesian games solved (`beliefnode.rs`; `portlp.py`, off by default).
+        // and its Bayesian games solved (`beliefnode.rs`; `engine_lp.py`, off by default).
         Ok(value) if value["kind"].as_str() == Some("beliefFold") => crate::beliefnode::belief_fold(&value),
         // IKA-455 stage 1.3: the same, with the leaves the port held stacked and scored by the
         // inference server here first (`beliefnode.rs`).

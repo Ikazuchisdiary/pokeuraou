@@ -1,12 +1,12 @@
 """The port, asked the questions the tests used to put to Python's resolver (IKA-210).
 
 Python's `resolve_turn` and its neighbours are going away (IKA-204): the port is the only
-engine, and `pokeuraou.port` is the production roads' door to it (IKA-209). This is a thin
+engine, and `pokeuraou.engine` is the production roads' door to it (IKA-209). This is a thin
 layer over that door. It keeps the names and shapes the rule tests were written against --
 a `TurnResult`'s `branches` / `suspended` / `exact` / `unmodelled`, a pause that
 `resume_turn` and `resume_alternatives` take back -- so a test's assertions read as they
-did; the asking is `pokeuraou.port`'s (`port.ask`: one warm process, restarted on a broken
-pipe, `PortUnavailable` without a binary).
+did; the asking is `pokeuraou.engine`'s (`engine.ask`: one warm process, restarted on a broken
+pipe, `EngineUnavailable` without a binary).
 
 * **events and acts** come from the port (IKA-215) when a turn is asked with
   `events=True`: `Branch.events` is then the port's trace, and a pause asked that way
@@ -15,7 +15,7 @@ pipe, `PortUnavailable` without a binary).
   asked without raises rather than handing a test an empty list. Phases always carry it.
 * `reductions` and `merged` are not carried -- the port reports `exact` only.
 
-A refusal is `pokeuraou.port.PortRefused` naming the port's reason, never a skip or a `None`
+A refusal is `pokeuraou.engine.EngineRefused` naming the port's reason, never a skip or a `None`
 for the test to misread. There is no fallback: without a release binary every function here
 fails, and so does the test that called it (IKA-210: the suite assumes the binary).
 
@@ -33,7 +33,7 @@ from typing import Any
 
 import pytest
 
-from pokeuraou import port, rustnode
+from pokeuraou import engine, engine_client
 from pokeuraou.actions import SideAction
 from pokeuraou.budget import Budget
 from pokeuraou.fold import TurnLeaves
@@ -43,7 +43,7 @@ from pokeuraou.regulation import Regulation, load_regulation
 __all__ = [
     "Budget",
     "Branch",
-    "PortRefused",
+    "EngineRefused",
     "ReplacementResult",
     "SuspendedTurn",
     "TurnResult",
@@ -68,14 +68,14 @@ ENV_BEFORE_TURN = "POKEURAOU_PORT_BEFORE_TURN"
 DEFAULT_FORMAT = "gen9championsvgc2026regmc"
 
 #: The port's refusal. The same class the production roads raise.
-PortRefused = port.PortRefused
+EngineRefused = engine.EngineRefused
 
 
 def require_binary() -> None:
     """Fail -- not skip -- when there is no release binary: the port is the only engine."""
-    if not rustnode.binary_path().exists():
+    if not engine_client.binary_path().exists():
         pytest.fail(
-            f"no Rust binary at {rustnode.binary_path()}; `cargo build --release` "
+            f"no Rust binary at {engine_client.binary_path()}; `cargo build --release` "
             "(the port is the only engine the rule tests have, IKA-210)"
         )
 
@@ -83,26 +83,26 @@ def require_binary() -> None:
 def _before_turn(kind: str) -> None:
     if os.environ.get(ENV_BEFORE_TURN) == "1":
         # An older binary reads an unknown kind as a fill and can wait on the pipe for good.
-        raise PortRefused(f"the binary predates the {kind!r} command")
+        raise EngineRefused(f"the binary predates the {kind!r} command")
 
 
-def _asked[T](reg: Regulation, call: Callable[[rustnode.RustNode], T | None], what: str,
+def _asked[T](reg: Regulation, call: Callable[[engine_client.RustNode], T | None], what: str,
               pos: Position | None = None, *, retry: bool = True) -> T:
-    """`port.ask`, with a `None` answer turned into the port's reason. Without `retry` (a
+    """`engine.ask`, with a `None` answer turned into the port's reason. Without `retry` (a
     phase drawing from a generator: a second try would draw twice) it asks once."""
     require_binary()
 
-    def ask(node: rustnode.RustNode) -> T:
+    def ask(node: engine_client.RustNode) -> T:
         answer = call(node)
         if answer is None:
             reason = node.refusal or "no reason given"
             if reason == "position carries unmodelled volatiles" and pos is not None:
                 names = {v for s in pos.sides for m in s.pokemon for v in m.unmodelled_volatiles}
                 reason = f"{reason}: {','.join(sorted(names))}"
-            raise PortRefused(f"the port refused {what}: {reason}")
+            raise EngineRefused(f"the port refused {what}: {reason}")
         return answer
 
-    return port.ask(reg, ask) if retry else ask(rustnode.require_node(reg))
+    return engine.ask(reg, ask) if retry else ask(engine_client.require_node(reg))
 
 
 def given(pos: Position) -> Position:
@@ -154,7 +154,7 @@ class SuspendedTurn:
 
     probability: float
     position: Position
-    pause: rustnode.PortPause | None
+    pause: engine_client.PortPause | None
     reg: Regulation
     world: tuple[Position, int] | None = None
     logged: bool = True
@@ -183,8 +183,8 @@ class TurnResult:
     unmodelled: tuple[str, ...] = ()
     suspended: tuple[SuspendedTurn, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
-    #: The port's own answer, for `port.turn_leaves`. None from a pre-`turn` binary.
-    port: rustnode.PortTurn | None = None
+    #: The port's own answer, for `engine.turn_leaves`. None from a pre-`turn` binary.
+    port: engine_client.PortTurn | None = None
 
     @property
     def total_probability(self) -> float:
@@ -211,7 +211,7 @@ class TurnResult:
         return dict(sorted(((k, v / total) for k, v in out.items()), key=lambda kv: -kv[1]))
 
 
-def _result(reg: Regulation, answer: rustnode.PortTurn, *, events: bool) -> TurnResult:
+def _result(reg: Regulation, answer: engine_client.PortTurn, *, events: bool) -> TurnResult:
     return TurnResult(
         branches=[
             Branch(
@@ -336,17 +336,17 @@ def paused_in(paused: SuspendedTurn, position: Position, side: int) -> Suspended
 
 
 def turn_leaves(reg: Regulation, result: TurnResult) -> TurnLeaves:
-    """`resolve.turn_leaves`: `port.turn_leaves` of the port's own answer."""
+    """`resolve.turn_leaves`: `engine.turn_leaves` of the port's own answer."""
     if result.port is None:
         raise ValueError("turn_leaves needs a turn the `turn` command answered")
-    return port.turn_leaves(reg, result.port)
+    return engine.turn_leaves(reg, result.port)
 
 
 def turn_expectation(
     reg: Regulation, result: TurnResult, value: Callable[[Position], float]
 ) -> tuple[float, tuple[str, ...]]:
     """`resolve.turn_expectation`: the turn's value under `value` (side 0's view), every
-    mid-turn replacement chosen by the fold `port.turn_leaves` builds."""
+    mid-turn replacement chosen by the fold `engine.turn_leaves` builds."""
     if not result.suspended:
         return result.expected(value), result.unmodelled
     plan = turn_leaves(reg, result)
@@ -365,7 +365,7 @@ class ReplacementResult:
     events: list[str] = field(default_factory=list)
 
 
-def _phase_result(phase: rustnode.PortPhase) -> ReplacementResult:
+def _phase_result(phase: engine_client.PortPhase) -> ReplacementResult:
     return ReplacementResult(
         position=phase.position, unmodelled=phase.unmodelled, events=list(phase.events)
     )
@@ -413,11 +413,11 @@ def apply_lead_abilities(
 def replacements_needed(
     pos: Position, reg: Regulation | None = None
 ) -> tuple[tuple[bool, ...], ...]:
-    """`resolve.replacements_needed`: `port.replacements_needed`."""
+    """`resolve.replacements_needed`: `engine.replacements_needed`."""
     _before_turn("needed")
     require_binary()
-    return port.replacements_needed(reg or load_regulation(DEFAULT_FORMAT), pos)
+    return engine.replacements_needed(reg or load_regulation(DEFAULT_FORMAT), pos)
 
 
-#: `port.self_switches_needed`: the flag the port wrote, one copy for tests and tools (IKA-212).
-self_switches_needed = port.self_switches_needed
+#: `engine.self_switches_needed`: the flag the port wrote, one copy for tests and tools (IKA-212).
+self_switches_needed = engine.self_switches_needed

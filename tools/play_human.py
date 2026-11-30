@@ -140,7 +140,7 @@ def install_deepening_q(
     q_path: Path, encoder, address: str | None, say: Callable[[str], None],  # noqa: ANN001
 ) -> None:
     """The Q the deepening ranks its children's menus by (IKA-464: the port's deepening, the
-    only one, reads the Q on the inference server, `portdeepen._q_server`). The menus' Q when
+    only one, reads the Q on the inference server, `engine_deepen._q_server`). The menus' Q when
     `install_menus` installed the server's; else the server's Q arm at ``q_path``, installed
     for the children alone (a ``refs2`` root reads no Q, so its menus do not change). Stops
     where there is none: a move would stop at its first deepening."""

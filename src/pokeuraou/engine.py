@@ -13,8 +13,8 @@ command (IKA-211) or a stop, never a Python resolve:
 * `batched_payoff(s)` -- a node's matrices: filled over there for a ported objective,
   encoded over there for a learned leaf, and for anything else (a hand-written objective,
   two learned leaves with different encoding rules) resolved over there and scored here;
-* a cell the port refuses raises `PortRefused`; a missing, stale or switched-off binary
-  raises `rustnode.PortUnavailable`; a broken process is restarted and asked again, and
+* a cell the port refuses raises `EngineRefused`; a missing, stale or switched-off binary
+  raises `engine_client.EngineUnavailable`; a broken process is restarted and asked again, and
   once the restarts run out that raises too (`ask`).
 
 Python's resolver itself is gone (IKA-212); `tools/count_resolver_calls.py`, which said the
@@ -29,21 +29,21 @@ from typing import Any
 
 import numpy as np
 
-from . import rustnode, timing
+from . import engine_client, timing
 from .actions import SideAction
 from .budget import Budget
-from .fold import Average, BestOf, Fold, LeafRef, TurnLeaves, _fold_from_json, _shift, fold_value
-from .position import Position
-from .regulation import Regulation
-from .rustnode import (
+from .engine_client import (
     EncodedAlternatives,
+    EngineUnavailable,
     PortPause,
     PortPhase,
     PortTurn,
-    PortUnavailable,
     ResumedTurn,
     RustNode,
 )
+from .fold import Average, BestOf, Fold, LeafRef, TurnLeaves, _fold_from_json, _shift, fold_value
+from .position import Position
+from .regulation import Regulation
 
 #: The objectives the port scores itself.
 PORTED_OBJECTIVES = frozenset({"hp-share", "faints"})
@@ -53,34 +53,38 @@ PORTED_OBJECTIVES = frozenset({"hp-share", "faints"})
 LEAF_CHUNK = int(os.environ.get("POKEURAOU_LEAF_CHUNK", "32768"))
 
 
-class PortRefused(RuntimeError):
+class EngineRefused(RuntimeError):
     """The port declined a turn, and there is no Python resolver to hand it to."""
+
+
+#: Backward-compatible name (before the engine rename).
+PortRefused = EngineRefused
 
 
 def ask[T](reg: Regulation, call: Callable[[RustNode], T]) -> T:
     """`call` on the warm node; a failure restarts the process and asks again.
 
     A node keeps nothing between requests that the caller cannot send again
-    (`rustnode.RESTARTS_ALLOWED`), so the same call on a fresh process is the same answer. The
+    (`engine_client.RESTARTS_ALLOWED`), so the same call on a fresh process is the same answer. The
     one exception is a deepening (`deepenStart` .. `deepenEnd`, IKA-464): the read lives in the
     process that began it, so a `deepenRun` after a restart is answered "no deepening is held"
-    and `portdeepen` stops the move with "the read was lost". Once the restarts run out this
+    and `engine_deepen` stops the move with "the read was lost". Once the restarts run out this
     raises: the road it used to fall back to was the Python resolver, and there is none
     (IKA-209).
     """
     while True:
-        node = rustnode.require_node(reg)
+        node = engine_client.require_node(reg)
         try:
             return call(node)
-        except (PortRefused, PortUnavailable):
+        except (EngineRefused, EngineUnavailable):
             raise
         except Exception as exc:  # noqa: BLE001 - restarted, then re-raised
-            if not rustnode.disable(str(exc)):
-                raise PortUnavailable(f"the Rust node kept failing: {exc}") from exc
+            if not engine_client.disable(str(exc)):
+                raise EngineUnavailable(f"the Rust node kept failing: {exc}") from exc
 
 
-def _refused(node: RustNode, what: str) -> PortRefused:
-    return PortRefused(f"the port refused {what}: {node.refusal}")
+def _refused(node: RustNode, what: str) -> EngineRefused:
+    return EngineRefused(f"the port refused {what}: {node.refusal}")
 
 
 # -- One turn, and what only Python's resolver used to answer (IKA-211's commands).
@@ -115,21 +119,21 @@ def turns(
     budget: Budget,
     *,
     full: bool = True,
-) -> list[PortTurn | PortRefused]:
+) -> list[PortTurn | EngineRefused]:
     """`turn` of every (position, actions) in one crossing (IKA-295).
 
     Each answer is the one `turn` would have given alone; a refused one is the
-    `PortRefused` that `turn` would have raised, handed back in its place so that the
+    `EngineRefused` that `turn` would have raised, handed back in its place so that the
     caller raises it where it would have been met.
     """
     if not asks:
         return []
 
-    def call(node: RustNode) -> list[PortTurn | PortRefused]:
+    def call(node: RustNode) -> list[PortTurn | EngineRefused]:
         answers = node.turn_many([(pos, list(actions)) for pos, actions in asks], budget,
                                  full=full)
         return [
-            PortRefused(f"the port refused a turn: {answer}") if isinstance(answer, str) else answer
+            EngineRefused(f"the port refused a turn: {answer}") if isinstance(answer, str) else answer
             for answer in answers
         ]
 
@@ -155,12 +159,12 @@ def advance(
     budget: Budget,
     rng: Any,  # noqa: ANN401 - numpy.random.Generator
     self_switch: dict[str, Any] | None = None,
-) -> rustnode.AdvancedTurn:
+) -> engine_client.AdvancedTurn:
     """IKA-458 stage 3.1: `weights`, the draw among them from `rng` (numpy's `choice`, done over
     there from its PCG64 state, which is set to the state after) and `branch`, in one request.
     With `self_switch` (stage 3.2) a drawn pause is carried on over there to the turn's end."""
 
-    def call(node: RustNode) -> rustnode.AdvancedTurn | str:
+    def call(node: RustNode) -> engine_client.AdvancedTurn | str:
         answer = node.advance_turn(pos, list(actions), budget, rng, self_switch)
         if answer is None:
             raise _refused(node, "a turn")
@@ -170,9 +174,9 @@ def advance(
     if isinstance(answer, str):
         # Not a failure of the process (`ask` would restart it): the port answered a fault,
         # which stops the game with its words (IKA-460).
-        from .portlp import PortFault
+        from .engine_lp import EngineFault
 
-        raise PortFault("advanceTurn", answer)
+        raise EngineFault("advanceTurn", answer)
     return answer
 
 
@@ -431,7 +435,7 @@ def replacements_encoded(
     pairs: Sequence[tuple[SideAction, SideAction]],
     *,
     rules: Any = None,  # noqa: ANN401 - EncodingRules
-) -> Any:  # noqa: ANN401 - rustnode's EncodedNode
+) -> Any:  # noqa: ANN401 - engine_client's EncodedNode
     """`resolve_replacements(reg, pos, [a, b])` of every pair without a generator, each
     phase's position as the encoder's row for a learned leaf (IKA-350). Stateless, so
     asked again on a fresh process after a failure, as the phase without a generator is."""
@@ -525,14 +529,14 @@ def apply_lead_abilities_many(reg: Regulation, positions: Sequence[Position]) ->
 def _phase(reg: Regulation, call: Callable[[RustNode], PortPhase], rng: Any) -> PortPhase:  # noqa: ANN401
     if rng is None:
         return ask(reg, call)
-    node = rustnode.require_node(reg)
+    node = engine_client.require_node(reg)
     try:
         return call(node)
-    except (PortRefused, PortUnavailable):
+    except (EngineRefused, EngineUnavailable):
         raise
     except Exception as exc:
-        rustnode.disable(str(exc))
-        raise PortUnavailable(
+        engine_client.disable(str(exc))
+        raise EngineUnavailable(
             f"the Rust node failed inside a phase that draws from the game's generator: {exc}"
         ) from exc
 
@@ -592,7 +596,7 @@ def raise_refused(refused: Sequence[tuple[int, int, str]]) -> None:
     if not refused:
         return
     reasons = sorted({why for _i, _j, why in refused})
-    raise PortRefused(
+    raise EngineRefused(
         f"the port refused {len(refused)} cell(s) of a node ({'; '.join(reasons)}), and "
         "there is no Python resolver to fill them (IKA-209)"
     )
@@ -659,7 +663,7 @@ def _fill_encoded(
     learned: list[Callable],
     budget: Budget,
     cells: Sequence[tuple[int, int]] | None,
-) -> Any:  # noqa: ANN401 - rustnode's EncodedNode
+) -> Any:  # noqa: ANN401 - engine_client's EncodedNode
     """The port's half of `_encoded`: the node resolved and its leaves encoded, unscored."""
     from .encode import rules_of
 
@@ -818,6 +822,7 @@ def encoded_leaf_plan(
 __all__ = [
     "PORTED_OBJECTIVES",
     "HeldLeaves",
+    "EngineRefused",
     "PortRefused",
     "alternatives_encoded",
     "apply_lead_abilities",

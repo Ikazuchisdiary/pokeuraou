@@ -28,9 +28,9 @@ import numpy as np
 from pokeuraou import slotswap
 from pokeuraou.budget import Budget
 from pokeuraou.damage import register_mega_stones
+from pokeuraou.engine import batched_payoff
 from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
-from pokeuraou.port import batched_payoff
 from pokeuraou.position import Position
 from pokeuraou.regulation import load_regulation
 

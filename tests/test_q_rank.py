@@ -115,12 +115,12 @@ def _q_scores(reg, pos, side):  # noqa: ANN001, ANN202
     # built from them: the root menu is ranked by the foe's half of the Q solve.
     import base64
 
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
     request = {"kind": "qScores", "games": [
         {"rows": m.shape[0], "cols": m.shape[1],
          "data": base64.b64encode(m.astype("<f8").tobytes()).decode()}]}
-    answer = rustnode.require_node(reg)._exchange(request)["answers"][0]  # noqa: SLF001
+    answer = engine_client.require_node(reg)._exchange(request)["answers"][0]  # noqa: SLF001
     scores = np.frombuffer(base64.b64decode(answer["rows" if side == 0 else "cols"]), "<f8")
     # The scores are the same game's as `solve` gives, within the vertex's freedom.
     e = solve(m)

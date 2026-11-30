@@ -225,7 +225,7 @@ def server_command(
 
     from .regulation import regulation_dir, repo_root
 
-    # Not `rustnode`: importing it makes a launcher write a timing report of its own.
+    # Not `engine_client`: importing it makes a launcher write a timing report of its own.
     exe = Path(
         os.environ.get("POKEURAOU_ENGINE_BIN")
         or os.environ.get("POKEURAOU_RUST_NODE_BIN")

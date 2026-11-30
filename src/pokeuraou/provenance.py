@@ -142,7 +142,7 @@ def engine_fingerprint() -> dict[str, Any]:
 
 def _node_digest() -> str | None:
     """The compiled Rust node as it is on disk, or None when there is no binary."""
-    from .rustnode import binary_path
+    from .engine_client import binary_path
 
     try:
         data = binary_path().read_bytes()

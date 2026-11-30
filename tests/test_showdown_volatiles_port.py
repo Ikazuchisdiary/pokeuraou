@@ -25,7 +25,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -107,7 +107,7 @@ def _actions(reg, pos: Position, choices: list[str]) -> list:  # noqa: ANN001
 
 
 def _resolve(reg, pos: Position, choices: list[str]):  # noqa: ANN001, ANN202
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     actions = _actions(reg, pos, choices)
     there = node.resolve(pos, actions, BUDGET)

@@ -107,7 +107,7 @@ def static_node(menus: dict[str, Any], leaf: Any, encoder: Any, rules: Any, budg
     budget, the leaf's server and the encoder's columns the node patches. The same for every
     position of a game. (IKA-463 moved it here from `playgame.py`, which went with `play_game`.)"""
     from .encode import HP_SCALE
-    from .rustnode import dump_budget
+    from .engine_client import dump_budget
 
     mon_k = {name: k for k, name in enumerate(encoder.mon_names)}
     side_k = {name: k for k, name in enumerate(encoder.side_names)}
@@ -139,7 +139,7 @@ def static_node(menus: dict[str, Any], leaf: Any, encoder: Any, rules: Any, budg
 
 def exact_budget() -> dict[str, Any]:
     """The budget of the exact resolution that advances a game (both workers)."""
-    from .rustnode import dump_budget
+    from .engine_client import dump_budget
 
     return dump_budget(Budget.exact())
 
@@ -402,7 +402,7 @@ def board_command(config: Path, inference: str, games_out: Path, summary: Path, 
                   baseline_inference: str | None = None, queue: str | None = None,
                   first_index: int = 0, indices: int = 0) -> list[str]:
     """The board worker's command line: the queue's indices, or ``indices`` from ``first_index``."""
-    from .rustnode import binary_path, require_current_binary
+    from .engine_client import binary_path, require_current_binary
 
     require_current_binary()
     tail = (["--queue", queue] if queue
@@ -421,7 +421,7 @@ def write_config(config: dict[str, Any], path: Path) -> None:
 def command(config: Path, inference: str, out: Path, *, queue: str | None = None,
             first_game: int = 0, games: int = 0) -> list[str]:
     """The worker's command line: the queue's games, or ``games`` from ``first_game``."""
-    from .rustnode import binary_path, require_current_binary
+    from .engine_client import binary_path, require_current_binary
 
     require_current_binary()
     tail = ["--queue", queue] if queue else ["--first-game", str(first_game), "--games", str(games)]

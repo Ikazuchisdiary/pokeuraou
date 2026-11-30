@@ -147,7 +147,7 @@ def solve_selection(
     import base64
     import time
 
-    from . import port, portlp, rustnode, timing
+    from . import engine, engine_client, engine_lp, timing
     from .beliefnode import served_leaf
     from .encode import rules_of
     from .inference import request_failed
@@ -173,16 +173,16 @@ def solve_selection(
         "ours": [_sheet(s) for s in our_six],
         "classes": [[_sheet(s) for s in c.sets] for c in classes],
         "server": server,
-        "solve": [{"side": 0, "weights": portlp._b64(weights)}],  # noqa: SLF001
+        "solve": [{"side": 0, "weights": engine_lp._b64(weights)}],  # noqa: SLF001
     }
     rules = rules_of(owner)
     if rules.mega_from_slots:
         request["encoding"] = rules.to_request()
-    answer = port.ask(reg, lambda node: node.selection_solve(request))
-    portlp.COUNTS["crossings"] += 1
-    portlp.COUNTS["lps"] += int(answer.get("lps", 0))
+    answer = engine.ask(reg, lambda node: node.selection_solve(request))
+    engine_lp.COUNTS["crossings"] += 1
+    engine_lp.COUNTS["lps"] += int(answer.get("lps", 0))
     if "fault" in answer:
-        raise portlp.PortFault("selectionSolve", str(answer["fault"]))
+        raise engine_lp.EngineFault("selectionSolve", str(answer["fault"]))
     if "serverError" in answer:
         raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
                               "capGb": answer.get("capGb")}, "inference failed")
@@ -190,7 +190,7 @@ def solve_selection(
         raise RuntimeError("the port did not answer `selectionSolve`; the binary predates it -- rebuild it")
     served = answer["served"]
     waited = float(served.get("waitUs", 0.0)) / 1e6
-    rustnode.PORT_WAITED[0] -= waited
+    engine_client.PORT_WAITED[0] -= waited
     owner.waited += waited
     owner.copied += float(served.get("copyUs", 0.0)) / 1e6
     owner.calls += int(served.get("requests", 0))
@@ -203,7 +203,7 @@ def solve_selection(
                 for k in range(len(classes))]
     evaluated = int(answer["evaluated"])
     antisymmetry = float(answer["antisymmetry"])
-    equilibrium = portlp.bayesian_answer(matrices, weights, answer["answers"][0])
+    equilibrium = engine_lp.bayesian_answer(matrices, weights, answer["answers"][0])
     if isinstance(equilibrium, Exception):
         raise equilibrium
 

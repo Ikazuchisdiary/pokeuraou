@@ -23,7 +23,7 @@ from typing import Any
 
 import numpy as np
 
-from . import port, portlp
+from . import engine, engine_lp
 from .actions import MoveAction, PassAction, SideAction, SwitchAction
 from .budget import Budget
 from .deepen import Deepened, Root, Step, _lost_options, _Meter
@@ -67,13 +67,13 @@ COUNTS = {"reads": 0, "slices": 0, "walks": 0}
 
 def _ask_run(reg: Regulation, run: dict[str, Any]) -> dict[str, Any]:
     """One `deepenRun` and its answer, a fault raised."""
-    got = port.ask(reg, lambda node: node._exchange(run))  # noqa: SLF001
+    got = engine.ask(reg, lambda node: node._exchange(run))  # noqa: SLF001
     if "no deepening is held" in str(got.get("fault", "")):
-        raise portlp.PortFault(
+        raise engine_lp.EngineFault(
             "deepenRun", "the read was lost: the port was started again mid-read, and a "
             "read lives only in the process that began it")
     if "fault" in got or "serverError" in got or "tooBig" in got:
-        raise portlp.PortFault("deepenRun", str(got))
+        raise engine_lp.EngineFault("deepenRun", str(got))
     return got
 
 
@@ -252,9 +252,9 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         "batch": max(1, int(BATCH if batch is None else batch)),
         **_q_server(reg),
     }
-    answer = port.ask(reg, lambda node: node._exchange(start))  # noqa: SLF001
+    answer = engine.ask(reg, lambda node: node._exchange(start))  # noqa: SLF001
     if "fault" in answer or "serverError" in answer or "tooBig" in answer:
-        raise portlp.PortFault("deepenStart", str(answer))
+        raise engine_lp.EngineFault("deepenStart", str(answer))
     COUNTS["reads"] += 1
     ident = int(answer["id"])
     try:
@@ -262,7 +262,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
                     levels=levels, outside=outside, progress=progress, hidden=hidden, grow=grow)
     finally:
         # Whatever stopped the read, the port lets it go (`deepenCounts.held` back to 0).
-        port.ask(reg, lambda node: node._exchange({"kind": "deepenEnd", "id": ident}))  # noqa: SLF001
+        engine.ask(reg, lambda node: node._exchange({"kind": "deepenEnd", "id": ident}))  # noqa: SLF001
 
 
 def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
@@ -272,7 +272,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
     grow: Any,  # noqa: ANN401
 ) -> Answer:
     """`deepen_move`'s slices on the read ``ident`` the port holds, and its report."""
-    from .portmenus import _action  # noqa: PLC2701
+    from .engine_candidates import _action  # noqa: PLC2701
 
     def meter(snap: dict[str, Any]) -> float:
         """`deepen._Meter.spent` of the port's counts: the counted cells, or the cost's units

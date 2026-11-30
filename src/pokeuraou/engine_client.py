@@ -26,7 +26,7 @@ is why the pipe is still here.
 On by default since IKA-209: the port is the only resolver the production roads have,
 so a missing or stale binary stops them (`require_node`) rather than falling back::
 
-    POKEURAOU_RUST_NODE=0                      # off: every road stops (PortUnavailable)
+    POKEURAOU_RUST_NODE=0                      # off: every road stops (EngineUnavailable)
     POKEURAOU_ENGINE_BIN=/path/to/binary       # defaults to rust/target/release/
                                                # (POKEURAOU_RUST_NODE_BIN: the old name, still read)
     POKEURAOU_RUST_NODE_SHM_MB=512             # the largest block; 0 keeps the pipe
@@ -575,7 +575,7 @@ def node_for(reg: Regulation) -> RustNode | None:
     try:
         _NODES[format_id] = RustNode(reg)
     except Exception as exc:  # noqa: BLE001 - any failure means "use Python"
-        print(f"[rustnode] disabled: {exc}", file=sys.stderr)
+        print(f"[engine_client] disabled: {exc}", file=sys.stderr)
         _NODES[format_id] = None
     return _NODES[format_id]
 
@@ -592,7 +592,7 @@ def reset() -> None:
     for key in list(_NODES):
         # Not `_NODES.pop(key)`: two threads whose answers failed together both reset, and
         # the second one's snapshot still lists keys the first has popped (a KeyError on
-        # the format id out of `port.ask`, CI 10/6).
+        # the format id out of `engine.ask`, CI 10/6).
         node = _NODES.pop(key, None)
         if node is None:
             continue
@@ -626,40 +626,44 @@ def disable(reason: str) -> bool:
     node on top of Python's own time -- but it is no longer the first move.
 
     True when a fresh process was started, False once the restarts have run out; the
-    roads then stop (`port.ask`, IKA-209). There is no Python to fall back to (IKA-212).
+    roads then stop (`engine.ask`, IKA-209). There is no Python to fall back to (IKA-212).
     """
     global _GAVE_UP, _RESTARTS
     if getattr(_LOCAL, "nodes", None):
         # A thread's own process failed (`own_node`): it is not restarted, and the
         # module's is left alone -- the thread's caller meets the failure instead.
-        print(f"[rustnode] a thread's own node failed: {reason}", file=sys.stderr)
+        print(f"[engine_client] a thread's own node failed: {reason}", file=sys.stderr)
         return False
     reset()
     if _RESTARTS < RESTARTS_ALLOWED:
         _RESTARTS += 1
         print(
-            f"[rustnode] restarting the node ({_RESTARTS} of {RESTARTS_ALLOWED}): {reason}",
+            f"[engine_client] restarting the node ({_RESTARTS} of {RESTARTS_ALLOWED}): {reason}",
             file=sys.stderr,
         )
         return True
-    print(f"[rustnode] giving up on the node: {reason}", file=sys.stderr)
+    print(f"[engine_client] giving up on the node: {reason}", file=sys.stderr)
     _GAVE_UP = True
     return False
 
 
 def _raise_unknown_kind(response: dict[str, Any]) -> None:
     """A binary that does not know the request's kind (`node.rs`, IKA-458) is older than this
-    source: a restart is the same binary and the same answer, so stop now (`port.ask` does not
-    restart on `PortUnavailable`) instead of restarting until the restarts run out."""
+    source: a restart is the same binary and the same answer, so stop now (`engine.ask` does not
+    restart on `EngineUnavailable`) instead of restarting until the restarts run out."""
     if response.get("unknownKind"):
-        raise PortUnavailable(
+        raise EngineUnavailable(
             f"the Rust node does not know this request ({response.get('error')}); "
             "the binary predates it -- rebuild it (`cd rust && cargo build --release`)"
         )
 
 
-class PortUnavailable(RuntimeError):
+class EngineUnavailable(RuntimeError):
     """The production roads were asked for the port and there is none to ask (IKA-209)."""
+
+
+#: Backward-compatible name (before the engine rename).
+PortUnavailable = EngineUnavailable
 
 
 def require_node(reg: Regulation) -> RustNode:
@@ -671,7 +675,7 @@ def require_node(reg: Regulation) -> RustNode:
     than the sources (as `require_current_binary`), or a bridge that was given up on.
     """
     if not enabled():
-        raise PortUnavailable(
+        raise EngineUnavailable(
             f"{ENV_ENABLE}=0, and the production roads have no Python resolver to fall "
             "back to (IKA-209); unset it"
         )
@@ -686,16 +690,16 @@ def require_node(reg: Regulation) -> RustNode:
     if held is not None:
         return held
     if _GAVE_UP:
-        raise PortUnavailable("the Rust node failed and was given up on; see the log above")
+        raise EngineUnavailable("the Rust node failed and was given up on; see the log above")
     path = binary_path()
     if not path.exists():
-        raise PortUnavailable(
+        raise EngineUnavailable(
             f"no Rust binary at {path}; `cd rust && cargo build --release`"
         )
     stale = sources_newer_than_binary()
     if stale:
         listed = ", ".join(stale[:4]) + ("..." if len(stale) > 4 else "")
-        raise PortUnavailable(
+        raise EngineUnavailable(
             f"{path.name} was built before {listed} changed; the port is the only "
             "resolver, so `cd rust && cargo build --release` first"
         )
@@ -933,7 +937,7 @@ class RustNode:
             self.refusal = str(response["refused"])
             return None
         if "fault" in response:
-            # Said by the caller (`port.advance`), outside the restart loop: the port is well.
+            # Said by the caller (`engine.advance`), outside the restart loop: the port is well.
             return str(response["fault"])
         if "serverError" in response:
             from .inference import request_failed
@@ -964,7 +968,7 @@ class RustNode:
 
     @timing.timed("rust.lp")
     def lp(self, request: dict[str, Any]) -> dict[str, Any]:
-        """IKA-381: an `lp` request (`portlp`), its one header line back."""
+        """IKA-381: an `lp` request (`engine_lp`), its one header line back."""
         return self._exchange(request)
 
     @timing.timed("rust.fill")
@@ -1309,7 +1313,7 @@ class RustNode:
             fresh = shared_memory.SharedMemory(create=True, size=want)
         except Exception as exc:  # noqa: BLE001 - the pipe is always there to fall back to
             print(
-                f"[rustnode] a {want / 1e6:.0f} MB block was refused ({exc}); "
+                f"[engine_client] a {want / 1e6:.0f} MB block was refused ({exc}); "
                 "the arrays keep the pipe",
                 file=sys.stderr,
             )
@@ -2404,7 +2408,7 @@ class ResumedTurn:
     def pick(self, index: int) -> Position | PortPause:
         if self._full is not None:
             return self._full.pick(index)
-        timing.count("port.resume.picked")
+        timing.count("engine.resume.picked")
         answer = self._fetch(index)
         if index < len(self.branches):
             if answer.position is None:

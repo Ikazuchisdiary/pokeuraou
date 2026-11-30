@@ -55,7 +55,7 @@ use crate::resolve::{Name, Slot, Turn};
 use crate::speed::QueuedAction;
 
 // The moves this file implements. Naming them here is what takes them out of
-// `modelled::damaging_move_is_unmodelled` (`tools/port_coverage.py` reads this file).
+// `modelled::damaging_move_is_unmodelled` (`tools/engine_coverage.py` reads this file).
 
 fn breaks_screens(id: &str) -> bool {
     matches!(id, "brickbreak" | "psychicfangs")
@@ -154,7 +154,7 @@ pub(crate) fn steal_berry(
 /// The berry's `onEat` (data/items.ts) on the eater, for the berries whose own handlers the
 /// port implements: Sitrus and Oran heal, Lum and Persim cure, a resist berry does nothing.
 /// Any other berry is reported rather than named here: a name in this file would tell
-/// `tools/port_coverage.py` that the port acts on the berry wherever it is held. The eater's
+/// `tools/engine_coverage.py` that the port acts on the berry wherever it is held. The eater's
 /// Ripen doubles the heal (`onTryHeal`, the berry being the effect) and its Cheek Pouch
 /// heals after (`runEvent('EatItem', source, ...)`, IKA-329); Cud Chew is reported where
 /// the port meets the ability, as it is for any ability `modelled::ability_is_modelled`

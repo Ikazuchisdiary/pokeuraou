@@ -11,7 +11,7 @@
 //! Numbers are never reused: the caller's are even and this process's are odd, from two
 //! counters that only go up. The store is emptied by `forget` (a line that is not answered),
 //! which the caller sends when a decision is over -- the span over which it promises not to
-//! change a position in place (`rustnode.hold_positions`). A number this process does not
+//! change a position in place (`engine_client.hold_positions`). A number this process does not
 //! hold is a caller's bug and stops the request loudly rather than answering another
 //! position's question.
 

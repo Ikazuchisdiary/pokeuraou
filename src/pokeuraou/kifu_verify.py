@@ -1,6 +1,6 @@
 """Verify extracted battle kifu & resolve exact single-target choices via the Rust ``port``.
 
-Calls `pokeuraou.port.turns` / `pokeuraou.port.turn` on every turn of a
+Calls `pokeuraou.engine.turns` / `pokeuraou.engine.turn` on every turn of a
 ``pokeuraou-match-v2`` (or ``GameRecord``) to:
 
 1. **Resolve exact move targets** (left vs right) by matching Rust-simulated post-turn
@@ -11,9 +11,9 @@ Calls `pokeuraou.port.turns` / `pokeuraou.port.turn` on every turn of a
    report CTS damage discrepancies (hints about opponent EVs/items when CTS priors differ
    from observed HP).
 
-A missing or stale port stops the verification (`PortUnavailable` is raised, as on every
+A missing or stale port stops the verification (`EngineUnavailable` is raised, as on every
 production road). A turn the port declines is counted as ``refused``; a turn whose
-branches pause for a mid-turn replacement is resumed (`port.resume_alternatives`) and
+branches pause for a mid-turn replacement is resumed (`engine.resume_alternatives`) and
 compared at its end, and is ``paused`` only when it could not be resumed.
 """
 
@@ -23,14 +23,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from . import port
+from . import engine
 from .actions import MoveAction, SideAction, SlotAction, SwitchAction, side_actions
 from .budget import Budget
+from .engine_client import PortBranch, PortPause
 from .names import Localiser, localiser
 from .position import Pokemon, Position
 from .progress import action_label
 from .regulation import Regulation
-from .rustnode import PortBranch, PortPause
 
 DEFAULT_VERIFY_BUDGET = Budget(
     damage_rolls=16,
@@ -507,7 +507,7 @@ def verify_turn(
 ) -> dict[str, Any]:
     """Verify one turn against the Rust ``port`` and resolve exact target choices.
 
-    Raises `rustnode.PortUnavailable` when there is no port to ask."""
+    Raises `engine_client.EngineUnavailable` when there is no port to ask."""
     loc_obj = loc or localiser(reg, "ja")
     dec = decisions[turn_idx]
     pos = Position.from_json(dec["position"])
@@ -535,15 +535,15 @@ def verify_turn(
             asks.append((pos, [oa, fa]))
             pairs.append((oa, fa, ob + _target_hint(pos, 1, fa, hits)))
 
-    # `PortUnavailable` is not caught: without the port nothing here can be checked.
-    results = port.turns(reg, asks, budget, full=True)
+    # `EngineUnavailable` is not caught: without the port nothing here can be checked.
+    results = engine.turns(reg, asks, budget, full=True)
 
     refused = 0
     gathered: list[tuple[int, str, int, PortBranch | PortPause]] = []
     resumes_left = max_resumes
     unresumed = 0
     for p_idx, res in enumerate(results):
-        if isinstance(res, port.PortRefused):
+        if isinstance(res, engine.EngineRefused):
             refused += 1
             continue
         for b_idx, br in enumerate(res.outcomes or []):
@@ -555,8 +555,8 @@ def verify_turn(
                 continue
             resumes_left -= 1
             try:
-                _chooser, options = port.resume_alternatives(reg, pause)
-            except port.PortRefused:
+                _chooser, options = engine.resume_alternatives(reg, pause)
+            except engine.EngineRefused:
                 gathered.append((p_idx, "pause", -1, pause))
                 unresumed += 1
                 continue
@@ -622,8 +622,8 @@ def verify_turn(
     for p_idx in leaders:
         oa, fa, _h = pairs[p_idx]
         try:
-            detailed = port.turn(reg, pos, [oa, fa], budget, full=True, events=True)
-        except port.PortRefused:
+            detailed = engine.turn(reg, pos, [oa, fa], budget, full=True, events=True)
+        except engine.EngineRefused:
             continue
         outs = detailed.outcomes or []
         for s in scored:

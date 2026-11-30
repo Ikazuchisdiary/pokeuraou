@@ -40,7 +40,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -164,7 +164,7 @@ def _actions(reg, pos: Position, choices: list[str]) -> list:  # noqa: ANN001
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str) -> None:  # noqa: ANN001, F811
     before, choices, theirs = _play(oracle, name)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     actions = _actions(reg, before, choices)
     there = node.resolve(before, actions, BUDGET)
@@ -183,7 +183,7 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
 @pytest.mark.parametrize("name", ["roar-drags-the-first-on-the-bench", "dragon-tail-drags-after-the-hit"])
 def test_the_draw_is_one_branch_per_bench_pokemon(reg, oracle: Oracle, bridged: None, name: str) -> None:  # noqa: ANN001, F811
     before, choices, theirs = _play(oracle, name)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     actions = _actions(reg, before, choices)
     there = node.resolve(before, actions, DRAWN)

@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.narrow import narrow
 from pokeuraou.selfplay import position_from_sets
@@ -68,7 +68,7 @@ def interrupted():  # noqa: ANN201
 def node(interrupted):  # noqa: ANN001, ANN201
     """The port's process `turn_events` re-resolves the turn with."""
     require_binary()
-    opened = rustnode.RustNode(interrupted[0])
+    opened = engine_client.RustNode(interrupted[0])
     yield opened
     opened.close()
 

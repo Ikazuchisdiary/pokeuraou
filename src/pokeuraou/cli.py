@@ -38,13 +38,13 @@ from .belief import (
 from .belief import battler_for as belief_battler
 from .budget import Budget
 from .damage import register_mega_stones
+from .engine import batched_payoffs
 from .equilibrium import BayesianEquilibrium, solve_bayesian
 from .hpdisplay import Band
 from .names import Localiser, localiser
 from .narrow import DEFAULT_LIMIT, Narrowed, narrow
 from .observe import Observation, UpdateReport, parse_observations, update
 from .payoff import OBJECTIVES, Objective
-from .port import batched_payoffs
 from .position import Position
 from .priors import find_cached_chaos, load_chaos
 from .setup import Scenario, load_scenario, with_spreads
@@ -946,9 +946,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
     if args.port_threads is not None:
-        from . import rustnode
+        from . import engine_client
 
-        rustnode.set_port_threads(args.port_threads)
+        engine_client.set_port_threads(args.port_threads)
 
     scenario = load_scenario(args.scenario)
     objective = OBJECTIVES[args.objective]

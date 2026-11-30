@@ -3,7 +3,7 @@
 For recorded positions of a generation, the depth-1 matrix over EVERY legal action of
 both sides (`qhead.legal_pool`: what `narrow` ranks, about 45 a side past turn 2), filled
 by the port and the shipped leaf exactly as `search.search` fills a menu's matrix
-(`port.batched_payoff` at `Budget.matrix()`). Not a width-12 search and not the ranking's
+(`engine.batched_payoff` at `Budget.matrix()`). Not a width-12 search and not the ranking's
 two replies: the model is to learn the cells the menu never sees.
 
 Under a hidden bench each side ranked its menu from its own heaviest completion of the
@@ -184,7 +184,7 @@ def _children_cpu() -> float:
 
 def fill_position(ctx: dict[str, Any], k: int, check: bool) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Every view of position `k`: its matrix, encoding, actions, costs, and the control."""
-    from pokeuraou import port, qhead
+    from pokeuraou import engine, qhead
     from pokeuraou.budget import Budget
 
     reg, pool, leaf, encoder, index = (ctx["reg"], ctx["pool"], ctx["leaf"], ctx["encoder"], ctx["index"])
@@ -220,8 +220,8 @@ def fill_position(ctx: dict[str, Any], k: int, check: bool) -> tuple[list[dict[s
             if ctx.get("spread"):
                 matrix, spread = filled_with_spread(reg, pos, pools, leaf, budget)
             else:
-                matrix, _unmodelled = port.batched_payoff(reg, pos, pools[0], pools[1], leaf, budget=budget)
-        except port.PortRefused:
+                matrix, _unmodelled = engine.batched_payoff(reg, pos, pools[0], pools[1], leaf, budget=budget)
+        except engine.EngineRefused:
             notes["refused"] += 1
             continue
         seconds = time.perf_counter() - wall0
@@ -251,7 +251,7 @@ def fill_position(ctx: dict[str, Any], k: int, check: bool) -> tuple[list[dict[s
     return out, notes
 
 
-#: Chance branches a refined cell keeps (`portdeepen.BRANCHES`; the search's depth 2 kept
+#: Chance branches a refined cell keeps (`engine_deepen.BRANCHES`; the search's depth 2 kept
 #: as many until IKA-464), for the
 #: probability left outside them.
 SPREAD_TOP = 3
@@ -260,23 +260,23 @@ SPREAD_TOP = 3
 def filled_with_spread(
     reg: Any, pos: Any, pools: tuple[list, list], leaf: Any, budget: Any
 ) -> tuple[np.ndarray, np.ndarray]:  # noqa: ANN401
-    """`port.batched_payoff`'s matrix, taken apart so each cell's chance branches are seen.
+    """`engine.batched_payoff`'s matrix, taken apart so each cell's chance branches are seen.
 
-    The same three steps `port._encoded` takes (the port's encoded node, one scoring call,
+    The same three steps `engine._encoded` takes (the port's encoded node, one scoring call,
     the fold), so the matrix is the one `batched_payoff` returns; beside it, per cell, the
     probability-weighted sd of its branches' leaf values, the probability outside its
     `SPREAD_TOP` likeliest branches, and how many branches it has (IKA-322's inputs). A
     cell paused mid-turn (a fold) has NaN, NaN, 0.
     """
-    from pokeuraou import port
+    from pokeuraou import engine
 
-    plan = port.encoded_leaf_plan([leaf])
+    plan = engine.encoded_leaf_plan([leaf])
     if plan is None or plan[0][1] is None:
         raise ValueError("the branch spread needs a learned leaf on the encoded road")
-    filled = port._fill_encoded(reg, pos, pools[0], pools[1], plan, [plan[0][1]], budget, None)  # noqa: SLF001
+    filled = engine._fill_encoded(reg, pos, pools[0], pools[1], plan, [plan[0][1]], budget, None)  # noqa: SLF001
     values = np.asarray(plan[0][1](filled.encoded), dtype=np.float64)
     shape = (len(pools[0]), len(pools[1]))
-    matrix = port._folded(filled, values, shape)  # noqa: SLF001
+    matrix = engine._folded(filled, values, shape)  # noqa: SLF001
     spread = np.zeros((3, *shape), dtype=np.float32)
     spread[0:2] = np.nan
     for i, j, indices, weights in filled.spans:
@@ -345,16 +345,16 @@ def port_cells(ctx: dict[str, Any], pos: Any, pools, menus, rows, cols) -> list[
     [cells compared, cells with the same leaves and weights, cells with the same value
     scored alone, folded (paused) cells not compared]
     """
-    from pokeuraou import port
+    from pokeuraou import engine
     from pokeuraou.budget import Budget
 
     reg, leaf = ctx["reg"], ctx["leaf"]
-    plan = port.encoded_leaf_plan([leaf])
+    plan = engine.encoded_leaf_plan([leaf])
     if plan is None or plan[0][1] is None:
         return [np.nan] * 4
     budget = Budget.matrix()
-    big = port._fill_encoded(reg, pos, pools[0], pools[1], plan, [plan[0][1]], budget, None)
-    small = port._fill_encoded(reg, pos, menus[0], menus[1], plan, [plan[0][1]], budget, None)
+    big = engine._fill_encoded(reg, pos, pools[0], pools[1], plan, [plan[0][1]], budget, None)
+    small = engine._fill_encoded(reg, pos, menus[0], menus[1], plan, [plan[0][1]], budget, None)
     spans = {(i, j): (idx, w) for i, j, idx, w in big.spans}
     compared = same_port = same_alone = 0
     for i, j, idx, w in small.spans:

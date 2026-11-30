@@ -1,5 +1,5 @@
 """The deepening's budget (`deepen.Cost`, `COSTS`, `cells_for_seconds`, `_Meter`): the
-pieces the port's deepening reads its budget with (`portdeepen`). Kept from the tests of
+pieces the port's deepening reads its budget with (`engine_deepen`). Kept from the tests of
 Python's deepening, which IKA-464 removed (test_deepen, test_deepen_discount,
 test_deepen_qprobe)."""
 

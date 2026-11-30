@@ -365,10 +365,10 @@ def substitute(
     sides[side_index] = side
     swapped = position.copy()
     swapped.sides = sides
-    from . import rustnode
+    from . import engine_client
 
     # Held in the port as `position` with these Pokemon (IKA-350), not written whole.
-    rustnode.note_completion(
+    engine_client.note_completion(
         position,
         swapped,
         side_index,

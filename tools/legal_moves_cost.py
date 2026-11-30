@@ -16,7 +16,7 @@ result is checked against `narrow` itself (same kept actions, scores and uncover
 options), so what is timed is what `narrow` does. The ranking (`rank=`) is not run: it is
 the leaf's fill and forward pass, which IKA-32 counts in its own parts.
 
-Since IKA-321 the request's candidate list is `rustnode._candidates`, the sort's keys are
+Since IKA-321 the request's candidate list is `engine_client._candidates`, the sort's keys are
 `narrow._choices`, the cover is `narrow._cover`, and the detail lines are written when read,
 so `t_detail` is making the candidates and `t_detail_write` (not part of `narrow`) is
 writing every line of them.
@@ -43,7 +43,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from pokeuraou import rustnode  # noqa: E402
+from pokeuraou import engine_client  # noqa: E402
 from pokeuraou.actions import MoveAction, SwitchAction, locked_move, side_actions  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.narrow import (  # noqa: E402
@@ -120,7 +120,7 @@ def depth2_children(reg, roots: list[Position], seed: int, wanted: int) -> list[
     through the port, and its likeliest `SUB_BRANCHES` outcomes that are not over -- what
     the depth-2 refine (`search._refine_cells`, until IKA-464) handed `narrow_many` (its
     cells were the root's best, these are drawn uniformly from the menus)."""
-    from pokeuraou import port
+    from pokeuraou import engine
     from pokeuraou.budget import Budget
 
     rng = random.Random(seed)
@@ -131,8 +131,8 @@ def depth2_children(reg, roots: list[Position], seed: int, wanted: int) -> list[
         if not rows or not cols:
             continue
         cell = [rng.choice(rows), rng.choice(cols)]
-        (answer,) = port.turns(reg, [(pos, cell)], Budget.matrix(), full=True)
-        if isinstance(answer, port.PortRefused) or answer.suspended or not answer.outcomes:
+        (answer,) = engine.turns(reg, [(pos, cell)], Budget.matrix(), full=True)
+        if isinstance(answer, engine.EngineRefused) or answer.suspended or not answer.outcomes:
             continue
         for branch in sorted(answer.outcomes, key=lambda b: -b.probability)[:SUB_BRANCHES]:
             if not branch.position.ended:
@@ -143,7 +143,7 @@ def depth2_children(reg, roots: list[Position], seed: int, wanted: int) -> list[
 
 
 #: The chance branches a refined cell kept (`search.DEFAULT_SUB_BRANCHES` until IKA-464;
-#: the port's deepening keeps 3 too, `portdeepen.BRANCHES`).
+#: the port's deepening keeps 3 too, `engine_deepen.BRANCHES`).
 SUB_BRANCHES = 3
 
 
@@ -199,13 +199,13 @@ def main() -> None:  # noqa: C901, PLR0915
     positions = load_positions(args.games_dir, args.positions, args.seed)
     reg = load_regulation(positions[0].format)
     register_mega_stones(reg)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     if node is None:
         raise SystemExit("the port is not available")
     if args.children:
         positions = depth2_children(reg, positions, args.seed, args.positions)
         print(f"{len(positions)} depth-2 sub-game positions", flush=True)
-        node = rustnode.node_for(reg)
+        node = engine_client.node_for(reg)
     read, ns = _cycle_clock()
     import psutil
 
@@ -258,9 +258,9 @@ def main() -> None:  # noqa: C901, PLR0915
             def build(pos=pos, side=side, pool=pool):  # noqa: ANN001, ANN202
                 return {
                     "kind": "score",
-                    "position": rustnode._position(pos),  # noqa: SLF001
+                    "position": engine_client._position(pos),  # noqa: SLF001
                     "side": side,
-                    "candidates": rustnode._candidates(pool),  # noqa: SLF001
+                    "candidates": engine_client._candidates(pool),  # noqa: SLF001
                 }
 
             def cross(payload):  # noqa: ANN001, ANN202
@@ -280,7 +280,7 @@ def main() -> None:  # noqa: C901, PLR0915
             w0 = time.perf_counter()
             k0 = sum(child.cpu_times()[:2])
             request, t_build = timed(build)
-            payload, t_dumps = timed(rustnode._payload, request)  # noqa: SLF001
+            payload, t_dumps = timed(engine_client._payload, request)  # noqa: SLF001
             # The lines that go ahead of it: a held position, and the actions it names by
             # number that this process has not been given yet (IKA-350), as `_exchange` sends.
             payload = node._defined((request,)) + payload  # noqa: SLF001
@@ -384,8 +384,8 @@ def main() -> None:  # noqa: C901, PLR0915
         "port_wall_ms_first_requests": port_wall * 1000,
         "ns_per_cycle": ns,
         "pid": os.getpid(),
-        "source": rustnode.__file__,
-        "binary": str(rustnode.binary_path()),
+        "source": engine_client.__file__,
+        "binary": str(engine_client.binary_path()),
     }
     payload = {"summary": summary, "rows": rows}
     (args.out / "rows.json").write_bytes(json.dumps(payload).encode("utf-8"))

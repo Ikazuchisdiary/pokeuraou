@@ -26,7 +26,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import PassAction, SideAction, side_actions, switch_actions_after_faint
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -74,9 +74,9 @@ def _leads_on_the_port(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture()
 def node(reg):  # noqa: ANN001, ANN201
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    opened = rustnode.RustNode(reg)
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    opened = engine_client.RustNode(reg)
     yield opened
     opened.close()
 

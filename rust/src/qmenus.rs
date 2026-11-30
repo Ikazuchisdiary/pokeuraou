@@ -393,7 +393,7 @@ fn uncovered(pool: &[SideAct], kept: &[usize], limit: usize) -> usize {
 /// `_menus` with a `q-nocover` fill built them in the worker's Python: both sides' legal pools,
 /// `qrank.prefetch`'s one or two requests (`RemoteQ.matrices`: side `s` asks its own pool on the
 /// node against the other side's pool on the view it ranks from, the arrays of that view), the
-/// Q's games (`portlp.solve_many`) and each side's ranking, `narrow(..., cover=False)` of it. Here
+/// Q's games (`engine_lp.solve_many`) and each side's ranking, `narrow(..., cover=False)` of it. Here
 /// the port lists the pools (`legal.rs`), lays the arrays into the Q's block, sends the same `q`
 /// or `q_many` request, solves the games, scores with numpy's BLAS and cuts each menu at its
 /// width. The same bits as the Python road (`tests/test_root_menus_port.py`).
@@ -551,7 +551,7 @@ pub(crate) fn menus_core(
     }), kept_actions))
 }
 
-/// A slot action as `rustnode.dump_action` writes it, which `parse_slot_action` reads.
+/// A slot action as `engine_client.dump_action` writes it, which `parse_slot_action` reads.
 pub(crate) fn act_json(act: &legal::Act) -> Value {
     match act {
         legal::Act::Move { slot, index, move_id, target, mega } => json!({

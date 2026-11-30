@@ -1,4 +1,4 @@
-"""IKA-464: the port's deepening (`portdeepen`, `rust/src/deepen.rs`).
+"""IKA-464: the port's deepening (`engine_deepen`, `rust/src/deepen.rs`).
 
 A move read on counted cells in the port: the root is the depth-1 node the port already
 answers, the read spends its budget, the answer moves off the depth-1 answer, the same
@@ -12,7 +12,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pokeuraou import humanplay, portdeepen, qrank
+from pokeuraou import engine_deepen, humanplay, qrank
 from pokeuraou.budget import Budget
 from pokeuraou.encode import Encoder
 from pokeuraou.narrow import narrow
@@ -26,7 +26,7 @@ from .test_humanplay import pool  # noqa: F401 - the fixture
 def _one_cell_a_step(monkeypatch) -> None:  # noqa: ANN001
     """The reads here are the deepening's of one cell a step (``batch`` 1), whose trees the
     frozen answers of Python's deepening hold; a test of the batch names its own."""
-    monkeypatch.setattr(portdeepen, "BATCH", 1)
+    monkeypatch.setattr(engine_deepen, "BATCH", 1)
 
 
 @pytest.fixture
@@ -74,7 +74,7 @@ def _read(pool, pos, me, leaf, cells, **kwargs):  # noqa: ANN001, ANN003, ANN202
 
 
 def test_the_port_reads_a_move_deeper_on_counted_cells(pool, served) -> None:  # noqa: ANN001, F811
-    reads = portdeepen.COUNTS["reads"]
+    reads = engine_deepen.COUNTS["reads"]
     moved = 0
     for pos in _positions(pool, 3):
         for me in (0, 1):
@@ -87,7 +87,7 @@ def test_the_port_reads_a_move_deeper_on_counted_cells(pool, served) -> None:  #
             np.testing.assert_array_equal(deep.strategy, again.strategy)
             assert deep.value == again.value
             moved += abs(deep.value - depth1.value) > 1e-6
-    assert portdeepen.COUNTS["reads"] == reads + 12
+    assert engine_deepen.COUNTS["reads"] == reads + 12
     assert moved >= 3, "the deepened value never left the depth-1 value"
 
 
@@ -144,9 +144,9 @@ def test_a_batch_on_counted_cells_stops_near_its_budget(pool, served, monkeypatc
     whole last step of 8 refined cells passes it. ``REPLACE`` is off: with it on, a refined
     cell's children are not ``BRANCHES`` at most (a replacement splits a branch, IKA-477), so
     one cell's cells have no fixed bound; the budget's stopping is the same either way."""
-    monkeypatch.setattr(portdeepen, "REPLACE", False)
+    monkeypatch.setattr(engine_deepen, "REPLACE", False)
     budget = 3000
-    one_cell = 1 + portdeepen.BRANCHES * portdeepen.CHILD_WIDTH ** 2
+    one_cell = 1 + engine_deepen.BRANCHES * engine_deepen.CHILD_WIDTH ** 2
     over: dict[int, list] = {1: [], 8: []}
     cut = 0
     for seed in (31, 37):
@@ -212,7 +212,7 @@ def test_the_port_s_tree_is_the_python_deepening_with_the_q_s_children(pool, ser
     reads before IKA-464 removed it (the frozen answers). Without the oracle, so the steps are
     the deepening's alone; at both seats, on mixed answers. Python's deepening read a child that
     owes a replacement with the fainted slot empty, so this read does too (``REPLACE`` off)."""
-    monkeypatch.setattr(portdeepen, "REPLACE", False)
+    monkeypatch.setattr(engine_deepen, "REPLACE", False)
     want = {(r["position"], r["me"]): r for r in _python_deepening()["tree"]}
     mixed = 0
     for p, pos in enumerate(_positions(pool, 4, seed=11)):
@@ -250,7 +250,7 @@ def test_a_child_is_read_after_its_replacement(pool, served, monkeypatch) -> Non
     owed = {}
     replaced = {}
     for flag in (False, True):
-        monkeypatch.setattr(portdeepen, "REPLACE", flag)
+        monkeypatch.setattr(engine_deepen, "REPLACE", flag)
         owed[flag] = replaced[flag] = 0
         for pos in _weak_positions(pool, 2, seed=41):
             for me in (0, 1):
@@ -283,7 +283,7 @@ def test_a_mid_turn_replacement_is_read_on(pool, served, monkeypatch) -> None:  
     resumed = {}
     refused = {}
     for flag in (False, True):
-        monkeypatch.setattr(portdeepen, "REPLACE", flag)
+        monkeypatch.setattr(engine_deepen, "REPLACE", flag)
         resumed[flag] = refused[flag] = 0
         for pos in _parting_shot_positions(pool, 2, seed=43):
             for me in (0, 1):
@@ -345,7 +345,7 @@ def test_a_priced_budget_is_read_as_the_python_deepening_reads_it(pool, served, 
     As in the frozen tree's test, ``REPLACE`` is off: Python's deepening did not replace."""
     from pokeuraou.deepen import COSTS, Cost
 
-    monkeypatch.setattr(portdeepen, "REPLACE", False)
+    monkeypatch.setattr(engine_deepen, "REPLACE", False)
 
     def tied(first: float, second: float | None) -> bool:
         return second is not None and abs(first - second) <= 1e-12 * max(abs(first), abs(second))
@@ -396,10 +396,10 @@ def test_a_read_is_let_go_however_it_ends(pool, served) -> None:  # noqa: ANN001
     """`deepenEnd` follows every `deepenStart`: after a read, and after a progress callback that
     raised mid-read or at the read's first report (``start``, before any slice), the port holds
     no read (`deepenCounts.held`)."""
-    from pokeuraou import port as port_mod
+    from pokeuraou import engine as engine_mod
 
     def counts() -> dict:
-        return port_mod.ask(pool.reg, lambda node: node._exchange({"kind": "deepenCounts"}))  # noqa: SLF001
+        return engine_mod.ask(pool.reg, lambda node: node._exchange({"kind": "deepenCounts"}))  # noqa: SLF001
 
     pos = _positions(pool, 1, seed=19)[0]
     _read(pool, pos, 0, served, 300, levels=4)
@@ -443,10 +443,10 @@ def test_a_read_lets_go_of_the_positions_it_kept(pool, served) -> None:  # noqa:
     before. Nothing sends `forget` in a person's game, the analysis mode or the time match, and
     a read that kept every child's position grew each port by gigabytes over a long match. The
     positive control is the count while a read is held: its root is kept until `deepenEnd`."""
-    from pokeuraou import port as port_mod
+    from pokeuraou import engine as engine_mod
 
     def held() -> int:
-        got = port_mod.ask(pool.reg, lambda node: node._exchange({"kind": "deepenCounts"}))  # noqa: SLF001
+        got = engine_mod.ask(pool.reg, lambda node: node._exchange({"kind": "deepenCounts"}))  # noqa: SLF001
         return int(got["heldPositions"])
 
     positions = _positions(pool, 2, seed=23)
@@ -472,12 +472,12 @@ def test_the_lines_are_walked_now_and_then_and_at_the_end(pool, served, monkeypa
     pos = _positions(pool, 1, seed=23)[0]
 
     def read(every: float) -> tuple:
-        monkeypatch.setattr(portdeepen, "LINES_EVERY_MS", every)
+        monkeypatch.setattr(engine_deepen, "LINES_EVERY_MS", every)
         fresh: list = []
-        walks = portdeepen.COUNTS["walks"]
+        walks = engine_deepen.COUNTS["walks"]
         got = _read(pool, pos, 0, served, 600, levels=2,
                     progress=lambda s: fresh.append(s.root.port.get("linesFresh")))
-        return got.deepened, fresh, portdeepen.COUNTS["walks"] - walks
+        return got.deepened, fresh, engine_deepen.COUNTS["walks"] - walks
 
     seldom, fresh, walks = read(1e9)
     always, fresh_always, walks_always = read(0.0)
@@ -493,7 +493,7 @@ def test_the_default_batch_is_eight(pool, served, monkeypatch) -> None:  # noqa:
     this one undoes it, starts a read that names no ``batch`` and checks the ``batch`` the port
     reports back in its snapshot, the one its request carried: 8."""
     monkeypatch.undo()
-    assert portdeepen.BATCH == 8
+    assert engine_deepen.BATCH == 8
     pos = _positions(pool, 1, seed=29)[0]
     _got, snap = _last_snapshot(pool, pos, 0, served, 3000)
     assert snap["batch"] == 8
@@ -501,7 +501,7 @@ def test_the_default_batch_is_eight(pool, served, monkeypatch) -> None:  # noqa:
 
 def test_solve_move_payoff_and_ev_loss_both_sides(pool, served) -> None:  # noqa: ANN001, F811
     """`include_payoff` is off by default (zero extra work on play/timed paths), and when on,
-    both depth-1 (`belief_solve`: ``1 - p.T``) and deepened (`portdeepen`: ``1 + p``) paths
+    both depth-1 (`belief_solve`: ``1 - p.T``) and deepened (`engine_deepen`: ``1 + p``) paths
     orient `payoff` in `me`'s [0, 1] units and agree on both sides."""
     pos = _positions(pool, 1, seed=11)[0]
 
@@ -512,7 +512,7 @@ def test_solve_move_payoff_and_ev_loss_both_sides(pool, served) -> None:  # noqa
         assert plain.ev_loss is None
         assert plain.foe_ev_loss is None
 
-    # Depth-1 (belief_solve) vs portdeepen at depth guard 1 (root matrix only): both sides must agree
+    # Depth-1 (belief_solve) vs engine_deepen at depth guard 1 (root matrix only): both sides must agree
     d1_0 = _read(pool, pos, 0, served, 0, include_payoff=True)
     d1_1 = _read(pool, pos, 1, served, 0, include_payoff=True)
     pd_0 = _read(pool, pos, 0, served, 1, levels=1, include_payoff=True)

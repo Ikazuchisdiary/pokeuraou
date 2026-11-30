@@ -1,7 +1,7 @@
 """IKA-457 stage 2.2: a replacement node solved in one request to the port.
 
 `selfplay._do_replacement_node` with a hidden bench read the node one completion at a time: the
-port filled every pair of replacements (`port.replacements_encoded`), Python scored the rows on
+port filled every pair of replacements (`engine.replacements_encoded`), Python scored the rows on
 the inference server (`RemoteValue.from_encoded`), folded a phase that draws into its cell
 (`replacement_matrix`'s `np.bincount`), and then solved each side's Bayesian game. The port now
 does all of it in one `replacementNode` request (`rust/src/replacenode.rs`): the same fills, the
@@ -10,7 +10,7 @@ settling of the ended leaves, and the same games.
 
 The road is the inference server's leaf and nothing else (IKA-460 stage 4): any other leaf
 (hp-share, a local net) is `beliefnode.UnservedLeaf`, and a fault the port answers is
-`portlp.PortFault`.
+`engine_lp.EngineFault`.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from . import port, portlp, rustnode, timing
+from . import engine, engine_client, engine_lp, timing
 from .actions import SideAction
 from .position import Position
 from .regulation import Regulation
@@ -59,8 +59,8 @@ def solve(  # noqa: PLR0913 - the node's pieces
         "kind": "replacementNode",
         "rows": m,
         "cols": n,
-        "pairs": rustnode._joined(  # noqa: SLF001
-            *(rustnode._candidates((a, b)) for a in options[0] for b in options[1])  # noqa: SLF001
+        "pairs": engine_client._joined(  # noqa: SLF001
+            *(engine_client._candidates((a, b)) for a in options[0] for b in options[1])  # noqa: SLF001
         ),
     }
     jobs: list[dict[str, Any]] = []
@@ -69,7 +69,7 @@ def solve(  # noqa: PLR0913 - the node's pieces
         owner = served[side]
         index = next(k for k, seen in enumerate(owners) if seen is owner)
         for item in spreads[1 - side]:
-            request[f"p{len(jobs)}"] = rustnode._position(item.position)  # noqa: SLF001
+            request[f"p{len(jobs)}"] = engine_client._position(item.position)  # noqa: SLF001
             # The job's `side` is the one whose bench the completion fills (`spreads`' key), as in
             # `beliefNode`: the game of side `s` is over the jobs of side `1 - s`.
             jobs.append({"side": 1 - side, "leaf": index})
@@ -94,14 +94,14 @@ def solve(  # noqa: PLR0913 - the node's pieces
         side: np.asarray([item.weight for item in spreads[1 - side]], dtype=np.float64)
         for side in sides
     }
-    request["solve"] = [{"side": side, "weights": portlp._b64(weights[side])}  # noqa: SLF001
+    request["solve"] = [{"side": side, "weights": engine_lp._b64(weights[side])}  # noqa: SLF001
                         for side in sides]
 
-    answer = port.ask(reg, lambda node: node.replacement_node(request))
-    portlp.COUNTS["crossings"] += 1
-    portlp.COUNTS["lps"] += int(answer.get("lps", 0))
+    answer = engine.ask(reg, lambda node: node.replacement_node(request))
+    engine_lp.COUNTS["crossings"] += 1
+    engine_lp.COUNTS["lps"] += int(answer.get("lps", 0))
     if "fault" in answer:
-        raise portlp.PortFault("replacementNode", str(answer["fault"]))
+        raise engine_lp.EngineFault("replacementNode", str(answer["fault"]))
     if "serverError" in answer:
         raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
                               "capGb": answer.get("capGb")}, "inference failed")
@@ -109,7 +109,7 @@ def solve(  # noqa: PLR0913 - the node's pieces
         raise RuntimeError("the port did not answer `replacementNode`; the binary predates it -- rebuild it")
     for owner, served in zip(owners, answer["served"], strict=True):
         waited = float(served.get("waitUs", 0.0)) / 1e6
-        rustnode.PORT_WAITED[0] -= waited
+        engine_client.PORT_WAITED[0] -= waited
         requests, rows = int(served.get("requests", 0)), int(served.get("rows", 0))
         owner.waited += waited
         owner.copied += float(served.get("copyUs", 0.0)) / 1e6
@@ -121,7 +121,7 @@ def solve(  # noqa: PLR0913 - the node's pieces
         timing.count("serve.requests", requests)
         if int(served.get("ended", 0)):
             timing.count("leaves.ended", int(served["ended"]))
-    # `port.note_port_rule` of each fill, and what `replacements_encoded` counted.
+    # `engine.note_port_rule` of each fill, and what `replacements_encoded` counted.
     for job, fill in zip(jobs, answer["fills"], strict=True):
         encoder = getattr(owners[job["leaf"]], "encoder", None)
         if encoder is not None and hasattr(encoder, "note"):
@@ -139,8 +139,8 @@ def solve(  # noqa: PLR0913 - the node's pieces
     for one in answer["answers"]:
         side = int(one["side"])
         games = [mat if side == 0 else -mat.T for mat in by_side[side]]
-        solved[side] = (games, portlp.bayesian_answer(games, weights[side], one))
-    portlp.COUNTS["replaced"] += 1
+        solved[side] = (games, engine_lp.bayesian_answer(games, weights[side], one))
+    engine_lp.COUNTS["replaced"] += 1
     out: dict[int, tuple[list[float], float, tuple[np.ndarray, ...]]] = {}
     for side in sides:
         _games, got = solved[side]

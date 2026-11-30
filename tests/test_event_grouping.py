@@ -27,8 +27,8 @@ import numpy as np
 import pytest
 
 from pokeuraou.damage import register_mega_stones
+from pokeuraou.engine import turn
 from pokeuraou.narrow import narrow
-from pokeuraou.port import turn
 from pokeuraou.position import Position
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.teams import load_roster

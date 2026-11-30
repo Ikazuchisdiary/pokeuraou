@@ -31,7 +31,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import MoveAction, side_actions
 from pokeuraou.narrow import drop_dead_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
@@ -205,13 +205,13 @@ def test_a_dex_without_the_hook_still_offers_it(reg) -> None:  # noqa: ANN001
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 @pytest.mark.oracle
@@ -227,7 +227,7 @@ def test_the_port_counts_the_flinched_move(reg, oracle: Oracle, bridged: None) -
             mon.stats_override = None
     choices = CASES["flinched"][0]
     actions = [_find(reg, before, side, choices[side]) for side in (0, 1)]
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(before, actions, BUDGET, select=0)
     assert there is not None and there.position is not None, "the port refused the turn"

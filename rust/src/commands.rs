@@ -13,7 +13,7 @@
 //! * `leads` -- the leads' switch-ins before turn 1 (`apply_lead_abilities`).
 //!
 //! A pause crosses the pipe as data, not as an id into this process. The node holds
-//! nothing between requests -- `rustnode.disable` answers a failure by starting a fresh
+//! nothing between requests -- `engine_client.disable` answers a failure by starting a fresh
 //! one, and that loses nothing only while there is nothing to lose -- so the continuation
 //! (`Turn` and the rest of the queue) is written out whole and read back. Every `f64` in it
 //! goes as its bit pattern, so a resumed turn is the same turn to the last bit, and the
@@ -1086,7 +1086,7 @@ pub(crate) fn resume_choice<'a>(
     Ok(resumed)
 }
 
-/// Python's `port.turn_leaves` over the port's own turn: every leaf in the same order (no
+/// Python's `engine.turn_leaves` over the port's own turn: every leaf in the same order (no
 /// sharing -- the caller scores them in one batch beside other plans, and the rows must be
 /// the rows it would have had), the fold with indices local to `leaves`.
 fn flatten<'a>(

@@ -25,7 +25,7 @@
 //! whole game; the `lp-dump` feature's `game-bench` command compares the ways on a dump.
 //!
 //! The port's own requests (belief nodes, replacements, selection, the deepening) call
-//! `solve` and `solve_bayesian` directly. One command reaches it from Python (`portlp.py`):
+//! `solve` and `solve_bayesian` directly. One command reaches it from Python (`engine_lp.py`):
 //! * `lp` -- a list of games (a matrix, or a Bayesian game's matrices and weights), each
 //!   answered with both LPs' values and the cleaned strategies.
 
@@ -1027,7 +1027,7 @@ pub fn dot(x: &[f64], y: &[f64]) -> f64 {
 
 /// A sub-game's matrix from its node's spans (`encoded_node::write_body`'s span block:
 /// every span's weights, then rows, columns and lengths, then every span's leaf indices)
-/// and the leaves' values, as `port._folded` builds it (a span with no weights stays 0).
+/// and the leaves' values, as `engine._folded` builds it (a span with no weights stays 0).
 /// IKA-464: only the tests use it now, as the reference a belief node's folds are held to.
 #[cfg(test)]
 pub fn fold(

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.position import Position
 
 from ._port import Budget
@@ -44,7 +44,7 @@ def _refuse(reply: dict[str, Any], pos: Position) -> None:
 
 
 def port_reply(
-    node: rustnode.RustNode,
+    node: engine_client.RustNode,
     pos: Position,
     actions: list[Any],
     budget: Budget,
@@ -55,15 +55,15 @@ def port_reply(
         {
             "kind": "resolve",
             "position": given(pos).to_json(),
-            "actions": [[rustnode.dump_action(a) for a in side.slots] for side in actions],
-            "budget": rustnode.dump_budget(budget),
+            "actions": [[engine_client.dump_action(a) for a in side.slots] for side in actions],
+            "budget": engine_client.dump_budget(budget),
             "select": select,
         }
     )
 
 
 def port_weights(
-    node: rustnode.RustNode, pos: Position, actions: list[Any], budget: Budget
+    node: engine_client.RustNode, pos: Position, actions: list[Any], budget: Budget
 ) -> dict[str, Any]:
     """Branch weights, suspended weights and the unmodelled notes; fails on a refusal."""
     reply = port_reply(node, pos, actions, budget)
@@ -72,7 +72,7 @@ def port_weights(
 
 
 def port_branch(
-    node: rustnode.RustNode,
+    node: engine_client.RustNode,
     pos: Position,
     actions: list[Any],
     budget: Budget,
@@ -84,7 +84,7 @@ def port_branch(
 
 
 def port_branches(
-    node: rustnode.RustNode,
+    node: engine_client.RustNode,
     pos: Position,
     actions: list[Any],
     budget: Budget,
@@ -99,7 +99,7 @@ def port_branches(
 
 
 def port_turn(
-    node: rustnode.RustNode,
+    node: engine_client.RustNode,
     pos: Position,
     actions: list[Any],
     budget: Budget | None = None,

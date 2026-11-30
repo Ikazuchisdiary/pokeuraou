@@ -359,7 +359,7 @@ def test_an_arm_on_another_executable_asks_it(pool, split, tmp_path) -> None:  #
     sent there (the control)."""
     import shutil
 
-    from pokeuraou.rustnode import binary_path
+    from pokeuraou.engine_client import binary_path
 
     address, _, _ = split
     copy = tmp_path / "arm-exe" / binary_path().name

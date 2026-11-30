@@ -2,7 +2,7 @@
 
 An encoded node's spans -- each cell's leaf indices and weights, the fold back to a matrix --
 used to be the large part of the JSON header. They now come in the body as a binary block
-(`encoded_node::span_block` over there, `rustnode._binary_spans` here). The JSON road is kept
+(`encoded_node::span_block` over there, `engine_client._binary_spans` here). The JSON road is kept
 on request (`jsonSpans`) for this file alone, which holds the two to the same lists: the
 same cells in the same order, the same leaf indices, and every weight the same double bit
 for bit. One node's crossing (`fill_encoded`) takes the block through the shared block and
@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.budget import Budget
 
 from .test_rust_node import _node, _pausing_cells, _with_parting_shot, bridged  # noqa: F401
@@ -44,22 +44,22 @@ def _both(child: Any, pos: Any, row: list, col: list) -> tuple[Any, Any]:  # noq
 @pytest.mark.parametrize("blocks", [True, False], ids=["shm", "pipe"])
 def test_binary_spans_are_the_json_spans(bridged: None, blocks: bool) -> None:  # noqa: F811
     reg, pos, row, col = _node()
-    rustnode.reset()
-    child = rustnode.node_for(reg)
+    engine_client.reset()
+    child = engine_client.node_for(reg)
     assert child is not None
     child._shm_off = not blocks  # noqa: SLF001 - the road the test is here to pick
     seen: list[bool] = []
-    real = rustnode.EncodedNode.unpack
+    real = engine_client.EncodedNode.unpack
 
     def watch(header: dict, body: bytearray):  # noqa: ANN202
         seen.append("spanCount" in header)
         return real(header, body)
 
-    rustnode.EncodedNode.unpack = staticmethod(watch)
+    engine_client.EncodedNode.unpack = staticmethod(watch)
     try:
         binary, text = _both(child, pos, row, col)
     finally:
-        rustnode.EncodedNode.unpack = staticmethod(real)
+        engine_client.EncodedNode.unpack = staticmethod(real)
     # The positive control of the road itself: the first came as a block, the second as JSON.
     assert seen == [True, False]
     assert binary.spans, "a node with no spans compares nothing"
@@ -79,7 +79,7 @@ def test_a_pausing_node_keeps_its_folds_beside_the_block(bridged: None) -> None:
     pos.sides[0].active_pokemon()[1].boosts["spe"] = 6
     row = _with_parting_shot(reg, pos, row)
     assert _pausing_cells(reg, pos, row, col, Budget.matrix()), "no cell pauses"
-    child = rustnode.node_for(reg)
+    child = engine_client.node_for(reg)
     binary, text = _both(child, pos, row, col)
     assert binary.folded, "no folded cell"
     assert _exact(binary.spans) == _exact(text.spans)
@@ -89,16 +89,16 @@ def test_a_pausing_node_keeps_its_folds_beside_the_block(bridged: None) -> None:
 def test_the_comparison_sees_a_broken_block(bridged: None) -> None:  # noqa: F811
     """The positive control: a reader with the rows and the lengths swapped is caught."""
     reg, pos, row, col = _node()
-    child = rustnode.node_for(reg)
-    real = rustnode._binary_spans  # noqa: SLF001
+    child = engine_client.node_for(reg)
+    real = engine_client._binary_spans  # noqa: SLF001
 
     def broken(header: dict, body: Any):  # noqa: ANN202, ANN401
         spans = real(header, body)
         return [(j, i, indices, weights) for i, j, indices, weights in spans]
 
-    rustnode._binary_spans = broken  # noqa: SLF001
+    engine_client._binary_spans = broken  # noqa: SLF001
     try:
         binary, text = _both(child, pos, row, col)
     finally:
-        rustnode._binary_spans = real  # noqa: SLF001
+        engine_client._binary_spans = real  # noqa: SLF001
     assert _exact(binary.spans) != _exact(text.spans)

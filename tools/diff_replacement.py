@@ -41,7 +41,7 @@ from diff_turn import (  # noqa: E402
     showdown_choice,
 )
 
-from pokeuraou import port
+from pokeuraou import engine
 from pokeuraou.actions import PassAction, SideAction, side_actions, switch_actions_after_faint
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
@@ -55,20 +55,20 @@ FORMAT_ID = "gen9championsvgc2026regmc"
 # The port's replacement phase (IKA-212). A Showdown position is handed over as the port
 # is given one (`diff_turn.port_position`: Showdown's stats dropped where nothing reads them).
 def replacements_needed(reg: Regulation, pos: Position) -> tuple[tuple[bool, ...], ...]:
-    return port.replacements_needed(reg, port_position(pos.to_json()))
+    return engine.replacements_needed(reg, port_position(pos.to_json()))
 
 
 def resolve_replacements(reg: Regulation, pos: Position, choices: list) -> object:
-    """The phase with its trace, for the examples; a refusal raises `port.PortRefused`."""
+    """The phase with its trace, for the examples; a refusal raises `engine.EngineRefused`."""
     shown = port_position(pos.to_json())
 
     def call(node):  # noqa: ANN001, ANN202
         answer = node.resolve_replacements(shown, list(choices), events=True)
         if answer is None:
-            raise port.PortRefused(f"the port refused a replacement phase: {node.refusal}")
+            raise engine.EngineRefused(f"the port refused a replacement phase: {node.refusal}")
         return answer
 
-    return port.ask(reg, call)
+    return engine.ask(reg, call)
 
 
 @dataclass

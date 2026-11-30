@@ -49,7 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from human_baseline import CASES, load_leaf, position_of  # noqa: E402
 
-from pokeuraou import port  # noqa: E402 - Python's resolver until IKA-212
+from pokeuraou import engine  # noqa: E402 - Python's resolver until IKA-212
 from pokeuraou.actions import SideAction, SwitchAction, target_names  # noqa: E402
 from pokeuraou.budget import Budget  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
@@ -240,7 +240,7 @@ def main() -> None:  # noqa: PLR0912, PLR0915 - a report, and splitting it hides
         for j in shown[np.argsort(-y[shown])]:
             print(f"\n  相手: {theirs[j].describe(reg, loc, their_targets)}  （質量 {y[j]:.1%}）")
             for i, choice in zip(idx, wanted, strict=True):
-                res = port.turn(reg, pos, [ours[i], theirs[j]], Budget(), full=True)
+                res = engine.turn(reg, pos, [ours[i], theirs[j]], Budget(), full=True)
                 best = max(res.outcomes, key=lambda br: br.probability)
                 print(
                     f"    {choice:22s} p={best.probability:.2f}  {outcome(pos, best.position)}"

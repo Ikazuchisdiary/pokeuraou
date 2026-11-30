@@ -24,9 +24,9 @@ from pokeuraou import slotswap
 from pokeuraou.actions import MoveAction, SideAction
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
+from pokeuraou.engine import batched_payoff
 from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
-from pokeuraou.port import batched_payoff
 from pokeuraou.position import Effect, Position
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.slotswap import SwapSlots, swap_action, swap_batch, swap_encoded, swap_positions

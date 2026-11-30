@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.oracle import ORACLE_JS, Oracle, TeamSet, load_team
 from pokeuraou.regulation import Regulation, load_regulation, regulation_dir
 
@@ -23,7 +23,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.fixture(autouse=True)
 def _positions_not_held() -> Iterator[None]:
-    """`rustnode.hold_positions` is process-wide and `tools/selfplay.py` turns it on for good.
+    """`engine_client.hold_positions` is process-wide and `tools/selfplay.py` turns it on for good.
 
     A test that runs `run_pool` in-process (test_poolplay, test_rank_scores) left it on, and
     a later test in the same worker that edits a position after sending it had the old text
@@ -31,7 +31,7 @@ def _positions_not_held() -> Iterator[None]:
     after test_rank_scores in one process (IKA-51).
     """
     yield
-    rustnode.hold_positions(False)
+    engine_client.hold_positions(False)
 
 
 @pytest.fixture(autouse=True)
@@ -83,15 +83,15 @@ def _hp_share_is_served() -> Iterator[None]:
 @pytest.fixture(scope="session", autouse=True)
 def _q_is_served() -> Iterator[None]:
     """The port's deepening ranks its children's menus by the Q on the inference server
-    (`portdeepen._q_server`, IKA-464). Where a test installed no served Q (the agents that rank
+    (`engine_deepen._q_server`, IKA-464). Where a test installed no served Q (the agents that rank
     their root by ``refs2``), the deepening asks the stand-in Q of `tests/_served.stub_q`, as a
     left-out leaf asks the hp-share stand-in. A test marked ``@pytest.mark.unserved`` sees the
     installed Q as it is."""
-    from pokeuraou import portdeepen, qrank
+    from pokeuraou import engine_deepen, qrank
 
     from ._served import stub_q
 
-    real = portdeepen._installed_q  # noqa: SLF001
+    real = engine_deepen._installed_q  # noqa: SLF001
 
     def installed(reg: Regulation) -> object:
         model = real(reg)
@@ -99,9 +99,9 @@ def _q_is_served() -> Iterator[None]:
             return model
         return stub_q(reg)
 
-    portdeepen._installed_q = installed  # noqa: SLF001
+    engine_deepen._installed_q = installed  # noqa: SLF001
     yield
-    portdeepen._installed_q = real  # noqa: SLF001
+    engine_deepen._installed_q = real  # noqa: SLF001
 
 
 @pytest.fixture(autouse=True)
@@ -146,10 +146,10 @@ def port(reg: Regulation) -> Iterator[object]:
     Fails when there is no release binary (IKA-210): the port is the only engine the rule
     tests have, so a machine without it has not run them, and a skip would say it had.
     """
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    node = rustnode.RustNode(reg)
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    node = engine_client.RustNode(reg)
     yield node
     node.close()

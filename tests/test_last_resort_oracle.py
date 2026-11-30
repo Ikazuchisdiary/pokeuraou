@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
@@ -80,7 +80,7 @@ def _play(oracle: Oracle, name: str) -> tuple[Position, dict]:
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str) -> None:  # noqa: ANN001, F811
     before, theirs = _play(oracle, name)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     actions = _actions(reg, before, LAST_RESORT)
     there = node.resolve(before, actions, BUDGET)

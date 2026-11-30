@@ -41,7 +41,7 @@ from typing import Any
 
 import numpy as np
 
-from . import portlp, timing
+from . import engine_lp, timing
 from . import shipped as _shipped
 from .actions import SideAction
 from .position import Position
@@ -398,10 +398,10 @@ def prefetch(
     # numbers, and was solved twice (2.9 of 16 rankings a game in M-C generation).
     memos: list[dict[str, Any]] = [{} for _ in asks]
     # IKA-455: the games of every request in one crossing to the port, each `solve`'s answer
-    # (`portlp`); `rank` takes it. A game the port could not solve is `solve`'s error returned
-    # in its place: `rank`'s None. A fault of the port is `portlp.PortFault` (IKA-460).
+    # (`engine_lp`); `rank` takes it. A game the port could not solve is `solve`'s error returned
+    # in its place: `rank`'s None. A fault of the port is `engine_lp.EngineFault` (IKA-460).
     with timing.stage("lp.q"):
-        got = portlp.solve_many(reg, [matrices[index] for index in range(len(asks))])
+        got = engine_lp.solve_many(reg, [matrices[index] for index in range(len(asks))])
     for memo, answer in zip(memos, got, strict=True):
         memo["pre"] = None if isinstance(answer, Exception) else answer
     return {
@@ -454,9 +454,9 @@ def q_ranking(
             memo["solved"] = e
         else:
             # IKA-339: the Q's own game, as a row apart from the search's LPs (`lp`); the
-            # port's HiGHS solves it (`portlp`, IKA-460: the LP has no Python road).
+            # port's HiGHS solves it (`engine_lp`, IKA-460: the LP has no Python road).
             with timing.stage("lp.q"):
-                got = portlp.solve_many(reg, [q])[0]
+                got = engine_lp.solve_many(reg, [q])[0]
             e = None if isinstance(got, Exception) else got
             if memo is not None:
                 memo["solved"] = e

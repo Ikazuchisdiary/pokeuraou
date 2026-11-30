@@ -3,7 +3,7 @@
 //! `poolplay.generate_pool` drew the pair and its seats from `default_rng([seed, index])`,
 //! read the pair's selection solve (`SolvedSelections.entry`), drew both sides' four from it
 //! (`BookEntry.draw`), built the two bench priors (`BenchPrior.of`), built the turn-1 position
-//! (`selfplay._opening`) and ran the leads' switch-ins on it (`port.apply_lead_abilities`, one
+//! (`selfplay._opening`) and ran the leads' switch-ins on it (`engine.apply_lead_abilities`, one
 //! request per draw they open). All of it is here: the caller names the pool, the seed and the
 //! game's index, and the answer is the pair, the picks, the selection's policies and mixtures
 //! (what the record carries), the start position and the generator's state after all that.

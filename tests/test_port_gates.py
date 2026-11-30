@@ -1,6 +1,6 @@
 """The audit of what the port's gates pass, and proof that it can fail.
 
-`tools/port_gate_audit.py` exists because one missing line in `item_handled` cost eight
+`tools/engine_gate_audit.py` exists because one missing line in `item_handled` cost eight
 days of refused positions for an effect the port had implemented all along. A check
 written after that fact is worth nothing until it has been shown catching it, so the first
 test here puts the port back in the state it was in -- `check_white_herb` present,
@@ -22,7 +22,7 @@ from ._harness import load_tool
 ROOT = Path(__file__).resolve().parents[1]
 REGULATION = "gen9championsvgc2026regmc"
 
-audit_tool = load_tool("port_gate_audit")
+audit_tool = load_tool("engine_gate_audit")
 
 
 @pytest.fixture

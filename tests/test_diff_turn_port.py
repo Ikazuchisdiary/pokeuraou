@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.budget import Budget
 from pokeuraou.oracle import ORACLE_JS, Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -45,8 +45,8 @@ pytestmark = pytest.mark.oracle
 def _need_port() -> None:
     if not ORACLE_JS.exists():
         pytest.skip("oracle not built")
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
 
 
 @pytest.mark.parametrize("seed", [1, 5])
@@ -103,7 +103,7 @@ def test_two_columns_of_one_binary_agree() -> None:
     turns the same way -- paused turns carried on included. (Replaces the two controls
     that held Python's column still beside the port's, IKA-210.)"""
     _need_port()
-    same = rustnode.binary_path()
+    same = engine_client.binary_path()
     report = diff_turn.run(
         battles=4, roll=8, seed=2, max_turns=10, self_switch=0.8,
         exes=[("a", same), ("b", same)],

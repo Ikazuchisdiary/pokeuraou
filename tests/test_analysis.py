@@ -29,7 +29,7 @@ import time
 import numpy as np
 import pytest
 
-from pokeuraou import analysis, humanplay, liveview, rustnode
+from pokeuraou import analysis, engine_client, humanplay, liveview
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.humanplay import Agent, NodeTime, PolicyPerson
 from pokeuraou.pool import load_pool
@@ -162,7 +162,7 @@ def test_the_same_steps_give_the_same_answer_bit_for_bit(pool, record) -> None: 
     watched = analyzer.run(game, point, max_steps=steps, listener=lambda k, p: heard.append((k, p)))
     humanplay.use_threads(2)  # the port's cell threads (IKA-32 stage 1)
     try:
-        threads = rustnode.port_threads()
+        threads = engine_client.port_threads()
         spread = analyzer.run(game, point, max_steps=steps)
     finally:
         humanplay.use_threads(1)

@@ -44,7 +44,7 @@ import dataclasses
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import MoveAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
@@ -228,10 +228,10 @@ def test_the_port_agrees(
     The binary built from master before IKA-179 locks `struggle` in the first two cases and
     keeps a knocked-off lock.
     """
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     case = CASES[name]
     positions, menus = _play(oracle, case)
     start = _start(positions, step)
@@ -242,11 +242,11 @@ def test_the_port_agrees(
             mon.stats_override = None
     chosen = _chosen(reg, start, case.steps[step])
     try:
-        node = rustnode.node_for(reg)
+        node = engine_client.node_for(reg)
         assert node is not None
         ported = node.resolve(start, chosen, Budget.matrix(), select=0)
     finally:
-        rustnode.reset()
+        engine_client.reset()
     assert ported is not None and ported.position is not None, "the port refused the turn"
     assert _lock(ported.position) == case.locks[step]
     assert _menu(reg, ported.position) == menus[step + 1]

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.oracle import ORACLE_JS
 
 from ._harness import load_tool
@@ -30,8 +30,8 @@ pytestmark = pytest.mark.oracle
 def one_process():  # noqa: ANN201
     if not ORACLE_JS.exists():
         pytest.skip("oracle not built")
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
     return diverge_report.run(seeds=3, battles=4, roll=8, max_turns=10, jobs=1)
 
 

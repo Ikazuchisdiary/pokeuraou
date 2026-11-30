@@ -134,7 +134,7 @@ def test_a_sash_at_full_hp_does_not_fork(reg: Regulation, uncertain: tuple[Posit
 
 
 def test_the_field_crosses_only_when_on() -> None:
-    from pokeuraou.rustnode import dump_budget
+    from pokeuraou.engine_client import dump_budget
 
     assert "enumerateKnockouts" not in dump_budget(Budget.matrix())
     assert dump_budget(replace(Budget.matrix(), enumerate_knockouts=True))["enumerateKnockouts"]

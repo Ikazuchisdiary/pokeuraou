@@ -4,7 +4,7 @@
 //! Every other ability and item on a hit is one Showdown acts on and this port ignores,
 //! and `damage::unmodelled_effects` names it so the caller is told. Generated from the
 //! regulation dump's `customHooks` and the port's engine source by
-//! `tools/port_coverage.py --rust-modelled` (IKA-210; it was Python's calculator sets).
+//! `tools/engine_coverage.py --rust-modelled` (IKA-210; it was Python's calculator sets).
 //! The last predicate is the other way round: the damaging moves that do need a note
 //! (IKA-213).
 

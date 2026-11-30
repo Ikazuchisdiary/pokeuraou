@@ -589,12 +589,12 @@ def turn_trace(
     one of them per interrupt, and what the end of the turn has to be matched against is
     whatever is left.
 
-    ``node`` is a `rustnode.RustNode`: the turn and its resumptions are the port's, trace
+    ``node`` is a `engine_client.RustNode`: the turn and its resumptions are the port's, trace
     included (IKA-215). It was Python's resolver when no node was given, until IKA-212
     deleted that resolver; the port is the only engine now.
     """
     if node is None:
-        raise TypeError("turn_events needs the port's node (rustnode.RustNode); see render()")
+        raise TypeError("turn_events needs the port's node (engine_client.RustNode); see render()")
     from pokeuraou.budget import Budget
     from pokeuraou.narrow import narrow
     from pokeuraou.position import Position
@@ -817,11 +817,11 @@ def render(
     """The game as text. ``node`` is the port's process the turns are re-resolved with; one
     is started for this game when none is given."""
     if node is None:
-        from pokeuraou import rustnode
+        from pokeuraou import engine_client
         from pokeuraou.damage import register_mega_stones
 
         register_mega_stones(reg)
-        node = rustnode.RustNode(reg)
+        node = engine_client.RustNode(reg)
     out = io.StringIO()
     own = "・".join(loc.species(s["species"]) for s in record["ownTeam"])
     foe = "・".join(loc.species(s["species"]) for s in record["foeTeam"])
@@ -1126,7 +1126,7 @@ def main() -> None:
     if args.html:
         import game_page
 
-        from pokeuraou import rustnode
+        from pokeuraou import engine_client
         from pokeuraou.damage import register_mega_stones
 
         register_mega_stones(reg)
@@ -1143,7 +1143,7 @@ def main() -> None:
                 d = record["decisions"][index]
                 print(f"  T{d['turn']} {d['kind']}: {'一致' if got.matched else '不一致'} "
                       f"(最大差 {got.worst:.1e}){'' if got.matched else ' ' + str(got.reason)}")
-        line = game_page.selfplay_line(reg, loc, record, rustnode.RustNode(reg), rereads)
+        line = game_page.selfplay_line(reg, loc, record, engine_client.RustNode(reg), rereads)
         out = args.out if args.out != Path("game.txt") else Path("game.html")
         page = game_page.render_html(
             reg, loc, line, embed=args.embed_sprites, open_mix=args.open_mixtures

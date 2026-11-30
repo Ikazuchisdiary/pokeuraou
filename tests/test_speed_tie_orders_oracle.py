@@ -233,12 +233,12 @@ def test_the_port_draws_the_leads_tie(reg, oracle: Oracle, name: str) -> None:  
 
 def test_the_port_notes_the_leads_tie_it_cannot_draw(reg) -> None:  # noqa: ANN001
     """Without a generator the first order is taken, and said to be."""
-    from pokeuraou import port
+    from pokeuraou import engine
     from pokeuraou.selfplay import _opening
 
     ours, theirs = LEADS["grassy-against-psychic"]
     opening = _opening(reg, _sampled(ours), _sampled(theirs))
-    notes = port.apply_lead_abilities(reg, opening).unmodelled
+    notes = engine.apply_lead_abilities(reg, opening).unmodelled
     assert "switch-in speed tie (the first; not branched)" in notes
 
 
@@ -281,11 +281,11 @@ def _replacement_case(reg):  # noqa: ANN001, ANN202
 def test_the_replacement_search_reads_both_outcomes_of_the_tie(reg) -> None:  # noqa: ANN001
     """The replacement node's matrix (no generator) prices the cell at the mean of the two
     fields -- the same `runSwitch` shuffle as the leads' (the Showdown fact above)."""
-    from pokeuraou import port
+    from pokeuraou import engine
     from pokeuraou.selfplay import replacement_matrix
 
     pos, chosen = _replacement_case(reg)
-    branches = port.replacement_branches(reg, pos, chosen)
+    branches = engine.replacement_branches(reg, pos, chosen)
     assert sorted((w, _field(phase.position)) for w, phase in branches) == [
         (0.5, ("grassyterrain", 5)), (0.5, ("psychicterrain", 5))
     ]
@@ -301,10 +301,10 @@ def test_the_encoded_replacement_matrix_has_a_row_per_outcome(reg) -> None:  # n
     """A learned leaf's road (`replacementsEncoded`, IKA-350): the drawing pair is two rows
     at a half each, and says so; a pair that draws nothing is one row and says nothing
     (every other replacement test)."""
-    from pokeuraou import port
+    from pokeuraou import engine
 
     pos, chosen = _replacement_case(reg)
-    filled = port.replacements_encoded(reg, pos, [(chosen[0], chosen[1])])
+    filled = engine.replacements_encoded(reg, pos, [(chosen[0], chosen[1])])
     assert filled.branches == [(0, 0.5), (0, 0.5)]
     assert len(filled.encoded.species) == 2
 

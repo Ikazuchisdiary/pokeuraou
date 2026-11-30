@@ -89,7 +89,7 @@ WORKER_STAGES = (
     "completions",      # the hidden bench's completions at a node (hidden.completions)
     "position.json",    # Position.to_json, wherever it is called (a request, a record)
     "position.parse",   # Position.from_json, wherever it is called (an answer)
-    "rust.turn",        # a turn through the port (port.turn), the wait included
+    "rust.turn",        # a turn through the port (engine.turn), the wait included
     "rust.needed",      # the replacement check before every decision, the wait included
     "rust.leads",       # the leads' switch-ins (a game's start, the selection solve)
     "rust.replacements",  # the replacement phase
@@ -412,7 +412,7 @@ def repeat(kind: str, key: Any, n: int = 1) -> bool:
 _FIRST: dict[str, dict[Any, str]] = {}
 #: The exchange's own modules: a caller is the first frame outside them.
 _PLUMBING = frozenset(
-    {"timing.py", "rustnode.py", "port.py", "position.py", "inference.py", "functools.py"}
+    {"timing.py", "engine_client.py", "engine.py", "position.py", "inference.py", "functools.py"}
 )
 
 #: IKA-264: called at every decision boundary, timing on or off -- what a cache that

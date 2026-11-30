@@ -4,12 +4,12 @@ A game's nodes (the hidden bench's node, the replacement node, the menus, the tu
 are asked of the port on the inference server's leaf. What these hold, on `tests/_served.py`'s
 stand-in server (no torch, no GPU):
 
-- **a request the port faults on stops the game with its words** (`portlp.PortFault`: the
+- **a request the port faults on stops the game with its words** (`engine_lp.EngineFault`: the
   request's name and what the port said), and is not solved again in Python. The control that
   the check can fail: with nothing injected, nothing is raised and the node ran in the port.
 - **a leaf held in the process is refused** (`beliefnode.UnservedLeaf`) with a sentence that
   says what to start, where the old road scored it here.
-- **the roads ran**: `portlp.COUNTS` moves on a node, the positive control the old flag tests
+- **the roads ran**: `engine_lp.COUNTS` moves on a node, the positive control the old flag tests
   read.
 
 What the old tests of each stage compared against the Python road (to the bit) is gone with the
@@ -21,7 +21,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pokeuraou import beliefnode, port, portlp, rustnode
+from pokeuraou import beliefnode, engine, engine_client, engine_lp
 from pokeuraou.beliefnode import UnservedLeaf, belief_payoffs
 from pokeuraou.budget import Budget
 from pokeuraou.encode import Encoder
@@ -43,13 +43,13 @@ def _node(setup):  # noqa: ANN001, ANN202, F811
 
 def test_the_node_is_the_ports(setup) -> None:  # noqa: ANN001, F811
     reg, position, ours, theirs, spreads = _node(setup)
-    before = dict(portlp.COUNTS)
+    before = dict(engine_lp.COUNTS)
     got = belief_payoffs(
         reg, position, ours, theirs, hp_share_leaf(), budget=Budget.matrix(), spreads=spreads,
         solve=(0, 1),
     )
-    assert portlp.COUNTS["nodes"] == before["nodes"] + 1
-    assert portlp.COUNTS["crossings"] == before["crossings"] + 1
+    assert engine_lp.COUNTS["nodes"] == before["nodes"] + 1
+    assert engine_lp.COUNTS["crossings"] == before["crossings"] + 1
     assert set(got.solved) == {0, 1}
 
 
@@ -58,8 +58,8 @@ def test_a_fault_of_the_port_stops_with_its_words(setup, monkeypatch) -> None:  
     leaf = hp_share_leaf()
     # The control: nothing injected, nothing raised.
     belief_payoffs(reg, position, ours, theirs, leaf, budget=Budget.matrix(), spreads=spreads)
-    monkeypatch.setattr(rustnode.RustNode, "belief_node", lambda self, request: {"fault": "injected"})
-    with pytest.raises(portlp.PortFault, match="beliefNode.*injected") as caught:
+    monkeypatch.setattr(engine_client.RustNode, "belief_node", lambda self, request: {"fault": "injected"})
+    with pytest.raises(engine_lp.EngineFault, match="beliefNode.*injected") as caught:
         belief_payoffs(reg, position, ours, theirs, leaf, budget=Budget.matrix(), spreads=spreads)
     assert caught.value.where == "beliefNode" and caught.value.why == "injected"
 
@@ -67,20 +67,20 @@ def test_a_fault_of_the_port_stops_with_its_words(setup, monkeypatch) -> None:  
 def test_the_lps_fault_stops_too(setup, monkeypatch) -> None:  # noqa: ANN001, F811
     reg, *_ = setup
     games = [np.array([[0.5, 0.2], [0.1, 0.4]])]
-    assert not isinstance(portlp.solve_many(reg, games)[0], Exception)
-    monkeypatch.setattr(rustnode.RustNode, "lp", lambda self, request: {"fault": "injected"})
-    with pytest.raises(portlp.PortFault, match="`lp`.*injected"):
-        portlp.solve_many(reg, games)
+    assert not isinstance(engine_lp.solve_many(reg, games)[0], Exception)
+    monkeypatch.setattr(engine_client.RustNode, "lp", lambda self, request: {"fault": "injected"})
+    with pytest.raises(engine_lp.EngineFault, match="`lp`.*injected"):
+        engine_lp.solve_many(reg, games)
 
 
 def test_the_advance_of_a_turn_stops_on_a_fault(setup, monkeypatch) -> None:  # noqa: ANN001, F811
     reg, position, ours, theirs, _spreads = _node(setup)
     rng = np.random.default_rng(1)
     chosen = [ours[0], theirs[0]]
-    assert port.advance(reg, position, chosen, Budget.exact(), rng).index is not None
-    monkeypatch.setattr(rustnode.RustNode, "advance_turn", lambda self, *a, **k: "injected")
-    with pytest.raises(portlp.PortFault, match="advanceTurn.*injected"):
-        port.advance(reg, position, chosen, Budget.exact(), rng)
+    assert engine.advance(reg, position, chosen, Budget.exact(), rng).index is not None
+    monkeypatch.setattr(engine_client.RustNode, "advance_turn", lambda self, *a, **k: "injected")
+    with pytest.raises(engine_lp.EngineFault, match="advanceTurn.*injected"):
+        engine.advance(reg, position, chosen, Budget.exact(), rng)
 
 
 @pytest.mark.unserved

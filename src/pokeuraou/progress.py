@@ -2,7 +2,7 @@
 into plain Python objects -- numbers, numpy arrays, actions and short texts -- for a host
 that shows it.
 
-The port's deepening (`portdeepen`) and the depth-1 node (`search.belief_solve`) call back
+The port's deepening (`engine_deepen`) and the depth-1 node (`search.belief_solve`) call back
 with a `Step` holding the root as it stood (`deepen.Root`); this module reads it into
 copies. Nothing is serialised here: the host decides how to send it (`liveview` packs it
 into binary frames). Nothing is computed that the search did not already compute -- the

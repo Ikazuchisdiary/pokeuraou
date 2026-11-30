@@ -1,4 +1,4 @@
-"""The port's LPs (IKA-381, `portlp`, `rust/src/lp.rs`) against `equilibrium`'s.
+"""The port's LPs (IKA-381, `engine_lp`, `rust/src/lp.rs`) against `equilibrium`'s.
 
 What these hold:
 
@@ -19,7 +19,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pokeuraou import equilibrium, portlp, rustnode
+from pokeuraou import engine_client, engine_lp, equilibrium
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.teams import load_roster
 from tests._equilibrium import VALUE_TOL, is_bayesian_equilibrium, is_the_solve
@@ -56,22 +56,22 @@ def _close(a, b) -> bool:  # noqa: ANN001
 def test_the_ports_games_are_solves(roster) -> None:  # noqa: ANN001
     reg = roster.reg
     games = _games(np.random.default_rng(381))
-    before = (portlp.COUNTS["lps"], portlp.COUNTS["closed"], portlp.COUNTS["column_lps"])
-    got = portlp.solve_many(reg, games)
+    before = (engine_lp.COUNTS["lps"], engine_lp.COUNTS["closed"], engine_lp.COUNTS["column_lps"])
+    got = engine_lp.solve_many(reg, games)
     # IKA-474: a game left with one column per class or a 2 x 2 without a saddle is answered without HiGHS;
     # every other game runs one LP and reads the column mix from its duals, unless the vertex is
     # degenerate (the rounded games' ties) and the columns get an LP of their own. The dominating
     # rows and the ties make some of each.
-    closed = portlp.COUNTS["closed"] - before[1]
-    second = portlp.COUNTS["column_lps"] - before[2]
+    closed = engine_lp.COUNTS["closed"] - before[1]
+    second = engine_lp.COUNTS["column_lps"] - before[2]
     assert 0 < closed < len(games)
     assert 0 < second < len(games) - closed
-    assert portlp.COUNTS["lps"] - before[0] == len(games) - closed + second
+    assert engine_lp.COUNTS["lps"] - before[0] == len(games) - closed + second
     for a, e in zip(games, got, strict=True):
         assert isinstance(e, equilibrium.Equilibrium)
         assert is_the_solve(a, e, equilibrium.solve(a))
     bad = np.array([[0.5, np.nan], [0.1, 0.2]])
-    errors = portlp.solve_many(reg, [bad, np.zeros((0, 3)), games[0]])
+    errors = engine_lp.solve_many(reg, [bad, np.zeros((0, 3)), games[0]])
     assert isinstance(errors[0], ValueError) and isinstance(errors[1], ValueError)
     assert is_the_solve(games[0], errors[2], equilibrium.solve(games[0]))
 
@@ -82,13 +82,13 @@ def test_the_ports_bayesian_games_are_solves(roster) -> None:  # noqa: ANN001
     import json
 
     rng = np.random.default_rng(382)
-    node = rustnode.require_node(roster.reg)
+    node = engine_client.require_node(roster.reg)
     for _ in range(40):
         m = int(rng.integers(1, 12))
         mats = [rng.random((m, int(rng.integers(1, 12)))) for _ in range(int(rng.integers(1, 4)))]
         w = rng.random(len(mats))
         want = equilibrium.solve_bayesian(mats, w)
-        game = {"bayes": [portlp._game(a) for a in mats], "weights": portlp._b64(w)}
+        game = {"bayes": [engine_lp._game(a) for a in mats], "weights": engine_lp._b64(w)}
         one = node.lp({"kind": "lp", "games": [game]})["answers"][0]
         assert abs(0.5 * (one["valueRow"] + one["valueCol"]) - want.value) <= VALUE_TOL
         x = np.frombuffer(base64.b64decode(one["x"]), dtype="<f8")
@@ -133,15 +133,15 @@ def test_the_ports_bayesian_equilibria_are_solve_bayesians(roster) -> None:  # n
             mats.append(a)
         w = rng.random(k) * 3.0 if k > 1 else np.asarray([1.0])
         games.append((mats, w))
-    before = (portlp.COUNTS["lps"], portlp.COUNTS["crossings"], portlp.COUNTS["closed"],
-              portlp.COUNTS["column_lps"])
-    got = portlp.solve_bayesian_many(roster.reg, games)
-    closed = portlp.COUNTS["closed"] - before[2]
-    second = portlp.COUNTS["column_lps"] - before[3]
+    before = (engine_lp.COUNTS["lps"], engine_lp.COUNTS["crossings"], engine_lp.COUNTS["closed"],
+              engine_lp.COUNTS["column_lps"])
+    got = engine_lp.solve_bayesian_many(roster.reg, games)
+    closed = engine_lp.COUNTS["closed"] - before[2]
+    second = engine_lp.COUNTS["column_lps"] - before[3]
     assert 0 < closed < len(games)
     assert 0 < second < len(games) - closed
-    assert portlp.COUNTS["lps"] - before[0] == len(games) - closed + second
-    assert portlp.COUNTS["crossings"] - before[1] == 1
+    assert engine_lp.COUNTS["lps"] - before[0] == len(games) - closed + second
+    assert engine_lp.COUNTS["crossings"] - before[1] == 1
     for (mats, w), e in zip(games, got, strict=True):
         assert isinstance(e, equilibrium.BayesianEquilibrium)
         assert _is_the_bayesian_solve(mats, w, e, equilibrium.solve_bayesian(mats, w))
@@ -149,7 +149,7 @@ def test_the_ports_bayesian_equilibria_are_solve_bayesians(roster) -> None:  # n
     bad = [([np.array([[0.5, np.nan]])], np.asarray([1.0])), ([], np.asarray([])),
            ([np.ones((2, 2)), np.ones((3, 2))], np.asarray([0.5, 0.5])),
            ([np.ones((2, 2))], np.asarray([-1.0])), good]
-    errors = portlp.solve_bayesian_many(roster.reg, bad)
+    errors = engine_lp.solve_bayesian_many(roster.reg, bad)
     assert all(isinstance(e, ValueError) for e in errors[:4])
     assert _is_the_bayesian_solve(*good, errors[4], equilibrium.solve_bayesian(*good))
 

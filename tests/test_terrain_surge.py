@@ -33,7 +33,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import SideAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -273,13 +273,13 @@ def test_the_port_starts_from_the_position_showdown_does(
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 @pytest.mark.parametrize("name", sorted(TURNS))
@@ -298,7 +298,7 @@ def test_the_port_plays_the_turn_as_showdown_does(reg, oracle: Oracle, bridged: 
         for party in side.pokemon:
             party.stats_override = None
     actions = _actions(reg, before, TURNS[name][3])
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(before, actions, BUDGET)
     assert there is not None, "the port refused the turn"

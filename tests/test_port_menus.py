@@ -1,10 +1,10 @@
 """IKA-389: the pieces the port builds a child's Q menus from (`rust/src/qmenus.rs`, which the
 port's deepening reads its children's menus with) against Python's -- the legal pools action
-for action and in order (`side_actions`, `qhead.legal_pool`; read back by `portmenus._action`),
+for action and in order (`side_actions`, `qhead.legal_pool`; read back by `engine_candidates._action`),
 the Q's arrays byte for byte (`qrank._pool_arrays`), and the candidates' scores (`solve`'s
 EVs, the mean where the game has no answer). No torch.
 
-The comparison of whole menus with Python's (`portmenus.child_menus`) went with the depth-2
+The comparison of whole menus with Python's (`engine_candidates.child_menus`) went with the depth-2
 refine (IKA-464).
 """
 
@@ -15,7 +15,7 @@ import base64
 import numpy as np
 import pytest
 
-from pokeuraou import portmenus, qhead, qrank, rustnode
+from pokeuraou import engine_candidates, engine_client, qhead, qrank
 from pokeuraou.actions import side_actions
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
@@ -105,13 +105,13 @@ def test_the_ports_legal_pools_are_pythons(roster) -> None:  # noqa: ANN001
     leave its pool as the base position's)."""
     moved = 0
     for reg, positions in _by_reg(_positions(roster)).values():
-        node = rustnode.require_node(reg)
+        node = engine_client.require_node(reg)
         raw = node.port_lists("legal", positions, each={"raw": True})["pools"]
         legal = node.port_lists("legal", positions)["pools"]
         for pos, raw_pools, pools in zip(positions, raw, legal, strict=True):
             for side in (0, 1):
-                assert [portmenus._action(a) for a in raw_pools[side]] == side_actions(reg, pos, side)
-                assert [portmenus._action(a) for a in pools[side]] == qhead.legal_pool(reg, pos, side)
+                assert [engine_candidates._action(a) for a in raw_pools[side]] == side_actions(reg, pos, side)
+                assert [engine_candidates._action(a) for a in pools[side]] == qhead.legal_pool(reg, pos, side)
         base = [a.to_choice() for a in side_actions(reg, positions[0], 0)]
         moved += sum(1 for p in positions[1:] if [a.to_choice() for a in side_actions(reg, p, 0)] != base)
     assert moved >= 20, moved
@@ -122,7 +122,7 @@ def test_the_ports_q_arrays_are_pythons(roster) -> None:  # noqa: ANN001
     compared = 0
     for reg, positions in _by_reg(_positions(roster)).values():
         encoder = Encoder(reg)
-        got = rustnode.require_node(reg).port_lists(
+        got = engine_client.require_node(reg).port_lists(
             "qArrays", positions, extra={"properties": True, "megaFromSlots": False})["arrays"]
         for pos, arrays in zip(positions, got, strict=True):
             pools = (qhead.legal_pool(reg, pos, 0), qhead.legal_pool(reg, pos, 1))
@@ -152,7 +152,7 @@ def test_the_ports_scores_are_numpys(roster) -> None:  # noqa: ANN001
     request = {"kind": "qScores", "games": [
         {"rows": g.shape[0], "cols": g.shape[1],
          "data": base64.b64encode(g.astype("<f8").tobytes()).decode()} for g in games]}
-    node = rustnode.require_node(roster.reg)
+    node = engine_client.require_node(roster.reg)
     solved = node._exchange(request)["answers"]  # noqa: SLF001
     means = node._exchange({**request, "mean": True})["answers"]  # noqa: SLF001
 

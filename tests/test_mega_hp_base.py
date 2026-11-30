@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from pokeuraou import rustnode, view
+from pokeuraou import engine_client, view
 from pokeuraou.actions import MoveAction, side_actions
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.regulation import Regulation, regulation_dir
@@ -87,7 +87,7 @@ def synthetic_node(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     the root is pointed at a directory holding the changed file -- after the binary's own
     path has been pinned, since that is found from the root too.
     """
-    binary = rustnode.binary_path()
+    binary = engine_client.binary_path()
     if not binary.exists():
         pytest.fail(f"no Rust binary at {binary}; `cargo build --release`")
     format_id = "gen9championsvgc2026regmb"
@@ -95,8 +95,8 @@ def synthetic_node(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     target = tmp_path / "configs" / "regulations" / f"{format_id}.json"
     target.parent.mkdir(parents=True)
     target.write_bytes(json.dumps(data).encode("utf-8"))
-    monkeypatch.setenv(rustnode.ENV_BINARY, str(binary))
-    monkeypatch.setattr(rustnode, "repo_root", lambda: tmp_path)
+    monkeypatch.setenv(engine_client.ENV_BINARY, str(binary))
+    monkeypatch.setattr(engine_client, "repo_root", lambda: tmp_path)
     # `view._cached_stats` keys on the format id, which this regulation shares with the
     # real one: a test that ran earlier in the same process leaves the real 169 there, and
     # the control below would read it. A private memo for this regulation, and none of its
@@ -104,10 +104,10 @@ def synthetic_node(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(view, "_STATS_MEMO", {})
     reg = Regulation(data, source=target)
     register_mega_stones(reg)
-    node = rustnode.RustNode(reg)
+    node = engine_client.RustNode(reg)
     yield reg, node
     node.close()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 def test_a_mega_that_changes_its_hp_base_keeps_its_maximum_over_there_too(
@@ -119,7 +119,9 @@ def test_a_mega_that_changes_its_hp_base_keeps_its_maximum_over_there_too(
     # The leads' switch-ins by the same port (IKA-210): this synthetic node, which is the one
     # that knows the regulation (selfplay asks `port` since IKA-209).
     monkeypatch.setattr(
-        selfplay.port, "apply_lead_abilities", lambda _reg, p, rng=None: node.apply_lead_abilities(p, rng=rng)
+        selfplay.engine,
+        "apply_lead_abilities",
+        lambda _reg, p, rng=None: node.apply_lead_abilities(p, rng=rng),
     )
     sheet = {entry.species: entry for entry in load_roster("rizabanadohido").sets}
     own = [sheet[n] for n in ("charizard", "sylveon", "venusaur", "garchomp")]

@@ -22,7 +22,7 @@
 //! A game the loop leaves to its caller (`playGame`'s `handoff`) has no caller here: it is not
 //! written, the worker says so on stderr and counts it (1,200 generation games had none,
 //! records/IKA-458.md section 16). A fault, a stop or a server error ends the worker with the
-//! message, as `portlp.PortFault` ended the Python one; the queue gives its game to another.
+//! message, as `engine_lp.EngineFault` ended the Python one; the queue gives its game to another.
 
 use crate::encode::Encoder;
 use crate::hiddenbench::{identity, sheet_set, shown_species, SheetSet};

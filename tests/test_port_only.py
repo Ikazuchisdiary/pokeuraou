@@ -1,8 +1,8 @@
 """The production roads have no Python resolver behind them (IKA-209): switched off, they stop.
 
 `POKEURAOU_RUST_NODE=0` used to mean "resolve in Python". The roads generation, the analyser
-and the selection solve take (`pokeuraou.port`) have nothing to fall back to, so with the
-bridge switched off they raise `PortUnavailable` rather than quietly doing something else.
+and the selection solve take (`pokeuraou.engine`) have nothing to fall back to, so with the
+bridge switched off they raise `EngineUnavailable` rather than quietly doing something else.
 resolve.py's own `batched_payoffs` -- the tools' road -- honoured it until IKA-212 deleted it.
 """
 
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from pokeuraou import port, rustnode
+from pokeuraou import engine, engine_client
 from pokeuraou.budget import Budget
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.narrow import narrow
@@ -36,34 +36,34 @@ def _sets():  # noqa: ANN202
 
 def test_the_roads_answer_with_the_bridge_on(reg, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
     """The control: the same calls answer when the bridge is on (the default)."""
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.delenv(rustnode.ENV_ENABLE, raising=False)
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.delenv(engine_client.ENV_ENABLE, raising=False)
+    engine_client.reset()
     pos = position_from_sets(reg, *_sets())
     row = narrow(reg, pos, 0, limit=2).actions
     col = narrow(reg, pos, 1, limit=2).actions
-    payoff, _notes = port.batched_payoff(reg, pos, row, col, HP_SHARE.batch, budget=Budget.matrix())
+    payoff, _notes = engine.batched_payoff(reg, pos, row, col, HP_SHARE.batch, budget=Budget.matrix())
     assert payoff.shape == (len(row), len(col))
-    rustnode.reset()
+    engine_client.reset()
 
 
 def test_switched_off_the_roads_stop(reg, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.delenv(rustnode.ENV_ENABLE, raising=False)
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.delenv(engine_client.ENV_ENABLE, raising=False)
+    engine_client.reset()
     pos = position_from_sets(reg, *_sets())
     row = narrow(reg, pos, 0, limit=2).actions
     col = narrow(reg, pos, 1, limit=2).actions
-    rustnode.reset()
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "0")
+    engine_client.reset()
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "0")
     try:
-        with pytest.raises(rustnode.PortUnavailable):
+        with pytest.raises(engine_client.EngineUnavailable):
             position_from_sets(reg, *_sets())
-        with pytest.raises(rustnode.PortUnavailable):
-            port.batched_payoff(reg, pos, row, col, HP_SHARE.batch, budget=Budget.matrix())
-        with pytest.raises(rustnode.PortUnavailable):
-            port.replacements_needed(reg, pos)
+        with pytest.raises(engine_client.EngineUnavailable):
+            engine.batched_payoff(reg, pos, row, col, HP_SHARE.batch, budget=Budget.matrix())
+        with pytest.raises(engine_client.EngineUnavailable):
+            engine.replacements_needed(reg, pos)
     finally:
-        rustnode.reset()
+        engine_client.reset()

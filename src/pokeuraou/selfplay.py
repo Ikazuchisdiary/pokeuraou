@@ -39,11 +39,12 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from . import port, qrank, rank_scores, rustnode, timing
+from . import engine, engine_client, qrank, rank_scores, timing
 from .actions import (
     SideAction,
 )
 from .budget import Budget
+from .engine_client import PortPause, PortTurn, ResumedTurn
 from .fold import TurnLeaves
 from .hidden import (
     DEFAULT_BENCH_DROP,
@@ -67,7 +68,6 @@ from .provenance import (
 )
 from .qrank import is_q
 from .regulation import STAT_IDS, Regulation, repo_root
-from .rustnode import PortPause, PortTurn, ResumedTurn
 from .search import (
     believed_ranking,
     leaf_ranking,
@@ -553,7 +553,7 @@ def position_from_sets(
     """
     # A lead's Trace between two foes is drawn from `rng` for the game being played, and is
     # the first foe (noted and dropped) for a caller that only wants a position (IKA-203).
-    return port.apply_lead_abilities(reg, _opening(reg, own, foe), rng=rng).position
+    return engine.apply_lead_abilities(reg, _opening(reg, own, foe), rng=rng).position
 
 
 def positions_from_sets(
@@ -600,7 +600,7 @@ def lead_branches_from_sets(
         key = (tuple(id(s) for s in own[:active]), tuple(id(s) for s in foe[:active]))
         groups.setdefault(key, []).append(index)
     firsts = [members[0] for members in groups.values()]
-    answered = port.lead_branches_many(reg, [openings[i] for i in firsts])
+    answered = engine.lead_branches_many(reg, [openings[i] for i in firsts])
     out: list[list[tuple[float, Position]] | None] = [None] * len(pairs)
     unshared: list[int] = []
     for members, branches in zip(groups.values(), answered, strict=True):
@@ -619,7 +619,7 @@ def lead_branches_from_sets(
     if unshared:
         for index, branches in zip(
             unshared,
-            port.lead_branches_many(reg, [openings[i] for i in unshared]),
+            engine.lead_branches_many(reg, [openings[i] for i in unshared]),
             strict=True,
         ):
             out[index] = [(weight, phase.position) for weight, phase in branches]
@@ -716,7 +716,7 @@ RANK_VIEWS = ("heaviest", "first")
 
 @cache
 def _fingerprint_of(path: str) -> str:
-    return json.dumps(rustnode.binary_fingerprint(path))
+    return json.dumps(engine_client.binary_fingerprint(path))
 
 
 def _fingerprint(path: Path | str) -> dict:
@@ -1123,7 +1123,7 @@ def _do_self_switch_node(
     if done is not _BY_POSITIONS:
         return done
     with timing.stage("selfswitch.resume"):
-        chooser, alternatives = port.resume_alternatives(reg, pause)
+        chooser, alternatives = engine.resume_alternatives(reg, pause)
     if chooser is None or not alternatives:
         return None
     record.unmodelled.append(
@@ -1141,7 +1141,7 @@ def _do_self_switch_node(
     if spread is None:
         weights = [1.0]
         with timing.stage("selfswitch.leaves"):
-            plans = [[port.turn_leaves(reg, resumed) for _option, resumed in alternatives]]
+            plans = [[engine.turn_leaves(reg, resumed) for _option, resumed in alternatives]]
     else:
         timing.count("selfswitch.completions", len(spread))
         weights = [item.weight for item in spread]
@@ -1254,7 +1254,7 @@ def _self_switch_encoded(
     from .fold import fold_value
 
     with timing.stage("selfswitch.resume"):
-        probe = port.alternatives_encoded(reg, pause, want=[])
+        probe = engine.alternatives_encoded(reg, pause, want=[])
     chooser = probe.chooser
     if chooser is None or not probe.options:
         return None
@@ -1262,7 +1262,7 @@ def _self_switch_encoded(
     named = None
     if road is None:
         name = getattr(objective, "name", None)
-        if leaves[chooser] is not None or name not in port.PORTED_OBJECTIVES:
+        if leaves[chooser] is not None or name not in engine.PORTED_OBJECTIVES:
             return _BY_POSITIONS
         named = name
         scorer = encoder = rules = None
@@ -1300,7 +1300,7 @@ def _self_switch_encoded(
     with timing.stage("selfswitch.leaves"):
         if spread is None:
             weights = [1.0]
-            true = port.alternatives_encoded(reg, pause, **asked)
+            true = engine.alternatives_encoded(reg, pause, **asked)
             answers.append(true)
             layout.append([(plan, block(true, plan)) for plan in true.plans])
         else:
@@ -1310,7 +1310,7 @@ def _self_switch_encoded(
             shared = [False] * len(options)
             true = None
             if not definition and named is None:
-                true = port.alternatives_encoded(
+                true = engine.alternatives_encoded(
                     reg, pause, shared=(other, slots), rules=rules
                 )
                 answers.append(true)
@@ -1319,7 +1319,7 @@ def _self_switch_encoded(
             for item in spread:
                 found = None
                 if not all(shared):
-                    found = port.alternatives_encoded(
+                    found = engine.alternatives_encoded(
                         reg, pause, world=(item.position, other),
                         want=[k for k, flag in enumerate(shared) if not flag], **asked,
                     )
@@ -1356,7 +1356,7 @@ def _self_switch_encoded(
         values = np.concatenate(pieces).astype(np.float64)
     else:
         for answer in answers:
-            port.note_port_rule([scorer], answer.node)
+            engine.note_port_rule([scorer], answer.node)
         stacked, starts = _stacked(parts, answers[0].node.encoded)
         values = np.asarray(scorer(stacked), dtype=np.float64)
         del stacked
@@ -1366,7 +1366,7 @@ def _self_switch_encoded(
             for k, (plan, index) in enumerate(world):
                 start = starts[index]
                 scores[k] += weight * fold_value(
-                    port.fold_from_json(plan.fold), values[start : start + plan.count]
+                    engine.fold_from_json(plan.fold), values[start : start + plan.count]
                 )
                 record.unmodelled.extend(plan.unmodelled)
         best = _record_self_switch(record, pause, chooser, options, scores, hidden)
@@ -1379,7 +1379,7 @@ def _self_switch_encoded(
     )
     choice = probe.options[best]
     # The weights, and the drawn outcome when `_advance` picks it (IKA-350).
-    return port.resumed(reg, pause, [choice, passes] if chooser == 0 else [passes, choice])
+    return engine.resumed(reg, pause, [choice, passes] if chooser == 0 else [passes, choice])
 
 
 def _rows(encoded: Any, start: int, count: int) -> Any:  # noqa: ANN401
@@ -1448,7 +1448,7 @@ def _self_switch_plans(
     """Every completion's plan per option: `[completion][option]`, in `spread`'s order.
 
     By definition each completion's pause is rebuilt (the port's `paused_in`), every option
-    resumed in it and flattened (`port.turn_leaves`). That is still done for an option the shared path
+    resumed in it and flattened (`engine.turn_leaves`). That is still done for an option the shared path
     cannot vouch for; the others are the true pause's plan with the bench swapped in.
     """
     other = 1 - chooser
@@ -1465,7 +1465,7 @@ def _self_switch_plans(
         if any(plan is None for plan in shared):
             # The pause rebuilt in this completion, over there (`paused_in`).
             with timing.stage("selfswitch.resume"):
-                seen_as, found = port.resume_alternatives(
+                seen_as, found = engine.resume_alternatives(
                     reg, pause, world=(item.position, other)
                 )
             timing.count("selfswitch.resumed", len(found))
@@ -1485,7 +1485,7 @@ def _self_switch_plans(
                     world.append(_with_bench(plan, other, item))
                 else:
                     assert found is not None
-                    world.append(port.turn_leaves(reg, found[k][1]))
+                    world.append(engine.turn_leaves(reg, found[k][1]))
         per_world.append(world)
     return per_world
 
@@ -1519,14 +1519,14 @@ def _shared_self_switch_plans(
     """
     before = pause.position.sides[other].pokemon
     held = {index: mon for index, mon in enumerate(before) if mon.slot in slots}
-    if port.remaining_switches(pause, other):
+    if engine.remaining_switches(pause, other):
         return [None] * len(alternatives)
     out: list[TurnLeaves | None] = []
     for _option, resumed in alternatives:
         if resumed.suspended:
             out.append(None)
             continue
-        plan = port.turn_leaves(reg, resumed)
+        plan = engine.turn_leaves(reg, resumed)
         untouched = all(
             leaf.sides[other].pokemon[index] == mon
             and leaf.sides[other].pokemon[index].active_index is None
@@ -1578,7 +1578,7 @@ def replacement_matrix(
     as before.
     """
     cells = [
-        port.replacement_branches(reg, at, [a, b]) for a in options[0] for b in options[1]
+        engine.replacement_branches(reg, at, [a, b]) for a in options[0] for b in options[1]
     ]
     flat = [phase.position for cell in cells for _weight, phase in cell]
     weights = np.array([weight for cell in cells for weight, _phase in cell], dtype=np.float64)

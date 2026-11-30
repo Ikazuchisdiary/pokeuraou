@@ -138,11 +138,11 @@ def _near_misses(reg: Regulation, pos: Position, side_index: int, legal: set[str
 def _port_agrees(reg: Regulation, pos: Position, side_index: int) -> list[SideAction]:
     """IKA-389: the port's `side_actions` (`rust/src/legal.rs`, the Q's menus) is this one,
     action by action and in order -- so what Showdown is asked here holds the port too."""
-    from pokeuraou import portmenus, rustnode
+    from pokeuraou import engine_candidates, engine_client
 
     actions = side_actions(reg, pos, side_index)
-    pools = rustnode.require_node(reg).port_lists("legal", [pos], each={"raw": True})["pools"][0]
-    assert [portmenus._action(a) for a in pools[side_index]] == actions, (  # noqa: SLF001
+    pools = engine_client.require_node(reg).port_lists("legal", [pos], each={"raw": True})["pools"][0]
+    assert [engine_candidates._action(a) for a in pools[side_index]] == actions, (  # noqa: SLF001
         f"turn {pos.turn} side {side_index}: the port lists other actions than side_actions"
     )
     return actions

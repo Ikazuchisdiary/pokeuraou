@@ -19,11 +19,11 @@ import pytest
 
 from pokeuraou.budget import Budget
 from pokeuraou.damage import register_mega_stones
+from pokeuraou.engine import batched_payoff
 from pokeuraou.equilibrium import solve
 from pokeuraou.hidden import completions
 from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
-from pokeuraou.port import batched_payoff
 from pokeuraou.regulation import load_regulation
 from pokeuraou.search import belief_solve, search
 from pokeuraou.selfplay import position_from_sets

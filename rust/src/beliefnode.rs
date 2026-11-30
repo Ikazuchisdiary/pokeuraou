@@ -9,7 +9,7 @@
 //!
 //! `beliefFold` does it from what the port itself wrote: the span blocks of the fills (the
 //! bytes `fills` sent), the values, and for each completion where its blocks sit. The
-//! arithmetic is `port._folded`'s: numpy's dot in the order `lp::dot` copies, a replaced
+//! arithmetic is `engine._folded`'s: numpy's dot in the order `lp::dot` copies, a replaced
 //! cell's tree by `lp::fold_value`. The matrices come back whole (`beliefnode.BeliefNode`
 //! keeps them), and the games Python names are solved with `lp::solve_bayesian` in the same
 //! crossing: side 1's game is the transpose of the negation, as `search.belief_solve` builds it.

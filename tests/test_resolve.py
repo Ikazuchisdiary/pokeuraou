@@ -33,7 +33,7 @@ from pokeuraou.regulation import Regulation, to_id
 
 from ._port import (
     Budget,
-    PortRefused,
+    EngineRefused,
     resolve_turn,
     resume_turn,
     self_switches_needed,
@@ -258,7 +258,7 @@ def test_a_hidden_spread_is_refused_not_guessed(reg: Regulation, team_a: list[Te
     pos.sides[1].pokemon[0].sp = None
     pos.sides[1].pokemon[0].stats_override = None
     both = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
-    with pytest.raises(PortRefused, match="hidden SP spread"):
+    with pytest.raises(EngineRefused, match="hidden SP spread"):
         resolve_turn(reg, pos, both, budget=Budget.deterministic(0))
 
 
@@ -783,7 +783,7 @@ def test_a_chunked_fill_scores_the_same_node(
 
     `batched_payoffs` held every leaf of every cell alive until the whole node was
     resolved, and a 24x24 depth-1 node measured that way took this machine to 0.3 GB free
-    (IKA-27). `LEAF_CHUNK` bounds the list instead -- today in `pokeuraou.port`'s road for an
+    (IKA-27). `LEAF_CHUNK` bounds the list instead -- today in `pokeuraou.engine`'s road for an
     evaluator the port cannot score (`_scored_here`, IKA-209), which is what a plain
     function like the one below takes; it was Python's fill until IKA-210. The leaves it scores are the same
     leaves and the folds are the same folds, so for a per-position objective the matrix has
@@ -798,7 +798,7 @@ def test_a_chunked_fill_scores_the_same_node(
     changes that number. That difference is measured where it belongs, against the value
     function, and not asserted here.
     """
-    from pokeuraou import port as port_module
+    from pokeuraou import engine as engine_module
     from pokeuraou.payoff import HP_SHARE
 
     pos = _synthetic_position(reg, team_a)
@@ -823,15 +823,15 @@ def test_a_chunked_fill_scores_the_same_node(
         calls.append(len(positions))
         return HP_SHARE.batch(positions)
 
-    monkeypatch.setattr(port_module, "LEAF_CHUNK", 0)
-    whole, whole_notes, whole_exact = port_module.batched_payoffs(
+    monkeypatch.setattr(engine_module, "LEAF_CHUNK", 0)
+    whole, whole_notes, whole_exact = engine_module.batched_payoffs(
         reg, pos, ours, theirs, [evaluate], budget=budget
     )
     at_once = calls.copy()
     calls.clear()
 
-    monkeypatch.setattr(port_module, "LEAF_CHUNK", 64)
-    chunked, chunked_notes, chunked_exact = port_module.batched_payoffs(
+    monkeypatch.setattr(engine_module, "LEAF_CHUNK", 64)
+    chunked, chunked_notes, chunked_exact = engine_module.batched_payoffs(
         reg, pos, ours, theirs, [evaluate], budget=budget
     )
 
@@ -853,9 +853,9 @@ def test_a_chunk_boundary_never_falls_inside_a_cell(
     cell split across two calls would be folded from half an array. `LEAF_CHUNK` is a
     floor checked between cells rather than a ceiling enforced inside one, and that is the
     reason: with the chunk set to 1 every cell flushes on its own, and each call is exactly
-    one cell's leaves. (`pokeuraou.port`'s scored-here road, as above.)
+    one cell's leaves. (`pokeuraou.engine`'s scored-here road, as above.)
     """
-    from pokeuraou import port as port_module
+    from pokeuraou import engine as engine_module
     from pokeuraou.payoff import HP_SHARE
 
     pos = _synthetic_position(reg, team_a)
@@ -876,8 +876,8 @@ def test_a_chunk_boundary_never_falls_inside_a_cell(
         calls.append(len(positions))
         return HP_SHARE.batch(positions)
 
-    monkeypatch.setattr(port_module, "LEAF_CHUNK", 1)
-    port_module.batched_payoffs(reg, pos, ours, theirs, [evaluate], budget=budget)
+    monkeypatch.setattr(engine_module, "LEAF_CHUNK", 1)
+    engine_module.batched_payoffs(reg, pos, ours, theirs, [evaluate], budget=budget)
 
     assert [n for n in calls if n] == [n for n in per_cell if n]
 

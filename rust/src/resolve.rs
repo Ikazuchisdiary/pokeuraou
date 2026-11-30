@@ -31,7 +31,7 @@
 //!
 //! **It refuses rather than guesses.** Every entry point returns `Err(reason)` when it
 //! meets something this port does not model. There is nothing to fall back to any more
-//! (IKA-209): the caller stops with the reason (`pokeuraou.port.PortRefused`), and the
+//! (IKA-209): the caller stops with the reason (`pokeuraou.engine.EngineRefused`), and the
 //! reasons are counted (`tools/refusal_replay.py`) so the next thing to implement is chosen
 //! by impact. IKA-208 took the refusals a game meets to zero.
 //!
@@ -1081,7 +1081,7 @@ fn item_handled(item: &str) -> bool {
             // refused for an effect that was already here -- 63% of the cells generation
             // refused and 76% of a match's, measured 2026-09-20 (IKA-29).
             | "whiteherb"
-            // The same shape twice more, found by `tools/port_gate_audit.py` (IKA-57):
+            // The same shape twice more, found by `tools/engine_gate_audit.py` (IKA-57):
             // Quick Claw's roll is `fractional_priority`'s, beside Quick Draw's, and Focus
             // Band's 1-in-10 is reported and not branched in `deal_damage` -- which is
             // what Python does with it too. Neither id was listed, so a holder anywhere a
@@ -1133,7 +1133,7 @@ pub(crate) const UNHANDLED_MOVE_FIELDS: [&str; 9] = [
 /// rather than retyped. One list was briefly doing both jobs.
 /// The status moves this port implements by name. Consulted by no gate since IKA-210 (the
 /// refusal it served was Python's, see `check_move_supported`); kept as the record of what
-/// is implemented, which `tools/port_coverage.py` reads as names like any other.
+/// is implemented, which `tools/engine_coverage.py` reads as names like any other.
 #[allow(dead_code)]
 pub(crate) fn status_move_handled(move_id: &str) -> bool {
     matches!(
@@ -3294,7 +3294,7 @@ pub(crate) const COPY_VOLATILE: &str = "copyvolatile";
 /// The conditions Showdown a5df827 marks `noCopy: true` (data/conditions.ts and the
 /// `condition` blocks of data/moves.ts, abilities.ts, items.ts), which
 /// `Pokemon#copyVolatileFrom` leaves behind. One space-separated string, not a list of
-/// literals: `tools/port_coverage.py` reads a quoted id as the port acting on it, and
+/// literals: `tools/engine_coverage.py` reads a quoted id as the port acting on it, and
 /// this table is the port passing these ids over (31 of them).
 const NO_COPY: &str = " attract choicelock commanded commanding counter defensecurl \
     destinybond disable dynamax encore flashfire foresight glaiverush gmaxchistrike \
@@ -3476,7 +3476,7 @@ fn do_switch_passing(
 ///
 /// Narrower than `replacements_needed` on purpose. A faint is answered after the turn and a
 /// forced switch is a random drag, but a self-switch interrupts the turn *now*, so only these
-/// slots may be filled by `resume_turn`. (`pokeuraou.port.self_switches_needed` reads the same
+/// slots may be filled by `resume_turn`. (`pokeuraou.engine.self_switches_needed` reads the same
 /// flag off a pause on the Python side.)
 pub fn self_switches_needed(pos: &Position) -> [[bool; 2]; 2] {
     let mut out = [[false; 2]; 2];

@@ -1,10 +1,10 @@
 """The port's node commands answer what the port's own turn answers, cell for cell.
 
-A node reaches the port three ways (`pokeuraou.port.batched_payoffs`): a ported objective is
+A node reaches the port three ways (`pokeuraou.engine.batched_payoffs`): a ported objective is
 *filled* over there (`fill`, folded by `turn_value`), a learned leaf gets the node's leaves
 *encoded* over there with the folds to take back (`fill_encoded`), and anything else is
 resolved over there one cell at a time -- the `turn` command, the `alternatives` command for a
-pause -- and folded here (`port.turn_leaves`, `port._scored_here`). Those are three pieces
+pause -- and folded here (`engine.turn_leaves`, `engine._scored_here`). Those are three pieces
 of code, and the third is the definition: a cell is its turn's outcomes, weighted, with each
 mid-turn replacement chosen by the side that owes it.
 
@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from pokeuraou import port, rustnode
+from pokeuraou import engine, engine_client
 from pokeuraou.actions import side_actions
 from pokeuraou.budget import Budget
 from pokeuraou.cli import _modal, build_beliefs
@@ -43,14 +43,14 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scenario-turn5.jso
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
     # The process cache is module state and the fixture must not leak one.
-    rustnode.reset()
+    engine_client.reset()
     yield
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 def _node(limit: int = 6):
@@ -76,17 +76,17 @@ def _by_turn(
     cells: list | None = None,
 ) -> tuple[list[np.ndarray], set[str], np.ndarray]:
     """The definition: every cell from the `turn` command (and `alternatives` for a pause),
-    its leaves scored here by `evaluators` and folded here. `port.batched_payoffs`' road for
+    its leaves scored here by `evaluators` and folded here. `engine.batched_payoffs`' road for
     an evaluator the port cannot score, taken on purpose for any evaluator."""
-    return port._scored_here(reg, pos, row, col, evaluators, budget, cells)  # noqa: SLF001
+    return engine._scored_here(reg, pos, row, col, evaluators, budget, cells)  # noqa: SLF001
 
 
 def _filled(
     reg: Any, pos: Any, row: list, col: list, evaluators: list, budget: Budget,
     cells: list | None = None,
 ) -> tuple[list[np.ndarray], set[str], np.ndarray]:
-    """`port.batched_payoffs`: `fill` for named objectives, `fill_encoded` for a leaf."""
-    return port.batched_payoffs(reg, pos, row, col, evaluators, budget=budget, cells=cells)
+    """`engine.batched_payoffs`: `fill` for named objectives, `fill_encoded` for a leaf."""
+    return engine.batched_payoffs(reg, pos, row, col, evaluators, budget=budget, cells=cells)
 
 
 def _assert_same(got: list, want: list, what: list[str], atol: float = 1e-12) -> None:
@@ -111,7 +111,7 @@ def _pausing_cells(reg: Any, pos: Any, row: list, col: list, budget: Budget) -> 
         (i, j)
         for i in range(len(row))
         for j in range(len(col))
-        if port.turn(reg, pos, [row[i], col[j]], budget).suspended
+        if engine.turn(reg, pos, [row[i], col[j]], budget).suspended
     ]
 
 
@@ -145,7 +145,7 @@ def _choice_matters(reg: Any, pos: Any, row: list, col: list, cells: list) -> bo
     """Whether some pause among `cells` offers replacements worth different hp-shares: a
     node where every option is worth the same cannot tell choosing from averaging."""
     for i, j in cells:
-        plan = port.turn_leaves(reg, port.turn(reg, pos, [row[i], col[j]], Budget.matrix(), full=True))
+        plan = engine.turn_leaves(reg, engine.turn(reg, pos, [row[i], col[j]], Budget.matrix(), full=True))
         values = OBJECTIVES["hp-share"].batch(plan.positions)
         for _weight, part in plan.root.parts:
             options = getattr(part, "options", None)
@@ -236,12 +236,12 @@ def test_an_evaluator_that_reads_positions_keeps_the_node_here(bridged: None) ->
     A plain objective crosses by name and a leaf that reads the encoding crosses as arrays;
     something that is neither reads positions, and positions are what does not cross.
     """
-    assert port.objective_names([OBJECTIVES["hp-share"].batch]) == ["hp-share"]
-    assert port.objective_names([lambda positions: np.zeros(len(positions))]) is None
-    assert port.encoded_leaf_plan([lambda positions: np.zeros(len(positions))]) is None
+    assert engine.objective_names([OBJECTIVES["hp-share"].batch]) == ["hp-share"]
+    assert engine.objective_names([lambda positions: np.zeros(len(positions))]) is None
+    assert engine.encoded_leaf_plan([lambda positions: np.zeros(len(positions))]) is None
     # A named objective on its own has a plan, but no reason to take this crossing: the
     # payoff itself crosses, by `fill`.
-    assert port.encoded_leaf_plan([OBJECTIVES["hp-share"].batch]) == [("hp-share", None)]
+    assert engine.encoded_leaf_plan([OBJECTIVES["hp-share"].batch]) == [("hp-share", None)]
 
 
 def test_the_menu_is_scored_the_same_through_the_bridge(bridged: None) -> None:
@@ -255,8 +255,8 @@ def test_the_menu_is_scored_the_same_through_the_bridge(bridged: None) -> None:
     reg, pos, _row, _col = _node()
 
     through_rust = [narrow(reg, pos, side, limit=6) for side in (0, 1)]
-    rustnode.reset()
-    os.environ[rustnode.ENV_ENABLE] = "0"
+    engine_client.reset()
+    os.environ[engine_client.ENV_ENABLE] = "0"
     in_python = [narrow(reg, pos, side, limit=6) for side in (0, 1)]
 
     for side, (there, here) in enumerate(zip(through_rust, in_python, strict=True)):
@@ -327,18 +327,18 @@ def test_the_arrays_take_both_roads_and_are_the_same_bytes(bridged: None) -> Non
     reg, pos, row, col = _node()
 
     def both(blocks: bool) -> tuple[list[str], Any]:
-        rustnode.reset()
-        child = rustnode.node_for(reg)
+        engine_client.reset()
+        child = engine_client.node_for(reg)
         assert child is not None
         child._shm_off = not blocks  # noqa: SLF001 - the arm the test is here to pick
         roads: list[str] = []
-        real = rustnode.EncodedNode.unpack
+        real = engine_client.EncodedNode.unpack
 
         def watch(header: dict, body: bytearray):  # noqa: ANN202
             roads.append(str(header.get("via")))
             return real(header, body)
 
-        rustnode.EncodedNode.unpack = staticmethod(watch)
+        engine_client.EncodedNode.unpack = staticmethod(watch)
         try:
             # Twice: the first node of a process is the one that asks for a block, and
             # the second is the one that finds it already there.
@@ -349,7 +349,7 @@ def test_the_arrays_take_both_roads_and_are_the_same_bytes(bridged: None) -> Non
                 )
             return roads, filled
         finally:
-            rustnode.EncodedNode.unpack = staticmethod(real)
+            engine_client.EncodedNode.unpack = staticmethod(real)
 
     through_block, with_block = both(blocks=True)
     through_pipe, down_pipe = both(blocks=False)
@@ -401,8 +401,8 @@ def test_leaf_sharing_switched_off_stores_every_leaf_and_changes_no_cell(
     reg, pos, row, col = _node()
 
     def fill() -> Any:
-        rustnode.reset()
-        child = rustnode.node_for(reg)
+        engine_client.reset()
+        child = engine_client.node_for(reg)
         assert child is not None
         return child.fill_encoded(pos, row, col, Budget.matrix(), ["hp-share"], None)
 
@@ -427,7 +427,7 @@ def test_a_resumed_turn_is_resolved_on_the_turns_own_budget(bridged: None) -> No
     the turn, so that step runs on a narrowed budget. The turn resumes on the budget it was
     asked for; `fill_encoded` used to resume it on the narrowed one, and made 110 leaves of
     this cell where the turn makes 210. The reference is the `turn` command's pause resumed
-    by the `alternatives` command and flattened here (`port.turn_leaves`).
+    by the `alternatives` command and flattened here (`engine.turn_leaves`).
     """
     reg, pos, _row, col = _node()
     ours = next(
@@ -436,11 +436,11 @@ def test_a_resumed_turn_is_resolved_on_the_turns_own_budget(bridged: None) -> No
     theirs = next(a for a in col if a.to_choice() == "move 1 2, move 2")
     budget = Budget()
 
-    whole = port.turn(reg, pos, [ours, theirs], budget, full=True)
+    whole = engine.turn(reg, pos, [ours, theirs], budget, full=True)
     assert whole.pauses, "this cell no longer pauses; it tests nothing"
-    turn_leaves = len(port.turn_leaves(reg, whole).positions)
+    turn_leaves = len(engine.turn_leaves(reg, whole).positions)
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     filled = node.fill_encoded(pos, [ours], [theirs], budget, ["hp-share"], None)
     assert not filled.refused
@@ -481,7 +481,7 @@ def test_a_node_is_its_turns_folded_under_the_fast_budget(bridged: None) -> None
 
     # What makes the node worth holding to: a cell that narrows before it pauses.
     cell = pick(0, ["move 2 1, move 2 1"]) + pick(1, ["move 1 2, move 1"])
-    paused = port.turn(reg, pos, cell, budget)
+    paused = engine.turn(reg, pos, cell, budget)
     assert paused.suspended and not paused.exact, "this cell no longer narrows and pauses"
 
     evaluators, names = _objectives()
@@ -503,21 +503,21 @@ def test_a_node_that_dies_is_replaced_rather_than_given_up_on(bridged: None) -> 
     It fell back to Python and stayed there, at a twentieth of the speed, for however many
     games were left -- and a generation run lost two workers to exactly that. A node
     process holds nothing between requests, so the answer to one dying is another one
-    (`port.ask`).
+    (`engine.ask`).
     """
     reg, pos, row, col = _node()
     evaluators = [OBJECTIVES["hp-share"].batch]
     before, _notes, _exact = _filled(reg, pos, row, col, evaluators, Budget.matrix())
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     node._process.kill()  # noqa: SLF001 - the failure a generation run saw
 
     after, _n2, _e2 = _filled(reg, pos, row, col, evaluators, Budget.matrix())
     assert np.array_equal(np.asarray(after[0]), np.asarray(before[0])), "the answer changed"
-    assert rustnode.available(), "one failure gave up on the bridge"
+    assert engine_client.available(), "one failure gave up on the bridge"
 
-    replacement = rustnode.node_for(reg)
+    replacement = engine_client.node_for(reg)
     assert replacement is not None and replacement is not node
     filled = replacement.fill(pos, row, col, ["hp-share"], Budget.matrix())
     assert not filled.refused
@@ -542,7 +542,7 @@ def test_a_refused_cell_stops_the_node(bridged: None) -> None:
     mine.ability = "iceface"
     assert not validate_position(pos, reg.meta.active_per_side)
     for road, asked in ((_filled, evaluators), (_filled, [leaf]), (_by_turn, evaluators)):
-        with pytest.raises(port.PortRefused, match="iceface"):
+        with pytest.raises(engine.EngineRefused, match="iceface"):
             road(reg, pos, row, col, asked, Budget.matrix())
 
 
@@ -560,7 +560,7 @@ def test_a_white_herb_holder_is_not_refused(bridged: None) -> None:
     assert not validate_position(pos, reg.meta.active_per_side)
     evaluators, names = _objectives()
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
     assert not [why for _i, _j, why in filled.refused if "whiteherb" in why]
@@ -580,7 +580,7 @@ def _turn_differences(node: Any, reg: Any, pos: Any, a: Any, b: Any) -> list[str
     from the `resolve` command (what generation draws a game's next position from).
     """
     budget = Budget.matrix()
-    here = port.turn(reg, pos, [a, b], budget, full=True)
+    here = engine.turn(reg, pos, [a, b], budget, full=True)
     there = node.resolve(pos, [a, b], budget)
     if there is None:
         return ["the port refused the turn"]
@@ -637,7 +637,7 @@ def test_a_quick_claw_holder_is_resolved_over_there_and_rolls_the_same(bridged: 
     moved = _moved_by(reg, pos, bare, row, col)
     assert len(moved), "the claw changed no cell, so agreeing here would say nothing"
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
     assert not filled.refused, f"refused: {sorted({why for _i, _j, why in filled.refused})}"
@@ -674,7 +674,7 @@ def test_a_claw_holders_status_move_rolls_over_there_too(bridged: None) -> None:
     moved = _moved_by(reg, pos, bare, row, col)
     assert len(moved), "the claw moved no Parting Shot cell, so agreeing would say nothing"
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     for i, j in moved:
         assert not _turn_differences(node, reg, pos, row[i], col[j]), (int(i), int(j))
@@ -704,11 +704,11 @@ def test_a_focus_band_holder_falls_the_same_way_over_there(bridged: None) -> Non
         (i, j)
         for i in range(len(row))
         for j in range(len(col))
-        if note in port.turn(reg, pos, [row[i], col[j]], Budget.matrix()).unmodelled
+        if note in engine.turn(reg, pos, [row[i], col[j]], Budget.matrix()).unmodelled
     ]
     assert fired, "no cell reached the band, so agreeing would say nothing"
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
     assert not filled.refused, f"refused: {sorted({why for _i, _j, why in filled.refused})}"
@@ -791,7 +791,7 @@ def test_feint_breaks_the_guard_the_same_way_over_there(bridged: None) -> None:
     ]
     assert fired, "no Feint broke a guard, so agreeing would say nothing"
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
     assert not filled.refused, f"refused: {sorted({why for _i, _j, why in filled.refused})}"
@@ -821,9 +821,9 @@ def test_disguise_and_ice_face_are_refused_by_name(bridged: None, ability: str) 
     mine.ability = ability
     assert not validate_position(pos, reg.meta.active_per_side)
 
-    os.environ[rustnode.ENV_ENABLE] = "1"
-    rustnode.reset()
-    node = rustnode.node_for(reg)
+    os.environ[engine_client.ENV_ENABLE] = "1"
+    engine_client.reset()
+    node = engine_client.node_for(reg)
     assert node is not None
     filled = node.fill(pos, row, col, ["hp-share"], Budget.matrix())
     if ability == "disguise":
@@ -850,7 +850,7 @@ def test_stance_change_takes_the_forme_over_there_too(bridged: None) -> None:
     assert not validate_position(pos, reg.meta.active_per_side)
     evaluators = [OBJECTIVES["hp-share"].batch, OBJECTIVES["faints"].batch]
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
     assert not [why for _i, _j, why in filled.refused if "stancechange" in why]
@@ -866,14 +866,14 @@ def test_an_impossible_position_is_refused(bridged: None) -> None:
     A state the game cannot reach has no right answer to hold anything to. The port says so
     rather than quietly producing one.
     """
-    os.environ[rustnode.ENV_ENABLE] = "1"
-    rustnode.reset()
+    os.environ[engine_client.ENV_ENABLE] = "1"
+    engine_client.reset()
     reg, pos, row, col = _node(limit=2)
     # More HP than the Pokemon has, which `validate_position` rejects.
     pos.sides[0].pokemon[0].hp = pos.sides[0].pokemon[0].maxhp + 5
     assert validate_position(pos, reg.meta.active_per_side)
 
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     filled = node.fill(pos, row, col, ["hp-share"], Budget.matrix())
     assert len(filled.refused) == len(row) * len(col)
     assert all("hp" in why for _i, _j, why in filled.refused)
@@ -911,7 +911,7 @@ def _after_the_stone_holder_switches_in():  # noqa: ANN202
             for one in action.slots
         )
     )
-    turn = port.turn(reg, before, [ours, theirs], Budget.exact(), full=True)
+    turn = engine.turn(reg, before, [ours, theirs], Budget.exact(), full=True)
     after = turn.outcomes[0].position
     assert after.sides[0].mega_capable_slots == [2]
     assert after.sides[0].pokemon[0].species == "charizard", "the premise: it moved"
@@ -931,7 +931,7 @@ def test_the_port_puts_can_mega_on_the_stone_holder_after_a_switch(bridged: None
     reg, pos = _after_the_stone_holder_switches_in()
     row = narrow(reg, pos, 0, limit=6).actions
     col = narrow(reg, pos, 1, limit=6).actions
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     encoded = node.fill_encoded(pos, row, col, Budget.matrix(), [], None).encoded
 
@@ -974,7 +974,7 @@ def test_the_port_applies_the_old_can_mega_rule_only_when_asked(bridged: None) -
     reg, pos = _after_the_stone_holder_switches_in()
     row = narrow(reg, pos, 0, limit=6).actions
     col = narrow(reg, pos, 1, limit=6).actions
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     old = node.fill_encoded(
         pos, row, col, Budget.matrix(), [], None, rules=EncodingRules(mega_from_slots=True)
@@ -1042,16 +1042,16 @@ def test_two_leaves_in_one_process_each_get_their_own_rule(bridged: None) -> Non
     assert not np.array_equal(old_payoff[0], new_payoff[0])
     # A mixture that disagrees cannot share one fill, so the port is not asked for one:
     # the node is resolved over there and scored here, each leaf by its own encoder.
-    real = port._encoded  # noqa: SLF001
+    real = engine._encoded  # noqa: SLF001
 
     def refuse(*_args: Any) -> None:
         raise AssertionError("a mixture of rules was sent to one fill_encoded")
 
-    port._encoded = refuse  # noqa: SLF001
+    engine._encoded = refuse  # noqa: SLF001
     try:
         mixed, _notes, _exact = _filled(reg, pos, row, col, [old, new], Budget.matrix())
     finally:
-        port._encoded = real  # noqa: SLF001
+        engine._encoded = real  # noqa: SLF001
     _assert_same(mixed, [old_payoff[0], new_payoff[0]], ["revision 1", "current"])
 
 
@@ -1061,7 +1061,7 @@ def test_a_reset_that_meets_a_reset_does_not_pop_a_key_twice(
     """Two threads whose answers failed together both `disable`, and both `reset`.
 
     The second reset took its snapshot of `_NODES` before the first had popped, so its
-    `_NODES.pop(key)` raised `KeyError('gen9championsvgc2026regmc')` out of `port.ask` (CI
+    `_NODES.pop(key)` raised `KeyError('gen9championsvgc2026regmc')` out of `engine.ask` (CI
     10/6, `test_an_ensemble_arm_survives_several_workers_at_once`, four threads on the
     module's one process). Here the interleaving is made exact on one thread: closing the
     first node runs a second reset, which empties the table under the first one's snapshot.
@@ -1076,11 +1076,11 @@ def test_a_reset_that_meets_a_reset_does_not_pop_a_key_twice(
         def close(self) -> None:
             closed.append(self.name)
             if self.inner:
-                rustnode.reset()
+                engine_client.reset()
 
     table: dict[str, Any] = {"first": Fake("first", True), "second": Fake("second", False)}
-    monkeypatch.setattr(rustnode, "_NODES", table)
-    rustnode.reset()
+    monkeypatch.setattr(engine_client, "_NODES", table)
+    engine_client.reset()
     assert table == {}
     # Positive control for the interleaving: the inner reset did run, and closed the second
     # node while the outer one held a snapshot that still listed it.

@@ -15,7 +15,7 @@ import re
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 
 from ._harness import load_tool
 from ._worker_games import worker_games
@@ -34,7 +34,7 @@ def played(tmp_path_factory):  # noqa: ANN001, ANN201
     """A game of the Rust generation worker (IKA-463; `play_game`'s until then), as its JSON."""
     pool, games = worker_games(tmp_path_factory.mktemp("page"), 2)
     game = max(games, key=lambda g: sum(d["kind"] == "move" for d in g["decisions"]))
-    return pool.reg, json.loads(json.dumps(game)), rustnode.RustNode(pool.reg)
+    return pool.reg, json.loads(json.dumps(game)), engine_client.RustNode(pool.reg)
 
 
 def _sections(page: str) -> list[str]:

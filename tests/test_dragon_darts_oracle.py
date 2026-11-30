@@ -24,7 +24,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -114,7 +114,7 @@ def _actions(reg, pos: Position, choices: list[str]) -> list:  # noqa: ANN001
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str) -> None:  # noqa: ANN001, F811
     before, choices, theirs = _play(oracle, name)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     actions = _actions(reg, before, choices)
     budget = DRAWN if CASES[name][2] is CHANCE else BUDGET

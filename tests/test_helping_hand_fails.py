@@ -29,7 +29,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -151,13 +151,13 @@ def test_the_boost_is_in_the_control(oracle: Oracle) -> None:
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 def _clear_stats(pos: Position) -> Position:
@@ -174,7 +174,7 @@ def test_the_port_fails_it_too(reg, oracle: Oracle, bridged: None, name: str) ->
     """The port plays Showdown's turns, and matches Showdown's position turn by turn."""
     positions = _play(oracle, name)
     _check_showdown(name, positions)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     mine = _clear_stats(positions[0])
     for turn, choices in enumerate(CASES[name][1], start=1):

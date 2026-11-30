@@ -1,6 +1,6 @@
 """`kifu_verify` (IKA-479): a recorded turn checked against the port.
 
-- **a missing port stops the check.** `PortUnavailable` is raised, not read as "skipped".
+- **a missing port stops the check.** `EngineUnavailable` is raised, not read as "skipped".
 - **a turn that did not match keeps the recorded choices.** Only an ``exact`` or
   ``cts-plausible`` turn has its ``ownChosen`` / ``foeChosen`` replaced.
 - **a turn the port declines is counted as refused**, not as a mismatch.
@@ -13,11 +13,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pokeuraou import kifu_verify, port
+from pokeuraou import engine, kifu_verify
 from pokeuraou.actions import MoveAction, side_actions
+from pokeuraou.engine_client import EngineUnavailable
 from pokeuraou.priors import SampledSet
 from pokeuraou.regulation import to_id
-from pokeuraou.rustnode import PortUnavailable
 from pokeuraou.selfplay import position_from_sets
 
 SETS = [
@@ -119,10 +119,10 @@ def test_a_missing_port_stops_the_check(reg, monkeypatch) -> None:  # noqa: ANN0
     ]
 
     def no_port(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
-        raise PortUnavailable("no port in this test")
+        raise EngineUnavailable("no port in this test")
 
-    monkeypatch.setattr(port, "turns", no_port)
-    with pytest.raises(PortUnavailable):
+    monkeypatch.setattr(engine, "turns", no_port)
+    with pytest.raises(EngineUnavailable):
         kifu_verify.verify_turn(reg, decisions, 0)
 
 
@@ -133,7 +133,7 @@ def test_a_turn_the_port_declines_is_refused(reg, monkeypatch) -> None:  # noqa:
         {"position": pos.to_json()},
     ]
     monkeypatch.setattr(
-        port, "turns", lambda _r, asks, *_a, **_k: [port.PortRefused("no") for _ in asks]
+        engine, "turns", lambda _r, asks, *_a, **_k: [engine.EngineRefused("no") for _ in asks]
     )
     got = kifu_verify.verify_turn(reg, decisions, 0)
     assert got["status"] == "refused"
@@ -174,7 +174,7 @@ def test_the_target_is_read_from_the_next_board(reg) -> None:  # noqa: ANN001
     resolved = {}
     for target in (1, 2):
         own = _pick(reg, pos, 0, {0: ("dragonclaw", target), 1: ("knockoff", target)})
-        res = port.turn(reg, pos, [own, foe], kifu_verify.DEFAULT_VERIFY_BUDGET, full=True)
+        res = engine.turn(reg, pos, [own, foe], kifu_verify.DEFAULT_VERIFY_BUDGET, full=True)
         branch = max(res.outcomes, key=lambda b: b.probability)
         decisions = [
             {"position": pos.to_json(), "timeline": _timeline(pos)},

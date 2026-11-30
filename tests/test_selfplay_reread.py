@@ -17,7 +17,7 @@ import json
 import numpy as np
 import pytest
 
-from pokeuraou import qrank, rustnode
+from pokeuraou import engine_client, qrank
 from pokeuraou.encode import Encoder
 from pokeuraou.inference import RemoteValue
 
@@ -60,7 +60,7 @@ def served(tmp_path_factory):  # noqa: ANN001, ANN201
 @pytest.fixture(scope="module")
 def played(served):  # noqa: ANN001, ANN201
     reg, record, sheets, _leaf = served
-    return reg, json.loads(json.dumps(record)), sheets, rustnode.RustNode(reg)
+    return reg, json.loads(json.dumps(record)), sheets, engine_client.RustNode(reg)
 
 
 @pytest.fixture(scope="module")

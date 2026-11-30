@@ -56,7 +56,7 @@ from typing import Any
 
 import numpy as np
 
-from . import humanplay, rustnode, selection_deep
+from . import engine_client, humanplay, selection_deep
 from .deepen import ALL_ACTIONS, MAX_LEVELS
 from .selfplay import _do_self_switch_node, _sample_index
 from .sprt import elo_of
@@ -93,7 +93,7 @@ class Condition:
     #: The wall-clock seconds the selection reading runs (`humanplay.PLAY_SELECTION_SECONDS`
     #: is a person's game's 90); None: the stages the reading names.
     selection_seconds: float | None = None
-    #: The cells a step of the deepening refines (IKA-467), or None: `portdeepen.BATCH`.
+    #: The cells a step of the deepening refines (IKA-467), or None: `engine_deepen.BATCH`.
     batch: int | None = None
     #: The deepening's depth discount a ply (``discount=P``, 0 < P < 1; ``discount=none``: none),
     #: by default a person's game's (`humanplay.PLAY_DISCOUNT`, IKA-477).
@@ -252,8 +252,8 @@ def spread_threads(reg: Any, threads: int) -> None:  # noqa: ANN401
     `PORT_THREADS` where it is set)."""
     del reg
     port = PORT_THREADS or threads
-    if (rustnode.port_threads() or 1) != port:
-        rustnode.set_port_threads(port)
+    if (engine_client.port_threads() or 1) != port:
+        engine_client.set_port_threads(port)
 
 
 # ----------------------------------------------------------------------------- the game
@@ -388,12 +388,12 @@ class TimedGame(humanplay.HumanGame):
         A turn that paused for a mid-turn switch has only the trace up to the pause; what
         the rest of it did is in the positions around it."""
         from .budget import Budget
-        from .port import turn as port_turn
+        from .engine import turn as engine_turn
 
         if self.drawn is None:
             return
         index, is_branch = self.drawn
-        answer = port_turn(self.reg, pos, list(chosen), Budget.exact(), select=index, events=True)
+        answer = engine_turn(self.reg, pos, list(chosen), Budget.exact(), select=index, events=True)
         if is_branch:
             same = advanced is not None and answer.position is not None and (
                 answer.position.to_json() == advanced.to_json()
@@ -441,9 +441,9 @@ class TimedGame(humanplay.HumanGame):
 
     def _self_switch(self, pause, hidden):  # noqa: ANN001, ANN202
         """Either side's mid-turn switch, as the agent chooses its own."""
-        from . import port
+        from . import engine
 
-        probe = port.alternatives_encoded(self.reg, pause, want=[])
+        probe = engine.alternatives_encoded(self.reg, pause, want=[])
         chooser = probe.chooser
         if chooser is None or not probe.options:
             return None

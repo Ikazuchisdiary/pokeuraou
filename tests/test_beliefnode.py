@@ -24,14 +24,14 @@ import os
 import numpy as np
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import side_actions
 from pokeuraou.beliefnode import _patched, belief_payoffs, reaches_bench
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
+from pokeuraou.engine import batched_payoff
 from pokeuraou.hidden import completions
 from pokeuraou.narrow import narrow
-from pokeuraou.port import batched_payoff
 from pokeuraou.regulation import load_regulation, to_id
 from pokeuraou.search import belief_solve
 from pokeuraou.selfplay import position_from_sets
@@ -44,8 +44,8 @@ from ._served import leaf_of
 @pytest.fixture(scope="module")
 def setup():  # noqa: ANN201
     os.environ.setdefault("POKEURAOU_RUST_NODE", "1")
-    if not rustnode.available():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}: the shared path needs the port")
+    if not engine_client.available():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}: the shared path needs the port")
     reg = load_regulation("gen9championsvgc2026regmb")
     register_mega_stones(reg)
     roster = load_roster("rizabanadohido")
@@ -657,7 +657,7 @@ def test_a_midgame_patched_leaf_equals_the_ports_own_leaf(midgame) -> None:  # n
     the port's leaf of the same cell resolved on the completion, every array, exactly."""
     reg, position, ours, theirs, spreads, _sheet, _seen = midgame
     budget = Budget.matrix()
-    port = rustnode.node_for(reg)
+    port = engine_client.node_for(reg)
     reference = port.fill_encoded(position, ours, theirs, budget)
     hidden = {side: items[0].slots for side, items in spreads.items()}
     dirty = reaches_bench(reg, ours, theirs, hidden)
@@ -693,7 +693,7 @@ def test_a_midgame_patched_leaf_equals_the_ports_own_leaf(midgame) -> None:  # n
 # here until IKA-212. They held the road IKA-139 fixed -- a cell the port refused, filled in
 # Python per completion -- and had skipped since IKA-208 (the port refuses no move a game
 # meets) and held nothing since IKA-209, when a refused cell stopped being filled here and
-# started raising (`port.raise_refused`, tests/test_port_only.py). The two tests below used
+# started raising (`engine.raise_refused`, tests/test_port_only.py). The two tests below used
 # the same node only as a node with shared and dirty cells; they take the mid-game node as it
 # is now.
 

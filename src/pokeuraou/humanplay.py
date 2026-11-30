@@ -32,7 +32,7 @@ width first, depth with what is left:
    count; an unmeasured count uses the nearest measured one below it, which predicts
    slow and so errs narrow.
 2. The rest of the budget deepens the root best first, hidden nodes included, in the port
-   (`portdeepen`, IKA-464; the children's menus by the Q's 8), with the root's swap oracle
+   (`engine_deepen`, IKA-464; the children's menus by the Q's 8), with the root's swap oracle
    when ``Agent.oracle`` is set (IKA-307: at equal CPU, width alone beat width 12 +
    deepening at every budget it tried, and the oracle added +14 to +23 Elo to deepening;
    the tools set it, `PLAY_ORACLE`). The port's deepening was not weaker than Python's
@@ -91,7 +91,7 @@ from typing import Any, TextIO
 
 import numpy as np
 
-from . import port
+from . import engine
 from .actions import PassAction, SideAction, side_actions, switch_actions_after_faint, target_names
 from .budget import Budget
 from .deepen import ALL_ACTIONS, COSTS, cells_for_seconds
@@ -674,12 +674,12 @@ def use_threads(threads: int) -> None:
     game on the count clock is the same game at any count. Python's deepening also expanded
     cells ahead in helper threads or worker processes and solved a big game's two LPs at once
     (IKA-32 stage 2); IKA-464 removed them with it."""
-    from . import rustnode
+    from . import engine_client
 
     if threads < 1:
         raise ValueError(f"threads must be >= 1, not {threads}")
-    if (rustnode.port_threads() or 1) != threads:
-        rustnode.set_port_threads(threads)
+    if (engine_client.port_threads() or 1) != threads:
+        engine_client.set_port_threads(threads)
 
 # ----------------------------------------------------------------------------- the person
 
@@ -1193,11 +1193,11 @@ class Agent:
     #: `ponder_seconds` at most. False: the agent chooses first, then the person is asked.
     ponder: bool = False
     ponder_seconds: float = PLAY_PONDER_SECONDS
-    #: The cells a step of the deepening refines (IKA-467), or None: `portdeepen.BATCH`.
+    #: The cells a step of the deepening refines (IKA-467), or None: `engine_deepen.BATCH`.
     batch: int | None = None
     #: The deepening's depth discount, a factor a ply (IKA-342's ``d<P>``), or None: none.
     discount: float | None = PLAY_DISCOUNT
-    #: IKA-476: read a child that owes a replacement after it (None: `portdeepen.REPLACE`).
+    #: IKA-476: read a child that owes a replacement after it (None: `engine_deepen.REPLACE`).
     replace: bool | None = None
     #: IKA-477: split knock-outs in the deepening's refined turns (None: the node's budget).
     knockouts: bool | None = None
@@ -1286,10 +1286,10 @@ def solve_move(
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
     Bayesian game over the other side's completions in ``spreads``. At depth 1 the port's
     `beliefNode` (`belief_solve`, only ``me`` solved). ``cells`` > 0 deepens best first in
-    the port (`portdeepen`, IKA-464), the budget read by ``cost``; ``outside`` adds the
+    the port (`engine_deepen`, IKA-464), the budget read by ``cost``; ``outside`` adds the
     root's swap oracle; ``levels`` and ``discount`` are the depth guard and the depth
     discount (IKA-342); ``grow`` widens the root mid-read (`deepen.Grow`, IKA-354);
-    ``batch`` is the cells a step refines (None: `portdeepen.BATCH`, IKA-467);
+    ``batch`` is the cells a step refines (None: `engine_deepen.BATCH`, IKA-467);
     ``include_payoff`` computes per-action ``ev_loss`` / ``foe_ev_loss`` and the weighted
     ``payoff`` matrix in ``me``'s [0, 1] units (used by analysis mode; skipped by default
     so live play and timed matches pay no extra work). What `HumanGame` asks at each move,
@@ -1302,10 +1302,10 @@ def solve_move(
         spreads = open_spreads(pos)
     assert spreads is not None
     if cells:
-        from . import portdeepen
+        from . import engine_deepen
 
         items = list(spreads[you])
-        got = portdeepen.deepen_move(
+        got = engine_deepen.deepen_move(
             reg, pos, me, list(ours), list(theirs), items, leaf, budget=budget, cells=cells,
             cost=cost, levels=levels, discount=discount, outside=outside, progress=progress,
             hidden=not exact, grow=grow, batch=batch, replace=replace, knockouts=knockouts,
@@ -1321,7 +1321,7 @@ def solve_move(
             w_arr = np.asarray([float(it.weight) for it in items], dtype=np.float64)
             if w_arr.sum() > 0:
                 w_arr = w_arr / w_arr.sum()
-            eq, prices = portdeepen._equilibrium(  # noqa: SLF001
+            eq, prices = engine_deepen._equilibrium(  # noqa: SLF001
                 got.snapshot, w_arr, len(mine_now), len(other_now),
             )
             ev_loss = [float(x) for x in eq.row_ev_loss]
@@ -1638,7 +1638,7 @@ class HumanGame:
                     reg, pos, self.you, seen[self.me], self.loc, names=self.side_names,
                     seconds=self.agent.seconds,
                 ))
-            owed = port.replacements_needed(reg, pos)
+            owed = engine.replacements_needed(reg, pos)
             if any(owed[0]) or any(owed[1]):
                 pos = self._replacement(pos, owed, seen, shown, leads, recorded_shown)
                 continue
@@ -1968,7 +1968,7 @@ class HumanGame:
                 shown=recorded_shown,
             )
         )
-        outcome = port.resolve_replacements(reg, pos, chosen, rng=self.rng)
+        outcome = engine.resolve_replacements(reg, pos, chosen, rng=self.rng)
         record.unmodelled.extend(outcome.unmodelled)
         return outcome.position
 
@@ -2042,7 +2042,7 @@ class HumanGame:
     ) -> Position | None:
         """`selfplay._advance_turn`, with the person answering their own mid-turn switch."""
         reg, record = self.reg, self.record
-        weights = port.weights(reg, pos, chosen, Budget.exact())
+        weights = engine.weights(reg, pos, chosen, Budget.exact())
         record.unmodelled.extend(weights.unmodelled)
         counts = np.array(weights.branches + weights.suspended, dtype=np.float64)
         if not counts.size or float(counts.sum()) <= 0:
@@ -2052,10 +2052,10 @@ class HumanGame:
         #: transcript (`timematch.TimedGame`); nothing in the game reads it.
         self.drawn = (index, index < len(weights.branches))
         if index < len(weights.branches):
-            return port.branch(reg, pos, chosen, Budget.exact(), index)
-        paused = port.turn(reg, pos, chosen, Budget.exact(), select=index).pause
+            return engine.branch(reg, pos, chosen, Budget.exact(), index)
+        paused = engine.turn(reg, pos, chosen, Budget.exact(), select=index).pause
         if paused is None:
-            raise port.PortRefused(f"the port gave no pause at index {index} of the turn")
+            raise engine.EngineRefused(f"the port gave no pause at index {index} of the turn")
         result = None
         pause = paused
         for attempt in range(5):
@@ -2077,7 +2077,7 @@ class HumanGame:
 
     def _self_switch(self, pause: Any, hidden: _HiddenBench) -> Any:  # noqa: ANN401
         reg, record = self.reg, self.record
-        probe = port.alternatives_encoded(reg, pause, want=[])
+        probe = engine.alternatives_encoded(reg, pause, want=[])
         chooser = probe.chooser
         if chooser is None or not probe.options:
             return None
@@ -2120,7 +2120,7 @@ class HumanGame:
             )
         )
         self.extras[len(record.decisions) - 1] = {"humanPolicy": "chosen"}
-        return port.resume(reg, pause, [choice, passes] if chooser == 0 else [passes, choice])
+        return engine.resume(reg, pause, [choice, passes] if chooser == 0 else [passes, choice])
 
 
 # ----------------------------------------------------------------------------- selection
@@ -2371,7 +2371,7 @@ def play(
         "inputs": game.inputs,
         "beliefEpsilon": belief_epsilon,
     }
-    from . import portdeepen
+    from . import engine_deepen
 
     payload["clock"] = {
         "mode": agent.clock,
@@ -2386,7 +2386,7 @@ def play(
         **({"maxLevels": agent.max_levels} if agent.max_levels is not None else {}),
         **({"ponder": {"seconds": agent.ponder_seconds}} if agent.ponder else {}),
         # The cells a deepening step refines, as the game read them (IKA-467).
-        "batch": portdeepen.BATCH if agent.batch is None else agent.batch,
+        "batch": engine_deepen.BATCH if agent.batch is None else agent.batch,
         **({"discount": agent.discount} if agent.discount is not None else {}),
         **({"replace": agent.replace} if agent.replace is not None else {}),
         **({"knockouts": agent.knockouts} if agent.knockouts is not None else {}),

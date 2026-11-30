@@ -102,7 +102,7 @@ runs:
       with:
         path: rust/target/release/pokeuraou-engine
         key: ${{ steps.keys.outputs.port }}
-    # `rustnode` refuses a binary older than `rust/src` (IKA-212), and the checkout wrote
+    # `engine_client` refuses a binary older than `rust/src` (IKA-212), and the checkout wrote
     # the sources just now. The key says the binary is this source's, so it is touched.
     - name: the restored port is this checkout's
       if: steps.port.outputs.cache-hit == 'true'

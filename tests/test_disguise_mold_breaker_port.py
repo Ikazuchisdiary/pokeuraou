@@ -16,7 +16,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -69,7 +69,7 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     log = list(handle.log)
     handle.close()
     assert any(line.startswith(shown) for line in log), log
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     actions = [next(a for a in side_actions(reg, before, s) if a.to_choice() == CHOICES[s]) for s in (0, 1)]
     picked = node.resolve(before, actions, BUDGET, select=0)

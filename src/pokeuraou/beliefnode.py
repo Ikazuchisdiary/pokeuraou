@@ -43,7 +43,7 @@ Since IKA-460 stage 4 the node is the port's, and only the port's: `belief_payof
 the server, folds them and solves the Bayesian games (`rust/src/beliefnode.rs`). The Python
 road that did each of those in turn, and the matrix per completion that defined the answer, are
 gone; a leaf that is not the inference server's is `UnservedLeaf`, and a request the port
-answers with a fault is `portlp.PortFault`.
+answers with a fault is `engine_lp.EngineFault`.
 """
 
 from __future__ import annotations
@@ -54,12 +54,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import port, timing
+from . import engine, timing
 from .actions import MoveAction, SideAction, SwitchAction
 from .budget import Budget
+from .engine_client import PortBranch
 from .position import Position
 from .regulation import Regulation
-from .rustnode import PortBranch
 
 #: Moves that put a Pokemon on the field without its owner choosing it, so a cell carrying
 #: one can reach a hidden slot whatever the opponent declared. Listed rather than derived
@@ -148,11 +148,11 @@ def reaches_bench(
 
 def turn_in_completion(
     reference: Position,
-    turn: port.PortTurn,
+    turn: engine.PortTurn,
     position: Position,
     side: int,
     slots: tuple[int, ...],
-) -> port.PortTurn | None:
+) -> engine.PortTurn | None:
     """`turn`, resolved in `reference`, as the same turn in `position` (IKA-295), or None.
 
     `reference` and `position` are two completions of one node: the same position but for
@@ -193,7 +193,7 @@ def turn_in_completion(
             own.pokemon[slot] = after.pokemon[slot].copy()
         own.mega_capable_slots = list(after.mega_capable_slots)
         outcomes.append(PortBranch(branch.probability, made))
-    return port.PortTurn(
+    return engine.PortTurn(
         branches=list(turn.branches),
         suspended=[],
         exact=turn.exact,
@@ -268,7 +268,7 @@ def belief_payoffs(
     over it. A side with nothing hidden contributes a single exact completion and costs
     nothing extra: with both exact the two completions are the same position, which the
     port resolves once. A cell the port refuses stops the node (IKA-209): there is no Python
-    resolver behind it, and a request the port faults on is `portlp.PortFault`.
+    resolver behind it, and a request the port faults on is `engine_lp.EngineFault`.
     """
     row, col = list(ours), list(theirs)
     hidden = {
@@ -306,7 +306,7 @@ def _fold_answer(
     """Every completion's matrix and the solved games out of a `beliefNode`'s answer."""
     import base64
 
-    from . import portlp
+    from . import engine_lp
 
     flat = np.frombuffer(base64.b64decode(answer["matrices"]), dtype="<f8")
     payoffs = [
@@ -321,9 +321,9 @@ def _fold_answer(
     for one in answer["answers"]:
         side = int(one["side"])
         games = [mat if side == 0 else -mat.T for mat in by_side[side]]
-        solved[side] = portlp.bayesian_answer(games, weights[side], one)
-    portlp.COUNTS["folded"] += len(jobs)
-    portlp.COUNTS["bayes"] += len(answer["answers"])
+        solved[side] = engine_lp.bayesian_answer(games, weights[side], one)
+    engine_lp.COUNTS["folded"] += len(jobs)
+    engine_lp.COUNTS["bayes"] += len(answer["answers"])
     return payoffs, solved
 
 
@@ -375,18 +375,18 @@ def _node_in_port(  # noqa: PLR0913 - the node's pieces
     answer is the node."""
     from types import SimpleNamespace
 
-    from . import portlp
+    from . import engine_lp
     from .inference import request_failed
 
     request, jobs, asks = node_request(reg, leaf, position, row, col, budget, rules, hidden,
                                        spreads, solve, encoder)
     started = timing.clock()
-    answer = port.ask(reg, lambda node: node.belief_node(request))
+    answer = engine.ask(reg, lambda node: node.belief_node(request))
     wall = timing.clock() - started
-    portlp.COUNTS["crossings"] += 1
-    portlp.COUNTS["lps"] += int(answer.get("lps", 0))
+    engine_lp.COUNTS["crossings"] += 1
+    engine_lp.COUNTS["lps"] += int(answer.get("lps", 0))
     if "fault" in answer:
-        raise portlp.PortFault(request["kind"], str(answer["fault"]))
+        raise engine_lp.EngineFault(request["kind"], str(answer["fault"]))
     if "serverError" in answer:
         raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
                               "capGb": answer.get("capGb")}, "inference failed")
@@ -394,7 +394,7 @@ def _node_in_port(  # noqa: PLR0913 - the node's pieces
         raise RuntimeError("the port did not answer `beliefNode`; the binary predates it -- rebuild it")
     book_node(answer, leaf, encoder, wall)
     if "refused" in answer:
-        port.raise_refused([(int(i), int(j), str(why)) for i, j, why in answer["refused"]])
+        engine.raise_refused([(int(i), int(j), str(why)) for i, j, why in answer["refused"]])
     if rules.mega_from_slots and answer["mega"] is not True:
         # A binary that predates the field encoded with the current rule.
         return _NOT_ON_THIS_BINARY
@@ -424,10 +424,10 @@ def node_request(  # noqa: PLR0913 - the node's pieces
     encoder,  # noqa: ANN001 - Encoder
 ) -> tuple[dict, list[dict], list]:
     """The `beliefNode` request `_node_in_port` sends, its jobs and the games it asks to solve.
-    The port's deepening (`portdeepen`, IKA-464) starts from the same request."""
-    from . import portlp
+    The port's deepening (`engine_deepen`, IKA-464) starts from the same request."""
+    from . import engine_lp
     from .encode import HP_SCALE
-    from .rustnode import _candidates, _position, dump_budget  # noqa: PLC2701
+    from .engine_client import _candidates, _position, dump_budget  # noqa: PLC2701
 
     ident = _id_of
     request: dict = {"kind": "beliefNode", "position": _position(position)}
@@ -466,7 +466,7 @@ def node_request(  # noqa: PLR0913 - the node's pieces
         items = spreads.get(1 - side)
         if items:
             asks.append((side, np.asarray([item.weight for item in items], dtype=np.float64)))
-    request["solve"] = [{"side": side, "weights": portlp._b64(w)}  # noqa: SLF001
+    request["solve"] = [{"side": side, "weights": engine_lp._b64(w)}  # noqa: SLF001
                         for side, w in asks]
     mon_k = {name: k for k, name in enumerate(encoder.mon_names)}
     side_k = {name: k for k, name in enumerate(encoder.side_names)}
@@ -521,11 +521,11 @@ def book_node(answer: dict, leaf, encoder, wall: float) -> None:  # noqa: ANN001
 
 def book_served(answer: dict, leaf, encoder, hidden: bool) -> None:  # noqa: ANN001
     """The inference server's work in a `beliefNode` / `moveNode` answer, booked on the leaf."""
-    from . import portlp, rustnode
+    from . import engine_client, engine_lp
 
     served = answer["served"]
     waited = float(served.get("waitUs", 0.0)) / 1e6
-    rustnode.PORT_WAITED[0] -= waited
+    engine_client.PORT_WAITED[0] -= waited
     requests, count = int(served.get("requests", 0)), int(served.get("rows", 0))
     leaf.waited += waited
     leaf.copied += float(served.get("copyUs", 0.0)) / 1e6
@@ -535,10 +535,10 @@ def book_served(answer: dict, leaf, encoder, hidden: bool) -> None:  # noqa: ANN
     timing.count("leaves", count)
     timing.count("forward.passes", requests)
     timing.count("serve.requests", requests)
-    portlp.COUNTS["stacked"] += 1
-    portlp.COUNTS["nodes"] += 1
+    engine_lp.COUNTS["stacked"] += 1
+    engine_lp.COUNTS["nodes"] += 1
     if not hidden:
-        portlp.COUNTS["exact"] += 1
+        engine_lp.COUNTS["exact"] += 1
     if hasattr(encoder, "note"):
         for rows in answer["patched"]:
             encoder.note("patched side=rebuilt", int(rows))

@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.budget import Budget
 
 from .test_rust_node import _node, _with_parting_shot
@@ -32,21 +32,21 @@ CLOCKS = ("resolveUs", "encodeUs", "bindUs", "foldUs", "parseUs", "headerUs")
 
 @pytest.fixture()
 def processes():
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
     reg, pos, row, col = _node(limit=10)
     # A Parting Shot that goes first pauses the turn for a replacement, so the pool's
     # resuming (`resume_all`) is on the road too, not only plain cells.
     pos.sides[0].active_pokemon()[1].boosts["spe"] = 6
     row = _with_parting_shot(reg, pos, row)
-    one = rustnode.RustNode(reg, threads=1)
-    many = rustnode.RustNode(reg, threads=4)
+    one = engine_client.RustNode(reg, threads=1)
+    many = engine_client.RustNode(reg, threads=4)
     yield reg, pos, row, col, one, many
     one.close()
     many.close()
 
 
-def _ask(node: rustnode.RustNode, request: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+def _ask(node: engine_client.RustNode, request: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
     """One line out; the header back with the clocks taken off, and the body if any."""
     process = node._process
     process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
@@ -73,9 +73,9 @@ def _ask(node: rustnode.RustNode, request: dict[str, Any]) -> tuple[dict[str, An
 def _node_request(pos: Any, row: list, col: list, **extra: Any) -> dict[str, Any]:
     return {
         "position": pos.to_json(),
-        "ours": [[rustnode.dump_action(a) for a in side.slots] for side in row],
-        "theirs": [[rustnode.dump_action(a) for a in side.slots] for side in col],
-        "budget": rustnode.dump_budget(Budget.matrix()),
+        "ours": [[engine_client.dump_action(a) for a in side.slots] for side in row],
+        "theirs": [[engine_client.dump_action(a) for a in side.slots] for side in col],
+        "budget": engine_client.dump_budget(Budget.matrix()),
         "objectives": ["hp-share", "faints"],
         **extra,
     }
@@ -95,10 +95,10 @@ def test_the_answers_are_the_same_bytes_at_one_and_at_four_threads(processes) ->
                     "kind": "turn",
                     "position": pos.to_json(),
                     "actions": [
-                        [rustnode.dump_action(a) for a in row[i].slots],
-                        [rustnode.dump_action(a) for a in col[j].slots],
+                        [engine_client.dump_action(a) for a in row[i].slots],
+                        [engine_client.dump_action(a) for a in col[j].slots],
                     ],
-                    "budget": rustnode.dump_budget(Budget.matrix()),
+                    "budget": engine_client.dump_budget(Budget.matrix()),
                     "full": True,
                     "select": None,
                     "events": False,
@@ -112,7 +112,7 @@ def test_the_answers_are_the_same_bytes_at_one_and_at_four_threads(processes) ->
                     "position": pos.to_json(),
                     "side": side,
                     "candidates": [
-                        [rustnode.dump_action(a) for a in c.slots] for c in (row, col)[side]
+                        [engine_client.dump_action(a) for a in c.slots] for c in (row, col)[side]
                     ],
                 }
                 for side in (0, 1)
@@ -145,23 +145,23 @@ def test_the_answers_are_the_same_bytes_at_one_and_at_four_threads(processes) ->
 def test_the_thread_count_reaches_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """`set_port_threads` and the environment both reach the child, and a count set here
     wins over the environment's (it is passed as `--threads`)."""
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
     reg, *_ = _node(limit=2)
-    monkeypatch.setenv(rustnode.ENV_THREADS, "3")
-    rustnode.reset()
+    monkeypatch.setenv(engine_client.ENV_THREADS, "3")
+    engine_client.reset()
     try:
-        from_env = rustnode.RustNode(reg)
+        from_env = engine_client.RustNode(reg)
         assert from_env.parallel()["threads"] == 3
         from_env.close()
-        rustnode.set_port_threads(2)
-        assert rustnode.port_threads() == 2
-        set_here = rustnode.RustNode(reg)
+        engine_client.set_port_threads(2)
+        assert engine_client.port_threads() == 2
+        set_here = engine_client.RustNode(reg)
         assert set_here.parallel()["threads"] == 2
         set_here.close()
     finally:
-        rustnode.set_port_threads(None)
-        rustnode.reset()
-        os.environ.pop(rustnode.ENV_THREADS, None)
+        engine_client.set_port_threads(None)
+        engine_client.reset()
+        os.environ.pop(engine_client.ENV_THREADS, None)
     with pytest.raises(ValueError):
-        rustnode.set_port_threads(0)
+        engine_client.set_port_threads(0)

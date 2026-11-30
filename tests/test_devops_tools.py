@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import ci_skip_audit  # noqa: E402
 import fetch_priors  # noqa: E402
 
-from pokeuraou import rustnode  # noqa: E402
+from pokeuraou import engine_client  # noqa: E402
 
 # ------------------------------------------------------------------ fetch_priors
 
@@ -57,7 +57,7 @@ def test_priors_fetch_propagates_other_errors(monkeypatch) -> None:
         fetch_priors.download("https://example.invalid/x.json.gz")
 
 
-# ----------------------------------------------------- rustnode staleness check
+# ----------------------------------------------------- engine_client staleness check
 
 
 @pytest.mark.parametrize(
@@ -77,15 +77,15 @@ def test_sources_newer_than_binary(tmp_path: Path, monkeypatch, relative: str) -
             os.utime(p, (old, old))
     os.utime(binary, (old + 10, old + 10))
 
-    monkeypatch.delenv(rustnode.ENV_BINARY, raising=False)
-    monkeypatch.delenv(rustnode.ENV_BINARY_LEGACY, raising=False)
-    monkeypatch.setattr(rustnode, "repo_root", lambda: tmp_path)
-    monkeypatch.setattr(rustnode, "binary_path", lambda: binary)
-    assert rustnode.sources_newer_than_binary() == []
+    monkeypatch.delenv(engine_client.ENV_BINARY, raising=False)
+    monkeypatch.delenv(engine_client.ENV_BINARY_LEGACY, raising=False)
+    monkeypatch.setattr(engine_client, "repo_root", lambda: tmp_path)
+    monkeypatch.setattr(engine_client, "binary_path", lambda: binary)
+    assert engine_client.sources_newer_than_binary() == []
 
     touched = rust / relative
     os.utime(touched, (old + 20, old + 20))
-    assert rustnode.sources_newer_than_binary() == [touched.name]
+    assert engine_client.sources_newer_than_binary() == [touched.name]
 
 
 # ------------------------------------------------------------------ skip audit

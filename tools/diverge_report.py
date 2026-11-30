@@ -216,9 +216,9 @@ def run(seeds: int, battles: int, roll: int, max_turns: int, jobs: int = 1) -> A
     tallies are merged in seed order, which is the order one process plays them in, so the
     report does not depend on ``jobs`` (`test_diverge_report`).
     """
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
-    rustnode.require_current_binary()
+    engine_client.require_current_binary()
     order = list(range(1, seeds + 1))
     chunks = [(order[k::jobs], battles, roll, max_turns) for k in range(max(1, min(jobs, seeds)))]
     if len(chunks) == 1:
@@ -252,9 +252,9 @@ def _run_seeds(task: tuple[list[int], int, int, int]) -> list[tuple[int, Aggrega
         damage_roll=roll, accuracy="hit", crit=False, secondary=False,
         multihit="min", speed_tie="keep",
     )
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
-    node = rustnode.RustNode(reg)
+    node = engine_client.RustNode(reg)
     out: list[tuple[int, Aggregate]] = []
     try:
         with Oracle() as oracle:
@@ -272,7 +272,7 @@ def _play_seed(
     prior: Any,  # noqa: ANN401 - priors.MetagamePrior
     policy: RandomnessPolicy,
     oracle: Any,  # noqa: ANN401 - oracle.Oracle
-    node: Any,  # noqa: ANN401 - rustnode.RustNode
+    node: Any,  # noqa: ANN401 - engine_client.RustNode
     seed: int,
     battles: int,
     roll: int,
@@ -445,14 +445,14 @@ def _score_port(
     reply = diff_turn.port_exchange(node, given, chosen, budget, select=0)
     if reply.get("refused") == "branch index out of range":
         # The turn stopped: `turn` hands the pause back with the weights (IKA-217).
-        from pokeuraou import rustnode
+        from pokeuraou import engine_client
 
         reply = diff_turn.port_turn_exchange(
             node,
             {
                 "position": given.to_json(),
-                "actions": [[rustnode.dump_action(a) for a in side.slots] for side in chosen],
-                "budget": rustnode.dump_budget(budget),
+                "actions": [[engine_client.dump_action(a) for a in side.slots] for side in chosen],
+                "budget": engine_client.dump_budget(budget),
             },
         )
     if reply.get("refused"):

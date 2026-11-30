@@ -8,7 +8,7 @@ and the tail of filling those 1x1 nodes in Python was 44.5% of generation's wall
 (IKA-29, 2026-09-20). One line nobody wrote, and it only became visible once something
 counted refusals by reason.
 
-`tools/port_coverage.py` already answers the mirror-image question by scanning source
+`tools/engine_coverage.py` already answers the mirror-image question by scanning source
 rather than trusting memory: which ids the *Python* engine never mentions, so the port may
 ignore them. This points the same scan at the port and asks two questions the gate cannot
 answer about itself:
@@ -25,8 +25,8 @@ answer about itself:
                                which is why the ids are recorded below rather than
                                required to be empty.
 
-    uv run python tools/port_gate_audit.py            # the report
-    uv run python tools/port_gate_audit.py --check    # and fail if either set moved
+    uv run python tools/engine_gate_audit.py            # the report
+    uv run python tools/engine_gate_audit.py --check    # and fail if either set moved
 
 Like `agent_drift.py --check`, this fails in *both* directions: a new finding is the thing
 to catch, and one that goes away has to be struck off, or the recorded set stops
@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import port_coverage  # noqa: E402  -- `engine_text`/`mentioned`: one definition of
+import engine_coverage  # noqa: E402  -- `engine_text`/`mentioned`: one definition of
 
 # "Python's engine names this id", shared with the scan that writes `inert.rs`. Two
 # definitions of that would be two answers to the question this file asks.
@@ -63,7 +63,7 @@ import port_coverage  # noqa: E402  -- `engine_text`/`mentioned`: one definition
 ROOT = Path(__file__).resolve().parents[1]
 RUST_SRC = ROOT / "rust" / "src"
 
-#: Written by `tools/port_coverage.py`. Inventories, not behaviour: a name here is the
+#: Written by `tools/engine_coverage.py`. Inventories, not behaviour: a name here is the
 #: statement that the engine never acts on it, which is the opposite of evidence that the
 #: port does.
 GENERATED = ("inert.rs", "modelled.rs")
@@ -147,7 +147,7 @@ KNOWN_UNGATED: frozenset[str] = frozenset()
 #:
 #: `truant` was here too (resolve.py:1788, inside a docstring quoting Showdown's own
 #: TypeScript) and was struck off when IKA-212 deleted resolve.py: what is left of Python's
-#: engine (`port_coverage.ENGINE_FILES`) never names it, so it is "python is silent too".
+#: engine (`engine_coverage.ENGINE_FILES`) never names it, so it is "python is silent too".
 #:
 #: The five that decide whether a switch is offered were struck off on 2026-09-29 (IKA-389):
 #: the port lists the Q's menus itself now (`rust/src/legal.rs`, `side_actions` held to the
@@ -171,7 +171,7 @@ def body_of(text: str, header: re.Pattern[str]) -> str:
     """
     found = header.search(text)
     if found is None:
-        raise SystemExit(f"  port_gate_audit: no `{header.pattern}` in the port")
+        raise SystemExit(f"  engine_gate_audit: no `{header.pattern}` in the port")
     start = text.index("{", found.end() - 1)
     depth = 0
     for index in range(start, len(text)):
@@ -181,7 +181,7 @@ def body_of(text: str, header: re.Pattern[str]) -> str:
             depth -= 1
             if depth == 0:
                 return text[start + 1 : index]
-    raise SystemExit(f"  port_gate_audit: unbalanced braces after `{header.pattern}`")
+    raise SystemExit(f"  engine_gate_audit: unbalanced braces after `{header.pattern}`")
 
 
 def fn_body(text: str, name: str) -> str:
@@ -200,7 +200,7 @@ def matches_arms(body: str) -> tuple[dict[str, str], str]:
     """
     at = body.find("matches!(")
     if at < 0:
-        raise SystemExit("  port_gate_audit: a gate with no `matches!` -- read it by hand")
+        raise SystemExit("  engine_gate_audit: a gate with no `matches!` -- read it by hand")
     depth = 0
     for index in range(at + len("matches!"), len(body)):
         if body[index] == "(":
@@ -211,7 +211,7 @@ def matches_arms(body: str) -> tuple[dict[str, str], str]:
                 end = index + 1
                 break
     else:
-        raise SystemExit("  port_gate_audit: unbalanced parens in a gate's `matches!`")
+        raise SystemExit("  engine_gate_audit: unbalanced parens in a gate's `matches!`")
 
     arms: dict[str, str] = {}
     section = ""
@@ -247,7 +247,7 @@ def match_table_keys(text: str, name: str) -> set[str]:
     keys = set(MATCH_KEY.findall(fn_body(text, name)))
     if not keys:
         raise SystemExit(
-            f"  port_gate_audit: `{name}` passes ids to a gate and this read no ids out\n"
+            f"  engine_gate_audit: `{name}` passes ids to a gate and this read no ids out\n"
             "  of it. Either it is empty or it is not a `match id` table, and the gate\n"
             "  would be read as narrower than it is."
         )
@@ -312,7 +312,7 @@ def parse_gate(gate: Gate, resolve: str, sources: dict[str, str]) -> Parsed:
             parsed.suffixes.append(suffix.group("suffix"))
             continue
         raise SystemExit(
-            f"  port_gate_audit: `{gate.fn}` has a clause this check cannot read:\n"
+            f"  engine_gate_audit: `{gate.fn}` has a clause this check cannot read:\n"
             f"      {clause.strip()}\n"
             "  It decides membership and this file would answer as if it were not there,\n"
             "  so the check stops. Teach it the clause in DELEGATES/SUFFIX, or say in\n"
@@ -415,7 +415,7 @@ def audit(
     text = behaviour_text(sources, [p.inventory for p in parsed.values()])
     asked = universes(ROOT / "configs" / "regulations" / f"{regulation}.json", sources)
     named = set(LITERAL.findall(text))
-    engine = port_coverage.engine_text()
+    engine = engine_coverage.engine_text()
     # Fully modelled *and* nothing but fields: a move with custom code needs its name in
     # the port like any other arm (IKA-187).
     declarative = fully_modelled_moves(sources) - custom_code_moves(
@@ -441,7 +441,7 @@ def audit(
                     explained.get("the declarative fields are the whole move", 0) + 1
                 )
                 continue
-            if not port_coverage.mentioned(engine, identifier):
+            if not engine_coverage.mentioned(engine, identifier):
                 # Neither engine names it. The port reproduces Python's answer by doing
                 # the same nothing, which is what `inert.rs` says in the cases where the
                 # regulation happens to contain the id.

@@ -48,8 +48,8 @@ from pokeuraou.actions import (  # noqa: E402
 )
 from pokeuraou.budget import Budget  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
+from pokeuraou.engine import self_switches_needed  # noqa: E402
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet  # noqa: E402
-from pokeuraou.port import self_switches_needed  # noqa: E402
 from pokeuraou.position import Position  # noqa: E402
 from pokeuraou.priors import (  # noqa: E402
     MetagamePrior,
@@ -414,14 +414,14 @@ def port_exchange(
     select: int | None = None,
 ) -> dict[str, Any]:
     """`RustNode.resolve`'s request, returning the reply itself so a refusal keeps its reason."""
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
     return node._exchange(  # noqa: SLF001 -- `resolve` drops the reason; this tool counts it
         {
             "kind": "resolve",
             "position": pos.to_json(),
-            "actions": [[rustnode.dump_action(a) for a in side.slots] for side in actions],
-            "budget": rustnode.dump_budget(budget),
+            "actions": [[engine_client.dump_action(a) for a in side.slots] for side in actions],
+            "budget": engine_client.dump_budget(budget),
             "select": select,
         }
     )
@@ -644,15 +644,15 @@ class PortPending:
 
 
 def _dumped(actions: list[SideAction]) -> list[list[dict[str, Any]]]:
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
-    return [[rustnode.dump_action(a) for a in side.slots] for side in actions]
+    return [[engine_client.dump_action(a) for a in side.slots] for side in actions]
 
 
 def _dumped_budget(budget: Budget) -> dict[str, Any]:
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
-    return rustnode.dump_budget(budget)
+    return engine_client.dump_budget(budget)
 
 
 def port_turn_exchange(node: Any, request: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
@@ -924,19 +924,19 @@ def parse_exes(text: str) -> list[tuple[str, Path]]:
     Named as `tools/diff_node.py --exes` named them (IKA-206; that tool went with Python's
     resolver in IKA-212).
     """
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
     out: list[tuple[str, Path]] = []
     for index, entry in enumerate(e.strip() for e in text.split(",") if e.strip()):
         label, _, path = entry.partition("=")
         if not path:
             label, path = (entry, "") if entry in ("new", "current") else (f"exe{index}", entry)
-        out.append((label, Path(path) if path else rustnode.binary_path()))
+        out.append((label, Path(path) if path else engine_client.binary_path()))
     return out
 
 
 def fingerprint(path: Path) -> dict[str, Any]:
-    """What a binary is, so a column means the code that ran (`rustnode.binary_fingerprint`)."""
+    """What a binary is, so a column means the code that ran (`engine_client.binary_fingerprint`)."""
     import hashlib
     from datetime import datetime
 
@@ -959,15 +959,15 @@ def open_ports(
     With no list, this tree's binary, refused if it is older than the sources: a column
     against a stale build says nothing about the code on disk.
     """
-    from pokeuraou import rustnode
+    from pokeuraou import engine_client
 
     if not exes:
-        report.ports["port"] = PortReport(binary=rustnode.require_current_binary())
-        return {"port": rustnode.RustNode(reg)}
+        report.ports["port"] = PortReport(binary=engine_client.require_current_binary())
+        return {"port": engine_client.RustNode(reg)}
     nodes: dict[str, Any] = {}
     for label, path in exes:
         report.ports[label] = PortReport(binary=fingerprint(path))
-        nodes[label] = rustnode.RustNode(reg, binary=path)
+        nodes[label] = engine_client.RustNode(reg, binary=path)
     return nodes
 
 

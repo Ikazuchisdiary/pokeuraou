@@ -1,4 +1,4 @@
-"""`tools/port_coverage.py --check`: the generated Rust lists are what the engine says.
+"""`tools/engine_coverage.py --check`: the generated Rust lists are what the engine says.
 
 `rust/src/inert.rs` says it must be regenerated when the engine learns a new effect, and
 until 2026-09-23 nothing could tell whether it had been. Regenerating it gave a diff with
@@ -28,7 +28,7 @@ from ._harness import load_tool
 
 REGULATION = "gen9championsvgc2026regmc"
 
-tool = load_tool("port_coverage")
+tool = load_tool("engine_coverage")
 
 
 def test_the_committed_files_are_what_the_tool_writes(capsys):

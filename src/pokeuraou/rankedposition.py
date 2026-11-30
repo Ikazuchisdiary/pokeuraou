@@ -935,11 +935,11 @@ def _changed_ability(before: Any, after: Any) -> str | None:  # noqa: ANN401
 def initial_form(reg: Regulation, board: Board, sets: dict[str, SampledSet]) -> dict[str, Any]:
     """Turn 1 as the game shows it when the first turn starts: the leads' switch-in abilities
     have run (weather set, Intimidate taken), so those are put in for the person to correct."""
-    from . import port
+    from . import engine
 
     form = normalize(reg, board, blank_form(reg, board))
     built = build_position(reg, board, form, sets)
-    led = port.apply_lead_abilities(reg, built.position).position
+    led = engine.apply_lead_abilities(reg, built.position).position
     form["field"]["weather"] = led.field.weather
     form["field"]["weatherTurns"] = int(led.field.weather_duration or 5)
     form["field"]["terrain"] = led.field.terrain

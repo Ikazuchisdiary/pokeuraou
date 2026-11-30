@@ -28,7 +28,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from pokeuraou import rustnode, selfplay
+from pokeuraou import engine_client, selfplay
 from pokeuraou.budget import Budget
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
@@ -178,8 +178,8 @@ def test_the_solve_over_what_is_left_is_the_full_node_restricted(setup) -> None:
     the kept completions under the renormalised weights -- to the bit, with a row-wise
     leaf -- and the node really builds fewer matrices."""
     os.environ.setdefault("POKEURAOU_RUST_NODE", "1")
-    if not rustnode.available():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}")
+    if not engine_client.available():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}")
     from pokeuraou.beliefnode import belief_payoffs
 
     reg, sheet, position = setup

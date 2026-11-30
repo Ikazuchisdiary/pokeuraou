@@ -44,7 +44,7 @@ from typing import Any
 
 import numpy as np
 
-from . import portlp
+from . import engine_lp
 from .budget import Budget
 from .equilibrium import BayesianEquilibrium
 from .priors import SampledSet
@@ -208,13 +208,13 @@ def _worker(format_id: str, spec: tuple, rank_fill: str | None, rank_by_leaf: bo
     port of one thread; reads the cells it is sent, or hands one back unread once ``stop``."""
     import traceback
 
-    from . import humanplay, rustnode
+    from . import engine_client, humanplay
     from .damage import register_mega_stones
     from .regulation import load_regulation
 
     reg = load_regulation(format_id)
     register_mega_stones(reg)
-    rustnode.set_port_threads(1)
+    engine_client.set_port_threads(1)
     try:
         leaf = humanplay.worker_leaf(reg, *spec)
     except Exception as error:  # noqa: BLE001 - said to the parent
@@ -521,7 +521,7 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
     def resolve() -> tuple[np.ndarray, BayesianEquilibrium]:
         p = prices(leaf, read, reading.shift, reading.ridge)
         # The port's LP (IKA-464), as the selection's own solve (`selectionSolve`) is.
-        got = portlp.solve_bayesian_many(reg, [([p], np.ones(1))])[0]
+        got = engine_lp.solve_bayesian_many(reg, [([p], np.ones(1))])[0]
         if isinstance(got, Exception):
             raise got
         return p, got

@@ -195,7 +195,7 @@ fn fold_value(tree: &Tree, values: &[f64]) -> f64 {
     }
 }
 
-/// `port.turn_leaves`: a turn's leaves and its fold, every pause a `Best` over its replacements
+/// `engine.turn_leaves`: a turn's leaves and its fold, every pause a `Best` over its replacements
 /// resumed in turn (`commands::flatten`, whose JSON this is the in-process twin of).
 fn flatten<'a>(
     reg: &'a Reg,

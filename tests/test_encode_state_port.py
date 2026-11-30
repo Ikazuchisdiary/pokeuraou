@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.encode import (
     STATE_MON_FEATURES,
     STATE_PSEUDO_WEATHERS,
@@ -87,7 +87,7 @@ def positions() -> list[Position]:
 
 
 def _port(positions: list[Position], tmp_path: Path) -> tuple[dict, bytes]:
-    binary = rustnode.binary_path()
+    binary = engine_client.binary_path()
     if not binary.exists():
         pytest.fail(f"no Rust binary at {binary}; `cargo build --release`")
     fixture = tmp_path / "turns.json"

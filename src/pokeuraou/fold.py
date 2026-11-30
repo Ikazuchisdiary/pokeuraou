@@ -1,7 +1,7 @@
 """A turn's leaves and the fold that turns their values into the turn's value.
 
 Chance is an `Average` and a mid-turn replacement a `BestOf`. Moved out of resolve.py
-(IKA-209): the port builds these trees now (`port.turn_leaves`, and the folds it sends
+(IKA-209): the port builds these trees now (`engine.turn_leaves`, and the folds it sends
 with an encoded node). resolve.py re-exported them until IKA-212 deleted it.
 """
 

@@ -66,7 +66,7 @@ impl Act {
         }
     }
 
-    /// The resolver's action (`rustnode.dump_action` read back by `parse_slot_action`).
+    /// The resolver's action (`engine_client.dump_action` read back by `parse_slot_action`).
     pub fn slot_action(&self) -> SlotAction {
         match *self {
             Act::Move { slot, move_id, target, mega, .. } => SlotAction::Move { slot, move_id, target, mega },
@@ -75,7 +75,7 @@ impl Act {
         }
     }
 
-    /// The compact form the caller rebuilds its `SlotAction` from (`portmenus._slot`).
+    /// The compact form the caller rebuilds its `SlotAction` from (`engine_candidates._slot`).
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::json;
         match self {

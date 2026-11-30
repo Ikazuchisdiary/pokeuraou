@@ -31,7 +31,7 @@ IKA-460 stage 4: the roads of a game's nodes are not switches any more. The hidd
 (`moveNode`), the turn's advance, the self-switch of a game the port holds, the game's
 preparation and the game's steps are the port's, on the inference server's leaf. A request the
 port answers with a ``fault`` is a mistake that stops the game with a sentence saying what
-happened (`PortFault`); it is not solved again in Python.
+happened (`EngineFault`); it is not solved again in Python.
 """
 
 from __future__ import annotations
@@ -102,19 +102,19 @@ def _game(a: np.ndarray) -> dict[str, Any]:
 
 
 def _ask(reg: Any, request: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401 - a Regulation
-    from . import port
+    from . import engine
 
-    answer = port.ask(reg, lambda node: node.lp(request))
+    answer = engine.ask(reg, lambda node: node.lp(request))
     COUNTS["crossings"] += 1
     COUNTS["lps"] += int(answer.get("lps", 0))
     COUNTS["closed"] += int(answer.get("closed", 0))
     COUNTS["column_lps"] += int(answer.get("columnLps", 0))
     if "fault" in answer:
-        raise PortFault("lp", str(answer["fault"]))
+        raise EngineFault("lp", str(answer["fault"]))
     return answer
 
 
-class PortFault(RuntimeError):
+class EngineFault(RuntimeError):
     """The port could not answer a request and said so (``fault``). The game is not played on
     in Python: the sentence names the request and what the port said happened."""
 
@@ -122,6 +122,10 @@ class PortFault(RuntimeError):
         super().__init__(f"the port could not answer `{where}`: {why}")
         self.where = where
         self.why = why
+
+
+#: Backward-compatible name (before the engine rename).
+PortFault = EngineFault
 
 
 def _error(answer: dict[str, Any]) -> Exception | None:
@@ -223,5 +227,5 @@ def counts() -> dict[str, int]:
     return dict(COUNTS)
 
 
-__all__ = ["COUNTS", "PortFault", "bayesian_answer", "counts", "solve_bayesian_many",
+__all__ = ["COUNTS", "EngineFault", "PortFault", "bayesian_answer", "counts", "solve_bayesian_many",
            "solve_many"]

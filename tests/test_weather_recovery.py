@@ -24,7 +24,7 @@ So the amount is `(maxhp * m + 2047) >> 12` with m = 2048, 2732 or 1024: a half 
 heal[1])` in `battle-actions.ts`, which really is half up), and healed 43 and 86. The port
 did not heal at all: `modelled.rs` lists the three as fully modelled, the dump has no
 `heal` field for them (the amount is in `onHit`), and `apply_status_move` never named them.
-`tools/port_gate_audit.py` let it through because it set every fully-modelled arm aside
+`tools/engine_gate_audit.py` let it through because it set every fully-modelled arm aside
 without asking whether the dump says the move has custom code.
 
 Turn 1: side 1's Garchomp Iron Heads side 0's Clefable (Magic Guard, so the weather does not
@@ -43,7 +43,7 @@ from dataclasses import replace
 
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -142,19 +142,19 @@ def _actions(reg, pos: Position) -> list:  # noqa: ANN001
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str) -> None:  # noqa: ANN001
     before, theirs = _play(oracle, name)
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(before, _actions(reg, before), BUDGET, select=0)
     assert there is not None and there.position is not None, "the port refused the turn"

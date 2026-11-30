@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pokeuraou import port, qhead, rustnode
+from pokeuraou import engine, engine_client, qhead
 from pokeuraou.actions import PassAction, SideAction, side_actions, switch_actions_after_faint
 from pokeuraou.budget import Budget
 from pokeuraou.cli import _modal, build_beliefs
@@ -42,14 +42,14 @@ ARRAYS = ("species", "ability", "item", "moves", "mon", "mask", "side", "field")
 
 @pytest.fixture()
 def bridged(monkeypatch: pytest.MonkeyPatch):
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
-    monkeypatch.setenv(rustnode.ENV_ENABLE, "1")
-    rustnode.reset()
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
+    monkeypatch.setenv(engine_client.ENV_ENABLE, "1")
+    engine_client.reset()
     yield
-    rustnode.hold_positions(False)
-    rustnode.reset()
-    os.environ.pop(rustnode.ENV_ENABLE, None)
+    engine_client.hold_positions(False)
+    engine_client.reset()
+    os.environ.pop(engine_client.ENV_ENABLE, None)
 
 
 def _scenario():  # noqa: ANN202
@@ -68,7 +68,7 @@ def _opening():  # noqa: ANN202
     return reg, position_from_sets(reg, sheet[:4], sheet[:4]), sheet
 
 
-def _lines(node: rustnode.RustNode) -> list[bytes]:
+def _lines(node: engine_client.RustNode) -> list[bytes]:
     sent: list[bytes] = []
     real = node._process.stdin
 
@@ -107,7 +107,7 @@ def _owing():  # noqa: ANN202
         mon = pos.sides[side].pokemon[pos.sides[side].active[slot]]
         mon.hp = 0
         mon.fainted = True
-    owed = port.replacements_needed(reg, pos)
+    owed = engine.replacements_needed(reg, pos)
     options = [switch_actions_after_faint(reg, pos, side, list(owed[side])) for side in (0, 1)]
     assert all(len(found) > 1 for found in options), options
     return reg, pos, options
@@ -119,8 +119,8 @@ def test_a_replacement_matrix_is_the_encoders_rows_of_its_phases(bridged: None) 
     ended rows (control: two pairs' rows differ)."""
     reg, pos, options = _owing()
     pairs = [(a, b) for a in options[0] for b in options[1]]
-    filled = port.replacements_encoded(reg, pos, pairs)
-    phases = [port.resolve_replacements(reg, pos, [a, b]).position for a, b in pairs]
+    filled = engine.replacements_encoded(reg, pos, pairs)
+    phases = [engine.resolve_replacements(reg, pos, [a, b]).position for a, b in pairs]
     here = Encoder(reg).encode_positions(phases)
     for name in ARRAYS:
         got, want = getattr(filled.encoded, name), getattr(here, name)
@@ -146,12 +146,12 @@ def test_the_replacement_node_scores_the_same_rows(bridged: None) -> None:
             return flat @ np.linspace(-1.0, 1.0, flat.shape[1])
 
     leaf = Leaf()
-    plan = port.encoded_leaf_plan([leaf])
+    plan = engine.encoded_leaf_plan([leaf])
     assert plan is not None and plan[0][1] is not None
-    filled = port.replacements_encoded(reg, pos, [(a, b) for a in options[0] for b in options[1]])
+    filled = engine.replacements_encoded(reg, pos, [(a, b) for a in options[0] for b in options[1]])
     by_rows = np.asarray(plan[0][1](filled.encoded)).reshape(len(options[0]), len(options[1]))
     by_positions = np.asarray(
-        leaf([port.resolve_replacements(reg, pos, [a, b]).position for a in options[0] for b in options[1]])
+        leaf([engine.resolve_replacements(reg, pos, [a, b]).position for a in options[0] for b in options[1]])
     ).reshape(len(options[0]), len(options[1]))
     assert np.array_equal(by_rows, by_positions)
     assert len(set(by_rows.ravel().tolist())) > 1, "control: the choices are worth different amounts"
@@ -167,7 +167,7 @@ def _paused():  # noqa: ANN202
     cells = _pausing_cells(reg, pos, row, col, Budget.matrix())
     assert cells
     i, j = cells[0]
-    turn = port.turn(reg, pos, [row[i], col[j]], Budget.matrix(), full=True)
+    turn = engine.turn(reg, pos, [row[i], col[j]], Budget.matrix(), full=True)
     assert turn.pauses
     return reg, turn.pauses[0]
 
@@ -176,7 +176,7 @@ def test_a_resumed_turns_drawn_outcome_is_the_full_answers(bridged: None) -> Non
     """`resumed` then `pick(k)` against `resume`'s full answer at k, for every branch index
     (and a pause, if the resumed turn pauses again)."""
     reg, pause = _paused()
-    chooser, alternatives = port.resume_alternatives(reg, pause)
+    chooser, alternatives = engine.resume_alternatives(reg, pause)
     assert alternatives
     option = alternatives[0][0]
     other = 1 - chooser
@@ -184,14 +184,14 @@ def test_a_resumed_turns_drawn_outcome_is_the_full_answers(bridged: None) -> Non
         slots=tuple(PassAction(slot=i) for i in range(len(pause.position.sides[other].active)))
     )
     choices = [option, passes] if chooser == 0 else [passes, option]
-    full = port.resume(reg, pause, choices)
-    lazy = port.resumed(reg, pause, choices)
+    full = engine.resume(reg, pause, choices)
+    lazy = engine.resumed(reg, pause, choices)
     assert lazy.branches == full.branches and lazy.suspended == full.suspended
     assert lazy.exact == full.exact and lazy.unmodelled == full.unmodelled
     assert len(full.branches) > 1, "want a resumed turn with more than one branch"
     for k in range(len(full.branches) + len(full.suspended)):
         want = full.pick(k)
-        got = port.resumed(reg, pause, choices).pick(k)
+        got = engine.resumed(reg, pause, choices).pick(k)
         if k < len(full.branches):
             assert got.to_json() == want.to_json()
         else:
@@ -207,7 +207,7 @@ def test_actions_cross_as_numbers_defined_once(bridged: None) -> None:
     none. The answers are the ones the actions' JSON gets (the `json_answer` road of
     `qfeatures` and a `score` written with dicts). A fresh process is given them again."""
     reg, pos = _scenario()
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     pool = side_actions(reg, pos, 0)
     sent = _lines(node)
@@ -217,16 +217,16 @@ def test_actions_cross_as_numbers_defined_once(bridged: None) -> None:
     assert len(acts) == 1
     defined = json.loads(acts[0])["acts"]
     slot_actions = {a for c in pool for a in c.slots}
-    assert len(defined) == len({json.dumps(rustnode.dump_action(a)) for a in slot_actions})
+    assert len(defined) == len({json.dumps(engine_client.dump_action(a)) for a in slot_actions})
     for number, action in defined:
-        assert json.dumps(action, ensure_ascii=False) == rustnode._ACTION_BY_NUMBER[number]
+        assert json.dumps(action, ensure_ascii=False) == engine_client._ACTION_BY_NUMBER[number]
     score_line = next(line for line in lines if b'"kind": "score"' in line)
     assert b'"moveId"' not in score_line, "the candidates are numbers"
     sent.clear()
     assert node.score(pos, 0, pool) == first
     assert not [line for line in b"".join(sent).splitlines() if line.startswith(b'{"kind": "acts"')]
-    rustnode.reset()
-    again = rustnode.node_for(reg)
+    engine_client.reset()
+    again = engine_client.node_for(reg)
     sent = _lines(again)
     assert again.score(pos, 0, pool) == first
     assert [line for line in b"".join(sent).splitlines() if line.startswith(b'{"kind": "acts"')]
@@ -235,7 +235,7 @@ def test_actions_cross_as_numbers_defined_once(bridged: None) -> None:
 def test_the_scores_by_number_are_the_scores_by_json(bridged: None) -> None:
     """Every candidate of both sides scored by number and by the actions' JSON."""
     reg, pos = _scenario()
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     for side in (0, 1):
         pool = side_actions(reg, pos, side)
@@ -244,7 +244,7 @@ def test_the_scores_by_number_are_the_scores_by_json(bridged: None) -> None:
                 "kind": "score",
                 "position": pos.to_json(),
                 "side": side,
-                "candidates": [[rustnode.dump_action(a) for a in c.slots] for c in pool],
+                "candidates": [[engine_client.dump_action(a) for a in c.slots] for c in pool],
             }
         )
         by_number = node.score(pos, side, pool)
@@ -264,7 +264,7 @@ def test_a_completion_is_held_as_its_base_and_its_pokemon(bridged: None) -> None
     reg, pos, sheet = _opening()
     made = completions(reg, pos, 1, sheet)
     assert len(made) == 6
-    node = rustnode.node_for(reg)
+    node = engine_client.node_for(reg)
     assert node is not None
     row = narrow(reg, pos, 0, limit=3).actions
     col = narrow(reg, pos, 1, limit=3).actions
@@ -279,7 +279,7 @@ def test_a_completion_is_held_as_its_base_and_its_pokemon(bridged: None) -> None
     whole = [answers(c.position) for c in made]
     assert whole[0] != whole[1], "control: two completions answer differently"
     # The completions again, made while holding (each is noted as its base's).
-    rustnode.hold_positions()
+    engine_client.hold_positions()
     made = completions(reg, pos, 1, sheet)
     sent = _lines(node)
     held = [answers(c.position) for c in made]

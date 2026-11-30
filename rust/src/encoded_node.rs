@@ -477,7 +477,7 @@ fn fill_on<'r>(
 
 /// A node's spans as one binary block (IKA-302), little-endian: every span's weights
 /// (f64, bit for bit), then the spans' rows, columns and lengths (u32 each), then every
-/// span's leaf indices (u32). Python's `rustnode._binary_spans` reads it back into the
+/// span's leaf indices (u32). Python's `engine_client._binary_spans` reads it back into the
 /// lists the JSON header gave. Returns the block and the number of (index, weight) pairs.
 pub fn span_block(spans: &[(usize, usize, Vec<usize>, Vec<f64>)]) -> (Vec<u8>, usize) {
     let leaves: usize = spans.iter().map(|(_, _, indices, _)| indices.len()).sum();

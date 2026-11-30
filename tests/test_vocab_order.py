@@ -30,7 +30,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pokeuraou import rustnode
+from pokeuraou import engine_client
 from pokeuraou.encode import (
     VOCAB_TABLES,
     Encoder,
@@ -376,14 +376,14 @@ def test_an_mb_model_is_refused_by_mc_in_its_old_sorted_order(saved, tmp_path: P
 
 def _rust_encode(dump: str, fixture: Path, out: Path) -> subprocess.CompletedProcess:
     return subprocess.run(  # noqa: S603
-        [str(rustnode.binary_path()), "encode", dump, str(fixture), str(out)],
+        [str(engine_client.binary_path()), "encode", dump, str(fixture), str(out)],
         capture_output=True, text=True, timeout=60, check=False,
     )
 
 
 def test_the_port_reads_the_same_order(tmp_path: Path) -> None:
-    if not rustnode.binary_path().exists():
-        pytest.fail(f"no Rust binary at {rustnode.binary_path()}; `cargo build --release`")
+    if not engine_client.binary_path().exists():
+        pytest.fail(f"no Rust binary at {engine_client.binary_path()}; `cargo build --release`")
     dump = _scratch(tmp_path)
     reg = load_regulation(FORMAT, dump)
     encoder = Encoder(reg)
