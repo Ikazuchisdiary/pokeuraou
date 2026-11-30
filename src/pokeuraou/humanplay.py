@@ -1205,7 +1205,7 @@ class Agent:
     iterative: float | None = None
     #: The deepening's decided-root threshold (None: `engine_deepen.DECIDED`; 0: off).
     decided: float | None = None
-    #: H2: the deepening's eager child oracle (`engine_deepen.ChildOracle`; None:
+    #: H2: the deepening's eager child oracle (`engine_deepen.ChildOracle`; False: off; None:
     #: `engine_deepen.CHILD_ORACLE`, off).
     child_oracle: Any = None
     #: H5: the deepening's child cache (None: `engine_deepen.CHILD_CACHE`, off).
@@ -1346,7 +1346,7 @@ def solve_move(
     iterative: float | None = None,
     include_payoff: bool = False,
     decided: float | None = None,
-    child_oracle: Any = None,  # noqa: ANN401 - engine_deepen.ChildOracle
+    child_oracle: Any = None,  # noqa: ANN401 - engine_deepen.ChildOracleSetting
     child_cache: bool | None = None,
 ) -> SolvedMove:
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
@@ -2474,7 +2474,8 @@ def play(
         **({"knockouts": agent.knockouts} if agent.knockouts is not None else {}),
         **({"iterative": agent.iterative} if agent.iterative is not None else {}),
         **({"decided": agent.decided} if agent.decided is not None else {}),
-        **({"childOracle": agent.child_oracle.label()} if agent.child_oracle is not None else {}),
+        **({"childOracle": "off" if agent.child_oracle is False else agent.child_oracle.label()}
+           if agent.child_oracle is not None else {}),
         **({"childCache": agent.child_cache} if agent.child_cache is not None else {}),
         "rule": {
             "widths": list(WIDTHS),

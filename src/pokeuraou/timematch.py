@@ -108,9 +108,10 @@ class Condition:
     #: The deepening's decided-root threshold (``decided=0`` turns the stop off), or None:
     #: `engine_deepen.DECIDED`.
     decided: float | None = None
-    #: H2: the deepening's eager child oracle (``coracle=6:12:1``, ``base:pool:rounds[:tol]``;
-    #: ``coracle=off``), or None: `engine_deepen.CHILD_ORACLE`.
-    child_oracle: engine_deepen.ChildOracle | None = None
+    #: H2: the deepening's eager child oracle (``coracle=6:12:1``, ``base:pool:rounds[:tol]``),
+    #: False (``coracle=off``: off whatever `engine_deepen.CHILD_ORACLE` says), or None:
+    #: `engine_deepen.CHILD_ORACLE`.
+    child_oracle: engine_deepen.ChildOracleSetting = None
     #: H5: the deepening's child cache (``ccache=on``; ``ccache=off``), or None:
     #: `engine_deepen.CHILD_CACHE` (off).
     child_cache: bool | None = None
@@ -141,7 +142,8 @@ class Condition:
             + (f", depth discount {self.discount:g}" if self.discount is not None else "")
             + (f", iterative reading {self.iterative:g}" if self.iterative is not None else "")
             + (f", decided below {self.decided:g}" if self.decided is not None else "")
-            + (f", child oracle {self.child_oracle.label()}" if self.child_oracle is not None else "")
+            + (f", child oracle {engine_deepen.child_oracle_label(self.child_oracle)}"
+               if self.child_oracle is not None else "")
             + (f", child cache {'on' if self.child_cache else 'off'}" if self.child_cache is not None else "")
             + (f", replace {'on' if self.replace else 'off'}" if self.replace is not None else "")
             + (f", knock-outs {'on' if self.knockouts else 'off'}" if self.knockouts is not None else "")

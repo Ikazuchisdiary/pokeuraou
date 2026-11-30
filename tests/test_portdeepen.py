@@ -776,6 +776,41 @@ def _capture_children(monkeypatch, store: list, base: int) -> None:  # noqa: ANN
     monkeypatch.setattr(RustNode, "_exchange", exchange)
 
 
+def test_a_malformed_fill_check_is_a_fault_and_keeps_the_read(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
+    """``deepenRun``'s ``fill`` (a test and debug hook) answers a malformed ask with a fault
+    instead of a panic, which would lose the read: a position without two sides, and a held
+    number the port does not hold. The read is still there to end (``ended``), and a good ask
+    beside them is filled (the positive control)."""
+    from pokeuraou.engine_client import RustNode
+
+    original = RustNode._exchange  # noqa: SLF001
+    seen: list = []
+
+    def exchange(self, request):  # noqa: ANN001, ANN202
+        if isinstance(request, dict) and request.get("kind") == "deepenEnd":
+            run = {"kind": "deepenRun", "id": request["id"], "steps": 0, "walk": False}
+            node = original(self, {**run, "dump": original(self, run)["deep"][:1]})["dump"][0]
+            good = next(b["node"] for b in node["branches"] if "node" in b)
+            asks = [{"position": {"sides": []}, "rows": good["rows"], "cols": good["cols"]},
+                    {"position": {"held": 987654321}, "rows": good["rows"], "cols": good["cols"]},
+                    {"position": good["position"], "rows": good["rows"], "cols": good["cols"]}]
+            seen.append(original(self, {**run, "fill": asks})["fill"])
+            seen.append(good["payoff"])
+            ended = original(self, request)
+            seen.append(ended)
+            return ended
+        return original(self, request)
+
+    monkeypatch.setattr(RustNode, "_exchange", exchange)
+    pos = _positions(pool, 1, seed=41)[0]
+    _read(pool, pos, 0, served, 1500, levels=1, batch=4)
+    fills, payoff, ended = seen
+    assert "fault" in fills[0] and "two sides" in fills[0]["fault"], fills[0]
+    assert "fault" in fills[1], fills[1]
+    assert fills[2].get("payoff") == payoff, fills[2]
+    assert ended == {"ended": True}
+
+
 def test_a_child_the_oracle_grew_is_its_menus_filled_at_once(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
     """H2: a child the oracle grew (from 3 a side, out of the Q's 8) holds the matrix one fill of
     its final menus gives, to the bit, and the value of that matrix's game: its cells, asked in
@@ -823,6 +858,83 @@ def test_the_child_oracle_adds_what_the_base_missed(pool, served) -> None:  # no
         moved += alone["prices"] != grown["prices"] or alone["value"] != grown["value"]
         assert grown["cells"] >= 2000
     assert added > 0 and probed > 0 and moved > 0, (added, probed, moved)
+
+
+def test_a_child_is_one_fill_however_many_rectangles_its_oracle_asks(pool, served) -> None:  # noqa: ANN001, F811
+    """H2: the read's ``fills`` (what a `deepen.Cost` prices at ``fill``, about 5 ms each) is one
+    a child, with the oracle as without it: a step sends every child's rectangles of a stage in
+    one request, so a rectangle is no crossing; the probes are paid for in ``cells``. With no
+    root oracle and no cache, every fill is an adopted child (``nodes``). The positive control:
+    the oracle's children asked more rectangles than one each (``childOracle.rects``)."""
+    for pos in _positions(pool, 2, seed=43):
+        _a, plain = _last_snapshot(pool, pos, 0, served, 2000, batch=4)
+        _b, grown = _last_snapshot(pool, pos, 0, served, 2000, batch=4,
+                                   child_oracle=engine_deepen.ChildOracle(2, 8, 1))
+        assert plain["fills"] == plain["nodes"] > 0, (plain["fills"], plain["nodes"])
+        assert grown["fills"] == grown["nodes"] > 0, (grown["fills"], grown["nodes"])
+        assert grown["childOracle"]["rects"] > grown["fills"], grown["childOracle"]
+
+
+def test_a_read_turns_its_child_oracle_and_cache_off_whatever_the_defaults(
+        pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
+    """H2 and H5: `solve_move`'s ``child_oracle=False`` and ``child_cache=False`` (a condition's
+    ``coracle=off`` and ``ccache=off``) turn them off for that read where
+    `engine_deepen.CHILD_ORACLE` and `engine_deepen.CHILD_CACHE` are on, as ``decided=0`` does
+    `DECIDED`: the read is the one with the defaults off, to the bit. The positive control: left
+    out, the read takes the defaults (both named in its snapshot, the oracle at work)."""
+    pos = _positions(pool, 1, seed=5)[0]
+    _a, before = _last_snapshot(pool, pos, 0, served, 2000, batch=4)
+    monkeypatch.setattr(engine_deepen, "CHILD_ORACLE", engine_deepen.ChildOracle(2, 8, 1))
+    monkeypatch.setattr(engine_deepen, "CHILD_CACHE", True)
+    _b, default = _last_snapshot(pool, pos, 0, served, 2000, batch=4)
+    _c, off = _last_snapshot(pool, pos, 0, served, 2000, batch=4, child_oracle=False,
+                             child_cache=False)
+    assert default["childOracle"]["nodes"] > 0 and "childCache" in default
+    assert "childOracle" not in off and "childCache" not in off
+    assert ({k: v for k, v in off.items() if k not in _TIME_KEYS}
+            == {k: v for k, v in before.items() if k not in _TIME_KEYS})
+
+
+def _pivot_position(pool):  # noqa: ANN001, ANN202, F811
+    """A position with Incineroar (Parting Shot) leading side 1: its turns pause mid-turn for
+    the switch, so a child's cells are folded from a tree (`RectLeaves::matrix`'s ``folds``)."""
+    rng = np.random.default_rng(3)
+    sets = list(pool.teams[1].sets)
+    pivot = next(s for s in sets if s.species.lower() == "incineroar")
+    assert "partingshot" in pivot.moves
+    four = [list(pool.teams[0].sets)[:4], [pivot] + [s for s in sets if s is not pivot][:3]]
+    return position_from_sets(pool.reg, four[0], four[1], rng=rng)
+
+
+def test_a_folded_child_cell_is_the_cell_a_whole_fill_gives(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
+    """A child's rectangles, scored in one request and read back by `RectLeaves::matrix`, give
+    the matrix the ``beliefNode`` road (`beliefFold`'s, ``deepenRun``'s ``fill``) gives, to the
+    bit, where cells are folded from a paused turn's tree (Parting Shot), and not only summed
+    over spans. Without the oracle (one rectangle a child, so each folded cell counted is in a
+    compared matrix) and with it, on 1 thread and on 3. The positive control: folded cells were
+    read (``foldedCells``)."""
+    pos = _pivot_position(pool)
+    store: list = []
+    _capture_children(monkeypatch, store, 3)
+    reads = []
+    try:
+        for threads in (1, 3):
+            humanplay.use_threads(threads)
+            for oracle in (None, engine_deepen.ChildOracle(3, 8, 1)):
+                for me in (0, 1):
+                    _read(pool, pos, me, served, 1500, levels=1, batch=4, child_oracle=oracle)
+                    reads.append((oracle, store[-1]))
+    finally:
+        humanplay.use_threads(1)
+    compared = 0
+    for oracle, (nodes, whole, _base, last) in reads:
+        if oracle is None:
+            assert last["foldedCells"] > 0, "no child cell was folded; the check would be vacuous"
+        for node, fill in zip(nodes, whole, strict=True):
+            assert not node["refined"], "a level-1 child was refined under levels=1"
+            assert fill["payoff"] == node["payoff"] and fill["value"] == node["value"]
+            compared += 1
+    assert compared > 0
 
 
 # ----------------------------------------------------------------------------- H5's child cache

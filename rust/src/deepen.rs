@@ -101,6 +101,7 @@ use crate::resolve::{resolve_turn, Budget, SlotAction};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// `deepen.GAP_FLOOR`.
@@ -345,8 +346,12 @@ struct ChildFill {
     menus: Option<[Vec<SideAct>; 2]>,
     /// The cells evaluated, each (row, column) once: the matrix's own without the oracle.
     cells: u64,
-    /// The `beliefNode` requests made.
+    /// The rectangles filled (one without the oracle; the base, the probes and the grown
+    /// menus' under it; none for a cache's copy). The read counts one fill a child that has any.
     requests: u64,
+    /// Of the cells, those whose turn paused mid-turn and were folded from a tree
+    /// (`RectLeaves::matrix`'s `folds`; `foldedCells` in the snapshot, a test's positive control).
+    folded: u64,
     /// H2: what the child oracle did (zero without it).
     oracle: ChildOracleCount,
 }
@@ -392,8 +397,8 @@ impl ChildOracle {
 /// What the child oracle did in one child, or summed over a read (`childOracle` in the snapshot).
 #[derive(Clone, Copy, Default)]
 struct ChildOracleCount {
-    /// Children the oracle read (a child with a pool no wider than its base, or a side of one
-    /// action, is not read).
+    /// Children the oracle read (a child with a pool no wider than its base on both sides is
+    /// not read; a side of `base` actions or fewer is not probed, the other side is).
     nodes: u64,
     /// Of the cells, the probes' (candidates against the other side's support).
     probe_cells: u64,
@@ -403,6 +408,10 @@ struct ChildOracleCount {
     refused: u64,
     /// Rounds that added nothing (the oracle stopped there) or whose game was not solved.
     still: u64,
+    /// The rectangles the children asked for (the base, the probes, the grown menus' missing
+    /// cells). A diagnostic only: a step sends every child's rectangles of a stage in one
+    /// request (`leafRequests` counts those), and the read's `fills` counts one a child.
+    rects: u64,
 }
 
 impl ChildOracleCount {
@@ -412,6 +421,22 @@ impl ChildOracleCount {
         self.added += other.added;
         self.refused += other.refused;
         self.still += other.still;
+        self.rects += other.rects;
+    }
+}
+
+/// H5: a child's key in the cache, the position written out (`text`), and the same JSON for a
+/// cell thread to read its own copy from (`json`): written once a position, shared by count.
+#[derive(Clone)]
+struct ChildKey {
+    text: Arc<str>,
+    json: Arc<Value>,
+}
+
+impl ChildKey {
+    fn of(pos: &Position) -> ChildKey {
+        let json = pos.to_json();
+        ChildKey { text: Arc::from(json.to_string()), json: Arc::new(json) }
     }
 }
 
@@ -419,10 +444,12 @@ impl ChildOracleCount {
 /// position written out, and what it saved.
 #[derive(Default)]
 struct ChildCache {
-    menus: HashMap<String, [Vec<SideAct>; 2]>,
-    fills: HashMap<String, ChildFill>,
+    menus: HashMap<Arc<str>, [Vec<SideAct>; 2]>,
+    fills: HashMap<Arc<str>, ChildFill>,
     hits: u64,
     misses: u64,
+    /// The cells the copies did not pay: a copy of a refused fill saves none (the read never
+    /// charges a refused child's cells).
     saved_cells: u64,
 }
 
@@ -430,11 +457,13 @@ impl ChildCache {
     /// The fill of the child keyed `key` as the read adopts it: a copy of the one the read
     /// adopted first, at no cost (no cell, no request, nothing the oracle did); or `made`, kept
     /// (a fault is not kept: the read stops on it).
-    fn adopt(&mut self, key: String, made: Option<ChildFill>) -> ChildFill {
+    fn adopt(&mut self, key: Arc<str>, made: Option<ChildFill>) -> ChildFill {
         if let Some(kept) = self.fills.get(&key) {
             self.hits += 1;
-            self.saved_cells += kept.cells;
-            return ChildFill { cells: 0, requests: 0, oracle: ChildOracleCount::default(), ..kept.clone() };
+            if matches!(kept.filled.got, Ok(Ok(_))) {
+                self.saved_cells += kept.cells;
+            }
+            return ChildFill { cells: 0, requests: 0, folded: 0, oracle: ChildOracleCount::default(), ..kept.clone() };
         }
         let made = made.expect("a fill made for a child the cache has not met");
         self.misses += 1;
@@ -448,7 +477,7 @@ impl ChildCache {
 /// A child's fill as a step hands it to adoption: made in this step, and (H5) the child's key,
 /// read from the cache when the read adopted the position before.
 struct Ready {
-    key: Option<String>,
+    key: Option<Arc<str>>,
     made: Option<ChildFill>,
 }
 
@@ -497,6 +526,8 @@ struct ChildRun {
     /// The cells evaluated, each (row, column) once, and the rectangles asked.
     cells: u64,
     requests: u64,
+    /// Of the cells, those folded from a paused turn's tree (`fill_children` adds them).
+    folded: u64,
     count: ChildOracleCount,
     round: usize,
     stage: Stage,
@@ -528,6 +559,7 @@ impl ChildRun {
             notes: Vec::new(),
             cells: 0,
             requests: 0,
+            folded: 0,
             count: ChildOracleCount::default(),
             round: 0,
             stage: Stage::Base,
@@ -627,8 +659,11 @@ impl ChildRun {
                 }
                 self.payoff = self.matrix(&self.rows, &self.cols);
                 self.eq = solve_zero(&self.payoff, self.rows.len(), self.cols.len());
+                // A side with candidates past its base is probed even when the other side has
+                // none (a child of one row and twelve columns probes the six columns ranked past
+                // the base against its row); a side without any asks no probe (`probe`).
                 let wider = self.lens[0] > self.rows.len() || self.lens[1] > self.cols.len();
-                if self.oracle.is_some() && self.eq.is_some() && self.lens[0] > 1 && self.lens[1] > 1 && wider {
+                if self.oracle.is_some() && self.eq.is_some() && wider {
                     self.count.nodes = 1;
                     self.probe();
                 } else {
@@ -715,13 +750,18 @@ impl ChildRun {
             Ok(Ok(())) => Ok(Ok(self.payoff)),
         };
         let pick = |side: usize, idx: &[usize]| -> Vec<SideAct> { idx.iter().map(|&i| ranked[side][i].clone()).collect() };
+        let mut oracle = self.count;
+        if self.oracle.is_some() {
+            oracle.rects = self.requests;
+        }
         ChildFill {
             menus: self.oracle.map(|_| [pick(0, &self.rows), pick(1, &self.cols)]),
             filled: Filled { notes: self.notes, wait_us: 0.0, served: 0, got },
             eq: self.eq,
             cells: self.cells,
             requests: self.requests,
-            oracle: self.count,
+            folded: self.folded,
+            oracle,
         }
     }
 }
@@ -1027,6 +1067,9 @@ struct Read {
     q_requests: u64,
     /// H5: the child cache (`childCache`; None: off).
     child_cache: Option<ChildCache>,
+    /// The adopted children's cells folded from a paused turn's tree (`foldedCells`): the
+    /// positive control of a test that holds `RectLeaves::matrix` to the `beliefNode` road.
+    folded_cells: u64,
 }
 
 thread_local! {
@@ -1121,7 +1164,7 @@ fn child_fill(reg: &Reg, encoder: &crate::encode::Encoder, request: &Value, rows
         Ok(Ok(payoff)) => solve_zero(payoff, rows, cols),
         _ => None,
     };
-    ChildFill { filled, eq, menus: None, cells: (rows * cols) as u64, requests: 1, oracle: ChildOracleCount::default() }
+    ChildFill { filled, eq, menus: None, cells: (rows * cols) as u64, requests: 1, folded: 0, oracle: ChildOracleCount::default() }
 }
 
 /// The process's reads started and steps taken: the positive control a test reads.
@@ -1614,17 +1657,31 @@ impl Read {
         })
     }
 
-    /// H2 (a check, as `dump` is): the matrix a child without the oracle is filled with on
+    /// H2, a test and debug hook (as `dump` is; nothing on the production roads asks for it):
+    /// the matrix a child without the oracle is filled with on
     /// `{"position": P, "rows": [A..], "cols": [A..]}` (side 0's, side 1's), and its value; the
-    /// read is left as it was (`deepenRun`'s `fill`).
+    /// read is left as it was (`deepenRun`'s `fill`). A malformed ask answers a fault rather
+    /// than a panic, which would lose the read (`deepen_run` holds it out of `READS` until
+    /// the answer is made).
     fn fill_check(&self, reg: &Reg, encoder: &crate::encode::Encoder, ask: &Value) -> Value {
-        let pos = crate::held::position(&ask["position"]);
+        let position = &ask["position"];
+        if crate::held::held_id(position).is_none() && position["sides"].as_array().is_none_or(|s| s.len() != 2) {
+            return json!({ "fault": "fill's position is neither a position of two sides nor a held one" });
+        }
         let (rows, cols) = match (read_codes(&ask["rows"], "fill's rows"), read_codes(&ask["cols"], "fill's cols")) {
             (Ok(rows), Ok(cols)) => (rows, cols),
             (Err(e), _) | (_, Err(e)) => return json!({ "fault": e }),
         };
-        let request = child_request(&self.child_base, reg, &pos, &rows, &cols, false);
-        let got = child_fill(reg, encoder, &request, rows.len(), cols.len());
+        // What the shape check above cannot see (a held number the port does not hold, a side
+        // that does not read) panics deeper down: caught here, a fault.
+        let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let pos = crate::held::position(position);
+            let request = child_request(&self.child_base, reg, &pos, &rows, &cols, false);
+            child_fill(reg, encoder, &request, rows.len(), cols.len())
+        }));
+        let Ok(got) = filled else {
+            return json!({ "fault": "fill's ask could not be filled (a malformed position?)" });
+        };
         match got.filled.got {
             Ok(Ok(payoff)) => json!({ "payoff": payoff, "value": got.eq.map(|e| e.value) }),
             Ok(Err(why)) => json!({ "refused": why }),
@@ -1745,33 +1802,35 @@ impl Read {
             .filter_map(|p| p.branches.as_ref())
             .flat_map(|(branches, _)| branches.iter().filter(|b| !b.1.ended).map(|b| b.1.clone()))
             .collect();
-        let keys: Option<Vec<String>> =
-            self.child_cache.as_ref().map(|_| positions.iter().map(|p| p.to_json().to_string()).collect());
+        // H5: each position written out once (`ChildKey`), its text the cache's key and its JSON
+        // what a cell thread reads its copy from; both shared by count from here on.
+        let keys: Option<Vec<ChildKey>> = self.child_cache.as_ref().map(|_| positions.iter().map(ChildKey::of).collect());
         let mut menus = match &keys {
             None => self.rank(reg, encoder, &positions)?,
             Some(keys) => {
-                let mut first: HashMap<&str, usize> = HashMap::new();
+                let mut first: HashSet<&str> = HashSet::new();
                 let mut wanted: Vec<Position> = Vec::new();
+                let mut wanted_keys: Vec<Arc<str>> = Vec::new();
                 let cache = self.child_cache.as_ref().expect("a cache with keys");
                 for (pos, key) in positions.iter().zip(keys) {
-                    if !cache.menus.contains_key(key) && !first.contains_key(key.as_str()) {
-                        first.insert(key, wanted.len());
+                    if !cache.menus.contains_key(&*key.text) && first.insert(&key.text) {
                         wanted.push(pos.clone());
+                        wanted_keys.push(Arc::clone(&key.text));
                     }
                 }
-                let mut ranked: Vec<Option<[Vec<SideAct>; 2]>> = self.rank(reg, encoder, &wanted)?.into_iter().map(Some).collect();
+                let ranked = self.rank(reg, encoder, &wanted)?;
                 let cache = self.child_cache.as_mut().expect("a cache with keys");
-                for (key, k) in first {
-                    cache.menus.insert(key.to_string(), ranked[k].take().expect("a menu per position ranked"));
+                for (key, menus) in wanted_keys.into_iter().zip(ranked) {
+                    cache.menus.insert(key, menus);
                 }
-                keys.iter().map(|key| cache.menus[key].clone()).collect::<Vec<_>>()
+                keys.iter().map(|key| cache.menus[&*key.text].clone()).collect::<Vec<_>>()
             }
         }
         .into_iter();
         drop(positions);
         let mut keys = keys.map(Vec::into_iter);
         let mut menus_of: Vec<Vec<[Vec<SideAct>; 2]>> = Vec::with_capacity(preps.len());
-        let mut keys_of: Vec<Vec<String>> = Vec::with_capacity(preps.len());
+        let mut keys_of: Vec<Vec<ChildKey>> = Vec::with_capacity(preps.len());
         for prep in preps.iter_mut() {
             let live = prep.branches.as_ref().map_or(0, |(b, _)| b.iter().filter(|x| !x.1.ended).count());
             let mine: Vec<[Vec<SideAct>; 2]> = (0..live).map(|_| menus.next().expect("a menu per live branch")).collect();
@@ -1790,15 +1849,15 @@ impl Read {
         // H5: with the cache, a position the read has adopted is not filled again, and two
         // children of the step at one position are filled once.
         let mut children: Vec<(usize, &Position, &[SideAct], &[SideAct])> = Vec::new();
-        let mut child_keys: Vec<String> = Vec::new();
+        let mut child_keys: Vec<ChildKey> = Vec::new();
         for (p, prep) in preps.iter().enumerate() {
             let Some((branches, _)) = &prep.branches else { continue };
             let mut mine = menus_of[p].iter();
             for (b, (_, pos)) in branches.iter().filter(|b| !b.1.ended).enumerate() {
                 let [rows, cols] = mine.next().expect("a menu per live branch");
                 children.push((p, pos, rows, cols));
-                if let Some(keys) = keys_of.get_mut(p) {
-                    child_keys.push(std::mem::take(&mut keys[b]));
+                if let Some(keys) = keys_of.get(p) {
+                    child_keys.push(keys[b].clone());
                 }
             }
         }
@@ -1806,7 +1865,7 @@ impl Read {
         let mut each: Vec<Vec<Ready>> = (0..preps.len()).map(|_| Vec::new()).collect();
         match self.child_cache.as_ref() {
             None => {
-                let done = self.fill_children(reg, encoder, &children);
+                let done = self.fill_children(reg, encoder, &children, None);
                 for ((p, ..), made) in children.iter().zip(done) {
                     each[*p].push(Ready { key: None, made: Some(made) });
                 }
@@ -1814,16 +1873,18 @@ impl Read {
             Some(cache) => {
                 let mut first: HashMap<&str, usize> = HashMap::new();
                 let mut todo: Vec<(usize, &Position, &[SideAct], &[SideAct])> = Vec::new();
+                let mut written: Vec<Arc<Value>> = Vec::new();
                 for (child, key) in children.iter().zip(&child_keys) {
-                    if !cache.fills.contains_key(key) && !first.contains_key(key.as_str()) {
-                        first.insert(key, todo.len());
+                    if !cache.fills.contains_key(&*key.text) && !first.contains_key(&*key.text) {
+                        first.insert(&key.text, todo.len());
                         todo.push(*child);
+                        written.push(Arc::clone(&key.json));
                     }
                 }
-                let done = self.fill_children(reg, encoder, &todo);
+                let done = self.fill_children(reg, encoder, &todo, Some(&written));
                 for ((p, ..), key) in children.iter().zip(&child_keys) {
-                    let made = first.get(key.as_str()).map(|&k| done[k].clone());
-                    each[*p].push(Ready { key: Some(key.clone()), made });
+                    let made = first.get(&*key.text).map(|&k| done[k].clone());
+                    each[*p].push(Ready { key: Some(Arc::clone(&key.text)), made });
                 }
             }
         }
@@ -1937,14 +1998,18 @@ impl Read {
         reg: &Reg,
         encoder: &crate::encode::Encoder,
         children: &[(usize, &Position, &[SideAct], &[SideAct])],
+        written: Option<&[Arc<Value>]>,
     ) -> Vec<ChildFill> {
         let mut runs: Vec<ChildRun> =
             children.iter().map(|(_, _, r, c)| ChildRun::new([r.len(), c.len()], self.child_oracle)).collect();
         let ranked: Vec<[&[SideAct]; 2]> = children.iter().map(|(_, _, r, c)| [*r, *c]).collect();
         let pool = crate::par::Pool::global().filter(|_| children.len() > 1);
-        let written: Vec<Value> = match pool {
-            Some(_) => children.iter().map(|c| c.1.to_json()).collect(),
-            None => Vec::new(),
+        // The cell threads' copies of the positions: the cache's JSON where the read keeps one
+        // (`written`, aligned with `children`), else each written out here.
+        let written: Vec<Arc<Value>> = match (pool, written) {
+            (None, _) => Vec::new(),
+            (Some(_), Some(written)) => written.to_vec(),
+            (Some(_), None) => children.iter().map(|c| Arc::new(c.1.to_json())).collect(),
         };
         if pool.is_some() {
             self.parallel_fills += children.len() as u64;
@@ -2003,6 +2068,11 @@ impl Read {
                 }
             };
             drop(blocks);
+            // The folded cells of each child's served rectangles (`foldedCells`).
+            for ((&k, preps), mine) in active.iter().zip(&prepped).zip(&places) {
+                let folded: usize = preps.iter().take(mine.len()).filter_map(|p| p.as_ref().ok()?.as_ref().ok()).map(|l| l.folds.len()).sum();
+                runs[k].folded += folded as u64;
+            }
             let answers = stage_answers(prepped, places, &values, |leaves, values| match leaves.matrix(values) {
                 Ok(matrix) => Ok(Ok((matrix, leaves.notes))),
                 Err(e) => Err(json!({ "fault": e })),
@@ -2044,7 +2114,7 @@ impl Read {
                 continue;
             }
             let [rows, cols] = menus.next().expect("a menu per live branch");
-            let ChildFill { filled, eq, menus: grown, cells, requests, oracle } = fill(&child_pos, &rows, &cols);
+            let ChildFill { filled, eq, menus: grown, cells, requests, folded, oracle } = fill(&child_pos, &rows, &cols);
             let payoff = match self.absorb(filled)? {
                 Ok(flat) => flat,
                 Err(why) => {
@@ -2055,8 +2125,16 @@ impl Read {
             // H2: the child's menus as its oracle left them, and the cells it evaluated (each
             // once), not the final matrix's: the probes are paid for too.
             let [rows, cols] = grown.unwrap_or([rows, cols]);
-            self.fills += requests;
+            // One fill a child, however many rectangles its oracle asked: `fills` is what a
+            // `deepen.Cost` prices at `fill` (one crossing and one call into the leaf, about
+            // 5 ms), and since a step sends every child's rectangles of a stage in one request
+            // (`fill_children`) a rectangle is not a crossing. The probes' cells are charged in
+            // `spent` (at `Cost.cell`), the rectangles counted in `childOracle.rects`, the
+            // crossings in `leafRequests`. A cache's copy (no rectangle) is no fill. Without
+            // the oracle a child is one rectangle, so this is the count before H2, to the bit.
+            self.fills += requests.min(1);
             self.spent += cells;
+            self.folded_cells += folded;
             self.child_oracle_count.add(&oracle);
             let Some(eq) = eq else {
                 return Ok(false);
@@ -2561,6 +2639,7 @@ impl Read {
         out["decided"] = json!(self.decided);
         out["leafRequests"] = json!(self.leaf_requests);
         out["qRequests"] = json!(self.q_requests);
+        out["foldedCells"] = json!(self.folded_cells);
         if let Some(cache) = &self.child_cache {
             out["childCache"] = json!({
                 "hits": cache.hits, "misses": cache.misses, "savedCells": cache.saved_cells,
@@ -2572,7 +2651,7 @@ impl Read {
             out["childOracle"] = json!({
                 "base": oracle.base, "pool": oracle.pool, "rounds": oracle.rounds, "tol": oracle.tol,
                 "nodes": c.nodes, "probeCells": c.probe_cells, "added": c.added, "refused": c.refused,
-                "still": c.still,
+                "still": c.still, "rects": c.rects,
             });
         }
         out
@@ -2922,6 +3001,7 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
         leaf_requests: 0,
         q_requests: 0,
         child_cache: value["childCache"].as_bool().unwrap_or(false).then(ChildCache::default),
+        folded_cells: 0,
     };
     let (own, other) = (read.root.own.clone(), read.root.other.clone());
     read.root.prices = read.root_fill(reg, encoder, &own, &other)?;
@@ -3160,10 +3240,37 @@ mod tests {
         assert_eq!((out.rows.len(), out.cols.len(), out.cells, out.requests), (6, 6, 36, 1));
         assert_eq!(asked.len(), 36);
         assert_eq!(out.count.nodes, 0);
-        // A side of one action is not read either.
+        // Nor is a child whose two sides both fit in the base.
         let wide = ChildOracle { base: 6, pool: 12, rounds: 1, tol: 1e-3 };
-        let (one, _) = read_oracle(1, 12, wide, &plain, &|_, _| false);
-        assert_eq!((one.rows.len(), one.cols.len(), one.cells, one.count.nodes), (1, 6, 6, 0));
+        let (small, asked) = read_oracle(4, 6, wide, &plain, &|_, _| false);
+        assert_eq!((small.rows.len(), small.cols.len(), small.cells, small.requests, small.count.nodes), (4, 6, 24, 1, 0));
+        assert_eq!(asked.len(), 24);
+    }
+
+    #[test]
+    fn a_side_of_one_action_still_has_the_other_side_probed() {
+        // One row against twelve columns: the base is 1 x 6; the six columns ranked past it are
+        // probed against the row (six cells, one rectangle), and column 9, which holds the row
+        // to 0.1 where the base's best holds it to 0.4 or more, joins the child.
+        let cell = |_: usize, j: usize| match j {
+            9 => 0.1,
+            j => 0.4 + 0.05 * j as f64,
+        };
+        let oracle = ChildOracle { base: 6, pool: 12, rounds: 1, tol: 1e-3 };
+        let (out, asked) = read_oracle(1, 12, oracle, &cell, &|_, _| false);
+        assert_eq!(out.rows, vec![0]);
+        assert_eq!(out.cols, vec![0, 1, 2, 3, 4, 5, 9]);
+        assert_eq!((out.count.nodes, out.count.added, out.count.probe_cells), (1, 1, 6));
+        // The base's six cells and the six probes, each once; the grown menus ask nothing more.
+        assert_eq!((out.cells, asked.len()), (12, 12));
+        assert_eq!(out.requests, 2);
+        let eq = out.eq.as_ref().unwrap();
+        assert!((eq.value - 0.1).abs() < 1e-9, "{}", eq.value);
+        assert!(eq.ys[0][6] > 1.0 - 1e-9, "{:?}", eq.ys[0]);
+        // And the rows' side the same way: twelve rows against one column.
+        let (rows, _) = read_oracle(12, 1, oracle, &|i, _| if i == 8 { 0.9 } else { 0.2 + 0.01 * i as f64 }, &|_, _| false);
+        assert_eq!((rows.rows.clone(), rows.cols.clone()), (vec![0, 1, 2, 3, 4, 5, 8], vec![0]));
+        assert!((rows.eq.as_ref().unwrap().value - 0.9).abs() < 1e-9);
     }
 
     #[test]
@@ -3282,24 +3389,28 @@ mod tests {
             menus: None,
             cells,
             requests: 2,
-            oracle: ChildOracleCount { nodes: 1, probe_cells: 3, added: 1, refused: 0, still: 0 },
+            folded: 1,
+            oracle: ChildOracleCount { nodes: 1, probe_cells: 3, added: 1, refused: 0, still: 0, rects: 2 },
         };
         let mut cache = ChildCache::default();
         // The first adopted pays; a copy pays nothing and is the first one's matrix and LP.
         let first = cache.adopt("a".into(), Some(fill(9, Ok(Ok(vec![0.5])))));
         assert_eq!((first.cells, first.requests, first.oracle.added), (9, 2, 1));
         let copy = cache.adopt("a".into(), Some(fill(7, Ok(Ok(vec![0.25])))));
-        assert_eq!((copy.cells, copy.requests, copy.oracle.nodes, copy.oracle.probe_cells), (0, 0, 0, 0));
+        assert_eq!((copy.cells, copy.requests, copy.folded, copy.oracle.nodes, copy.oracle.probe_cells), (0, 0, 0, 0, 0));
+        assert_eq!(copy.oracle.rects, 0);
         assert_eq!(copy.filled.got.as_ref().unwrap().as_ref().unwrap(), &vec![0.5]);
         assert_eq!(copy.eq.as_ref().map(|e| e.value), first.eq.as_ref().map(|e| e.value));
         let again = cache.adopt("a".into(), None);
         assert_eq!(again.cells, 0);
-        // A refusal is kept (the copy is refused too); a fault is not.
+        assert_eq!(cache.saved_cells, 9 + 9);
+        // A refusal is kept (the copy is refused too) and saves nothing: the read never charges
+        // a refused child's cells. A fault is not kept.
         cache.adopt("r".into(), Some(fill(4, Ok(Err("no".into())))));
         assert!(matches!(cache.adopt("r".into(), None).filled.got, Ok(Err(_))));
         cache.adopt("f".into(), Some(fill(4, Err(json!({ "fault": "x" })))));
         assert!(!cache.fills.contains_key("f"));
-        assert_eq!((cache.hits, cache.misses, cache.saved_cells), (3, 3, 9 + 9 + 4));
+        assert_eq!((cache.hits, cache.misses, cache.saved_cells), (3, 3, 9 + 9));
     }
 
     #[test]

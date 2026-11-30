@@ -600,8 +600,9 @@ def test_a_condition_names_the_decided_stop() -> None:
 
 def test_a_condition_names_the_child_oracle() -> None:
     """H2: ``coracle=base:pool:rounds[:tol]`` is the deepening's eager child oracle, ``off``
-    none; left out, the condition reads `engine_deepen.CHILD_ORACLE` (None) and its echo says
-    nothing of it. A bad spec is refused before a game starts."""
+    False (off whatever `engine_deepen.CHILD_ORACLE` says, and the echo says so); left out, the
+    condition reads `engine_deepen.CHILD_ORACLE` (None) and its echo says nothing of it. A bad
+    spec is refused before a game starts."""
     from pokeuraou.engine_deepen import ChildOracle
 
     on = parse_condition("on:seconds=4,clock=count,coracle=6:12:1")
@@ -612,8 +613,9 @@ def test_a_condition_names_the_child_oracle() -> None:
     assert tol.child_oracle == ChildOracle(6, 16, 2, 0.002) and "6:16:2:0.002" in tol.describe()
     off = parse_condition("off:seconds=4,clock=count,coracle=off")
     plain = parse_condition("plain:seconds=4,clock=count")
-    assert off.child_oracle is None and plain.child_oracle is None
-    assert "child oracle" not in off.describe() and "child oracle" not in plain.describe()
+    assert off.child_oracle is False and plain.child_oracle is None
+    assert "child oracle off" in off.describe() and off.to_json()["child_oracle"] is False
+    assert "child oracle" not in plain.describe()
     for bad in ("6:5:1", "0:4:1", "6:12:0", "6:12", "six:12:1", "6:12:1:-0.1", "6:12:1:nan"):
         with pytest.raises(ValueError, match="child oracle"):
             parse_condition(f"bad:seconds=4,coracle={bad}")
@@ -624,6 +626,29 @@ def test_a_condition_names_the_child_oracle() -> None:
                   max_turns=1)
     assert match.agent(on).child_oracle == ChildOracle(6, 12, 1)
     assert match.agent(plain).child_oracle is None
+    assert match.agent(off).child_oracle is False
+
+
+def test_an_explicit_off_overrides_a_default_that_is_on(monkeypatch) -> None:  # noqa: ANN001
+    """H2 and H5: ``coracle=off`` and ``ccache=off`` turn the child oracle and the child cache off
+    even where `engine_deepen.CHILD_ORACLE` and `engine_deepen.CHILD_CACHE` are on, as
+    ``decided=0`` does `DECIDED`; left out, a condition reads the defaults (here on). Read where
+    the read is asked for (`engine_deepen.child_settings`, ``deepenStart``'s entries)."""
+    from pokeuraou import engine_deepen
+    from pokeuraou.engine_deepen import ChildOracle, child_settings
+
+    assert child_settings(None, None) == {}, "the defaults are off"
+    monkeypatch.setattr(engine_deepen, "CHILD_ORACLE", ChildOracle(2, 8, 1))
+    monkeypatch.setattr(engine_deepen, "CHILD_CACHE", True)
+    on = {"childOracle": {"base": 2, "pool": 8, "rounds": 1, "tol": 1e-3}, "childCache": True}
+    assert child_settings(None, None) == on
+    off = parse_condition("off:seconds=4,clock=count,coracle=off,ccache=off")
+    plain = parse_condition("plain:seconds=4,clock=count")
+    assert child_settings(off.child_oracle, off.child_cache) == {}
+    assert child_settings(plain.child_oracle, plain.child_cache) == on
+    assert child_settings(False, None) == {"childCache": True}
+    assert child_settings(None, False) == {"childOracle": on["childOracle"]}
+    assert child_settings(ChildOracle(6, 12, 1), None)["childOracle"]["base"] == 6
 
 
 def test_a_condition_names_the_child_cache() -> None:
