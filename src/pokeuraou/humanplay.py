@@ -91,7 +91,7 @@ from typing import Any, TextIO
 
 import numpy as np
 
-from . import engine
+from . import engine, luck
 from .action_filter import drop_dead_actions
 from .actions import PassAction, SideAction, side_actions, switch_actions_after_faint, target_names
 from .chance import ChanceConfig
@@ -1256,6 +1256,63 @@ class SolvedMove:
     foe_ev_loss: list[float] | None = None
     #: Expected win-rate payoff matrix (len(mine), len(other)) in `me`'s units [0, 1].
     payoff: np.ndarray | None = None
+    #: The root matrix in side 0's units over (``ours`` x ``theirs``), weighted over the
+    #: completions: filled by `fill_root_q` only (the AIVAT action term, `luck`), after the
+    #: move's clock has stopped. None until then.
+    root_q: np.ndarray | None = None
+    #: What `fill_root_q` decodes: references to what the read already built (the deepened
+    #: snapshot, or the depth-1 node's matrices), held at no cost. Not part of the answer.
+    q_source: tuple[Any, ...] | None = None
+
+    def fill_root_q(self) -> np.ndarray | None:
+        """`root_q` from `q_source` (computed once), or None when there is none or its
+        shape is not the answer's menus."""
+        if self.root_q is not None or self.q_source is None:
+            return self.root_q
+        self.root_q = root_q_of(self.q_source, len(self.ours), len(self.theirs))
+        return self.root_q
+
+
+def root_q_of(source: tuple[Any, ...], rows: int, cols: int) -> np.ndarray | None:
+    """Side 0's root matrix (``rows`` x ``cols``: side 0's menu by side 1's) from a read's
+    `SolvedMove.q_source`.
+
+    ``("node", built, weights)``: the depth-1 node's matrices, one a completion, already in
+    side 0's units (`belief_solve`'s ``node_payoff``). ``("deepened", snapshot, weights,
+    me)``: the deepened root's prices (`engine_deepen._equilibrium`), in the reading side's
+    own orientation: side 0 reads them as they are; side 1's are the negated transpose of
+    side 0's (its win probability is ``1 + p``), so side 0's matrix is ``-p.T``.
+    Weighted by the completions' weights over their total."""
+    kind = source[0]
+    if kind == "node":
+        _kind, built, weights = source
+        mats = [np.asarray(m, dtype=np.float64) for m in built]
+    elif kind == "deepened":
+        from . import engine_deepen
+
+        _kind, snapshot, weights, me = source
+        if not snapshot or "prices" not in snapshot:
+            return None
+        m, n = (rows, cols) if me == 0 else (cols, rows)
+        w0 = np.asarray(weights, dtype=np.float64)
+        try:
+            _eq, prices = engine_deepen._equilibrium(snapshot, w0, m, n)  # noqa: SLF001
+        except ValueError:
+            return None
+        mats = [np.asarray(p, dtype=np.float64) if me == 0 else -np.asarray(p, dtype=np.float64).T
+                for p in prices]
+    else:
+        raise ValueError(f"unknown root-matrix source {kind!r}")
+    w = np.asarray(weights, dtype=np.float64)
+    if not mats or len(mats) != len(w) or float(w.sum()) <= 0:
+        return None
+    if any(mat.shape != (rows, cols) for mat in mats):
+        return None
+    w = w / w.sum()
+    out = np.zeros((rows, cols), dtype=np.float64)
+    for wk, mat in zip(w, mats, strict=True):
+        out += wk * mat
+    return out
 
 
 def solve_move(
@@ -1341,6 +1398,7 @@ def solve_move(
             value=float(got.value) if me == 0 else -float(got.value),
             deepened=got.deepened, unmodelled=got.unmodelled,
             ev_loss=ev_loss, foe_ev_loss=foe_ev_loss, payoff=payoff_me,
+            q_source=("deepened", got.snapshot, [float(it.weight) for it in items], me),
         )
     answers = belief_solve(
         reg, pos, ours, theirs, spreads,
@@ -1359,6 +1417,9 @@ def solve_move(
         ev_loss=[float(x) for x in got.ev_loss] if got.ev_loss is not None else None,
         foe_ev_loss=[float(x) for x in got.col_ev_loss] if got.col_ev_loss is not None else None,
         payoff=(p_mat if me == 0 else (1.0 - p_mat.T)) if p_mat is not None else None,
+        # `node_payoff` is (rows, cols, side 0's matrices, weights), set on every answer.
+        q_source=("node", got.node_payoff[2], got.node_payoff[3])
+        if getattr(got, "node_payoff", None) is not None else None,
     )
 
 
@@ -1516,7 +1577,12 @@ class HumanGame:
         self.clock: list[dict[str, Any]] = []
         self.extras: dict[int, dict[str, Any]] = {}
         self.drawn: tuple[int, bool] | None = None
+        #: The weights the last turn was drawn from (branches, then pauses): read by the
+        #: AIVAT ledger (`luck.saw_turn`); nothing in the game reads it.
+        self.drawn_weights: np.ndarray | None = None
         self.last_read: tuple[Any, ...] | None = None
+        #: The last read's `SolvedMove` (its root matrix for `luck`); nothing here reads it.
+        self.last_solved: SolvedMove | None = None
         self.leaves = (agent.evaluate, agent.evaluate)
         self.listener = listener
         self.interval_ms = interval_ms
@@ -1832,6 +1898,7 @@ class HumanGame:
         finally:
             if pondering is not None:
                 pondering.floor.set()
+        self.last_solved = solved
         strategy, model, value = solved.strategy, solved.model, solved.value
         ours, theirs = solved.ours, solved.theirs
         deepened, unmodelled = solved.deepened, solved.unmodelled
@@ -2051,6 +2118,7 @@ class HumanGame:
         #: The outcome this turn drew (of the branches, then the pauses): read by a
         #: transcript (`timematch.TimedGame`); nothing in the game reads it.
         self.drawn = (index, index < len(weights.branches))
+        self.drawn_weights = counts
         if index < len(weights.branches):
             return engine.branch(reg, pos, chosen, ChanceConfig.exact(), index)
         paused = engine.turn(reg, pos, chosen, ChanceConfig.exact(), select=index).pause
@@ -2066,6 +2134,7 @@ class HumanGame:
                 if not w.size or float(w.sum()) <= 0:
                     return None
                 k = _sample_index(self.rng, w)
+                luck.saw_resumed(result, k)  # the AIVAT ledger's; nothing outside one
                 if k < len(result.branches):
                     return result.outcomes[k].position
                 pause = result.pauses[k - len(result.branches)]

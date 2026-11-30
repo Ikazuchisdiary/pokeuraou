@@ -4,6 +4,7 @@ The gate is the SPRT of `configs/shipped.json` for the model's kind (`gates.valu
 `gates.q`), run by `tools/match_queue.py --gate KIND`. A promotion needs that run's
 `sprt.json` to say H1 under a test at least as strict as the gate (elo0 and elo1 no lower,
 alpha no higher), and the run not to have been stopped by a failed worker (`workers.json`).
+A run whose stop the AIVAT test drove (``aivat.drive`` "aivat") is refused; a shadow is not.
 
     uv run python tools/promote.py --kind value --model a.pt a-s1.pt --name value-mc8 \\
         --sprt data/matches/gate-mc8                # dry run: prints what it would do
@@ -78,6 +79,11 @@ def check_gate(kind: str, gate: dict[str, Any], record_path: Path) -> dict[str, 
     if not record_path.exists():
         raise Refused(f"no SPRT record at {record_path}")
     state = json.loads(record_path.read_bytes().decode("utf-8"))
+    if (state.get("aivat") or {}).get("drive") == "aivat":
+        # The run stopped where the AIVAT test said, which is not an approved promotion gate:
+        # whatever the trinomial test reads at that point does not pass. A shadow is fine.
+        raise Refused(f"{record_path}: the run was stopped by the AIVAT test (aivat.drive "
+                      "'aivat'), which is not approved as a promotion gate")
     decision = state.get("decision")
     if decision != "H1":
         raise Refused(f"{record_path}: decision {decision!r}, not H1 -- the gate was not passed")

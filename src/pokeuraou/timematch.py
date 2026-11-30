@@ -49,6 +49,7 @@ probes, and with a guard why it stopped), tagged with the seat and its condition
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
@@ -56,10 +57,10 @@ from typing import Any
 
 import numpy as np
 
-from . import engine_client, humanplay, selection_deep
+from . import engine_client, humanplay, luck, selection_deep
 from .deepen import ALL_ACTIONS, MAX_LEVELS
 from .selfplay import _do_self_switch_node, _sample_index
-from .sprt import elo_of
+from .sprt import CorrectedPair, corrected_pair, elo_of
 
 # ----------------------------------------------------------------------------- conditions
 
@@ -312,6 +313,9 @@ class TimedGame(humanplay.HumanGame):
         self.adjudication = adjudication
         #: Where the game was stopped, or None.
         self.adjudicated: dict[str, Any] | None = None
+        #: AIVAT (`luck`): each seat's read of the current move decision as the action term
+        #: needs it (`_aivat_read`), by side; filled only inside `luck.collecting`.
+        self._aivat_reads: dict[int, dict[str, Any] | None] = {}
 
     def adjudicate(self, pos: Any) -> float | None:  # noqa: ANN401, ARG002
         """Side 0's result when the last turn's two reads (both seats, their values in side
@@ -364,19 +368,67 @@ class TimedGame(humanplay.HumanGame):
         elif self.last_read is not None:
             self.reads[side] = probe_of(self.last_read, [r for r in self.clock[start:]
                                                          if r["kind"] == "move"])
+        if luck.active():
+            # After the read's clock stopped: what the action term reads of it.
+            began = time.perf_counter()
+            self._aivat_reads[side] = None if got is None else self._aivat_read(got)
+            luck.charge(time.perf_counter() - began)
         return got
+
+    def _aivat_read(self, got: Any) -> dict[str, Any]:  # noqa: ANN401
+        """One seat's read as `luck.saw_mixtures` takes it: its menu and mixture, the move
+        it drew, and its root matrix in side 0's units over (side 0's menu x side 1's), or
+        None when the read kept none (`SolvedMove.fill_root_q`)."""
+        solved = self.last_solved
+        assert self.last_read is not None and solved is not None
+        mine, strategy = self.last_read[1], self.last_read[3]
+        q = solved.fill_root_q()
+        return {
+            "menu": [a.to_choice() for a in mine],
+            "p": np.asarray(strategy, dtype=np.float64),
+            "drawn": got[0].to_choice(),
+            "matrix": None if q is None else (
+                [a.to_choice() for a in solved.ours], [b.to_choice() for b in solved.theirs], q),
+        }
 
     def _agent_move(self, pos, spreads, recorded_shown, **_ponder):  # noqa: ANN001, ANN003, ANN202
         got: dict[int, Any] = {}
+        self._aivat_reads = {}
         for side in self.order():
             got[side] = self._read(side, pos, spreads, recorded_shown)
         other = got[self.you]
         self._answer = None if other is None else other[0]
+        if luck.active() and got[self.me] is not None:
+            self._saw_mixtures(pos)
         return got[self.me]
+
+    def _saw_mixtures(self, pos: Any) -> None:  # noqa: ANN401
+        """The action term of this move decision (`luck.saw_mixtures`): side 0's mixture
+        from seat 0's read, side 1's from seat 1's, Q from both reads' root matrices. A seat
+        whose read gave no answer (it then plays its first legal action) leaves the decision
+        uncorrected, which the read decides before any draw."""
+        decision = len(self.record.decisions)
+        reads = [self._aivat_reads.get(0), self._aivat_reads.get(1)]
+        if reads[0] is None or reads[1] is None:
+            luck.saw_mixtures(decision, pos.turn, [], [], [], [], ("", ""), [], status="fallback")
+            return
+        matrices = [r["matrix"] for r in reads if r["matrix"] is not None]
+        luck.saw_mixtures(
+            decision, pos.turn, reads[0]["menu"], reads[0]["p"], reads[1]["menu"], reads[1]["p"],
+            (reads[0]["drawn"], reads[1]["drawn"]), matrices,
+        )
 
     def _advance_turn(self, pos, chosen, hidden):  # noqa: ANN001, ANN202
         decision = len(self.record.decisions) - 1
+        collecting = luck.active()
+        if collecting:
+            self.drawn_weights = None
         advanced = super()._advance_turn(pos, chosen, hidden)
+        if collecting and self.drawn_weights is not None and self.drawn is not None:
+            # After the draw: the turn's chance term, scored by the ledger's own leaf.
+            index, is_branch = self.drawn
+            luck.saw_turn(self.reg, pos, chosen, self.drawn_weights, index,
+                          advanced if is_branch else None)
         if self.turn_events is not None:
             self._note_turn(decision, pos, chosen, advanced)
         return advanced
@@ -493,6 +545,15 @@ class Match:
     #: selection solve read its leaf only.
     other_evaluate: Any = None  # noqa: ANN401
     other_leaf_name: str | None = None
+    #: AIVAT (`luck`, Phase 2-B): each game played inside `luck.collecting`, its line
+    #: carrying the terms under ``aivat``. ``aivat_evaluate`` is the reference leaf: a
+    #: client of its own (so the arms' leaves count no extra call), the same in every game
+    #: and seat. Off: the games are played and written as they always were.
+    aivat: bool = False
+    aivat_evaluate: Any = None  # noqa: ANN401
+    aivat_name: str | None = None
+    #: Each line's ``aivat`` also carries the per-decision rows (``stages``, ``actions``).
+    aivat_detail: bool = False
 
     def leaf_of(self, condition: Condition) -> tuple[Any, str]:
         """The leaf a condition reads and its name."""
@@ -557,6 +618,8 @@ def play_pair(match: Match, pair: int, teams: tuple[Any, Any],  # noqa: ANN401
     two games together are the four reads (each condition on each seat) that choose a start."""
     if probe and start is None:
         raise ValueError("a probe reads a start's first move: it needs a start")
+    if match.aivat and match.aivat_evaluate is None:
+        raise ValueError("AIVAT scores the chance term with a reference leaf: aivat_evaluate")
     reg = match.reg
     started = time.perf_counter()
     # The selection of each condition (IKA-392): one solve per reading, however many sides
@@ -635,16 +698,21 @@ def play_pair(match: Match, pair: int, teams: tuple[Any, Any],  # noqa: ANN401
                              **kwargs)
 
         began = time.perf_counter()
-        payload, clock, played = humanplay.play(
-            seats[agent_side], person, teams, agent_side=agent_side, seed=match.seed,
-            game_index=pair, max_turns=match.max_turns, loc=match.loc, entry=entry,
-            make_game=make_game, priors=priors, start=start, probe=probe,
-        )
+        ledgering = (luck.collecting(match.aivat_evaluate, match.aivat_name or "reference")
+                     if match.aivat else contextlib.nullcontext())
+        with ledgering as ledger:
+            payload, clock, played = humanplay.play(
+                seats[agent_side], person, teams, agent_side=agent_side, seed=match.seed,
+                game_index=pair, max_turns=match.max_turns, loc=match.loc, entry=entry,
+                make_game=make_game, priors=priors, start=start, probe=probe,
+            )
         line = game_line(
             match, pair, game, teams, conditions, tested_side, payload, clock, played,
             seconds=time.perf_counter() - began, selection_seconds=selection_seconds,
             selection=selection_info or None,
         )
+        if ledger is not None:
+            line["aivat"] = ledger.to_json(detail=match.aivat_detail)
         if start is not None:
             line["start"] = start.name
         if probe:
@@ -864,6 +932,38 @@ def pair_scores(lines: Sequence[dict[str, Any]]) -> tuple[dict[int, float], dict
     return scores, left
 
 
+def corrected_pair_scores(
+    lines: Sequence[dict[str, Any]],
+) -> tuple[dict[int, CorrectedPair], dict[int, str]]:
+    """`pair_scores` with the AIVAT terms (``--aivat``): each complete pair raw and
+    corrected (`sprt.corrected_pair`: a seat's ``won - sigma (C + A)``, sigma +1 where the
+    tested condition sat on side 0; never clamped), and the pairs left out as `pair_scores`
+    leaves them. A line without its ``aivat`` block stops the reading."""
+    games: dict[int, dict[int, dict[str, Any]]] = {}
+    for line in lines:
+        games.setdefault(int(line["pair"]), {})[int(line["game"])] = line
+    out: dict[int, CorrectedPair] = {}
+    left: dict[int, str] = {}
+    for pair, both in games.items():
+        if len(both) < 2:
+            continue
+        got = [both[g]["testedScore"] for g in (0, 1)]
+        if any(s is None for s in got):
+            left[pair] = "no winner in " + ", ".join(
+                f"game {g} ({both[g]['endReason']})" for g in (0, 1) if got[g] is None)
+            continue
+        seats: dict[int, tuple[float, dict[str, Any]]] = {}
+        for g in (0, 1):
+            block = both[g].get("aivat")
+            if block is None:
+                raise ValueError(f"pair {pair} game {g}: no `aivat` block -- was it run with --aivat?")
+            seats[int(both[g]["testedSide"])] = (float(got[g] > 0.5), block)
+        if sorted(seats) != [0, 1]:
+            raise ValueError(f"pair {pair}: the tested condition did not sit on both sides")
+        out[pair] = corrected_pair(pair, seats)
+    return out, left
+
+
 def prefix(scores: dict[int, float], left: dict[int, str], start: int = 0) -> list[float]:
     """The scores of the pairs from ``start`` on, up to the first one not yet finished --
     the order they were handed out, so a pair that takes longer is not left behind."""
@@ -948,6 +1048,7 @@ __all__ = [
     "Match",
     "SeatPerson",
     "TimedGame",
+    "corrected_pair_scores",
     "elo_interval",
     "game_line",
     "move_profile",

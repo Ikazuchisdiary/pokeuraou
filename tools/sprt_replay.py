@@ -19,13 +19,26 @@ are the right pairs.
     uv run python tools/sprt_replay.py data/matches/ika66-b-vs-a data/matches/ika73-d-vs-a
     uv run python tools/sprt_replay.py --bounds 0 10 --bounds 0 15 --bootstrap 1000 \\
         data/matches/ika66-*
+    uv run python tools/sprt_replay.py --aivat --bootstrap 1000 --calibrate 1000 data/time/run
+
+``--aivat`` (Phase 2-B) reads each record's AIVAT terms (a ``time_match --aivat`` run, or a
+match whose records carry ``aivat``) and replays the normal GSPRT on the corrected pairs
+(`sprt.llr_normal_path`, burn-in `sprt.AIVAT_BURN_IN`) beside the trinomial test on the raw
+ones. It reports the variance ratios and the pair-clustered bias z-scores
+(`sprt.aivat_statistics`); ``--bootstrap`` redraws the raw, the corrected and the recentred
+corrected series (the corrected pairs moved to the raw mean: the corrected test's cost at the
+raw effect); ``--calibrate`` moves the corrected pairs to the H0 and the H1 mean and counts the
+paths that stop the wrong way (IKA-193 §3.3: the registered alpha and beta, 5% each, were 4.1-
+5.7% at burn-in 30).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -96,7 +109,151 @@ def bootstrap(
     }
 
 
-def main() -> None:
+def corrected_pairs(directory: Path) -> list[sprt.CorrectedPair]:
+    """A run's complete corrected pairs in index order: a time match's lines
+    (`timematch.corrected_pair_scores`), else a queued match's records
+    (`sprt.PairTail` with ``aivat``)."""
+    settings = directory / "settings.json"
+    if settings.exists() and json.loads(settings.read_bytes()).get("tool") == "time_match":
+        from pokeuraou import timematch
+
+        lines = [json.loads(raw) for path in sorted(directory.glob("games-*worker*.jsonl"))
+                 for raw in path.read_bytes().splitlines() if raw.strip()]
+        pairs, _left = timematch.corrected_pair_scores(lines)
+        return [pairs[i] for i in sorted(pairs)]
+    tail = sprt.PairTail(directory, aivat=True)
+    tail.poll()
+    out = []
+    for index, _score in tail.complete():
+        got = tail.corrected(index)
+        assert got is not None
+        out.append(got)
+    return out
+
+
+def normal_stops(paths: np.ndarray, elo0: float, elo1: float, *, alpha: float, beta: float,
+                 burn: int) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's first crossing of the normal GSPRT: (pairs used, +1 H1 / -1 H0 / 0)."""
+    lower, upper = sprt.bounds(alpha, beta)
+    llr = sprt.llr_normal_path(paths, elo0, elo1, burn)
+    crossed = (llr >= upper) | (llr <= lower)
+    hit = crossed.any(axis=1)
+    first = crossed.argmax(axis=1)
+    stops = np.where(hit, first + 1, paths.shape[1])
+    at = llr[np.arange(len(llr)), first]
+    decisions = np.where(hit, np.where(at >= upper, 1, -1), 0)
+    return stops, decisions
+
+
+def resampled(x: np.ndarray, runs: int, cap: int, rng: np.random.Generator,
+              block: int = 250) -> Iterator[np.ndarray]:
+    """``runs`` paths of ``cap`` pairs drawn with replacement from ``x``, a block of rows at a
+    time (a generator, so a large calibration does not hold every path at once)."""
+    for start in range(0, runs, block):
+        rows = min(block, runs - start)
+        yield x[rng.integers(len(x), size=(rows, cap))]
+
+
+def path_summary(x: np.ndarray, elo0: float, elo1: float, *, alpha: float, beta: float,
+                 burn: int, runs: int, cap: int, rng: np.random.Generator) -> dict[str, float]:
+    """Redrawn paths of the normal GSPRT on ``x``: how often each answer, and how long."""
+    stops_all, decisions_all = [], []
+    for paths in resampled(x, runs, cap, rng):
+        stops, decisions = normal_stops(paths, elo0, elo1, alpha=alpha, beta=beta, burn=burn)
+        stops_all.append(stops)
+        decisions_all.append(decisions)
+    stops = np.concatenate(stops_all)
+    decisions = np.concatenate(decisions_all)
+    decided = stops[decisions != 0]
+    return {
+        "h1": float((decisions == 1).mean()),
+        "h0": float((decisions == -1).mean()),
+        "undecided": float((decisions == 0).mean()),
+        "median_pairs": float(np.median(decided)) if decided.size else float(cap),
+        "mean_pairs": float(stops.mean()),
+    }
+
+
+def calibrate(x: np.ndarray, elo0: float, elo1: float, *, alpha: float, beta: float, burn: int,
+              runs: int, cap: int, rng: np.random.Generator) -> dict[str, float]:
+    """IKA-193 §3.3: the corrected pairs moved to mean s0 (H0 true) and to mean s1 (H1
+    true) and redrawn; H1 at s0 is the realised alpha, H0 at s1 the realised beta."""
+    out: dict[str, float] = {}
+    for label, elo, wrong in (("alpha", elo0, 1), ("beta", elo1, -1)):
+        moved = x - x.mean() + sprt.expected_score(elo)
+        decisions = np.concatenate([
+            normal_stops(paths, elo0, elo1, alpha=alpha, beta=beta, burn=burn)[1]
+            for paths in resampled(moved, runs, cap, rng)
+        ])
+        out[label] = float((decisions == wrong).mean())
+        out[f"{label}Undecided"] = float((decisions == 0).mean())
+    return out
+
+
+def report_aivat(directory: Path, bounds_list: list[tuple[float, float]],
+                 args: argparse.Namespace, rng: np.random.Generator) -> dict:
+    pairs = corrected_pairs(directory)
+    print(f"\n{directory} (AIVAT)")
+    stats = sprt.aivat_statistics(pairs)
+    n = stats["pairs"]
+    if n < 2:
+        print(f"  {n} complete corrected pair(s): nothing to replay")
+        return stats
+    fmt = lambda v: "-" if v is None else f"{v:+.2f}"  # noqa: E731
+    print(
+        f"  {n} pairs: raw {stats['rawElo']['elo']:+.1f} Elo [{stats['rawElo']['low']:+.1f}, "
+        f"{stats['rawElo']['high']:+.1f}], corrected {stats['correctedElo']['elo']:+.1f} Elo "
+        f"[{stats['correctedElo']['low']:+.1f}, {stats['correctedElo']['high']:+.1f}]"
+    )
+    # A ratio is None when the raw pairs have no variance, and 0 when the corrected ones
+    # have none (an identical-conditions null on the count clock).
+    num = lambda v: "-" if v is None else f"{v:.3f}"  # noqa: E731
+    ratio = stats["ratio"]
+    effective = "-" if ratio is None else "inf" if ratio == 0 else f"{1 / ratio:.2f}"
+    print(
+        f"  variance ratio {num(ratio)} (pairs for the same interval x{num(ratio)}, "
+        f"effective samples x{effective}); chance only {num(stats['ratioC'])}, "
+        f"action only {num(stats['ratioA'])}, corr(C, A) "
+        + ("-" if stats["corrCA"] is None else f"{stats['corrCA']:+.3f}")
+    )
+    print(f"  bias z (pair-clustered, side 0's units): C {fmt(stats['zC'])}, C resumed "
+          f"{fmt(stats['zCResumed'])}, A0 {fmt(stats['zA0'])}, A1 {fmt(stats['zA1'])}")
+    print("  coverage " + ", ".join(f"{k} {v}" for k, v in stats["coverage"].items() if v))
+    raw = np.asarray([p.raw for p in pairs])
+    cor = np.asarray([p.corrected for p in pairs])
+    series = {"raw": raw, "corrected": cor, "recentred": cor - cor.mean() + raw.mean()}
+    stats["replays"] = []
+    for elo0, elo1 in bounds_list:
+        label = f"SPRT({elo0:+g}, {elo1:+g})"
+        lower, upper = sprt.bounds(args.alpha, args.beta)
+        tri = sprt.replay(list(raw), elo0, elo1, alpha=args.alpha, beta=args.beta)
+        stop = sprt.first_crossing(sprt.llr_normal_path(cor, elo0, elo1, args.burn), lower, upper)
+        print(f"  {label} trinomial on raw: {tri.decision or 'none'} at pair {tri.pairs} "
+              f"(LLR {tri.llr:+.2f}); normal on corrected (burn-in {args.burn}): "
+              f"{stop.decision or 'none'} at pair {stop.pairs} (LLR {stop.llr:+.2f})")
+        row: dict = {"elo0": elo0, "elo1": elo1, "trinomial": tri.__dict__, "normal": stop.__dict__}
+        if args.bootstrap:
+            row["bootstrap"] = {}
+            for name, x in series.items():
+                got = path_summary(x, elo0, elo1, alpha=args.alpha, beta=args.beta,
+                                   burn=args.burn, runs=args.bootstrap, cap=n, rng=rng)
+                row["bootstrap"][name] = got
+                print(f"    {name:9s} {args.bootstrap} redrawn paths of {n}: H1 {got['h1']:.1%}, "
+                      f"H0 {got['h0']:.1%}, undecided {got['undecided']:.1%}; median stop "
+                      f"{got['median_pairs']:.0f} pairs, mean {got['mean_pairs']:.0f}")
+        if args.calibrate:
+            got = calibrate(cor, elo0, elo1, alpha=args.alpha, beta=args.beta, burn=args.burn,
+                            runs=args.calibrate, cap=args.calibrate_cap, rng=rng)
+            row["calibration"] = got
+            print(f"    calibration ({args.calibrate} paths of {args.calibrate_cap}): alpha "
+                  f"{got['alpha']:.1%} (undecided {got['alphaUndecided']:.1%}), beta "
+                  f"{got['beta']:.1%} (undecided {got['betaUndecided']:.1%}); registered "
+                  f"{args.alpha:.0%} / {args.beta:.0%}")
+        stats["replays"].append(row)
+    return stats
+
+
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("dirs", type=Path, nargs="+")
     ap.add_argument(
@@ -118,9 +275,27 @@ def main() -> None:
         "count: what a change of this size costs, rather than what this run cost",
     )
     ap.add_argument("--seed", type=int, default=89)
-    args = ap.parse_args()
+    ap.add_argument("--aivat", action="store_true",
+                    help="replay the normal GSPRT on the AIVAT-corrected pairs (the records' "
+                    "`aivat` blocks) beside the trinomial test, with the variance ratios and "
+                    "bias z-scores")
+    ap.add_argument("--burn", type=int, default=sprt.AIVAT_BURN_IN,
+                    help="with --aivat: the normal test's burn-in (default: the registered %(default)s)")
+    ap.add_argument("--calibrate", type=int, default=0,
+                    help="with --aivat: redraw this many paths at the H0 and the H1 mean and "
+                    "count the wrong-way stops (realised alpha and beta)")
+    ap.add_argument("--calibrate-cap", type=int, default=5000,
+                    help="pairs a calibration path may run (default %(default)s, IKA-193's)")
+    ap.add_argument("--json", type=Path, default=None,
+                    help="with --aivat: also write the reports to this file")
+    args = ap.parse_args(argv)
     pairs_of_bounds = [tuple(b) for b in (args.bounds or [(0.0, 10.0), (0.0, 15.0)])]
     rng = np.random.default_rng(args.seed)
+    if args.aivat:
+        reports = {str(d): report_aivat(d, pairs_of_bounds, args, rng) for d in args.dirs}
+        if args.json is not None:
+            args.json.write_bytes((json.dumps(reports, indent=1, default=float) + "\n").encode())
+        return
 
     summary: list[tuple[str, int, list[tuple[sprt.Stop, dict[str, float] | None]]]] = []
     for directory in args.dirs:

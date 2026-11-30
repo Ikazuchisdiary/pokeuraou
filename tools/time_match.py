@@ -44,6 +44,15 @@ as one page in Japanese),
 ``logs/`` (each process echoes its settings at its start), ``sprt.json`` with ``--sprt``,
 ``summary.json`` at the end (the Elo with its interval, and per condition the seconds against the budget, the
 width, the cells and the deepening's steps and depth).
+
+**AIVAT** (Phase 2-B, `pokeuraou.luck`). ``--aivat`` plays every game inside the ledger: each
+move decision's chance term (the turn's exact weights, reopened once and scored by a reference
+leaf on a client of its own) and action term (both seats' mixtures, Q from their own root
+matrices), written under each line's ``aivat``. The games are the same games with it on. With
+``--sprt`` a normal GSPRT on the corrected pairs runs beside the trinomial test as a shadow and
+is recorded under ``sprt.json``'s ``aivat``; ``--sprt-aivat`` lets it decide the stop (the
+trinomial test is still recorded, and stays what `tools/promote.py` reads). ``summary.json``
+gets the raw and corrected Elo, the variance ratios and the pair-clustered bias z-scores.
 """
 
 from __future__ import annotations
@@ -67,7 +76,7 @@ from play_human import DEFAULT_VALUE, Q_FILL, leaf_name, memory_watch  # noqa: E
 from pokeuraou import analysis, humanplay, qrank, timematch  # noqa: E402
 from pokeuraou.hidden import DEFAULT_BENCH_DROP, parse_bench_drop  # noqa: E402
 from pokeuraou.selfplay import MAX_TURNS  # noqa: E402
-from pokeuraou.sprt import Sprt  # noqa: E402
+from pokeuraou.sprt import AIVAT_BURN_IN, NormalSprt, Sprt, aivat_state, aivat_statistics  # noqa: E402
 from pokeuraou.workqueue import DEFAULT_POLL, WorkClient, cut_torn_tails, run_workers  # noqa: E402
 
 GAME_FILES = "games-*worker*.jsonl"
@@ -128,6 +137,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "(the positions, both sides' choices, the port's account of each turn, the "
                     "reads; `tools/show_game.py --transcript` shows it). The games, their lines "
                     "and the games files are the same with it on. Default: off")
+    ap.add_argument("--aivat", action="store_true",
+                    help="Phase 2-B: compute each game's AIVAT terms (chance and action, "
+                    "`pokeuraou.luck`) into its line's `aivat`, and with --sprt run the normal "
+                    "GSPRT on the corrected pairs as a shadow (sprt.json's `aivat`). The games "
+                    "are the same with it on. Default: off")
+    ap.add_argument("--sprt-aivat", action="store_true",
+                    help="with --sprt (implies --aivat): the normal GSPRT on the corrected pairs "
+                    "decides the stop; the trinomial test is still recorded and stays the gate "
+                    "`tools/promote.py` reads")
+    ap.add_argument("--aivat-leaf", choices=("tested", "other"), default="tested",
+                    help="the reference leaf that scores the chance term: the tested condition's "
+                    "(--value) or, with --other-value, the other's (default: %(default)s)")
+    ap.add_argument("--aivat-detail", action="store_true",
+                    help="with --aivat: each line's `aivat` also holds its per-decision rows")
     ap.add_argument("--max-rss-gb", type=float, default=analysis.Limits.rss_gb)
     ap.add_argument("--min-free-gb", type=float, default=analysis.Limits.free_gb)
     ap.add_argument("--max-gpu-gb", type=float, default=analysis.Limits.gpu_gb)
@@ -173,7 +196,45 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cpus", default="", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     args.parallel = resolve_parallel(args.parallel, args.arm)
+    if args.sprt_aivat:
+        if args.sprt is None:
+            ap.error("--sprt-aivat drives the stop of a registered test: it needs --sprt")
+        args.aivat = True
+    if args.aivat_leaf == "other" and args.other_value is None:
+        ap.error("--aivat-leaf other names the --other-value leaf: give --other-value")
+    if args.aivat_detail and not args.aivat:
+        ap.error("--aivat-detail is --aivat's")
+    if args.aivat and args.probe:
+        ap.error("--probe plays no turn: nothing for --aivat to correct")
     return args
+
+
+def aivat_leaf(args: argparse.Namespace, values: list[Path]) -> tuple[list[Path], str]:
+    """The reference leaf's files and name (``--aivat-leaf``)."""
+    files_ = values if args.aivat_leaf == "tested" else other_files(args)
+    assert files_ is not None
+    return files_, leaf_name(files_)
+
+
+def aivat_settings(args: argparse.Namespace, values: list[Path]) -> dict:
+    """What the AIVAT terms and their test depend on: in ``settings.json``, so a resume
+    that turns it on, off or to another leaf is refused."""
+    files_, name = aivat_leaf(args, values)
+    return {
+        "leaf": args.aivat_leaf, "leafName": name, "leafFiles": [str(f) for f in files_],
+        "drive": "aivat" if args.sprt_aivat else "shadow", "detail": bool(args.aivat_detail),
+        "burnIn": AIVAT_BURN_IN, "qSource": "search", "samples": "exact",
+    }
+
+
+def normal_test(args: argparse.Namespace, values: list[Path]) -> NormalSprt | None:
+    """The normal GSPRT on the corrected pairs, registered from ``--sprt`` (None without
+    --aivat or --sprt)."""
+    if not args.aivat or args.sprt is None:
+        return None
+    _files, name = aivat_leaf(args, values)
+    return NormalSprt(args.sprt[0], args.sprt[1], alpha=args.sprt_alpha, beta=args.sprt_beta,
+                      burn=AIVAT_BURN_IN, reference_leaf=name, q_source="search", samples="exact")
 
 
 def resolve_parallel(value: str, arms: list[str]) -> int:
@@ -315,6 +376,8 @@ def settings(args: argparse.Namespace, tested, other, values, q_path) -> dict:  
         **({"adjudicate": [int(args.adjudicate[0]), args.adjudicate[1]]}
            if args.adjudicate is not None else {}),
         **({"transcript": True} if args.transcript else {}),
+        # Phase 2-B: only when set, so a run without it keeps its settings.
+        **({"aivat": aivat_settings(args, values)} if args.aivat else {}),
         **({"selectionPool": True} if args.selection_pool else {}),
         **({"singleGame": True} if args.single_game else {}),
         **({"starts": {"path": str(args.starts),
@@ -375,8 +438,21 @@ def worker(args: argparse.Namespace) -> None:
         other_note = (f"  other condition's leaf {leaf_name(other_values)} "
                       f"({', '.join(str(v) for v in other_values)}) on server "
                       f"{args.other_inference}, Q on {args.q_inference or args.inference}\n")
+    aivat_note = ""
+    aivat_evaluate = aivat_name = None
+    if args.aivat:
+        # A client of its own on the reference leaf's server: the arms' leaves count no
+        # extra call, and it is the same leaf in every game and seat.
+        ref_files, aivat_name = aivat_leaf(args, values)
+        ref_address = args.inference if args.aivat_leaf == "tested" else args.other_inference
+        aivat_evaluate, _ = humanplay.served_leaf(reg, ref_address, ref_files)
+        aivat_note = (f"  AIVAT: reference leaf {aivat_name} ({args.aivat_leaf} condition's) on "
+                      f"{ref_address}, its own client; "
+                      + ("drives the stop" if args.sprt_aivat else "shadow") + "\n")
     match = timematch.Match(
         reg=reg, evaluate=evaluate, leaf_name=leaf_name(values), rank_fill=Q_FILL,
+        aivat=bool(args.aivat), aivat_evaluate=aivat_evaluate, aivat_name=aivat_name,
+        aivat_detail=bool(args.aivat_detail),
         other_evaluate=other_evaluate,
         other_leaf_name=None if other_values is None else leaf_name(other_values),
         bench_drop=args.bench_drop, tested=tested, other=other, seed=args.seed,
@@ -391,6 +467,7 @@ def worker(args: argparse.Namespace) -> None:
         f"(affinity {len(__import__('psutil').Process().cpu_affinity())} logical)\n"
         f"  tested {tested.describe()}\n  other  {other.describe()}\n"
         f"{other_note}"
+        f"{aivat_note}"
         f"  leaf {match.leaf_name} ({', '.join(str(v) for v in values)}) on {device}, "
         f"menus {Q_FILL} ({', '.join(q.describe())}), bench drop {args.bench_drop}\n"
         f"  threads {threads}, "
@@ -509,23 +586,39 @@ class LineTail:
 
 
 class Monitor:
-    """Feeds the SPRT the pairs in index order, each once the queue has resolved it."""
+    """Feeds the SPRT the pairs in index order, each once the queue has resolved it. With
+    ``shadow`` (``--aivat``) the normal GSPRT on the corrected pairs is fed the same pairs in
+    the same order; it decides the stop only when ``drive`` is ``aivat`` (``--sprt-aivat``)."""
 
-    def __init__(self, out: Path, start: int, test: Sprt | None, before: set[int] | None = None) -> None:
+    def __init__(self, out: Path, start: int, test: Sprt | None, before: set[int] | None = None,
+                 *, shadow: NormalSprt | None = None, drive: str = "trinomial") -> None:
+        if drive == "aivat" and (shadow is None or test is None):
+            raise ValueError("an AIVAT-driven stop needs the registered test and its shadow")
         self.out = out
         self.next = start
         self.test = test
+        self.shadow = shadow
+        self.drive = drive
         #: Pairs written by earlier invocations of the run (``--resume``): resolved already.
         self.before = set(before or ())
         self.trail: list[float] = []
+        self.shadow_trail: list[float] = []
+        #: Pairs the shadow had read when it first decided, and the pair it decided at.
+        self.shadow_stopped: tuple[int, int] | None = None
+        self.corrected: list = []
         self.skipped: dict[int, str] = {}
         self.stopped_at: int | None = None
         self._tail = LineTail(out)
         self._reported: tuple[int, int] | None = None
 
     def __call__(self, queue) -> str | None:  # noqa: ANN001
+        if self.stopped_at is not None:
+            # Decided: frozen, as `StopWhenDecided` is. Games still arriving change nothing.
+            return None
         resolved = queue.resolved() | self.before
-        scores, left = timematch.pair_scores(self._tail())
+        lines = self._tail()
+        scores, left = timematch.pair_scores(lines)
+        corrected = timematch.corrected_pair_scores(lines)[0] if self.shadow is not None else {}
         while self.next in resolved:
             pair = self.next
             self.next += 1
@@ -536,13 +629,17 @@ class Monitor:
                 continue
             self.test.add(scores[pair])
             self.trail.append(round(self.test.llr, 4))
-            if self.stopped_at is None and self.test.decision is not None:
+            if self.shadow is not None:
+                self.corrected.append(corrected[pair])
+                self.shadow.add(corrected[pair].corrected)
+                self.shadow_trail.append(round(self.shadow.llr, 4))
+                if self.shadow_stopped is None and self.shadow.decision is not None:
+                    self.shadow_stopped = (self.shadow.pairs, pair)
+            reason = self._stop_reason()
+            if reason is not None:
                 self.stopped_at = pair
                 self.save()
-                return (
-                    f"SPRT({self.test.elo0:+g}, {self.test.elo1:+g}) accepted "
-                    f"{self.test.decision} after {self.test.pairs} pairs, LLR {self.test.llr:+.3f}"
-                )
+                return reason
         done = [scores[p] for p in sorted(scores)]
         if (len(done), self.next) == self._reported:
             # Nothing new since the last look (a look is every couple of seconds).
@@ -559,11 +656,29 @@ class Monitor:
             self.save()
         return None
 
+    def _stop_reason(self) -> str | None:
+        assert self.test is not None
+        if self.drive == "aivat":
+            assert self.shadow is not None
+            if self.shadow.decision is None:
+                return None
+            return (
+                f"AIVAT normal SPRT({self.shadow.elo0:+g}, {self.shadow.elo1:+g}) accepted "
+                f"{self.shadow.decision} after {self.shadow.pairs} pairs, LLR "
+                f"{self.shadow.llr:+.3f} (trinomial {self.test.llr:+.3f})"
+            )
+        if self.test.decision is None:
+            return None
+        return (
+            f"SPRT({self.test.elo0:+g}, {self.test.elo1:+g}) accepted "
+            f"{self.test.decision} after {self.test.pairs} pairs, LLR {self.test.llr:+.3f}"
+        )
+
     def state(self) -> dict:
         if self.test is None:
             return {}
         lost, split, won = self.test.counts
-        return {
+        out = {
             "registered": self.test.registration(),
             "decision": self.test.decision,
             "pairs": self.test.pairs,
@@ -573,6 +688,14 @@ class Monitor:
             "skippedPairs": {str(k): v for k, v in self.skipped.items()},
             "llrTrail": self.trail,
         }
+        if self.shadow is not None:
+            out["aivat"] = aivat_state(
+                self.shadow, self.drive,
+                None if self.shadow_stopped is None else self.shadow_stopped[0],
+                self.shadow_trail, self.corrected)
+            out["aivat"]["shadowStoppedAtPairIndex"] = (
+                None if self.shadow_stopped is None else self.shadow_stopped[1])
+        return out
 
     def save(self) -> None:
         if self.test is not None:
@@ -581,11 +704,46 @@ class Monitor:
             )
 
 
-def summary(out: Path, tested, other, monitor: Monitor, outcome: dict) -> dict:  # noqa: ANN001
+def aivat_summary(lines: list[dict], bounds: tuple[float, float] | None,
+                  *, alpha: float = 0.05, beta: float = 0.05) -> dict:
+    """``summary.json``'s ``aivat``: `sprt.aivat_statistics` of every complete pair (in pair
+    order), the normal GSPRT replayed over them (``--sprt``'s bounds, else (0, +10), at the
+    run's ``alpha`` and ``beta``), and
+    what the ledger cost against the reads' own seconds."""
+    from pokeuraou import sprt
+
+    pairs, _left = timematch.corrected_pair_scores(lines)
+    ordered = [pairs[p] for p in sorted(pairs)]
+    out = aivat_statistics(ordered)
+    elo0, elo1 = bounds if bounds is not None else (0.0, 10.0)
+    path = sprt.llr_normal_path([p.corrected for p in ordered], elo0, elo1)
+    lower, upper = sprt.bounds(alpha, beta)
+    stop = sprt.first_crossing(path, lower, upper)
+    out["replay"] = {"elo0": elo0, "elo1": elo1, "burnIn": AIVAT_BURN_IN,
+                     "decision": stop.decision, "pairs": stop.pairs, "llr": stop.llr}
+    ledger = sum(float(ln["aivat"].get("seconds", 0.0)) for ln in lines)
+    reads = sum(float(r.get("seconds", 0.0)) for ln in lines for r in ln["moves"])
+    games = sum(float(ln.get("seconds", 0.0)) for ln in lines)
+    out["cost"] = {
+        "ledgerSeconds": round(ledger, 3), "readSeconds": round(reads, 3),
+        "gameSeconds": round(games, 3),
+        "ofReads": round(ledger / reads, 5) if reads > 0 else None,
+        "ofGames": round(ledger / games, 5) if games > 0 else None,
+        "portSeconds": round(sum(float(ln["aivat"].get("portSeconds", 0.0)) for ln in lines), 3),
+        "leafSeconds": round(sum(float(ln["aivat"].get("leafSeconds", 0.0)) for ln in lines), 3),
+        "leaves": sum(int(ln["aivat"].get("leaves", 0)) for ln in lines),
+    }
+    return out
+
+
+def summary(out: Path, tested, other, monitor: Monitor, outcome: dict,  # noqa: ANN001
+            *, aivat: bool = False, bounds: tuple[float, float] | None = None,
+            alpha: float = 0.05, beta: float = 0.05) -> dict:
     lines = read_lines(out)
     scores, left = timematch.pair_scores(lines)
     ordered = timematch.prefix(scores, left, min([ln["pair"] for ln in lines], default=0))
     return {
+        **({"aivat": aivat_summary(lines, bounds, alpha=alpha, beta=beta)} if aivat else {}),
         "tested": tested.name,
         "other": other.name,
         "games": len(lines),
@@ -657,20 +815,28 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
         file=sys.stderr, flush=True,
     )
     test = None
+    shadow = None
     if args.sprt is not None:
         if (out / "sprt.json").exists() and not args.resume:
             raise SystemExit(f"{out / 'sprt.json'} already exists: a registered test belongs to one run")
         test = Sprt(args.sprt[0], args.sprt[1], alpha=args.sprt_alpha, beta=args.sprt_beta)
+        shadow = normal_test(args, values)
         if args.resume:
-            registered = json.loads((out / "sprt.json").read_bytes()).get("registered")
+            earlier = json.loads((out / "sprt.json").read_bytes())
+            registered = earlier.get("registered")
             if registered != test.registration():
                 raise SystemExit(f"--resume with another test than the one registered: {registered}")
+            mine = None if shadow is None else json.loads(json.dumps(shadow.registration()))
+            theirs = (earlier.get("aivat") or {}).get("registered")
+            if mine != theirs:
+                raise SystemExit(f"--resume with another AIVAT test than the one registered: {theirs}")
         print(
             f"  registered SPRT({test.elo0:+g}, {test.elo1:+g}), alpha {test.alpha}, beta "
             f"{test.beta}: LLR bounds [{test.lower:+.3f}, {test.upper:+.3f}]",
             file=sys.stderr, flush=True,
         )
-    monitor = Monitor(out, first, test, before)
+    monitor = Monitor(out, first, test, before, shadow=shadow,
+                      drive="aivat" if args.sprt_aivat else "trinomial")
     if before:
         # The pairs already in, in order, as the run left them.
         class _Nothing:
@@ -678,8 +844,9 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
             def resolved() -> set[int]:
                 return set()
 
-        if monitor(_Nothing()) is not None or (test is not None and test.decision is not None):
-            raise SystemExit(f"the SPRT of {out} has decided already: {monitor.state()['decision']}")
+        driving = shadow if args.sprt_aivat else test
+        if monitor(_Nothing()) is not None or (driving is not None and driving.decision is not None):
+            raise SystemExit(f"the SPRT of {out} has decided already: {driving.decision}")
     monitor.save()
 
     if not (args.served or args.inference):
@@ -745,7 +912,9 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
             if proc is not None:
                 proc.terminate()
     monitor.save()
-    result = summary(out, tested, other, monitor, outcome)
+    result = summary(out, tested, other, monitor, outcome, aivat=bool(args.aivat),
+                     bounds=None if args.sprt is None else (args.sprt[0], args.sprt[1]),
+                     alpha=args.sprt_alpha, beta=args.sprt_beta)
     (out / "summary.json").write_bytes((json.dumps(result, indent=1) + "\n").encode("utf-8"))
     e = result["elo"]
     print(
@@ -758,6 +927,17 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
            if test is not None else ""),
         file=sys.stderr,
     )
+    if args.aivat:
+        a = result["aivat"]
+        print(
+            f"  AIVAT over {a['pairs']} pairs: raw {a.get('rawElo', {}).get('elo')} Elo, corrected "
+            f"{a.get('correctedElo', {}).get('elo')} Elo [{a.get('correctedElo', {}).get('low')}, "
+            f"{a.get('correctedElo', {}).get('high')}]; variance ratio {a.get('ratio')} (chance "
+            f"{a.get('ratioC')}, action {a.get('ratioA')}); z C {a.get('zC')}, A0 {a.get('zA0')}, "
+            f"A1 {a.get('zA1')}; normal GSPRT replay {a['replay']['decision']} at "
+            f"{a['replay']['pairs']}; ledger {a['cost']['ofReads']} of the reads' seconds",
+            file=sys.stderr,
+        )
     for c in (tested, other):
         p = result["conditions"][c.name]
         print(

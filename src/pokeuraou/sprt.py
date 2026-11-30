@@ -251,6 +251,260 @@ def simulate(
     return stops, decisions
 
 
+# -- the normal-approximation test on AIVAT-corrected pairs ---------------------------------
+
+#: The burn-in of the normal GSPRT on corrected pair scores (IKA-193 §3.3): without one the
+#: test stopped at the second pair as its variance estimate collapsed (alpha and beta 6-28%);
+#: with 30 they were 4.1-5.7%. The 30 was chosen after looking at the data, which the record
+#: says; it stays registered as it is.
+AIVAT_BURN_IN = 30
+
+#: A variance at or below this holds the ratio at zero (a run of identical scores).
+VAR_FLOOR = 1e-12
+
+
+def normal_llr(
+    n: np.ndarray | float, mean: np.ndarray | float, var: np.ndarray | float,
+    elo0: float, elo1: float, burn: int = AIVAT_BURN_IN,
+) -> np.ndarray:
+    """fishtest's `LLR_alt2` on continuous pair scores: ``n (s1 - s0) (2 mean - s0 - s1) /
+    (2 var)`` with the population variance, held at zero while ``n <= burn`` or the variance
+    is at most `VAR_FLOOR`. The one formula the live test and a replay both use."""
+    s0, s1 = expected_score(elo0), expected_score(elo1)
+    n_arr = np.asarray(n, dtype=np.float64)
+    var_arr = np.asarray(var, dtype=np.float64)
+    held = (n_arr <= burn) | (var_arr <= VAR_FLOOR)
+    safe = np.where(held, 1.0, var_arr)
+    value = n_arr * (s1 - s0) * (2.0 * np.asarray(mean, dtype=np.float64) - s0 - s1) / (2.0 * safe)
+    return np.where(held, 0.0, value)
+
+
+def llr_normal_path(
+    x: Sequence[float] | np.ndarray, elo0: float, elo1: float, burn: int = AIVAT_BURN_IN,
+) -> np.ndarray:
+    """`normal_llr` after each pair of ``x``, in order: the whole path in one call (along the
+    last axis, so many paths at once). The running sums are taken about each path's first
+    score, which keeps the variance's cancellation at rounding level (the live test's
+    Welford sums agree to about 1e-12)."""
+    values = np.asarray(x, dtype=np.float64)
+    if values.shape[-1] == 0:
+        return np.zeros(values.shape, dtype=np.float64)
+    n = np.arange(1, values.shape[-1] + 1, dtype=np.float64)
+    first = values[..., :1]
+    d = values - first
+    mean_d = np.cumsum(d, axis=-1) / n
+    var = np.maximum(np.cumsum(d * d, axis=-1) / n - mean_d * mean_d, 0.0)
+    return normal_llr(n, mean_d + first, var, elo0, elo1, burn)
+
+
+@dataclass
+class NormalSprt:
+    """The normal-approximation GSPRT on AIVAT-corrected pair scores, fed one pair at a time
+    (Welford running sums), with its burn-in. A corrected score is not clamped to [0, 1]:
+    clamping would bias the mean."""
+
+    elo0: float
+    elo1: float
+    alpha: float = 0.05
+    beta: float = 0.05
+    burn: int = AIVAT_BURN_IN
+    #: The leaf that scored the chance term's outcomes (its name), fixed before the run.
+    reference_leaf: str | None = None
+    #: Where the action term's Q came from (``search``: the two seats' own root matrices).
+    q_source: str = "search"
+    #: The chance term's expectation: ``exact`` (the enumerated weights) or a sample count.
+    samples: str | int = "exact"
+    n: int = 0
+    _mean: float = 0.0
+    _m2: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.elo1 > self.elo0:
+            raise ValueError(f"elo1 must exceed elo0, got ({self.elo0}, {self.elo1})")
+        if not (0.0 < self.alpha < 0.5 and 0.0 < self.beta < 0.5):
+            raise ValueError(f"alpha and beta are error rates below 1/2: {self.alpha}, {self.beta}")
+        self.lower, self.upper = bounds(self.alpha, self.beta)
+
+    @property
+    def pairs(self) -> int:
+        return self.n
+
+    def add(self, score: float) -> None:
+        x = float(score)
+        self.n += 1
+        delta = x - self._mean
+        self._mean += delta / self.n
+        self._m2 += delta * (x - self._mean)
+
+    @property
+    def mean(self) -> float:
+        return self._mean if self.n else math.nan
+
+    @property
+    def var(self) -> float:
+        """The population variance (ddof 0), as `LLR_alt2` reads it."""
+        return max(self._m2 / self.n, 0.0) if self.n else math.nan
+
+    @property
+    def llr(self) -> float:
+        if not self.n:
+            return 0.0
+        return float(normal_llr(self.n, self._mean, self.var, self.elo0, self.elo1, self.burn))
+
+    @property
+    def decision(self) -> str | None:
+        if not self.n:
+            return None
+        value = self.llr
+        if value >= self.upper:
+            return "H1"
+        if value <= self.lower:
+            return "H0"
+        return None
+
+    def registration(self) -> dict[str, Any]:
+        return {
+            "rule": "normal-approximation GSPRT (fishtest LLR_alt2, population variance) on "
+            "AIVAT-corrected pair scores, chance + action terms, unclamped",
+            "elo0": self.elo0,
+            "elo1": self.elo1,
+            "alpha": self.alpha,
+            "beta": self.beta,
+            "bounds": [self.lower, self.upper],
+            "burnIn": self.burn,
+            "referenceLeaf": self.reference_leaf,
+            "qSource": self.q_source,
+            "samples": self.samples,
+            "unit": "pair: the tested arm's corrected mean score over the two seats of one game",
+        }
+
+
+@dataclass(frozen=True)
+class CorrectedPair:
+    """One pair, raw and corrected, with what went into the correction.
+
+    ``chance``, ``action0`` and ``action1`` are the pair's mean corrections in the tested
+    arm's units (``corrected`` is ``raw`` less their sum, up to rounding). ``cluster`` holds
+    the pair's terms summed over its two games in side 0's units (``C``, ``CR`` the resumed
+    stages' part of ``C``, ``A0``, ``A1``): what the pair-clustered bias tests read."""
+
+    index: int
+    raw: float
+    corrected: float
+    chance: float
+    action0: float
+    action1: float
+    cluster: dict[str, float]
+    status: dict[str, int]
+
+
+def corrected_seat(won: float, tested_at_side0: bool, block: dict[str, Any]) -> float:
+    """One seat's corrected score: ``won - sigma (C + A)``, sigma +1 when the tested arm sat
+    on side 0 (the terms are in side 0's units)."""
+    total = float(block["C"]) + float(block["A"])
+    return won - total if tested_at_side0 else won + total
+
+
+def corrected_pair(index: int, seats: dict[int, tuple[float, dict[str, Any]]]) -> CorrectedPair:
+    """A pair from its two seats: side the tested arm sat on -> (won, the game's ``aivat``
+    block)."""
+    corrected = [corrected_seat(seats[s][0], s == 0, seats[s][1]) for s in (0, 1)]
+    sign = {0: 1.0, 1: -1.0}
+    chance = sum(sign[s] * float(seats[s][1]["C"]) for s in (0, 1)) / 2.0
+    a0 = sum(sign[s] * float(seats[s][1].get("A0", 0.0)) for s in (0, 1)) / 2.0
+    a1 = sum(sign[s] * float(seats[s][1].get("A1", 0.0)) for s in (0, 1)) / 2.0
+    cluster = {
+        key: sum(float(seats[s][1].get(key, 0.0)) for s in (0, 1))
+        for key in ("C", "CR", "A0", "A1")
+    }
+    status: dict[str, int] = defaultdict(int)
+    for s in (0, 1):
+        for k, v in (seats[s][1].get("status") or {}).items():
+            status[k] += int(v)
+    return CorrectedPair(
+        index=index, raw=(seats[0][0] + seats[1][0]) / 2.0,
+        corrected=(corrected[0] + corrected[1]) / 2.0, chance=chance, action0=a0, action1=a1,
+        cluster=cluster, status=dict(status),
+    )
+
+
+#: Every coverage key a report names, zero where nothing had it (``mc`` is the Rust
+#: worker's sampled chance term, Part 2).
+COVERAGE_KEYS = ("exact", "resumed", "mc", "paused", "weights", "refused", "empty", "mismatch",
+                 "corrected", "pure", "uncovered", "undrawn", "fallback", "unplayed", "forced")
+
+
+def _z(values: np.ndarray) -> float | None:
+    """The mean over its standard error (ddof 1), or None when it has no spread."""
+    if values.size < 2:
+        return None
+    sd = float(values.std(ddof=1))
+    if sd <= 0:
+        return None
+    return float(values.mean() / (sd / math.sqrt(values.size)))
+
+
+def _var_ratio(x: np.ndarray, raw_var: float) -> float | None:
+    return float(x.var(ddof=1) / raw_var) if raw_var > 0 else None
+
+
+def _elo_interval(x: np.ndarray, z: float = 1.96) -> dict[str, Any]:
+    n = x.size
+    mean = float(x.mean())
+    half = z * float(x.std(ddof=1)) / math.sqrt(n) if n > 1 else math.nan
+    clip = lambda v: min(max(v, 1e-9), 1 - 1e-9)  # noqa: E731
+    return {
+        "mean": round(mean, 6),
+        "elo": round(elo_of(clip(mean)), 2),
+        "low": round(elo_of(clip(mean - half)), 2) if n > 1 else None,
+        "high": round(elo_of(clip(mean + half)), 2) if n > 1 else None,
+    }
+
+
+def aivat_statistics(pairs: Sequence[CorrectedPair]) -> dict[str, Any]:
+    """What corrected pairs say beside their raw scores (IKA-193 §0.2, the spec's §1.6):
+
+    - the variance ratio ``var(corrected) / var(raw)`` (ddof 1; "pairs for the same
+      interval" is that ratio, the effective-sample multiplier its inverse), and the same
+      with the chance term only (``ratioC``) and the action term only (``ratioA``), and
+      the correlation of the two terms (``corrCA``);
+    - the bias tests: z of each term's pair-clustered sum in side 0's units (``zC``,
+      ``zCResumed``, ``zA0``, ``zA1``). The two games of a pair share teams, seed and draws,
+      so a pair is the independent unit; their terms are summed before the test;
+    - the raw and corrected Elo, and the coverage counts by status."""
+    n = len(pairs)
+    coverage = dict.fromkeys(COVERAGE_KEYS, 0)
+    for p in pairs:
+        for k, v in p.status.items():
+            coverage[k] = coverage.get(k, 0) + int(v)
+    out: dict[str, Any] = {"pairs": n, "coverage": coverage}
+    if not n:
+        return out
+    raw = np.asarray([p.raw for p in pairs], dtype=np.float64)
+    cor = np.asarray([p.corrected for p in pairs], dtype=np.float64)
+    chance = np.asarray([p.chance for p in pairs], dtype=np.float64)
+    action = np.asarray([p.action0 + p.action1 for p in pairs], dtype=np.float64)
+    out["rawMean"] = float(raw.mean())
+    out["correctedMean"] = float(cor.mean())
+    out["rawElo"] = _elo_interval(raw)
+    out["correctedElo"] = _elo_interval(cor)
+    if n < 2:
+        return out
+    var_raw = float(raw.var(ddof=1))
+    out["varRaw"] = var_raw
+    out["varCorrected"] = float(cor.var(ddof=1))
+    out["ratio"] = _var_ratio(cor, var_raw)
+    out["ratioC"] = _var_ratio(raw - chance, var_raw)
+    out["ratioA"] = _var_ratio(raw - action, var_raw)
+    corr = None
+    if chance.std() > 0 and action.std() > 0:
+        corr = float(np.corrcoef(chance, action)[0, 1])
+    out["corrCA"] = corr
+    for key, name in (("C", "zC"), ("CR", "zCResumed"), ("A0", "zA0"), ("A1", "zA1")):
+        out[name] = _z(np.asarray([p.cluster.get(key, 0.0) for p in pairs], dtype=np.float64))
+    return out
+
+
 @dataclass
 class Sprt:
     """A test registered before its first pair and fed one pair at a time."""
@@ -355,6 +609,21 @@ def fields_of_line(line: bytes) -> Fields:
     )
 
 
+def aivat_of_line(line: bytes) -> dict[str, Any] | None:
+    """A record's ``aivat`` block (the in-game AIVAT terms), or None. Read from the tail
+    after ``"provenance":`` where the record has one (`fields_of_line`'s reading), else from
+    the record parsed whole."""
+    at = line.rfind(_PROVENANCE)
+    if at >= 0:
+        try:
+            tail = json.loads(b"{" + line[at:])
+        except json.JSONDecodeError:
+            tail = {}
+        if "aivat" in tail:
+            return tail["aivat"]
+    return json.loads(line).get("aivat")
+
+
 def entry(fields: Fields) -> tuple[int, int, float] | None:
     """`tools/paired_result.py`'s reading of one record: the game index, the side the tested
     arm sat on, and 1.0 if it won that seat -- or None for a record with no index (a run from
@@ -385,11 +654,16 @@ class PairTail:
     resumed from where the last poll stopped.
     """
 
-    def __init__(self, directory: Path, *, verify: bool = True) -> None:
+    def __init__(self, directory: Path, *, verify: bool = True, aivat: bool = False) -> None:
         self.directory = Path(directory)
         self.verify = verify
+        #: Read each record's ``aivat`` block too (`aivat_of_line`); a record without one
+        #: stops the reading.
+        self.aivat = aivat
         #: game index -> {side the tested arm sat on: 1.0 if it won that seat}
         self.seats: dict[int, dict[int, float]] = defaultdict(dict)
+        #: With ``aivat``: game index -> {side: (won, the record's ``aivat`` block)}
+        self.terms: dict[int, dict[int, tuple[float, dict[str, Any]]]] = defaultdict(dict)
         self.records = 0
         self.unindexed = 0
         self.ties = 0
@@ -436,8 +710,24 @@ class PairTail:
                 continue
             index, side, won = found
             self.seats[index][side] = won
+            if self.aivat:
+                block = aivat_of_line(line)
+                if block is None:
+                    raise ValueError(
+                        f"{path}: game {index} has no `aivat` block -- was the match run "
+                        "with --aivat?"
+                    )
+                self.terms[index][side] = (won, block)
         self._offsets[path] = offset + end + 1
         return seen
+
+    def corrected(self, index: int) -> CorrectedPair | None:
+        """With ``aivat``: the pair of game ``index``, raw and corrected, or None while
+        either seat is missing."""
+        seats = self.terms.get(index)
+        if not seats or len(seats) != 2:
+            return None
+        return corrected_pair(index, seats)
 
     def pair(self, index: int) -> float | None:
         """The pair score of game `index`, or None while either seat is missing."""
@@ -457,6 +747,32 @@ class PairTail:
         ]
 
 
+#: What decides a run's stop: the trinomial test on the raw pairs (every gate), or the
+#: normal test on the AIVAT-corrected pairs (``--sprt-aivat``; not a promotion gate).
+DRIVES = ("trinomial", "aivat")
+
+
+def aivat_state(
+    shadow: NormalSprt, drive: str, stopped_at: int | None, trail: Sequence[float],
+    pairs: Sequence[CorrectedPair],
+) -> dict[str, Any]:
+    """The ``aivat`` block of a ``sprt.json``: the normal test's registration and state,
+    where it decided first, and `aivat_statistics` of the pairs it read."""
+    stats = aivat_statistics(pairs)
+    return {
+        "registered": shadow.registration(),
+        "drive": drive,
+        "decision": shadow.decision,
+        "shadowStoppedAtPair": stopped_at,
+        "pairs": shadow.pairs,
+        "llr": shadow.llr,
+        "llrTrail": list(trail),
+        **{k: stats.get(k) for k in (
+            "rawMean", "correctedMean", "varRaw", "varCorrected", "ratio", "ratioC", "ratioA",
+            "corrCA", "zC", "zCResumed", "zA0", "zA1", "coverage", "rawElo", "correctedElo")},
+    }
+
+
 class StopWhenDecided:
     """A `run_workers` monitor that ends a match as soon as its registered test decides.
 
@@ -472,10 +788,25 @@ class StopWhenDecided:
     before it tells the queue the index is done.
     """
 
-    def __init__(self, directory: Path, test: Sprt, *, record: Path | None = None) -> None:
-        self.tail = PairTail(directory)
+    def __init__(
+        self, directory: Path, test: Sprt, *, record: Path | None = None,
+        shadow: NormalSprt | None = None, drive: str = "trinomial",
+    ) -> None:
+        if drive not in DRIVES:
+            raise ValueError(f"drive is one of {DRIVES}, not {drive!r}")
+        if drive == "aivat" and shadow is None:
+            raise ValueError("an AIVAT-driven stop needs its normal test (shadow)")
+        self.tail = PairTail(directory, aivat=shadow is not None)
         self.test = test
         self.record = record
+        #: The normal GSPRT on the AIVAT-corrected pairs, fed the same pairs in the same
+        #: order. It stops the run only when ``drive`` is ``aivat``; otherwise it is a
+        #: shadow, its decision recorded beside the trinomial test's.
+        self.shadow = shadow
+        self.drive = drive
+        self.shadow_trail: list[float] = []
+        self.shadow_stopped_at: int | None = None
+        self.corrected_pairs: list[CorrectedPair] = []
         self.next_game = 0
         self.skipped = 0
         self.trail: list[float] = []
@@ -504,23 +835,49 @@ class StopWhenDecided:
         the first decision. Returns the stop's reason, or None."""
         self.tail.poll()
         while 2 * self.next_game in resolved and 2 * self.next_game + 1 in resolved:
-            score = self.tail.pair(self.next_game)
+            index = self.next_game
+            score = self.tail.pair(index)
             self.next_game += 1
             if score is None:
                 self.skipped += 1
                 continue
             self.test.add(score)
             self.trail.append(round(self.test.llr, 4))
-            decision = self.test.decision
-            if decision is not None:
+            if self.shadow is not None:
+                got = self.tail.corrected(index)
+                if got is None:
+                    raise ValueError(f"game {index}: both seats scored but no AIVAT pair")
+                self.corrected_pairs.append(got)
+                self.shadow.add(got.corrected)
+                self.shadow_trail.append(round(self.shadow.llr, 4))
+                if self.shadow_stopped_at is None and self.shadow.decision is not None:
+                    self.shadow_stopped_at = self.shadow.pairs
+            reason = self._stop_reason()
+            if reason is not None:
                 self.stopped_at = self.test.pairs
                 self.save()
-                return (
-                    f"SPRT({self.test.elo0:+g}, {self.test.elo1:+g}) accepted {decision} "
-                    f"after {self.test.pairs} pairs ({2 * self.test.pairs} games), "
-                    f"LLR {self.test.llr:+.3f}"
-                )
+                return reason
         return None
+
+    def _stop_reason(self) -> str | None:
+        if self.drive == "aivat":
+            assert self.shadow is not None
+            decision = self.shadow.decision
+            if decision is None:
+                return None
+            return (
+                f"AIVAT normal SPRT({self.shadow.elo0:+g}, {self.shadow.elo1:+g}) accepted "
+                f"{decision} after {self.shadow.pairs} pairs ({2 * self.shadow.pairs} games), "
+                f"LLR {self.shadow.llr:+.3f} (trinomial on the raw pairs {self.test.llr:+.3f})"
+            )
+        decision = self.test.decision
+        if decision is None:
+            return None
+        return (
+            f"SPRT({self.test.elo0:+g}, {self.test.elo1:+g}) accepted {decision} "
+            f"after {self.test.pairs} pairs ({2 * self.test.pairs} games), "
+            f"LLR {self.test.llr:+.3f}"
+        )
 
     def matches_registration(self, existing: dict[str, Any]) -> list[str]:
         """The registered parameters of an earlier `state()` that differ from this test's.
@@ -540,6 +897,18 @@ class StopWhenDecided:
         ValueError otherwise. A test is fixed before its first game, so a resume may not
         change it."""
         differences = self.matches_registration(existing)
+        earlier = existing.get("aivat")
+        if self.shadow is None and earlier:
+            differences.append("aivat: registered, now off")
+        elif self.shadow is not None and not earlier:
+            differences.append("aivat: not registered, now on")
+        elif self.shadow is not None and earlier:
+            if earlier.get("registered") != json.loads(json.dumps(self.shadow.registration())):
+                differences.append(
+                    f"aivat test: registered {earlier.get('registered')!r}, now "
+                    f"{self.shadow.registration()!r}")
+            if earlier.get("drive", "trinomial") != self.drive:
+                differences.append(f"drive: registered {earlier.get('drive')!r}, now {self.drive!r}")
         if differences:
             raise ValueError(
                 "the existing sprt.json registered another test ("
@@ -563,7 +932,7 @@ class StopWhenDecided:
         registered = self.test.registration()
         if self.gate is not None:
             registered["gate"] = self.gate
-        return {
+        out = {
             "registered": registered,
             "decision": self.test.decision,
             "pairs": self.test.pairs,
@@ -576,6 +945,10 @@ class StopWhenDecided:
             "caution": "a sequentially stopped run's win rate is biased away from 50%; "
             "quote the decision, and play a fixed count for a size",
         }
+        if self.shadow is not None:
+            out["aivat"] = aivat_state(self.shadow, self.drive, self.shadow_stopped_at,
+                                       self.shadow_trail, self.corrected_pairs)
+        return out
 
     def save(self) -> None:
         if self.record is not None:
@@ -583,14 +956,25 @@ class StopWhenDecided:
 
 
 __all__ = [
+    "AIVAT_BURN_IN",
+    "COVERAGE_KEYS",
+    "DRIVES",
     "GAME_FILES",
     "PAIR_SCORES",
     "REGULARIZE",
+    "VAR_FLOOR",
+    "CorrectedPair",
+    "NormalSprt",
     "PairTail",
     "Sprt",
     "Stop",
     "StopWhenDecided",
+    "aivat_of_line",
+    "aivat_state",
+    "aivat_statistics",
     "bounds",
+    "corrected_pair",
+    "corrected_seat",
     "cumulative_counts",
     "elo_of",
     "entry",
@@ -600,6 +984,8 @@ __all__ = [
     "first_crossing",
     "llr",
     "llr_normal",
+    "llr_normal_path",
+    "normal_llr",
     "replay",
     "simulate",
     "slot",
