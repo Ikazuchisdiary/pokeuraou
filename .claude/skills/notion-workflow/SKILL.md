@@ -9,7 +9,7 @@ description: >-
 # Notion 運用手順（pokeuraou）
 
 Notion ページ「pokeuraou」配下のデータベースを参照・更新するときだけ使用する。
-日本語本文の作成・更新は原則 **Gemini** が担当する。書き込み前の別サブエージェントレビューや外部ハッシュ検証は不要（用語は `writing-and-records` の要点と `tools/check_terms.py` で確認する）。
+日本語本文の作成・更新は原則 **Gemini** が担当する。書き込み前の別サブエージェントレビューや外部ハッシュ検証は不要（用語は `writing-and-records` の標準用語ガイドラインと `tools/check_terms.py --stdin` で確認する）。
 
 ---
 
@@ -18,8 +18,8 @@ Notion ページ「pokeuraou」配下のデータベースを参照・更新す�
 | データベース | URL | 役割 |
 |---|---|---|
 | **Issues** | https://app.notion.com/p/f58fae0e4bf843e5b00c03873f17b328 | 課題管理（「何をするか」）。9/25 に Linear から移行 |
-| **Documents** | https://app.notion.com/p/60f5d15faf434348aafc7244996bbe58 | 現行状態のまとめ（「今どうなっているか」。レーティング履歴、読み時間と精度など） |
-| **用語集** | https://app.notion.com/p/3e64b8acaa6c8195a66ce7bc42f24256 | プロジェクト用語の定義（リポジトリ側は `.yomiyasu-words/` と同期） |
+| **Documents** | https://app.notion.com/p/60f5d15faf434348aafc7244996bbe58 | 現行状態のまとめ（「今どうなっているか」。レーティング履歴、探索時間と精度など） |
+| **用語集** | https://app.notion.com/p/3e64b8acaa6c8195a66ce7bc42f24256 | プロジェクト用語の定義（リポジトリ側は `.yomiyasu-words/` と `writing-and-records` を基準とする） |
 
 ---
 
@@ -45,4 +45,4 @@ Notion ページ「pokeuraou」配下のデータベースを参照・更新す�
 ## 3. Documents の扱い
 
 - 実験結果により数値や結論が変わったら該当ドキュメントを更新し、`更新日` を上げて `関連課題` に課題を足す（無ければ新規作成）。
-- 他の課題や記録を読まなくても単独で理解できるよう、冒頭に要点、次に「この資料で使う言葉」の表を置き、内部略語は言い換える。
+- 他の課題や記録を読まなくても単独で理解できるよう、冒頭に要点、次に「この資料で使う言葉」の表を置き、内部略語や不自然な直訳語を避ける。

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Pokémon Champions（VGC 2026 Reg M-C）のダブルバトル検討ソルバ。同時手番・確率的・不完全情報ゲームとして均衡の混合戦略を計算し、価値関数は自己対戦で学習する。説明と記録は日本語で書く。
+Pokémon Champions（VGC 2026 Reg M-C）のダブルバトル検討ソルバ。同時手番・確率的・不完全情報ゲームとして均衡の混合戦略を計算し、Value モデル（価値ネットワーク）と Q モデルは自己対戦で学習する。説明と記録は日本語で書く。
 
 > Claude Code は `CLAUDE.md`（`@AGENTS.md`）経由で、Antigravity はこのファイルを直接読み込む。プロジェクト固有スキルは `.claude/skills/` に置き、`.agents/skills.json` で共有する。
 
@@ -16,10 +16,10 @@ git submodule update --init
 cd vendor/pokemon-showdown && npm ci && node build decl && cd -
 npm install && npm run build                       # packages/sim-bridge/dist（オラクル）
 cd rust && cargo build --release && cd -           # rust/target/release/pokeuraou-damage.exe
-uv sync                                            # 価値関数・学習を使うなら uv sync --group learn
+uv sync                                            # Value / Q モデルの学習・対人戦には uv sync --group learn
 ```
 
-### 日常の検査・テスト
+### 日常の検査・テスト・運用ツール
 
 ```bash
 # CI 同等の高速チェック一括実行（ruff / drift / gate / coverage / LF / 絶対パス / 用語）
@@ -33,35 +33,43 @@ uv run pytest
 uv run pytest tests/test_foo.py::test_bar -n 0     # 単体・pdb 実行時は -n 0
 uv run pytest -m "not slow"
 cd rust && cargo test --release
+
+# 安全な worktree 管理（リンク先実体の誤削除防止）
+uv run python tools/worktree.py list
+uv run python tools/worktree.py prune-merged       # dry-run（実行は --apply）
+
+# 長時間ジョブの実行・監視（Windows / Linux 両対応）
+uv run python tools/run_job.py --out <dir> -- <command...>
 ```
 
 ### 生成物と再ビルドの約束
 
-- **Rust (`rust/`) を変更したら必ず `cargo build --release` で再ビルドする。** exe が無い・ソースより古い場合、テストも本番経路も skip せず `rustnode.PortUnavailable` で止まる。
+- **Rust (`rust/`) を変更したら必ず `cargo build --release` で再ビルドする。** exe が無い・ソース（`*.rs`, `*.cu`, `build.rs`, `Cargo.toml`, `Cargo.lock`）より古い場合、テストも本番経路も skip せず `rustnode.PortUnavailable` で止まる。
 - **`packages/sim-bridge/src/` を変更したら `npm run build` で `dist/` を作り直す**（`dist/` は git 管理外）。レギュレーションダンプ（`configs/regulations/*.json`）は `npm run dump-regulation` の生成物でコミット対象。
-- **規則の門や特性表を変更したら `uv run python tools/port_coverage.py --rust` / `--rust-modelled` で `rust/src/inert.rs`・`modelled.rs` を再生成する。**
+- **対応ガードや特性表を変更したら `uv run python tools/port_coverage.py --rust` / `--rust-modelled` で `rust/src/inert.rs`・`modelled.rs` を再生成する。**
+- **本番モデルの正本は `configs/shipped.json`。** モデル・プール・SPRT ゲートの既定値はここに集約し、昇格は `tools/promote.py` で行う。
 
 ---
 
 ## 守るべき不変条件
 
-### 正しさの鎖とアーキテクチャ境界
-- **正しさの鎖は Showdown → Rust port の 1 段のみ。** `vendor/pokemon-showdown` に触れるのは `packages/sim-bridge` だけ。1 ターンの解決はすべて `rust/` が担う。
-- **port に規則を足すときの検証:** `tests/test_*_oracle.py`（port 対 Showdown）を追加し、修正前の exe で落ちることを陽性対照として確認する。広域確認は `tools/diff_turn.py` と `tools/diverge_report.py` を使う。
-- **未対応規則の扱い:** port は「注記を出して答える」か「`PortRefused` で拒否して止める」のいずれかを選ぶ。`rust/src/resolve.rs` の `UNHANDLED_MOVE_FIELDS` は dump に存在するフィールドしか見ないため、dump 漏れによる素通りに注意する。
+### 検証の単一基準とアーキテクチャ境界
+- **検証の単一基準は Showdown → Rust port の 1 段のみ。** `vendor/pokemon-showdown` に触れるのは `packages/sim-bridge` だけ。1 ターンの解決はすべて `rust/` が担う。
+- **port に規則を足すときの検証:** `tests/test_*_oracle.py`（port 対 Showdown）を追加し、修正前の exe で落ちることを失敗確認テストとして示す。広域確認は `tools/diff_turn.py` と `tools/diverge_report.py` を使う。
+- **未対応規則の扱い:** port は「注記を出して答える」か「`PortRefused` で拒否して止める」のいずれかを選ぶ。`rust/src/resolve.rs` の `UNHANDLED_MOVE_FIELDS` はダンプに存在するフィールドしか検査しないため、ダンプ漏れによる素通りに注意する。
 - **Python (`src/pokeuraou/`) と port の境界はノード単位。** 局面と両側の行動リストを渡し、利得行列や決定論的結果を受け取る。
 
 ### 決定性・性能・採用判定
-- **決定性は検証の道具であり製品制約ではない。** 純粋な高速化・リファクタは「同じ乱数種でビット一致すること」でバグを検知する。浮動小数の加算順や並列化で局が僅かに変わる高速化は一致しないだけで捨てず、変化の大きさを記録して同じ費用で判定する。テスト・A/B 用にノード時間・固定スレッドの決定的な経路は残し、対人戦・検討では実時間・全コア・非決定並列を使ってよい。
-- **本番経路の遅延ゲート:** 生成を遅くする変更は、遅れを上回る強さを対戦評価で示しユーザーが受け入れたときだけ入れる。速度比較は前後交互（ABBA）で同一窓・同一条件の実時間を測る。規則変更で局が変わる場合は対戦評価で弱くならないことを確認する。
-- **速さと強さの引き換え:** 探索を安くして局が変わる変更は同じ費用で判定する（生成向けは同一実時間で作ったデータから学んだ葉の強さ、打ち手向けは同一時間の対戦評価）。
+- **決定性は検証の道具であり製品制約ではない。** 純粋な高速化・リファクタは「同じシードでビット一致すること」でバグを検知する。浮動小数の加算順や並列化で対局が僅かに変わる高速化は一致しないだけで捨てず、変化の大きさを記録して同一計算コストで判定する。テスト・A/B 評価用にノード時間・固定スレッドの決定的な経路は残し、対人戦・検討では実時間・全コア・非決定並列を使ってよい。
+- **本番経路の遅延ゲート:** 生成を遅くする変更は、遅れを上回る強さを対戦評価で示しユーザーが受け入れたときだけ入れる。速度比較は前後交互（ABBA）で同一条件の実時間を測る。規則変更で対局が変わる場合は対戦評価で弱くならないことを確認する。
+- **速さと強さの引き換え:** 探索を安くして対局が変わる変更は同一計算コストで判定する（データ生成向けは同一実時間で作ったデータから学んだ Value モデルの強さ、エージェント向けは同一時間の対戦評価）。
 
 ### ファイル・環境
-- **改行コードはすべて LF**（`tests/test_line_endings.py`）。Windows 上の Python `write_text` は CRLF を出すため、`newline="\n"` または bytes で書く。
+- **改行コードはすべて LF**（`tests/test_line_endings.py`）。Windows 上の Python `write_text` は CRLF を出すため、`newline="\n"` または `pokeuraou.atomicfile` / bytes で書く。
 - **機械固有の絶対パス禁止:** `src/`・`tools/` などにホームディレクトリの絶対パスを書かない（`tests/test_no_machine_specific_paths.py`）。
 - **`scratchpad/` は当時の調査記録として不変**（lint しない・書き換えない）。`TODO.md` も凍結済みで参照専用。
 - **`data/` は git 管理外。** 生成データ・モデル・大会データ（standings）・使用率（priors）を置く。
-- **Windows worktree の削除注意:** worktree 内にメインツリーの `data/`・`vendor/` 等へのシンボリックリンク／NTFS ジャンクションがある場合、`git worktree remove` を直接実行するとリンク先の実体まで削除される。worktree を消す前に必ずリンク（`SymbolicLink` / `Junction`）を検出し、リンクのみ先に外してから削除する。
+- **Windows worktree の安全削除:** worktree 内にメインツリーの `data/`・`vendor/` 等へのシンボリックリンク／NTFS ジャンクションがある場合、`git worktree remove` を直接実行するとリンク先の実体まで削除される。削除には必ず `tools/worktree.py remove` / `prune-merged` を使い、リンクのみ先に外してから削除する。
 - **実行環境:** Windows（PowerShell / Git Bash。Git Bash の MSYS パス変換に注意）。重い並列ジョブ（1 コア超・30 秒超）を走らせるときは機械資源（8 物理 / 16 論理コア、RAM 94 GB、RTX 5070）の競合を避ける。
 
 ---
@@ -82,9 +90,9 @@ cd rust && cargo test --release
 
 | 目的 | 参照先 |
 |---|---|
-| 探索・深掘り・選出・port・動画/ライブ取り込みの現行仕様 | `docs/architecture.md` |
-| 自己対戦・符号化・学習・Q 網・現行本番モデル・対戦評価 | `docs/training-pipeline.md` |
+| 探索・追探索・選出・port・動画/ライブ取り込みの現行仕様 | `docs/architecture.md` |
+| 本番モデル管理（`shipped.json`）・自己対戦・学習・SPRT 採用ゲート・昇格 | `docs/training-pipeline.md` |
 | `master` 統合前のチェック・コードレビュー手順 | `.claude/skills/pre-merge-review/SKILL.md` |
-| 記録（`records/IKA-NNN.md`）・用語・読みやすい日本語ルール | `.claude/skills/writing-and-records/SKILL.md` |
+| 記録（`records/IKA-NNN.md`）・標準用語ガイド・読みやすい日本語ルール | `.claude/skills/writing-and-records/SKILL.md` |
 | Notion（Issues / Documents / 用語集）の参照・更新手順 | `.claude/skills/notion-workflow/SKILL.md` |
 | 過去記録の検索 | `rg '<語>' records/ TODO.md GENERATIONS.md` |

@@ -27,6 +27,7 @@ def test_loads_repository_rules() -> None:
     labels = {r.label for r in rules}
     assert "完成形" in labels
     assert "メニュー" in labels
+    assert "深化の柵" in labels
     assert "盤（対戦評価）" in labels
 
 
@@ -35,17 +36,18 @@ def test_detects_literal_old_terms_and_avoids_overlap() -> None:
     rules = mod.load_rules()
     hits = mod.check_lines(
         [
-            (1, "控え隠蔽の局面で完成形を数える。"),
-            (2, "裏非公開の局面で裏の決定化を数える。"),
+            (1, "控え隠蔽の局面で完成形とQ網を使う。"),
+            (2, "控え非公開の局面で決定化とQモデルを使う。"),
         ],
         rules,
         "sample.md",
     )
-    # Line 1: '控え隠蔽' should not also emit overlapping '控え' or '隠蔽'.
+    # Line 1: '控え隠蔽' should not also emit overlapping '隠蔽'; 'Q網' should not emit '網'.
     matched = [(h.line_no, h.matched, h.suggestion) for h in hits]
     assert matched == [
-        (1, "控え隠蔽", "裏非公開"),
-        (1, "完成形", "裏の決定化"),
+        (1, "控え隠蔽", "控え非公開"),
+        (1, "完成形", "決定化"),
+        (1, "Q網", "Q モデル（Q ネットワーク）"),
     ]
 
 
@@ -54,8 +56,8 @@ def test_regex_patterns_respect_context() -> None:
     rules = mod.load_rules()
     hits = mod.check_lines(
         [
-            (1, "盤面と基盤を確認し、出力を控える。"),
-            (2, "盤で強さを測り、控えの2体を畳む。"),
+            (1, "盤面と基盤を確認し、網羅規則と控えの2体と探索幅を使う。"),
+            (2, "盤で強さを測り、胴体の網を畳む。"),
         ],
         rules,
         "sample.md",
@@ -63,8 +65,9 @@ def test_regex_patterns_respect_context() -> None:
     matched = [(h.line_no, h.matched) for h in hits]
     assert matched == [
         (2, "盤"),
-        (2, "控え"),
         (2, "畳む"),
+        (2, "胴体"),
+        (2, "網"),
     ]
 
 
@@ -143,7 +146,7 @@ def test_scan_paths_prunes_ignored_dirs(tmp_path: Path) -> None:
 
 def test_stdin_mode(monkeypatch) -> None:
     mod = _load_module()
-    monkeypatch.setattr(sys, "stdin", io.StringIO("裏の決定化のみ\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("決定化のみ\n"))
     assert mod.main(["--stdin"]) == 0
     monkeypatch.setattr(sys, "stdin", io.StringIO("完成形が残る\n"))
     assert mod.main(["--stdin"]) == 1
