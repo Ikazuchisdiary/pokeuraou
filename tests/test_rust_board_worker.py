@@ -61,10 +61,10 @@ STATIC_BOARD = STATIC_GENERATION - {"qModel", "qModelSha256"} | {
 }
 
 
-def _per_game(source: str) -> set[str]:
+def _per_game(source: str, name: str = "PER_GAME") -> set[str]:
     text = (ROOT / "rust" / "src" / source).read_bytes().decode("utf-8")
-    block = re.search(r"const PER_GAME: &\[&str\] = &\[(.*?)\];", text, re.S)
-    assert block, f"{source} has no PER_GAME"
+    block = re.search(rf"const {name}: &\[&str\] = &\[(.*?)\];", text, re.S)
+    assert block, f"{source} has no {name}"
     return set(re.findall(r'"(\w+)"', block.group(1)))
 
 
@@ -219,10 +219,16 @@ def test_the_records_keys_are_per_game_or_named_static(pool, served, tmp_path) -
     assert board["exactBudget"] == generation["exactBudget"]
     assert board["maxTurns"] == generation["maxTurns"]
     per_game = _per_game("match_worker.rs")
-    for template in board["records"]:
+    optional = _per_game("match_worker.rs", "PER_GAME_OPTIONAL")
+    assert optional == {"aivat"}
+    _, with_aivat = _config([*flags, "--aivat"], _mkdir(tmp_path / "ba"))
+    for template in [*board["records"], *with_aivat["records"]]:
         keys = {k for k, _ in template}
         assert per_game <= keys
-        assert keys - per_game <= STATIC_BOARD, keys - per_game - STATIC_BOARD
+        assert keys - per_game - optional <= STATIC_BOARD, keys - per_game - optional - STATIC_BOARD
+    # Without --aivat the template has no optional key; with it, `aivat` is the last key.
+    assert all(not ({k for k, _ in t} & optional) for t in board["records"])
+    assert all(t[-1][0] == "aivat" for t in with_aivat["records"])
 
 
 def test_a_board_flag_the_rust_worker_does_not_play_is_named() -> None:
@@ -636,3 +642,116 @@ def test_keyed_rng_draws_each_turn_from_its_own_stream(pool, served, tmp_path) -
 def _mkdir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+# ------------------------------------------------------------- --aivat (Phase 2-B Part 2)
+
+
+def _without(record: dict, *keys: str) -> dict:
+    return {k: v for k, v in record.items() if k not in keys}
+
+
+def _as_games_file(folder: Path) -> Path:
+    """The board's records where `sprt.PairTail` looks for a match's games."""
+    (folder / "games-worker0.jsonl").write_bytes((folder / "rust.jsonl").read_bytes())
+    return folder
+
+
+def test_aivat_plays_the_same_games_and_ends_each_record_with_its_terms(pool, served, tmp_path) -> None:  # noqa: ANN001, F811
+    """`--aivat`: every record is the record without it, `aivat` and the clock aside, and ends
+    with the game's terms after `provenance` (where `sprt.aivat_of_line` reads them). The
+    control: game i's record against game i + 1's differs, so the comparison can fail."""
+    from pokeuraou import sprt
+
+    flags = _flags(Path(pool.path), served, tmp_path / "off", "leaves")
+    off, config_off, _ = _rust_board(flags, _mkdir(tmp_path / "off"), served)
+    on, config_on, stderr = _rust_board([*_flags(Path(pool.path), served, tmp_path / "on", "leaves"),
+                                         "--aivat"], _mkdir(tmp_path / "on"), served)
+    assert "aivat" not in config_off and all(k != "aivat" for t in config_off["records"] for k, _ in t)
+    assert config_on["aivat"] == {"samples": rustworker.AIVAT_SAMPLES, "chance": "mc"}
+    assert "AIVAT: reference leaf other" in stderr and f"aivat: {2 * GAMES} games" in stderr, stderr
+    assert sorted(on) == sorted(off)
+    statuses: dict[str, int] = {}
+    for key, record in on.items():
+        assert list(record)[-1] == "aivat"
+        block = record["aivat"]
+        assert block["evaluator"] == "other" and block["samples"] == rustworker.AIVAT_SAMPLES
+        assert abs(block["A"] - block["A0"] - block["A1"]) < 1e-9 and block["CR"] == 0.0
+        for k, v in block["status"].items():
+            statuses[k] = statuses.get(k, 0) + v
+        assert _without(record, "aivat", "searchSeconds") == _without(off[key], "searchSeconds"), key
+        assert sprt.aivat_of_line(json.dumps(record).encode()) == block
+    games = sorted({g for g, _ in on})
+    assert any(_without(on[(games[i], 0)], "aivat", "searchSeconds")
+               != _without(off[(games[i + 1], 0)], "searchSeconds") for i in range(len(games) - 1))
+    moves = sum(1 for r in on.values() for d in r["decisions"] if d["kind"] == "move")
+    chance = sum(statuses.get(k, 0) for k in ("mc", "exact", "paused", "empty"))
+    action = sum(statuses.get(k, 0) for k in ("corrected", "pure", "uncovered", "undrawn", "forced"))
+    print(f"aivat statuses over {moves} move decisions: {statuses}")
+    assert chance == moves and action == moves, (statuses, moves)
+    assert statuses.get("mc", 0) > 0 and statuses.get("corrected", 0) > 0
+    assert statuses.get("undrawn", 0) == 0
+    assert any(abs(r["aivat"]["C"]) > 0 for r in on.values())
+    assert any(abs(r["aivat"]["A"]) > 0 for r in on.values())
+
+
+def test_aivat_corrects_a_null_pair_to_one_half(pool, served, tmp_path) -> None:  # noqa: ANN001, F811
+    """Identical arms: a game's two seats are the same game with the same terms (one reference,
+    one sample stream keyed by the game index), so every corrected pair is 1/2 to rounding. The
+    control: arms that differ give corrected pairs away from 1/2."""
+    from pokeuraou import sprt
+
+    same, _, _ = _rust_board([*_flags(Path(pool.path), served, tmp_path / "s", "same"), "--aivat"],
+                             _mkdir(tmp_path / "s"), served)
+    tail = sprt.PairTail(_as_games_file(tmp_path / "s"), aivat=True)
+    tail.poll()
+    pairs = [tail.corrected(g) for g in range(GAMES)]
+    assert all(p is not None for p in pairs)
+    assert max(abs(p.corrected - 0.5) for p in pairs) < 1e-9, [p.corrected for p in pairs]
+    for g in range(GAMES):
+        clock = ("seconds", "waitUs")
+        assert _without(same[(g, 0)]["aivat"], *clock) == _without(same[(g, 1)]["aivat"], *clock)
+    _rust_board([*_flags(Path(pool.path), served, tmp_path / "d", "leaves"), "--aivat"],
+                _mkdir(tmp_path / "d"), served)
+    tail = sprt.PairTail(_as_games_file(tmp_path / "d"), aivat=True)
+    tail.poll()
+    assert max(abs(tail.corrected(g).corrected - 0.5) for g in range(GAMES)) > 1e-3
+
+
+def test_aivat_compact_records_replay(pool, served, tmp_path) -> None:  # noqa: ANN001, F811
+    """`--aivat` with `--compact`: `sprt.PairTail(aivat=True)` reads the same corrected pairs from
+    the compact and the full records, and `tools/sprt_replay.py --aivat` reports on both alike."""
+    from pokeuraou import sprt
+
+    config, values = _config([*_flags(Path(pool.path), served, tmp_path, "leaves"), "--aivat",
+                              "--aivat-samples", "4"], tmp_path)
+    assert values["aivat"]["samples"] == 4
+    got = {}
+    replays = []
+    for compact in (False, True):
+        folder = _mkdir(tmp_path / ("compact" if compact else "full"))
+        worker = _worker(config, served, folder / "games-worker0.jsonl", 0, 2 * GAMES, compact=compact)
+        _, stderr = worker.communicate(timeout=900)
+        assert worker.returncode == 0, stderr
+        tail = sprt.PairTail(folder, aivat=True)
+        assert tail.poll() == 2 * GAMES
+        got[compact] = [(p.raw, p.corrected) for p in (tail.corrected(g) for g in range(GAMES))]
+        done = subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "tools" / "sprt_replay.py"), "--aivat", str(folder)],
+            capture_output=True, text=True, timeout=300, check=False, cwd=str(ROOT),
+        )
+        assert done.returncode == 0, done.stderr
+        replays.append(done.stdout.replace(str(folder), "<dir>").replace(folder.name, "<dir>"))
+    assert got[True] == got[False]
+    assert replays[0] == replays[1] and "corrected" in replays[0].lower(), replays[0]
+
+
+def test_aivat_flags_are_aivat_s(pool, served, tmp_path) -> None:  # noqa: ANN001, F811
+    for extra in (["--aivat-samples", "4"], ["--aivat-chance", "exact"], ["--aivat", "--aivat-samples", "0"]):
+        made = subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "tools" / "pool_match.py"),
+             *_flags(Path(pool.path), served, tmp_path, "leaves"), *extra,
+             "--rust-config", str(tmp_path / "c.json")],
+            capture_output=True, text=True, timeout=300, check=False, cwd=str(ROOT),
+        )
+        assert made.returncode != 0 and "aivat" in made.stderr, (extra, made.stderr)

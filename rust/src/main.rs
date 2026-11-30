@@ -17,6 +17,7 @@
 mod events;
 mod ability_notes;
 mod advance;
+mod aivat;
 mod airborne;
 mod battler;
 mod beliefnode;

@@ -233,6 +233,10 @@ def build_config(  # noqa: PLR0913 - the run's settings
 #: The board's worker (`rust/src/match_worker.rs`).
 BOARD_SUBCOMMAND = "pool-match-worker"
 
+#: `--aivat`'s sampled paths a turn for the chance term (`rust/src/aivat.rs`): the MC term's
+#: variance is about the exact term's plus Var(V) / K, so 8 keeps about 7/8 of its gain.
+AIVAT_SAMPLES = 8
+
 
 def board_unsupported(args: Any) -> list[str]:  # noqa: ANN401 - tools/pool_match.py's namespace
     """What a board's flags ask for that the Rust worker does not play, as the flags' words."""
@@ -400,6 +404,17 @@ def board_config(  # noqa: PLR0913 - the board's settings
         # Only when asked: a config without the key is byte for byte the one before it, so a
         # run resumed across this change is not refused.
         config["keyedRng"] = True
+    if getattr(args, "aivat", False):
+        # Phase 2-B, only when asked (a config without it is the one before it): the chance
+        # term's reference is the other arm's leaf (the worker's default) on a block of its own,
+        # and each record ends with its game's terms (`match_worker.rs`'s `PER_GAME_OPTIONAL`),
+        # after `provenance`, where `sprt.aivat_of_line` reads them.
+        config["aivat"] = {
+            "samples": int(getattr(args, "aivat_samples", None) or AIVAT_SAMPLES),
+            "chance": getattr(args, "aivat_chance", None) or "mc",
+        }
+        for template in config["records"]:
+            template.append(["aivat", None])
     return config
 
 

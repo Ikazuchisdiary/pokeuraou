@@ -54,6 +54,7 @@ from pokeuraou.encode import Encoder  # noqa: E402
 from pokeuraou.payoff import HP_SHARE  # noqa: E402
 from pokeuraou.pool import load_pool  # noqa: E402
 from pokeuraou.poolplay import PoolArm, SolvedSelections  # noqa: E402
+from pokeuraou.rustworker import AIVAT_SAMPLES  # noqa: E402
 from pokeuraou.search import (  # noqa: E402
     SHIPPED_RANK_FILL,
     parse_rank_fill,
@@ -237,6 +238,18 @@ def main(argv: list[str] | None = None) -> None:
                     "not from one generator whose position depends on every earlier draw. A "
                     "single game is distributed as before; the two seats stay coupled after they "
                     "first play differently. Default: off (the one generator)")
+    ap.add_argument("--aivat", action="store_true",
+                    help="Phase 2-B: each record carries its game's AIVAT terms under `aivat` (the "
+                    "action term from both sides' own matrices, the chance term from sampled "
+                    "paths of each played turn scored by the other arm's leaf on a block of its "
+                    "own; `rust/src/aivat.rs`). The games are the same games. Default: off")
+    ap.add_argument("--aivat-samples", type=int, default=None,
+                    help=f"with --aivat: sampled paths a turn for the chance term (default "
+                    f"{AIVAT_SAMPLES})")
+    ap.add_argument("--aivat-chance", choices=("mc", "exact"), default=None,
+                    help="with --aivat: the chance term's expectation. mc (the default): the "
+                    "sampled paths on every turn. exact: the turn's exact branches where its "
+                    "enumeration is exact, the sampled paths elsewhere")
     ap.add_argument("--games-out", type=Path, default=None,
                     help="where the games go; only places the default selection stores")
     ap.add_argument("--rust-config", type=Path, required=True,
@@ -245,6 +258,13 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
     require_bench(args)
     check_other_arm(args, ap.error)
+    if not args.aivat and (args.aivat_samples is not None or args.aivat_chance is not None):
+        ap.error("--aivat-samples and --aivat-chance are --aivat's")
+    if args.aivat:
+        args.aivat_samples = AIVAT_SAMPLES if args.aivat_samples is None else args.aivat_samples
+        args.aivat_chance = args.aivat_chance or "mc"
+        if args.aivat_samples < 1:
+            ap.error("--aivat-samples is at least 1")
     # Each arm's fill as generation resolves it (IKA-338): named, or q-nocover for a
     # leaf-ranked menu.
     args.rank_fill = resolve_rank_fill(args.rank_fill, args.rank_leaf)

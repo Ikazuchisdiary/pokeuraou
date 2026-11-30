@@ -27,6 +27,13 @@ second one written inherited none of the first one's reporting.
 A match that exists to decide something -- ship it or not -- can stop as soon as it has
 decided (`--sprt`, IKA-89); `--games` is then the most it will play. A match whose number
 is the point (a conversion rate, one side of a triangle) plays its count out.
+
+**AIVAT** (Phase 2-B Part 2). ``--aivat`` has every worker write its game's AIVAT terms under
+each record's ``aivat`` (`rust/src/aivat.rs`: the action term from both sides' own matrices, the
+chance term from ``--aivat-samples`` sampled paths of each turn scored by the other arm's leaf);
+the games are the same games. With ``--sprt`` or ``--gate`` a normal GSPRT on the corrected
+pairs runs beside the trinomial test as a shadow (`sprt.json`'s ``aivat``); ``--sprt-aivat`` lets
+it decide the stop. `tools/promote.py` refuses a run whose stop the AIVAT test drove.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -50,7 +58,14 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from pokeuraou import runmanifest, shipped  # noqa: E402
 from pokeuraou.benchflags import add_bench_flags, bench_argv, require_bench  # noqa: E402
-from pokeuraou.sprt import GAME_FILES, Sprt, StopWhenDecided, fields_of_line  # noqa: E402
+from pokeuraou.sprt import (  # noqa: E402
+    AIVAT_BURN_IN,
+    GAME_FILES,
+    NormalSprt,
+    Sprt,
+    StopWhenDecided,
+    fields_of_line,
+)
 from pokeuraou.workqueue import (  # noqa: E402
     DEFAULT_POLL,
     RUN_RECORD,
@@ -156,8 +171,58 @@ def run_manifest(args: argparse.Namespace, extra: list[str]) -> dict:
         extra={"resume": bool(args.resume), "sprt": args.sprt, "gate": args.gate,
                "baselineHpShare": bool(args.baseline_hp_share), "workers": args.workers,
                "servers": args.servers, "compact": bool(getattr(args, "compact", False)),
+               **({"aivat": aivat_settings(args)} if getattr(args, "aivat", False) else {}),
                "rest": list(extra)},
     )
+
+
+def reference_leaf(args: argparse.Namespace) -> str:
+    """The name of the chance term's reference leaf: the other arm's (`match_worker.rs`'s
+    default), as `tools/pool_match.py`'s `leaf_name` names it."""
+    if args.baseline_hp_share or not args.baseline:
+        return "hp-share"
+    stem = re.sub(r"-s\d+$", "", Path(args.baseline[0]).stem)
+    return stem if len(args.baseline) == 1 else f"{stem}x{len(args.baseline)}"
+
+
+def aivat_settings(args: argparse.Namespace) -> dict:
+    """What the AIVAT terms and their test depend on (`run.json`'s ``aivat``). The workers'
+    config carries the samples and the rule too, so a resume that changes them is refused."""
+    return {
+        "samples": int(args.aivat_samples), "chance": args.aivat_chance,
+        "referenceLeaf": reference_leaf(args), "qSource": "search", "burnIn": AIVAT_BURN_IN,
+        "drive": "aivat" if args.sprt_aivat else "shadow",
+    }
+
+
+def normal_test(args: argparse.Namespace) -> NormalSprt | None:
+    """The normal GSPRT on the corrected pairs, registered from the SPRT's parameters (None
+    without --aivat or a test)."""
+    if not getattr(args, "aivat", False) or args.sprt is None:
+        return None
+    samples = args.aivat_samples if args.aivat_chance == "mc" else f"exact|{args.aivat_samples}"
+    return NormalSprt(args.sprt[0], args.sprt[1], alpha=args.sprt_alpha, beta=args.sprt_beta,
+                      burn=AIVAT_BURN_IN, reference_leaf=reference_leaf(args), q_source="search",
+                      samples=samples)
+
+
+def check_aivat(args: argparse.Namespace, error: Callable[[str], None]) -> None:
+    """`--aivat`'s flags: `--sprt-aivat` drives a registered test and implies `--aivat`; the
+    samples and the rule are `--aivat`'s. Resolves their defaults."""
+    from pokeuraou.rustworker import AIVAT_SAMPLES
+
+    if args.sprt_aivat:
+        if args.sprt is None:
+            error("--sprt-aivat drives the stop of a registered test: it needs --sprt or --gate")
+        args.aivat = True
+    if not args.aivat:
+        if args.aivat_samples is not None or args.aivat_chance is not None:
+            error("--aivat-samples and --aivat-chance are --aivat's")
+        return
+    args.aivat_samples = AIVAT_SAMPLES if args.aivat_samples is None else args.aivat_samples
+    args.aivat_chance = args.aivat_chance or "mc"
+    if args.aivat_samples < 1:
+        error("--aivat-samples is at least 1")
 
 
 def check_other_arm(args: argparse.Namespace, extra: list[str]) -> None:
@@ -351,6 +416,33 @@ def main() -> None:
         "replayed position by position. Default: off",
     )
     ap.add_argument(
+        "--aivat",
+        action="store_true",
+        help="each record carries its game's AIVAT terms under `aivat` (rust/src/aivat.rs); the "
+        "games are the same games. With --sprt / --gate a normal GSPRT on the corrected pairs "
+        "runs beside the trinomial test as a shadow and is recorded in sprt.json's `aivat`; the "
+        "trinomial test still decides the stop. Default: off",
+    )
+    ap.add_argument(
+        "--sprt-aivat",
+        action="store_true",
+        help="with --sprt or --gate (implies --aivat): the normal GSPRT on the corrected pairs "
+        "decides the stop. Not a promotion gate: tools/promote.py refuses such a run",
+    )
+    ap.add_argument(
+        "--aivat-samples",
+        type=int,
+        default=None,
+        help="with --aivat: sampled paths a turn for the chance term (default 8)",
+    )
+    ap.add_argument(
+        "--aivat-chance",
+        choices=("mc", "exact"),
+        default=None,
+        help="with --aivat: mc (default) takes the chance term's expectation from the sampled "
+        "paths on every turn; exact from the turn's exact branches where its enumeration is exact",
+    )
+    ap.add_argument(
         "--max-worker-failures",
         type=int,
         default=0,
@@ -374,6 +466,7 @@ def main() -> None:
         args.sprt, args.sprt_alpha, args.sprt_beta = [elo0, elo1], alpha, beta
     args.sprt_alpha = 0.05 if args.sprt_alpha is None else args.sprt_alpha
     args.sprt_beta = 0.05 if args.sprt_beta is None else args.sprt_beta
+    check_aivat(args, ap.error)
     if args.workers is None:
         # Swept on the board, width 16 against 48, startup discarded, one machine, back to
         # back:
@@ -444,7 +537,8 @@ def main() -> None:
         )
     if args.sprt is not None:
         test = Sprt(args.sprt[0], args.sprt[1], alpha=args.sprt_alpha, beta=args.sprt_beta)
-        monitor = StopWhenDecided(out_dir, test, record=record)
+        monitor = StopWhenDecided(out_dir, test, record=record, shadow=normal_test(args),
+                                  drive="aivat" if args.sprt_aivat else "trinomial")
         monitor.gate = args.gate
         if record.exists() and args.resume:
             existing = json.loads(record.read_bytes().decode("utf-8"))
@@ -487,6 +581,14 @@ def main() -> None:
                 file=sys.stderr,
                 flush=True,
             )
+            if monitor.shadow is not None:
+                print(
+                    f"  registered the AIVAT normal SPRT beside it (burn-in {AIVAT_BURN_IN} pairs, "
+                    f"{args.aivat_samples} samples, {args.aivat_chance}): "
+                    + ("it decides the stop" if args.sprt_aivat else "a shadow"),
+                    file=sys.stderr,
+                    flush=True,
+                )
     if args.resume:
         print(f"  resume: {len(done)} of {2 * args.games} seat-games on disk, "
               f"{len(jobs)} to play", file=sys.stderr, flush=True)
@@ -607,6 +709,8 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
         *[part for name, _model in args.q_model_named for part in ("--q-arm-named", name, name)],
         *bench_argv(args.hide_bench),
         *extra,
+        *(["--aivat", "--aivat-samples", str(args.aivat_samples), "--aivat-chance", args.aivat_chance]
+          if getattr(args, "aivat", False) else []),
         "--rust-config", str(config),
     ]
     made = subprocess.run(  # noqa: S603
@@ -698,6 +802,18 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
             file=sys.stderr,
             flush=True,
         )
+        shadow = state.get("aivat")
+        if shadow is not None:
+            ratio = shadow.get("ratio")
+            print(
+                f"  AIVAT ({shadow['drive']}): {shadow['decision'] or 'no decision'} after "
+                f"{shadow['pairs']} pairs, LLR {shadow['llr']:+.3f}"
+                + (f", first decided at pair {shadow['shadowStoppedAtPair']}"
+                   if shadow.get("shadowStoppedAtPair") else "")
+                + (f", variance ratio {ratio:.3f}" if ratio is not None else ""),
+                file=sys.stderr,
+                flush=True,
+            )
     return status
 
 if __name__ == "__main__":

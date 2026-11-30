@@ -312,6 +312,9 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
     crate::dupcount::set_game(game);
     let leads = hidden.leads.clone();
     let mut seen: [Vec<String>; 2] = hidden.seen.clone();
+    // Phase 2-B: the AIVAT terms of the game's move decisions, when asked (`aivat.rs`).
+    let aivat = crate::aivat::Config::from_json(value).map_err(fault)?;
+    let mut ledger = crate::aivat::Ledger::default();
 
     let mut events: Vec<Value> = Vec::new();
     let mut stop = "steps".to_string();
@@ -335,7 +338,7 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
                 StepDraws::Keyed(k, &mut phases.1)
             }
         };
-        match one_step(reg, encoder, &mut context, deciding, &exact, game, &leads, &mut pos, &mut seen, draws) {
+        match one_step(reg, encoder, &mut context, deciding, &exact, game, &leads, &mut pos, &mut seen, draws, aivat.as_ref(), &mut ledger) {
             Ok(Done::Event(event, advanced)) => {
                 if advanced {
                     turns = Some(pos.turn);
@@ -351,6 +354,10 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
             }
             Err(Handoff(reason)) if reason.starts_with(FATAL) => {
                 crate::held::forget_kept();
+                if let Some(config) = &aivat {
+                    // The reference's connection must not keep an unread answer for the next game.
+                    let _ = crate::aivat::settle(config, &mut ledger);
+                }
                 return Err(fault(reason[FATAL.len()..].to_string()));
             }
             Err(Handoff(reason)) => {
@@ -361,7 +368,13 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
         }
     }
     crate::held::forget_kept();
-    Ok(json!({
+    if let Some(config) = &aivat {
+        // The last decision's chance term, its values read now.
+        let began = Instant::now();
+        crate::aivat::settle(config, &mut ledger).map_err(|why| fault(format!("aivat: {why}")))?;
+        ledger.seconds += began.elapsed().as_secs_f64();
+    }
+    let mut answer = json!({
         "kind": "playGame",
         "events": events,
         "steps": taken,
@@ -371,7 +384,11 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
         "position": pos.to_json(),
         "seen": seen,
         "rng": rng.to_json_full(),
-    }))
+    });
+    if let Some(config) = &aivat {
+        answer["aivat"] = ledger.to_json(config.rule, config.samples);
+    }
+    Ok(answer)
 }
 
 /// Where one step draws from: the game's one generator (moved on only when the step is taken),
@@ -452,6 +469,8 @@ fn one_step(
     pos: &mut Position,
     seen: &mut [Vec<String>; 2],
     draws: StepDraws,
+    aivat: Option<&crate::aivat::Config>,
+    ledger: &mut crate::aivat::Ledger,
 ) -> Result<Done, Handoff> {
     #[cfg(feature = "count-resolves")]
     crate::dupcount::next_decision();
@@ -503,10 +522,10 @@ fn one_step(
         }
     }
     let started = Instant::now();
-    let Decided { kept, own_strategy, own_value, foe_strategy, foe_value, mut answer, foe_answer, notes, used, side_seconds } =
+    let Decided { kept, own_strategy, own_value, foe_strategy, foe_value, mut answer, foe_answer, notes, used, side_seconds, q_shape } =
         match deciding {
-            Deciding::Joint(args, base) => decide_joint(reg, encoder, args, base, pos, [lists[0], lists[1]])?,
-            Deciding::Sides(sides) => decide_sides(reg, encoder, sides, pos, [lists[0], lists[1]])?,
+            Deciding::Joint(args, base) => decide_joint(reg, encoder, args, base, pos, [lists[0], lists[1]], aivat.is_some())?,
+            Deciding::Sides(sides) => decide_sides(reg, encoder, sides, pos, [lists[0], lists[1]], aivat.is_some())?,
         };
     let seconds = started.elapsed().as_secs_f64();
     lap(2, &mut lapped);
@@ -549,6 +568,30 @@ fn one_step(
         .map_err(|failed| Handoff::of(format!("advance: {failed}")))?;
     lap(4, &mut lapped);
     MOVES.fetch_add(1, Ordering::Relaxed);
+    let ours = choices(&kept[0]);
+    let theirs = choices(&kept[1]);
+    if let Some(config) = aivat {
+        // Phase 2-B: the decision's AIVAT terms, read before `keep` takes the node's answer. Its
+        // own generator and its own leaf block: nothing the game draws or scores is touched.
+        let began = Instant::now();
+        let term = if cfg!(feature = "ika458-play-control") {
+            // The drawn index is not the mixture's draw: not a term the mixture prices.
+            crate::aivat::ActionTerm::zero("forced")
+        } else {
+            let mats = side_matrices(&answer, foe_answer.as_ref(), q_shape.as_ref(), [lists[0], lists[1]]);
+            crate::aivat::action_term(&ours, &own_strategy, &theirs, &foe_strategy, (own_at, foe_at), &mats)
+        };
+        ledger.add_action(&term);
+        match (&advanced.chain, &advanced.position) {
+            (None, None) => ledger.count("empty"),
+            (chain, landed) => {
+                let landed = if chain.is_some() { None } else { landed.as_ref() };
+                crate::aivat::chance_term(reg, encoder, config, pos, &chosen, *exact, landed, ledger)
+                    .map_err(|why| Handoff(format!("{FATAL}aivat: {why}")))?;
+            }
+        }
+        ledger.seconds += began.elapsed().as_secs_f64();
+    }
 
     // What the caller records of the node; the matrices and the games' texts stay here.
     let keep = |answer: &mut Value| -> Value {
@@ -562,8 +605,6 @@ fn one_step(
     };
     let kept_answer = keep(&mut answer);
     let rank_views: Vec<Value> = used.iter().map(|u| u.as_ref().map_or(Value::Null, |(at, species)| json!([at, species]))).collect();
-    let ours = choices(&kept[0]);
-    let theirs = choices(&kept[1]);
     // The `Decision` as the record writes it (`GameRecord.to_json`), made here and only written by Python.
     let mut decision = json!({
         "turn": pos.turn,
@@ -615,6 +656,52 @@ fn one_step(
             Ok(Done::Event(event, true))
         }
     }
+}
+
+/// With AIVAT: each side's own search matrix (side 0's win probability over its node's menus),
+/// the belief average over the completions of the other side's bench its game was solved over
+/// (`solve_asks`: side s's game reads the jobs of side 1 - s, weighted as `solve` weighs them).
+/// A side whose node answered no matrices (another executable's) gives none.
+fn side_matrices(
+    answer: &Value,
+    foe_answer: Option<&Value>,
+    shape: Option<&[([Vec<String>; 2], [bool; 2]); 2]>,
+    lists: [&Vec<Item>; 2],
+) -> Vec<crate::aivat::QMat> {
+    let Some(shape) = shape else { return Vec::new() };
+    (0..2)
+        .filter_map(|s| {
+            let source = if s == 1 { foe_answer.unwrap_or(answer) } else { answer };
+            side_q(source, &shape[s].0, shape[s].1, s, lists)
+        })
+        .collect()
+}
+
+fn side_q(answer: &Value, menus: &[Vec<String>; 2], jobs: [bool; 2], side: usize, lists: [&Vec<Item>; 2]) -> Option<crate::aivat::QMat> {
+    let flat = f64s(answer.get("matrices")?).ok()?;
+    let cells = menus[0].len() * menus[1].len();
+    let count = [0, 1].map(|k| if jobs[k] { lists[k].len() } else { 0 });
+    if cells == 0 || flat.len() != (count[0] + count[1]) * cells {
+        return None;
+    }
+    let other = 1 - side;
+    let first = if other == 0 { 0 } else { count[0] };
+    let items = lists[other];
+    let total: f64 = items.iter().map(|i| i.weight).sum();
+    if count[other] == 0 || !(total > 0.0) {
+        return None;
+    }
+    let mut values = vec![0.0f64; cells];
+    for (k, item) in items.iter().enumerate() {
+        let block = &flat[(first + k) * cells..(first + k + 1) * cells];
+        for (v, x) in values.iter_mut().zip(block) {
+            *v += item.weight * x;
+        }
+    }
+    for v in &mut values {
+        *v /= total;
+    }
+    Some(crate::aivat::QMat { rows: menus[0].clone(), cols: menus[1].clone(), values })
 }
 
 /// The slots of a side's bench that are hidden (`node_of`'s `hidden`), from its completions.
@@ -693,6 +780,9 @@ struct Decided {
     notes: Value,
     used: [Option<(usize, Vec<String>)>; 2],
     side_seconds: [f64; 2],
+    /// With AIVAT: each side's node's two menus (the rows and columns of its matrices) and the
+    /// sides whose completions were its jobs. None without AIVAT.
+    q_shape: Option<[([Vec<String>; 2], [bool; 2]); 2]>,
 }
 
 fn checked(answer: &Value, mega_from_slots: bool) -> Result<(), Handoff> {
@@ -714,6 +804,7 @@ fn decide_joint(
     base: &Value,
     pos: &Position,
     lists: [&Vec<Item>; 2],
+    want_q: bool,
 ) -> Result<Decided, Handoff> {
     let mut lapped = lap_start();
     let node = node_of(base, pos, lists);
@@ -728,6 +819,10 @@ fn decide_joint(
     let (own_strategy, own_value) = solved_side(&answer, 0).map_err(Handoff::of)?;
     let (foe_strategy, foe_value) = solved_side(&answer, 1).map_err(Handoff::of)?;
     let notes = answer["unmodelled"].clone();
+    let q_shape = want_q.then(|| {
+        let menus = [choices(&kept[0]), choices(&kept[1])];
+        [(menus.clone(), JOINT.jobs), (menus, JOINT.jobs)]
+    });
     Ok(Decided {
         kept,
         own_strategy,
@@ -739,6 +834,7 @@ fn decide_joint(
         notes,
         used: node.used,
         side_seconds: [0.0, 0.0],
+        q_shape,
     })
 }
 
@@ -754,6 +850,7 @@ fn decide_sides(
     sides: &[SideNode; 2],
     pos: &Position,
     lists: [&Vec<Item>; 2],
+    want_q: bool,
 ) -> Result<Decided, Handoff> {
     let same_leaf = sides[0].leaf_key() == sides[1].leaf_key();
     let mut first_menus: Option<(Value, [Vec<legal::SideAct>; 2])> = None;
@@ -761,6 +858,7 @@ fn decide_sides(
     let mut used = [None, None];
     let mut notes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut side_seconds = [0.0f64; 2];
+    let mut q_shape: Vec<([Vec<String>; 2], [bool; 2])> = Vec::new();
     for s in 0..2 {
         let started = Instant::now();
         let side = &sides[s];
@@ -823,6 +921,9 @@ fn decide_sides(
             }
         }
         side_seconds[s] = started.elapsed().as_secs_f64();
+        if want_q {
+            q_shape.push(([choices(&mine[0]), choices(&mine[1])], jobs));
+        }
         let [ours, theirs] = mine;
         solved.push((if s == 0 { ours } else { theirs }, strategy, value, answer));
     }
@@ -839,6 +940,7 @@ fn decide_sides(
         notes: json!(notes),
         used,
         side_seconds,
+        q_shape: q_shape.try_into().ok(),
     })
 }
 

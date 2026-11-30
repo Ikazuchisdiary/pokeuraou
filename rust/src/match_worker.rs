@@ -51,6 +51,10 @@ const PER_GAME: &[&str] = &[
     "gameIndex", "pool",
 ];
 
+/// The keys a record carries only when its run asked for them, filled per game here: `aivat` (the
+/// game's AIVAT terms, Phase 2-B), last in the template so `sprt.fields_of_line`'s tail holds it.
+const PER_GAME_OPTIONAL: &[&str] = &["aivat"];
+
 /// One arm of the board.
 struct Arm {
     name: String,
@@ -79,6 +83,10 @@ struct Stats {
     split: u64,
     replacements: u64,
     selfswitches: u64,
+    /// With AIVAT: the games corrected, and the seconds and the reference leaf's rows they took.
+    aivat_games: u64,
+    aivat_seconds: f64,
+    aivat_leaves: u64,
     /// Per arm: the selection it drew by, and the belief it held (the echo).
     selections: [HashMap<&'static str, u64>; 2],
 }
@@ -203,6 +211,43 @@ fn run(args: &[String]) -> Result<(), String> {
     // `--keyed-rng`: each turn's draws from streams of their own (`playgame`'s `KeyedRng`), so
     // the two seats of a game share them turn by turn. Absent: the one generator, as before.
     let keyed_rng = config.get("keyedRng").and_then(Value::as_bool).unwrap_or(false);
+    // Phase 2-B `--aivat`: the reference leaf of the chance term (the other arm's unless the config
+    // names a server) on a block and a connection of its own, so neither arm's requests change.
+    let aivat = match config.get("aivat").filter(|a| !a.is_null()) {
+        None => None,
+        Some(block) => {
+            let k = match block.get("server").and_then(Value::as_u64) {
+                Some(k) => k as usize,
+                None => arms[1].leaf,
+            };
+            let mut server = servers.get(k).ok_or("`aivat.server` is not a server")?.clone();
+            let bytes = config["servers"][k]["bytes"].as_u64().ok_or("a server without bytes")? as usize;
+            let shared = Shared::create(&format!("pokeuraou_b{pid}_{stamp:x}_aivat"), bytes)
+                .ok_or("could not create the AIVAT leaf's block")?;
+            server["shm"] = json!(shared.name());
+            server["bytes"] = json!(shared.capacity());
+            blocks.push(shared);
+            let samples = block.get("samples").and_then(Value::as_u64).unwrap_or(8);
+            if samples == 0 {
+                return Err("`aivat.samples` is at least 1".into());
+            }
+            let chance = block.get("chance").and_then(Value::as_str).unwrap_or("mc").to_string();
+            let evaluator = arms
+                .iter()
+                .find(|a| a.leaf == k)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| servers[k]["model"].as_str().unwrap_or_default().to_string());
+            for template in &templates {
+                if !template.iter().any(|(key, _)| PER_GAME_OPTIONAL.contains(&key.as_str())) {
+                    return Err("the config asks for AIVAT but the record template has no `aivat`".into());
+                }
+            }
+            Some(Aivat { server, samples, chance, evaluator })
+        }
+    };
+    if aivat.is_none() && templates.iter().any(|t| t.iter().any(|(key, _)| PER_GAME_OPTIONAL.contains(&key.as_str()))) {
+        return Err("the record template has `aivat` but the config asks for no AIVAT".into());
+    }
     let ctx = Run {
         reg: &reg,
         encoder: &encoder,
@@ -220,6 +265,7 @@ fn run(args: &[String]) -> Result<(), String> {
         epsilon,
         temperature,
         keyed_rng,
+        aivat: aivat.as_ref(),
     };
 
     let mut queue = match arg(args, "--queue") {
@@ -245,6 +291,15 @@ fn run(args: &[String]) -> Result<(), String> {
         teams.len(),
         if keyed_rng { "keyed" } else { "sequential" }
     );
+    if let Some(a) = &aivat {
+        eprintln!(
+            "  AIVAT: reference leaf {} ({}), {} chance, {} samples a turn",
+            a.evaluator,
+            a.server["model"].as_str().unwrap_or("?"),
+            a.chance,
+            a.samples
+        );
+    }
     for (k, arm) in arms.iter().enumerate() {
         eprintln!(
             "  {} arm: leaf {} ({}) / width {} / selection {} / belief {}{}",
@@ -323,6 +378,16 @@ struct Run<'a> {
     epsilon: f64,
     temperature: f64,
     keyed_rng: bool,
+    aivat: Option<&'a Aivat>,
+}
+
+/// The run's AIVAT settings (`--aivat`): the reference leaf's server block (its own block), the
+/// samples a turn, the chance rule and the reference's name.
+struct Aivat {
+    server: Value,
+    samples: u64,
+    chance: String,
+    evaluator: String,
 }
 
 /// A solve read with the seat-0 team as the row player (`SolvedSelections.entry`, `transposed`).
@@ -572,6 +637,16 @@ fn play_one(ctx: &Run, index: u64, number: u64, compact: bool, stats: &mut Stats
         // Keyed by the game, not the seat: both seats of the game draw turn t from the same streams.
         play["keyed"] = json!({ "seed": ctx.seed, "game": game_index });
     }
+    if let Some(a) = ctx.aivat {
+        // Keyed by the game index (not the seat, not this worker's `number`): identical arms then
+        // draw the same samples in both seats and a null pair corrects to exactly 1/2.
+        play["aivat"] = json!({
+            "server": a.server,
+            "samples": a.samples,
+            "chance": a.chance,
+            "seed": [ctx.seed, game_index],
+        });
+    }
     let played = crate::playgame::play_game(reg, ctx.encoder, &play);
     if let Some(fault) = played.get("fault") {
         return Err(format!("playGame: {fault}"));
@@ -654,6 +729,21 @@ fn play_one(ctx: &Run, index: u64, number: u64, compact: bool, stats: &mut Stats
         }
     }
     let turns = played["turns"].as_i64().unwrap_or(0);
+    let aivat_block = match ctx.aivat {
+        None => Value::Null,
+        Some(a) => {
+            let mut block = played.get("aivat").cloned().ok_or("playGame answered no `aivat`")?;
+            stats.aivat_games += 1;
+            stats.aivat_seconds += block["seconds"].as_f64().unwrap_or(0.0);
+            stats.aivat_leaves += block["leaves"].as_u64().unwrap_or(0);
+            let mut first = serde_json::Map::new();
+            first.insert("evaluator".into(), json!(a.evaluator));
+            if let Some(map) = block.as_object_mut() {
+                first.append(map);
+            }
+            Value::Object(first)
+        }
+    };
     let tested_won = if which == 0 { outcome > 0.5 } else { outcome < 0.5 };
     stats.seats[which].0 += u64::from(tested_won);
     stats.seats[which].1 += 1;
@@ -696,6 +786,7 @@ fn play_one(ctx: &Run, index: u64, number: u64, compact: bool, stats: &mut Stats
             "endReason" => json!(end_reason),
             "decisions" => Value::Array(std::mem::take(&mut decisions)),
             "gameIndex" => json!(game_index),
+            "aivat" if ctx.aivat.is_some() => aivat_block.clone(),
             _ => fixed.clone(),
         };
         pairs.push((key.as_str(), value.to_string()));
@@ -769,5 +860,14 @@ fn report(ctx: &Run, stats: &Stats, label: &str, elapsed: f64, out: Option<&str>
         stats.waited,
         crate::candidate_exe::ASKED.load(std::sync::atomic::Ordering::Relaxed),
     );
+    if ctx.aivat.is_some() {
+        eprintln!(
+            "  aivat: {} games, {:.2}s ({:.1} ms a game), {} reference rows",
+            stats.aivat_games,
+            stats.aivat_seconds,
+            1e3 * stats.aivat_seconds / stats.aivat_games.max(1) as f64,
+            stats.aivat_leaves
+        );
+    }
     Ok(())
 }

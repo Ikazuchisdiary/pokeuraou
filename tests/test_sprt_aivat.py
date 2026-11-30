@@ -389,3 +389,132 @@ def test_the_calibration_is_near_the_registered_rates_on_normal_pairs() -> None:
                                        cap=3000, rng=np.random.default_rng(2))
     assert rates[30]["alpha"] < 0.10 and rates[30]["beta"] < 0.10
     assert rates[0]["alpha"] + rates[0]["beta"] > rates[30]["alpha"] + rates[30]["beta"]
+
+
+# ------------------------------------------------------------------ match_queue (Part 2)
+
+
+@pytest.fixture
+def pool_file(tmp_path: Path) -> str:
+    from .test_poolplay import _variants, _write_pool
+
+    return str(_write_pool(tmp_path / "pool.json", _variants()))
+
+
+def _queue(monkeypatch, out: Path, pool: str, *argv: str):  # noqa: ANN001, ANN202
+    """`match_queue.main` with stand-in servers and workers: (exit code, the `pool_match.py`
+    command that wrote the worker config or None, the monitor or None)."""
+    import subprocess
+    import sys
+
+    from pokeuraou import rustnet
+
+    match_queue = load_tool("match_queue")
+    seen: dict = {}
+
+    def fake_run_workers(indices, build, *, monitor, **kwargs) -> int:  # noqa: ANN001, ANN003
+        seen["monitor"] = monitor
+        return 0
+
+    def fake_config(command, **_kwargs):  # noqa: ANN001, ANN202
+        seen["command"] = list(command)
+        Path(command[command.index("--rust-config") + 1]).write_bytes(b'{"k": 1}\n')
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(match_queue, "run_workers", fake_run_workers)
+    monkeypatch.setattr(rustnet, "server_command", lambda *args, **kwargs: [
+        sys.executable, "-c", "print('127.0.0.1:1', flush=True)"])
+    monkeypatch.setattr(match_queue.subprocess, "run", fake_config)
+    monkeypatch.setattr(sys, "argv", [
+        "match_queue.py", "--out", str(out), "--value", "a.pt", "--baseline", "b-s3.pt",
+        "--pool", pool, "--hide-bench", "--servers", "1", "--games", "4", *argv, "--"])
+    with pytest.raises(SystemExit) as ended:
+        match_queue.main()
+    return ended.value.code, seen.get("command"), seen.get("monitor")
+
+
+def _tail(command: list[str]) -> list[str]:
+    """The five flags before `--rust-config`, where `match_queue` puts `--aivat`'s."""
+    return command[command.index("--rust-config") - 5:command.index("--rust-config")]
+
+
+def test_match_queue_without_aivat_asks_the_workers_for_nothing_new(monkeypatch, tmp_path: Path,
+                                                                    pool_file: str) -> None:  # noqa: ANN001
+    code, command, monitor = _queue(monkeypatch, tmp_path / "o", pool_file, "--sprt", "0", "10")
+    assert code == 0 and not any(part.startswith("--aivat") for part in command)
+    assert monitor.shadow is None and monitor.drive == "trinomial"
+    assert "aivat" not in json.loads((tmp_path / "o" / "sprt.json").read_bytes())
+    assert '"aivat"' not in (tmp_path / "o" / "run.json").read_bytes().decode()
+
+
+def test_match_queue_aivat_is_a_shadow_beside_the_trinomial_test(monkeypatch, tmp_path: Path,
+                                                                 pool_file: str) -> None:  # noqa: ANN001
+    code, command, monitor = _queue(monkeypatch, tmp_path / "o", pool_file, "--sprt", "0", "10", "--aivat")
+    assert code == 0
+    assert _tail(command) == ["--aivat", "--aivat-samples", "8", "--aivat-chance", "mc"]
+    assert isinstance(monitor.shadow, sprt.NormalSprt) and monitor.drive == "trinomial"
+    registered = monitor.shadow.registration()
+    assert registered["samples"] == 8 and registered["referenceLeaf"] == "b"
+    assert registered["burnIn"] == sprt.AIVAT_BURN_IN and registered["qSource"] == "search"
+    state = json.loads((tmp_path / "o" / "sprt.json").read_bytes())
+    assert state["aivat"]["drive"] == "trinomial" and state["aivat"]["registered"]["samples"] == 8
+    manifest = json.loads((tmp_path / "o" / "run.json").read_bytes())
+    assert json.dumps(manifest).count('"drive": "shadow"') == 1
+    # Without a test the records still carry the terms: no monitor, the workers asked alike.
+    code, command, monitor = _queue(monkeypatch, tmp_path / "n", pool_file, "--aivat",
+                                    "--aivat-samples", "3", "--aivat-chance", "exact")
+    assert code == 0 and monitor is None
+    assert "--aivat" in command and command[command.index("--aivat-samples") + 1] == "3"
+    assert command[command.index("--aivat-chance") + 1] == "exact"
+
+
+def test_match_queue_sprt_aivat_drives_the_stop_and_promote_refuses_it(monkeypatch, tmp_path: Path,
+                                                                       pool_file: str) -> None:  # noqa: ANN001
+    from pokeuraou import shipped
+
+    code, command, monitor = _queue(monkeypatch, tmp_path / "d", pool_file, "--gate", "value",
+                                    "--sprt-aivat", "--aivat-samples", "4")
+    assert code == 0 and "--aivat" in command and monitor.drive == "aivat"
+    assert monitor.shadow.registration()["samples"] == 4
+    promote = load_tool("promote")
+    elo0, elo1, alpha, _beta = shipped.gate_params("value")
+    gate = {"elo0": elo0, "elo1": elo1, "alpha": alpha}
+    record = tmp_path / "d" / "sprt.json"
+    state = json.loads(record.read_bytes())
+    state["decision"] = "H1"
+    record.write_bytes(json.dumps(state).encode())
+    with pytest.raises(promote.Refused, match="aivat.drive"):
+        promote.check_gate("value", gate, record)
+    # The control: the same record from a shadow run passes on the trinomial decision.
+    code, _, _ = _queue(monkeypatch, tmp_path / "s", pool_file, "--gate", "value", "--aivat")
+    shadow_record = tmp_path / "s" / "sprt.json"
+    state = json.loads(shadow_record.read_bytes())
+    state["decision"] = "H1"
+    shadow_record.write_bytes(json.dumps(state).encode())
+    assert promote.check_gate("value", gate, shadow_record)["aivat"]["drive"] == "trinomial"
+
+
+@pytest.mark.parametrize("flags", [
+    ["--sprt-aivat"], ["--aivat-samples", "4"], ["--aivat-chance", "exact"],
+    ["--aivat", "--aivat-samples", "0"],
+])
+def test_match_queue_refuses_aivat_flags_without_what_they_need(monkeypatch, tmp_path: Path,
+                                                                pool_file: str, flags) -> None:  # noqa: ANN001
+    code, command, _ = _queue(monkeypatch, tmp_path / "o", pool_file, *flags)
+    assert code == 2 and command is None
+
+
+def test_match_queue_resume_keeps_the_aivat_registration(monkeypatch, tmp_path: Path,
+                                                         pool_file: str) -> None:  # noqa: ANN001
+    out = tmp_path / "o"
+    code, _, _ = _queue(monkeypatch, out, pool_file, "--sprt", "0", "10", "--aivat")
+    assert code == 0
+    before = (out / "sprt.json").read_bytes()
+    for flags, why in ((["--aivat", "--aivat-samples", "4"], "aivat test"),
+                       ([], "aivat: registered, now off"),
+                       (["--sprt-aivat"], "drive")):
+        code, command, _ = _queue(monkeypatch, out, pool_file, "--sprt", "0", "10", *flags, "--resume")
+        assert why in str(code) and command is None, (flags, code)
+        assert (out / "sprt.json").read_bytes() == before
+    code, command, monitor = _queue(monkeypatch, out, pool_file, "--sprt", "0", "10", "--aivat", "--resume")
+    assert code == 0 and monitor.shadow is not None
