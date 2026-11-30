@@ -56,7 +56,7 @@ openmp.quiet_wait()
 
 import numpy as np  # noqa: E402
 
-from pokeuraou import analysis, humanplay  # noqa: E402
+from pokeuraou import analysis, humanplay, shipped  # noqa: E402
 from pokeuraou import rankedposition as rp  # noqa: E402
 from pokeuraou.actions import MoveAction, SwitchAction, side_actions  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
@@ -319,10 +319,10 @@ def best(a: dict) -> tuple:
 def load_analyzer(args):  # noqa: ANN001, ANN201
     import ranked_entry
 
-    reg = load_pool(args.data / "pool" / "regmc-matchupweb.json").reg
+    reg = load_pool(args.data / "pool" / f"{shipped.DEFAULT_POOL}.json").reg
     register_mega_stones(reg)
-    values = [args.data / "models" / m for m in ("value-mc7.pt", "value-mc7-s1.pt")]
-    q_path = args.data / "models" / "q-mc6.pt"
+    values = [args.data / shipped.data_relative(m) for m in shipped.DEFAULT_VALUE]
+    q_path = args.data / shipped.data_relative(shipped.DEFAULT_Q)
     say = lambda t: print(t, file=sys.stderr)  # noqa: E731
     # IKA-460: the leaf is the Rust inference server's (it needs a CUDA card).
     address = humanplay.inference_address_or_start(None, reg, values, q_path, say)
@@ -363,7 +363,7 @@ def choose_positions(reg, records: list[Path], count: int, seed: int, pool) -> l
 
 def run(args) -> None:  # noqa: ANN001
     reg, analyzer = load_analyzer(args)
-    pool = load_pool(args.data / "pool" / "regmc-matchupweb.json")
+    pool = load_pool(args.data / "pool" / f"{shipped.DEFAULT_POOL}.json")
     prior_all = FieldPrior.load(reg, args.data)
     files = sorted(args.records.glob("games-worker*.jsonl"))
     chosen = choose_positions(reg, files, args.positions, args.seed, pool)
@@ -500,8 +500,8 @@ def flatten(form: dict, prefix: str = "") -> dict[str, object]:
 def inputs(args) -> None:  # noqa: ANN001
     """How much a person types: the fields that changed from one turn's form to the next (the
     form carries the rest over), over the recorded games' turns, against the fields in a form."""
-    reg = load_pool(args.data / "pool" / "regmc-matchupweb.json").reg
-    pool = load_pool(args.data / "pool" / "regmc-matchupweb.json")
+    reg = load_pool(args.data / "pool" / f"{shipped.DEFAULT_POOL}.json").reg
+    pool = load_pool(args.data / "pool" / f"{shipped.DEFAULT_POOL}.json")
     pools = {pool.id: pool}
     refused: dict[str, int] = defaultdict(int)
     changes: list[int] = []

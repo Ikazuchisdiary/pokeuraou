@@ -1,0 +1,14 @@
+{
+  "regulation": "gen9championsvgc2026regmc",
+  "value": [
+    "data/models/value-mc7.pt",
+    "data/models/value-mc7-s1.pt"
+  ],
+  "q": "data/models/q-mc6.pt",
+  "pool": "regmc-matchupweb",
+  "expandedPool": "pool120",
+  "gates": {
+    "value": { "elo0": 0.0, "elo1": 10.0, "alpha": 0.05, "beta": 0.05 },
+    "q": { "elo0": -10.0, "elo1": 0.0, "alpha": 0.05, "beta": 0.05 }
+  }
+}

@@ -1,0 +1,225 @@
+"""Promote a model that passed its adoption gate into `data/models/` and `configs/shipped.json`.
+
+The gate is the SPRT of `configs/shipped.json` for the model's kind (`gates.value` or
+`gates.q`), run by `tools/match_queue.py --gate KIND`. A promotion needs that run's
+`sprt.json` to say H1 under a test at least as strict as the gate (elo0 and elo1 no lower,
+alpha no higher), and the run not to have been stopped by a failed worker (`workers.json`).
+
+    uv run python tools/promote.py --kind value --model a.pt a-s1.pt --name value-mc8 \\
+        --sprt data/matches/gate-mc8                # dry run: prints what it would do
+    uv run python tools/promote.py ... --apply      # copies and rewrites configs/shipped.json
+
+`--force` skips the gate (for a registry repair, not a promotion). Nothing is overwritten: a
+destination that exists with other bytes stops the promotion.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from pokeuraou import shipped  # noqa: E402
+from pokeuraou.workqueue import RUN_RECORD  # noqa: E402
+
+KINDS = ("value", "q")
+
+
+class Refused(Exception):
+    """The promotion is refused; the message says why."""
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def destinations(kind: str, models: list[Path], models_dir: Path, name: str | None) -> list[Path]:
+    """Where each model goes: `NAME.pt`, then `NAME-s1.pt`, `NAME-s2.pt`... for the seeds of a
+    value ensemble; the source file names when no name is given."""
+    if name is None:
+        targets = [models_dir / model.name for model in models]
+    else:
+        stem = name[:-3] if name.endswith(".pt") else name
+        targets = [models_dir / (f"{stem}.pt" if i == 0 else f"{stem}-s{i}.pt")
+                   for i in range(len(models))]
+    if len({t.name for t in targets}) != len(targets):
+        raise Refused(f"two models would land on the same file: {[t.name for t in targets]}")
+    return targets
+
+
+def registry_path(path: Path) -> str:
+    """A model path as the registry keeps it: relative to the repository, POSIX separators."""
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
+def sprt_record(path: Path) -> Path:
+    path = Path(path)
+    return path / "sprt.json" if path.is_dir() else path
+
+
+def check_gate(kind: str, gate: dict[str, Any], record_path: Path) -> dict[str, Any]:
+    """The `sprt.json` at `record_path`, if it passes `gate`; `Refused` otherwise."""
+    if not record_path.exists():
+        raise Refused(f"no SPRT record at {record_path}")
+    state = json.loads(record_path.read_bytes().decode("utf-8"))
+    decision = state.get("decision")
+    if decision != "H1":
+        raise Refused(f"{record_path}: decision {decision!r}, not H1 -- the gate was not passed")
+    registered = state.get("registered") or {}
+    try:
+        elo0, elo1 = float(registered["elo0"]), float(registered["elo1"])
+        alpha = float(registered["alpha"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise Refused(f"{record_path}: no registered elo0/elo1/alpha ({error!r})") from error
+    eps = 1e-9
+    weaker = []
+    if elo0 < float(gate["elo0"]) - eps:
+        weaker.append(f"elo0 {elo0:+g} below the gate's {float(gate['elo0']):+g}")
+    if elo1 < float(gate["elo1"]) - eps:
+        weaker.append(f"elo1 {elo1:+g} below the gate's {float(gate['elo1']):+g}")
+    if alpha > float(gate["alpha"]) + eps:
+        weaker.append(f"alpha {alpha:g} above the gate's {float(gate['alpha']):g}")
+    if weaker:
+        raise Refused(f"{record_path}: the registered test is weaker than the {kind} gate: "
+                      + "; ".join(weaker))
+    run_record = record_path.parent / RUN_RECORD
+    if run_record.exists():
+        run = json.loads(run_record.read_bytes().decode("utf-8"))
+        if run.get("stoppedForFailures"):
+            raise Refused(f"{run_record}: the run stopped for failed workers "
+                          f"({run['stoppedForFailures']}); its decision is not an answer")
+    return state
+
+
+def plan(args: argparse.Namespace) -> dict[str, Any]:
+    """Everything the promotion would do, checked; nothing written."""
+    models = [Path(m) for m in args.model]
+    missing = [str(m) for m in models if not m.is_file()]
+    if missing:
+        raise Refused(f"no such model file: {missing}")
+    if args.kind == "q" and len(models) != 1:
+        raise Refused(f"a q promotion is one model, got {len(models)}")
+    registry = shipped.load_shipped(args.shipped_file)
+    gates = registry["gates"]
+    if args.kind not in gates:
+        raise Refused(f"{args.shipped_file or shipped.SHIPPED_PATH} has no {args.kind!r} gate")
+    state = None
+    if args.force:
+        verdict = "skipped (--force)"
+    else:
+        if args.sprt is None:
+            raise Refused("--sprt is required unless --force")
+        state = check_gate(args.kind, gates[args.kind], sprt_record(args.sprt))
+        verdict = (f"H1 after {state.get('pairs')} pairs, LLR {float(state.get('llr', 0.0)):+.3f}, "
+                   f"registered ({state['registered']['elo0']:+g}, {state['registered']['elo1']:+g})")
+    targets = destinations(args.kind, models, Path(args.models_dir), args.name)
+    copies = []
+    for source, target in zip(models, targets, strict=True):
+        digest = sha256(source)
+        same_file = target.exists() and source.resolve() == target.resolve()
+        if target.exists() and not same_file:
+            existing = sha256(target)
+            if existing != digest:
+                raise Refused(f"{target} exists with other bytes (sha256 {existing[:16]}...): "
+                              "choose another --name")
+        copies.append({"source": source, "target": target, "sha256": digest,
+                       "copy": not target.exists()})
+    entry: str | list[str]
+    paths = [registry_path(c["target"]) for c in copies]
+    entry = paths if args.kind == "value" else paths[0]
+    updated = dict(registry)
+    updated[args.kind] = entry
+    return {"registry": registry, "updated": updated, "copies": copies, "verdict": verdict,
+            "state": state}
+
+
+def _copy(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    shutil.copy2(source, temporary)
+    os.replace(temporary, target)
+
+
+def apply(args: argparse.Namespace, done: dict[str, Any]) -> None:
+    shipped_file = Path(args.shipped_file or shipped.SHIPPED_PATH)
+    if args.backup_dir is not None:
+        backup = Path(args.backup_dir)
+        backup.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(shipped_file, backup / f"{shipped_file.stem}.before.json")
+        for copy in done["copies"]:
+            _copy(copy["source"], backup / copy["target"].name)
+    for copy in done["copies"]:
+        if copy["copy"]:
+            _copy(copy["source"], copy["target"])
+        if sha256(copy["target"]) != copy["sha256"]:
+            raise Refused(f"{copy['target']}: the copy's sha256 differs from its source")
+    shipped.save_shipped(done["updated"], shipped_file)
+
+
+def report(args: argparse.Namespace, done: dict[str, Any]) -> str:
+    lines = [f"promote {args.kind}: SPRT {done['verdict']}"]
+    for copy in done["copies"]:
+        action = "copy" if copy["copy"] else "already there"
+        lines.append(f"  {copy['source']} -> {copy['target']} ({action})")
+        lines.append(f"    sha256 {copy['sha256']}")
+    before = done["registry"][args.kind]
+    lines.append(f"  shipped {args.kind}: {json.dumps(before)} -> "
+                 f"{json.dumps(done['updated'][args.kind])}")
+    if args.backup_dir is not None:
+        lines.append(f"  backup: {args.backup_dir}")
+    lines.append("  applied" if args.apply else "  dry run: nothing written (pass --apply)")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--kind", choices=KINDS, required=True)
+    ap.add_argument("--model", nargs="+", required=True, help="the model file(s) to promote")
+    ap.add_argument("--sprt", type=Path, default=None,
+                    help="the gate match's directory (or its sprt.json); required unless --force")
+    ap.add_argument("--name", default=None,
+                    help="destination stem under --models-dir: value-mc8 -> value-mc8.pt, "
+                    "value-mc8-s1.pt; default keeps the source file names")
+    ap.add_argument("--backup-dir", type=Path, default=None,
+                    help="also copy the models and the previous registry here")
+    ap.add_argument("--apply", action="store_true",
+                    help="copy and rewrite the registry; without it this is a dry run")
+    ap.add_argument("--force", action="store_true", help="skip the SPRT gate check")
+    ap.add_argument("--shipped-file", type=Path, default=None,
+                    help="the registry (default configs/shipped.json)")
+    ap.add_argument("--models-dir", type=Path, default=ROOT / "data" / "models")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        done = plan(args)
+        if args.apply:
+            apply(args, done)
+    except Refused as error:
+        print(f"promote refused: {error}", file=sys.stderr)
+        return 1
+    print(report(args, done))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

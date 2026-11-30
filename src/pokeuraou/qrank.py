@@ -42,6 +42,7 @@ from typing import Any
 import numpy as np
 
 from . import portlp, timing
+from . import shipped as _shipped
 from .actions import SideAction
 from .position import Position
 from .regulation import Regulation
@@ -504,7 +505,8 @@ def add_q_flags(ap: Any) -> None:  # noqa: ANN401 - an ArgumentParser
 #: q-mc3 from IKA-402, q-mc2 from IKA-400, q-mc0, IKA-274 stage 3, before it). What a
 #: q fill ranks by when no Q is named, in generation, on the board and in human play
 #: (IKA-338; `search.SHIPPED_RANK_FILL`).
-DEFAULT_Q = "data/models/q-mc6.pt"
+#: Read from `configs/shipped.json` (`pokeuraou.shipped`).
+DEFAULT_Q = _shipped.DEFAULT_Q
 
 
 def default_q() -> Path:

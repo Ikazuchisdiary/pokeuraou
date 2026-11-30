@@ -44,12 +44,14 @@ import json
 import math
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from .atomicfile import json_bytes, write_bytes_atomic
 
 #: What a pair can score for the tested arm: lost both seats, split them, won both.
 PAIR_SCORES = (0.0, 0.5, 1.0)
@@ -478,11 +480,28 @@ class StopWhenDecided:
         self.skipped = 0
         self.trail: list[float] = []
         self.stopped_at: int | None = None
+        #: Seat indices an earlier run of the same match resolved (`consume_existing`): a
+        #: resumed run's queue only knows the indices it hands out itself.
+        self.prior_resolved: set[int] = set()
+        #: The `configs/shipped.json` gate the test was registered from, if any.
+        self.gate: str | None = None
 
     def __call__(self, queue: Any) -> str | None:  # noqa: ANN401 - a workqueue.WorkQueue
         if self.stopped_at is not None:
             return None
         resolved = queue.resolved()
+        if self.prior_resolved:
+            resolved = resolved | self.prior_resolved
+        before = self.next_game
+        reason = self._advance(resolved)
+        if reason is None and self.next_game != before:
+            # Live progress: sprt.json follows the run, not only its registration and end.
+            self.save()
+        return reason
+
+    def _advance(self, resolved: set[int]) -> str | None:
+        """Consumes every pair whose two seats are in `resolved`, in game-index order, up to
+        the first decision. Returns the stop's reason, or None."""
         self.tail.poll()
         while 2 * self.next_game in resolved and 2 * self.next_game + 1 in resolved:
             score = self.tail.pair(self.next_game)
@@ -503,10 +522,49 @@ class StopWhenDecided:
                 )
         return None
 
+    def matches_registration(self, existing: dict[str, Any]) -> list[str]:
+        """The registered parameters of an earlier `state()` that differ from this test's.
+        Empty when the earlier run registered the same test."""
+        registered = existing.get("registered") or {}
+        mine = self.test.registration()
+        return [
+            f"{key}: registered {registered.get(key)!r}, now {mine[key]!r}"
+            for key in ("elo0", "elo1", "alpha", "beta")
+            if registered.get(key) is None
+            or not math.isclose(float(registered[key]), float(mine[key]), rel_tol=0.0,
+                                abs_tol=1e-12)
+        ]
+
+    def load_existing(self, existing: dict[str, Any]) -> None:
+        """Checks that an earlier run's `sprt.json` registered this same test; raises
+        ValueError otherwise. A test is fixed before its first game, so a resume may not
+        change it."""
+        differences = self.matches_registration(existing)
+        if differences:
+            raise ValueError(
+                "the existing sprt.json registered another test ("
+                + "; ".join(differences) + "): a resume continues the registered test"
+            )
+
+    def consume_existing(self, resolved: Iterable[int]) -> str | None:
+        """Replays the pairs an earlier run of this match already resolved, in game-index
+        order, before the resumed queue starts. `resolved` is the seat indices whose records
+        are on disk. Returns the stop's reason if the replay already decides."""
+        if self.stopped_at is not None:
+            return None
+        self.prior_resolved = set(resolved)
+        reason = self._advance(self.prior_resolved)
+        if reason is None:
+            self.save()
+        return reason
+
     def state(self) -> dict[str, Any]:
         lost, split, won = self.test.counts
+        registered = self.test.registration()
+        if self.gate is not None:
+            registered["gate"] = self.gate
         return {
-            "registered": self.test.registration(),
+            "registered": registered,
             "decision": self.test.decision,
             "pairs": self.test.pairs,
             "games": 2 * self.test.pairs,
@@ -521,7 +579,7 @@ class StopWhenDecided:
 
     def save(self) -> None:
         if self.record is not None:
-            self.record.write_text(json.dumps(self.state(), indent=1) + "\n", encoding="utf-8")
+            write_bytes_atomic(self.record, json_bytes(self.state(), indent=1))
 
 
 __all__ = [

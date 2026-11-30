@@ -66,7 +66,7 @@ from pokeuraou import openmp  # noqa: E402
 
 openmp.quiet_wait()  # before anything loads torch (IKA-360)
 
-from pokeuraou import analysis, humanplay, liveview, qrank  # noqa: E402
+from pokeuraou import analysis, humanplay, liveview, qrank, shipped  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.deepen import MAX_LEVELS  # noqa: E402
 from pokeuraou.hidden import DEFAULT_BENCH_DROP, parse_bench_drop  # noqa: E402
@@ -82,7 +82,7 @@ from pokeuraou.teams import load_roster  # noqa: E402
 #: value-mc4bindauxx2 from IKA-430, value-mc4stx2 from IKA-427,
 #: value-mc4x2 from IKA-409, value-mc3x2 from IKA-402/405,
 #: value-mc2x2 from IKA-400, value-mc1x2 from IKA-346, value-mc0x2 before it).
-DEFAULT_VALUE = ("data/models/value-mc7.pt", "data/models/value-mc7-s1.pt")
+DEFAULT_VALUE = shipped.DEFAULT_VALUE
 #: Where the Q that q-nocover ranks by is looked for when --q-model is not given: the same
 #: file generation and the board rank by (IKA-338). Without it the menus fall back, with a
 #: note -- here, not in generation or on the board, which stop.

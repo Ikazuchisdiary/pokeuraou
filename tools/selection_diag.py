@@ -44,8 +44,12 @@ from typing import Any
 
 import numpy as np
 
-DEFAULT_POOL = "regmc-matchupweb"
-DEFAULT_VALUE = ("data/models/value-mc7.pt", "data/models/value-mc7-s1.pt")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from pokeuraou import shipped  # noqa: E402
+
+DEFAULT_POOL = shipped.DEFAULT_POOL
+DEFAULT_VALUE = shipped.DEFAULT_VALUE
 
 #: The `pool` object of a record, whatever scalar keys (id, sha256, pair) come before `teams`.
 _POOL_RE = re.compile(rb'"pool": \{[^{}\[\]]*?"teams": \["([0-9a-f]+)", "([0-9a-f]+)"\]')

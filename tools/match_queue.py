@@ -48,9 +48,111 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from pokeuraou import shipped  # noqa: E402
 from pokeuraou.benchflags import add_bench_flags, bench_argv, require_bench  # noqa: E402
-from pokeuraou.sprt import Sprt, StopWhenDecided  # noqa: E402
-from pokeuraou.workqueue import run_workers  # noqa: E402
+from pokeuraou.sprt import GAME_FILES, Sprt, StopWhenDecided, fields_of_line  # noqa: E402
+from pokeuraou.workqueue import RUN_RECORD, run_workers  # noqa: E402
+
+#: The files this driver's workers write their games to.
+WORKER_GAMES = "games-worker*.jsonl"
+
+
+class LineCounter:
+    """Complete non-blank lines in a directory's game files, read incrementally.
+
+    A match directory grows to gigabytes; each call reads only the bytes appended since the
+    last one, per file, and stops at the last newline so a half-written line is counted once
+    it is whole.
+    """
+
+    def __init__(self, directory: Path, pattern: str = WORKER_GAMES) -> None:
+        self.directory = Path(directory)
+        self.pattern = pattern
+        self._offsets: dict[Path, int] = {}
+        self._lines: dict[Path, int] = {}
+
+    def __call__(self) -> int:
+        for path in sorted(self.directory.glob(self.pattern)):
+            offset = self._offsets.get(path, 0)
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read()
+            end = chunk.rfind(b"\n")
+            if end < 0:
+                continue
+            body = chunk[:end]
+            self._lines[path] = self._lines.get(path, 0) + sum(
+                1 for line in body.split(b"\n") if line.strip())
+            self._offsets[path] = offset + end + 1
+        return sum(self._lines.values())
+
+
+def repair_torn_lines(directory: Path) -> list[tuple[Path, int]]:
+    """Cuts a torn last line (a worker killed mid-write) off every game file, keeping the
+    torn bytes beside it as `<name>.torn`, which no reader globs (as `queue_restart.py`).
+    Returns (file, bytes cut) for each file repaired."""
+    repaired = []
+    for pattern in GAME_FILES:
+        for path in sorted(Path(directory).glob(pattern)):
+            size = path.stat().st_size
+            if size == 0:
+                continue
+            with path.open("rb") as handle:
+                # The torn tail is shorter than the file; find the last newline from the end.
+                step = 1 << 20
+                position = size
+                last_newline = -1
+                handle.seek(size - 1)
+                if handle.read(1) == b"\n":
+                    continue
+                while position > 0 and last_newline < 0:
+                    start = max(0, position - step)
+                    handle.seek(start)
+                    block = handle.read(position - start)
+                    found = block.rfind(b"\n")
+                    if found >= 0:
+                        last_newline = start + found
+                    position = start
+                keep = last_newline + 1
+                handle.seek(keep)
+                torn = handle.read()
+            with path.with_name(path.name + ".torn").open("ab") as kept:
+                kept.write(torn)
+            os.truncate(path, keep)
+            repaired.append((path, len(torn)))
+    return repaired
+
+
+def completed_seats(directory: Path) -> set[int]:
+    """The seat indices (`2 * gameIndex + seat`) whose records are on disk. Records without
+    an index (runs from before 2026-09-19) are left out."""
+    done: set[int] = set()
+    for pattern in GAME_FILES:
+        for path in sorted(Path(directory).glob(pattern)):
+            with path.open("rb") as handle:
+                for line in handle:
+                    if not line.strip() or not line.endswith(b"\n"):
+                        continue
+                    _outcome, index, seat_label, seat_index = fields_of_line(line.rstrip(b"\r\n"))
+                    if index is None:
+                        continue
+                    if seat_index is None:
+                        seat_index = 0 if str(seat_label or "").endswith("side 0") else 1
+                    done.add(2 * int(index) + int(seat_index))
+    return done
+
+
+def archive_run_record(directory: Path) -> Path | None:
+    """Moves an earlier run's `workers.json` aside as `workers.resumeN.json`, so a resumed
+    run's record is its own and the earlier one is kept."""
+    record = Path(directory) / RUN_RECORD
+    if not record.exists():
+        return None
+    n = 1
+    while (target := record.with_name(f"workers.resume{n}.json")).exists():
+        n += 1
+    record.replace(target)
+    return target
 
 
 def check_other_arm(args: argparse.Namespace, extra: list[str]) -> None:
@@ -124,7 +226,9 @@ def main() -> None:
     ap.add_argument(
         "--served",
         action="store_true",
-        help="run the leaves in inference servers instead of in every worker. --value and "
+        default=True,
+        help="(the default, and the only mode the Rust board worker has; still accepted) "
+        "run the leaves in inference servers instead of in every worker. --value and "
         "--baseline then say what the servers load rather than what each worker loads, and "
         "a worker holds no torch at all: 224 MB against 4.0 GB, and no CUDA context. See "
         "--servers, which decides whether this is faster or slower than not using it.",
@@ -197,10 +301,27 @@ def main() -> None:
         "arms can rank by two Qs: with --served the servers load it as the Q arm NAME and "
         "every worker gets --q-arm-named NAME NAME; otherwise --q-model-named NAME MODEL",
     )
-    ap.add_argument("--sprt-alpha", type=float, default=0.05,
-                    help="chance of passing a change worth ELO0 or less")
-    ap.add_argument("--sprt-beta", type=float, default=0.05,
-                    help="chance of failing a change worth ELO1 or more")
+    ap.add_argument("--sprt-alpha", type=float, default=None,
+                    help="chance of passing a change worth ELO0 or less (default 0.05)")
+    ap.add_argument("--sprt-beta", type=float, default=None,
+                    help="chance of failing a change worth ELO1 or more (default 0.05)")
+    ap.add_argument(
+        "--gate",
+        choices=tuple(sorted(shipped.GATES)),
+        default=None,
+        help="the adoption gate of configs/shipped.json for this kind of model: its "
+        "(elo0, elo1, alpha, beta) become the SPRT. Not with --sprt / --sprt-alpha / "
+        "--sprt-beta; tools/promote.py checks the decision against the same gate.",
+    )
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue a stopped run in the same --out: torn last lines are cut (kept as "
+        ".torn), only the seat-games with no record are queued, and a registered SPRT "
+        "(sprt.json) is checked against this one and replayed over the records first -- a "
+        "run already decided exits without starting a worker. Pass the same flags as the "
+        "first run; a different worker config is refused.",
+    )
     ap.add_argument(
         "--max-worker-failures",
         type=int,
@@ -217,9 +338,14 @@ def main() -> None:
     )
     args = ap.parse_args()
     require_bench(args)
-    if not args.served:
-        # IKA-458 stage 3.7: the Rust board worker scores its leaves on the inference servers.
-        ap.error("the workers play the leaves of the inference servers: pass --served")
+    if args.gate is not None:
+        if args.sprt is not None or args.sprt_alpha is not None or args.sprt_beta is not None:
+            ap.error("--gate sets the SPRT from configs/shipped.json: not with --sprt, "
+                     "--sprt-alpha or --sprt-beta")
+        elo0, elo1, alpha, beta = shipped.gate_params(args.gate)
+        args.sprt, args.sprt_alpha, args.sprt_beta = [elo0, elo1], alpha, beta
+    args.sprt_alpha = 0.05 if args.sprt_alpha is None else args.sprt_alpha
+    args.sprt_beta = 0.05 if args.sprt_beta is None else args.sprt_beta
     if args.workers is None:
         # Swept on the board, width 16 against 48, startup discarded, one machine, back to
         # back:
@@ -273,26 +399,74 @@ def main() -> None:
     out_dir: Path = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    done: set[int] = set()
+    if args.resume:
+        for path, cut in repair_torn_lines(out_dir):
+            print(f"  {path.name}: dropped a torn last line ({cut} bytes, kept in "
+                  f"{path.name}.torn)", file=sys.stderr, flush=True)
+        done = completed_seats(out_dir)
+    jobs = [index for index in range(2 * args.games) if index not in done]
+
     monitor = None
+    record = out_dir / "sprt.json"
+    if args.sprt is None and args.resume and record.exists():
+        raise SystemExit(
+            f"{record} exists: the run being resumed registered a test. Pass the same "
+            "--sprt / --gate to continue it."
+        )
     if args.sprt is not None:
-        record = out_dir / "sprt.json"
-        # One registration per run. A test whose bounds could be rewritten after games
-        # exist is not a test fixed in advance, and a leftover file from an earlier run in
-        # the same directory would be read as this run's.
-        if record.exists():
-            raise SystemExit(
-                f"{record} already exists: a registered test belongs to one run. Use a new "
-                "--out, or remove the file if that run is being discarded."
-            )
         test = Sprt(args.sprt[0], args.sprt[1], alpha=args.sprt_alpha, beta=args.sprt_beta)
         monitor = StopWhenDecided(out_dir, test, record=record)
-        monitor.save()
-        print(
-            f"  registered SPRT({test.elo0:+g}, {test.elo1:+g}), alpha {test.alpha}, "
-            f"beta {test.beta}: LLR bounds [{test.lower:+.3f}, {test.upper:+.3f}] -> {record}",
-            file=sys.stderr,
-            flush=True,
-        )
+        monitor.gate = args.gate
+        if record.exists() and args.resume:
+            existing = json.loads(record.read_bytes().decode("utf-8"))
+            try:
+                monitor.load_existing(existing)
+            except ValueError as error:
+                raise SystemExit(f"{record}: {error}") from error
+            reason = monitor.consume_existing(done)
+            state = monitor.state()
+            print(
+                f"  resumed SPRT({test.elo0:+g}, {test.elo1:+g}): {state['pairs']} pairs "
+                f"replayed from {len(done)} seat-games on disk, LLR {state['llr']:+.3f}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if reason is not None:
+                print(f"  {reason}: already decided, no worker started -> {record}",
+                      file=sys.stderr, flush=True)
+                raise SystemExit(0)
+        elif record.exists():
+            # One registration per run. A test whose bounds could be rewritten after games
+            # exist is not a test fixed in advance, and a leftover file from an earlier run in
+            # the same directory would be read as this run's.
+            raise SystemExit(
+                f"{record} already exists: a registered test belongs to one run. Use a new "
+                "--out, --resume to continue that run, or remove the file if that run is being "
+                "discarded."
+            )
+        elif done:
+            raise SystemExit(
+                f"{out_dir} holds {len(done)} seat-games but no sprt.json: a test registered "
+                "after games exist is not fixed in advance. Use a new --out."
+            )
+        else:
+            monitor.save()
+            print(
+                f"  registered SPRT({test.elo0:+g}, {test.elo1:+g}), alpha {test.alpha}, "
+                f"beta {test.beta}: LLR bounds [{test.lower:+.3f}, {test.upper:+.3f}] -> "
+                f"{record}",
+                file=sys.stderr,
+                flush=True,
+            )
+    if args.resume:
+        print(f"  resume: {len(done)} of {2 * args.games} seat-games on disk, "
+              f"{len(jobs)} to play", file=sys.stderr, flush=True)
+        if not jobs:
+            if monitor is not None:
+                monitor.save()
+            print("  nothing left to play", file=sys.stderr, flush=True)
+            raise SystemExit(0)
 
     env = dict(os.environ)
     env["POKEURAOU_RUST_NODE"] = "0" if args.no_bridge else "1"
@@ -349,7 +523,7 @@ def main() -> None:
     # From the first server on, every way out ends the servers: a failed config, an import or an
     # OS error, Ctrl-C, or the run's own end.
     try:
-        status = _serve_and_run(args, extra, out_dir, env, launch, server_logs, monitor)
+        status = _serve_and_run(args, extra, out_dir, env, launch, server_logs, monitor, jobs)
     finally:
         stop_servers()
     raise SystemExit(status)
@@ -358,9 +532,13 @@ def main() -> None:
 def _serve_and_run(  # noqa: PLR0913 - main's state
     args: argparse.Namespace, extra: list[str], out_dir: Path, env: dict[str, str],
     launch: Callable[..., list[str]], server_logs: list[Path], monitor: StopWhenDecided | None,
+    jobs: list[int] | None = None,
 ) -> int:
     """The servers, the Rust workers' config, and the board; its exit status. The caller ends
-    the servers however this ends."""
+    the servers however this ends. `jobs` are the seat indices to queue (all of them unless
+    resuming)."""
+    if jobs is None:
+        jobs = list(range(2 * args.games))
     served_at: list[str] = []
     if args.served:
         for name, _model in args.q_model_named:
@@ -388,6 +566,7 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
     from pokeuraou import rustworker
 
     config = out_dir / "worker-config.json"
+    earlier = config.read_bytes() if args.resume and config.exists() else None
     flags = [
         sys.executable, str(ROOT / "tools" / "pool_match.py"),
         "--pool", args.pool,
@@ -408,6 +587,19 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
     )
     if made.returncode != 0:
         raise SystemExit(f"the Rust board worker's config was not written:\n{made.stdout}")
+    if earlier is not None and json.loads(earlier) != json.loads(config.read_bytes()):
+        # The resumed games must be the games the first run would have played.
+        config.with_name("worker-config.resume.json").write_bytes(config.read_bytes())
+        config.write_bytes(earlier)
+        raise SystemExit(
+            "--resume: these flags give another worker config than the run being resumed "
+            f"(kept: {config}; this one: worker-config.resume.json). Pass the first run's flags."
+        )
+    if args.resume:
+        archived = archive_run_record(out_dir)
+        if archived is not None:
+            print(f"  the earlier run's {RUN_RECORD} -> {archived.name}",
+                  file=sys.stderr, flush=True)
     print(f"  workers: pokeuraou-damage {rustworker.BOARD_SUBCOMMAND} (config {config})",
           file=sys.stderr, flush=True)
     baseline_server = (extra[extra.index("--baseline-inference") + 1]
@@ -420,16 +612,10 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
             baseline_inference=baseline_server, queue=address,
         )
 
-    def written() -> int:
-        return sum(
-            1
-            for path in out_dir.glob("games-worker*.jsonl")
-            for line in path.open(encoding="utf-8")
-            if line.strip()
-        )
+    written = LineCounter(out_dir)
 
     print(
-        f"match: {args.workers} workers sharing {2 * args.games} seat-games "
+        f"match: {args.workers} workers sharing {len(jobs)} seat-games "
         f"-> {out_dir}\n  seed {args.seed}, device {args.device}",
         file=sys.stderr,
         flush=True,
@@ -437,7 +623,7 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
     # Two seats per game, interleaved, so a straggler cannot strand half of a pair.
     outcome: dict = {}
     status = run_workers(
-        range(2 * args.games), build,
+        jobs, build,
         workers=args.workers, out_dir=out_dir, env=env, cwd=str(ROOT),
         label="match", counts=written, monitor=monitor,
         max_failures=None if args.max_worker_failures < 0 else args.max_worker_failures,

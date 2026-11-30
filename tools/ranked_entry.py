@@ -38,7 +38,7 @@ openmp.quiet_wait()  # before anything loads torch (IKA-360)
 
 import numpy as np  # noqa: E402
 
-from pokeuraou import analysis, humanplay, selection_deep  # noqa: E402
+from pokeuraou import analysis, humanplay, selection_deep, shipped  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.names import localiser  # noqa: E402
 from pokeuraou.rankedentry import FieldPrior, load_learned_ids  # noqa: E402
@@ -91,9 +91,9 @@ def stub_solver(reg):  # noqa: ANN001, ANN201
 def real_solver(reg, args):  # noqa: ANN001, ANN201
     """The leaf, the menus and the reading a person's game reads its selection with."""
     ph = _play_human()
-    values = args.value or [args.data_dir_root / p for p in (
-        "models/value-mc7.pt", "models/value-mc7-s1.pt")]
-    q_path = args.q_model or (args.data_dir_root / "models" / "q-mc6.pt")
+    values = args.value or [args.data_dir_root / shipped.data_relative(p)
+                            for p in shipped.DEFAULT_VALUE]
+    q_path = args.q_model or (args.data_dir_root / shipped.data_relative(shipped.DEFAULT_Q))
 
     def say(text: str) -> None:
         print(text, file=sys.stderr)
