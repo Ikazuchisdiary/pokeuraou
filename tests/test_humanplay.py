@@ -257,7 +257,7 @@ def test_the_record_holds_both_menus_the_agent_mixture_and_the_person_choice(poo
 def _noisy(arrays, rows):  # noqa: ANN001, ANN202
     """A served leaf whose replacement games are often mixed: a smooth hash of the encoded
     arrays (HP share is nearly always pure there)."""
-    from pokeuraou.standin import encoded_of
+    from pokeuraou.stubs import encoded_of
 
     del rows
     e = encoded_of(arrays)
@@ -272,7 +272,7 @@ def _noisy(arrays, rows):  # noqa: ANN001, ANN202
 def noisy_leaf(pool):  # noqa: ANN001, ANN201
     from pokeuraou.encode import Encoder
     from pokeuraou.inference import RemoteValue
-    from pokeuraou.standin import serve
+    from pokeuraou.stubs import serve
 
     server, address = serve({"value": _noisy}, arms={"value": ["noisy.pt"]})
     leaf = RemoteValue(address, "value", Encoder(pool.reg))
@@ -404,8 +404,8 @@ def test_the_open_node_is_the_port_s_belief_node(pool, noisy_leaf) -> None:  # n
     (`search.search`: the port's fill and Python's LP), at both seats, on mixed games (IKA-463
     record, section 11, gives the broken versions this test failed on)."""
     from pokeuraou import engine_lp
-    from pokeuraou.budget import Budget
-    from pokeuraou.narrow import narrow
+    from pokeuraou.action_filter import narrow
+    from pokeuraou.chance import ChanceConfig
     from pokeuraou.search import search
 
     reg = pool.reg
@@ -420,11 +420,11 @@ def test_the_open_node_is_the_port_s_belief_node(pool, noisy_leaf) -> None:  # n
                     mon.hp = max(1, int(mon.maxhp * rng.uniform(0.3, 1.0)))
         ours = narrow(reg, pos, 0, limit=6).actions
         theirs = narrow(reg, pos, 1, limit=6).actions
-        old = search(reg, pos, ours, theirs, noisy_leaf, budget=Budget.matrix()).equilibrium
+        old = search(reg, pos, ours, theirs, noisy_leaf, budget=ChanceConfig.matrix()).equilibrium
         for me in (0, 1):
             before = engine_lp.COUNTS["exact"]
             new = humanplay.solve_move(reg, pos, me, list(ours), list(theirs), None, noisy_leaf,
-                                       budget=Budget.matrix(), exact=True)
+                                       budget=ChanceConfig.matrix(), exact=True)
             assert engine_lp.COUNTS["exact"] == before + 1
             want = old.row_strategy if me == 0 else old.col_strategy
             model = old.col_strategy if me == 0 else old.row_strategy

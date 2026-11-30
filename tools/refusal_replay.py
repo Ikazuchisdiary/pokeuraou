@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pokeuraou import engine_client  # noqa: E402
 from pokeuraou.actions import side_actions  # noqa: E402
-from pokeuraou.budget import Budget  # noqa: E402
+from pokeuraou.chance import ChanceConfig  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.position import Position  # noqa: E402
 from pokeuraou.regulation import load_regulation  # noqa: E402
@@ -143,7 +143,7 @@ def main() -> None:
     counted = cells = refused_cells = skipped = 0
     reasons: Counter = Counter()
     nodes_refusing: Counter = Counter()
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     for decision in decisions:
         raw = decision["position"]
         fmt = raw.get("format")

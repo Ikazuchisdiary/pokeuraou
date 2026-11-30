@@ -41,7 +41,7 @@ import numpy as np
 from .pool import Pool, load_pool
 from .priors import SampledSet
 from .regulation import STAT_IDS, Regulation, repo_root, to_id
-from .selection_book import BookEntry
+from .selection_cache import BookEntry
 from .standings import Standings, TeamMember, load_standings
 from .teams import Roster, TeamError, roster_from_data
 

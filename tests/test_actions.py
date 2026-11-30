@@ -601,7 +601,7 @@ def test_struggling_does_not_relock_a_choice_item_onto_struggle(
     """
     from pokeuraou.position import Effect
 
-    from ._port import Budget, resolve_turn
+    from ._port import ChanceConfig, resolve_turn
 
     pos = _synthetic_position(reg, team_a)
     side = pos.sides[0]
@@ -614,7 +614,7 @@ def test_struggling_does_not_relock_a_choice_item_onto_struggle(
     ours = side_actions(reg, pos, 0)
     theirs = side_actions(reg, pos, 1)
     assert ours and theirs
-    result = resolve_turn(reg, pos, [ours[0], theirs[0]], budget=Budget.deterministic(1))
+    result = resolve_turn(reg, pos, [ours[0], theirs[0]], budget=ChanceConfig.deterministic(1))
     assert result.branches, "the turn produced no position to check"
     after = result.branches[0].position
     them = after.sides[0].pokemon[side.active[0]]

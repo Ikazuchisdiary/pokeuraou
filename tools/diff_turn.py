@@ -4,7 +4,7 @@ For each turn: take the pre-turn position, run the port with every source of cha
 to the same outcome Showdown's policy forces, step Showdown, and compare the two resulting
 positions field by field.
 
-Under ``Budget.deterministic`` the port must produce exactly one branch, so this is an
+Under ``ChanceConfig.deterministic`` the port must produce exactly one branch, so this is an
 equality test on states rather than a comparison of distributions. Divergences are counted
 per field and attributed to the moves, abilities and items in play, so "what to fix next"
 is a measurement.
@@ -46,7 +46,7 @@ from pokeuraou.actions import (  # noqa: E402
     side_actions,
     switch_actions_after_faint,
 )
-from pokeuraou.budget import Budget  # noqa: E402
+from pokeuraou.chance import ChanceConfig  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.engine import self_switches_needed  # noqa: E402
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet  # noqa: E402
@@ -410,7 +410,7 @@ def port_exchange(
     node: Any,
     pos: Position,
     actions: list[SideAction],
-    budget: Budget,
+    budget: ChanceConfig,
     select: int | None = None,
 ) -> dict[str, Any]:
     """`RustNode.resolve`'s request, returning the reply itself so a refusal keeps its reason."""
@@ -484,7 +484,7 @@ def compare_port_turn(
         port.skipped["action overridden mid-turn"] += 1
         return "skip"
     before = port_position(given)
-    budget = Budget.deterministic(roll)
+    budget = ChanceConfig.deterministic(roll)
     reply = port_exchange(node, before, chosen, budget, select=0)
     if reply.get("refused") == "branch index out of range":
         # No finished branch: the turn stopped. `turn` hands the pause itself back with
@@ -649,7 +649,7 @@ def _dumped(actions: list[SideAction]) -> list[list[dict[str, Any]]]:
     return [[engine_client.dump_action(a) for a in side.slots] for side in actions]
 
 
-def _dumped_budget(budget: Budget) -> dict[str, Any]:
+def _dumped_budget(budget: ChanceConfig) -> dict[str, Any]:
     from pokeuraou import engine_client
 
     return engine_client.dump_budget(budget)

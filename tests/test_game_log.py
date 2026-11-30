@@ -16,15 +16,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from pokeuraou.action_filter import narrow
 from pokeuraou.actions import MoveAction, PassAction, SideAction
 from pokeuraou.damage import register_mega_stones
-from pokeuraou.narrow import narrow
 from pokeuraou.position import Effect
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.teams import load_roster
 
 from ._harness import load_tool
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 
 
 @pytest.fixture(scope="module")
@@ -118,7 +118,7 @@ def test_the_countdown_matches_what_the_resolver_does(roster, log_tool, loc) -> 
             reg,
             pos,
             [ours[int(rng.integers(len(ours)))], theirs[int(rng.integers(len(theirs)))]],
-            budget=Budget.exact(),
+            budget=ChanceConfig.exact(),
         )
         if result.suspended or not result.branches:
             break
@@ -163,7 +163,7 @@ def test_a_branch_is_matched_on_more_than_hp(roster, log_tool, loc) -> None:  # 
     )
     # A passive opponent, so the fork is the secondary and not a Protect or a faint.
     theirs = SideAction(slots=(PassAction(slot=0), PassAction(slot=1)))
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.exact())
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.exact())
 
     boosted = [
         b for b in result.branches if (b.position.sides[0].pokemon[0].boosts or {}).get("spe", 0) > 0

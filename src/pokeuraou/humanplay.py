@@ -92,13 +92,14 @@ from typing import Any, TextIO
 import numpy as np
 
 from . import engine
+from .action_filter import drop_dead_actions
 from .actions import PassAction, SideAction, side_actions, switch_actions_after_faint, target_names
-from .budget import Budget
+from .chance import ChanceConfig
 from .deepen import ALL_ACTIONS, COSTS, cells_for_seconds
 from .equilibrium import EquilibriumError
 from .hidden import (
     DEFAULT_BENCH_DROP,
-    Completion,
+    Determinization,
     completions,
     identity,
     seen_identities,
@@ -106,14 +107,13 @@ from .hidden import (
     shown_species,
 )
 from .hpdisplay import displayed_percent, uses_floor_display
-from .narrow import drop_dead_actions
 from .payoff import HP_SHARE, Objective
 from .position import Position
 from .priors import SampledSet
 from .progress import Reader, Recorder, action_label, part_json, slot_part
 from .regulation import Regulation
 from .search import belief_solve
-from .selection_book import BenchPrior, BookEntry
+from .selection_cache import BenchPrior, BookEntry
 from .selfplay import (
     MAX_TURNS,
     Decision,
@@ -1229,10 +1229,10 @@ def _not_asked(positions: list[Position]) -> np.ndarray:  # pragma: no cover - n
     raise AssertionError("the person's side is never solved")
 
 
-def open_spreads(pos: Position) -> dict[int, list[Completion]]:
+def open_spreads(pos: Position) -> dict[int, list[Determinization]]:
     """The open node as a belief node: each side's bench one exact completion of weight 1,
     the position itself (`hidden.completions` when every slot is seen)."""
-    return {side: [Completion(position=pos, species=(), slots=(), weight=1.0, exact=True)]
+    return {side: [Determinization(position=pos, species=(), slots=(), weight=1.0, exact=True)]
             for side in (0, 1)}
 
 
@@ -1267,7 +1267,7 @@ def solve_move(
     spreads: dict[int, list] | None,
     leaf: LeafEvaluator,
     *,
-    budget: Budget,
+    budget: ChanceConfig,
     exact: bool,
     cells: int = 0,
     cost: Any = None,  # noqa: ANN401 - deepen.Cost, WallCost or another reading of the budget
@@ -1770,7 +1770,7 @@ class HumanGame:
             agent.seconds, agent.cores, *counts, form=agent.form, width_only=agent.width_only,
             width=agent.width,
         )
-        budget = Budget.matrix()
+        budget = ChanceConfig.matrix()
         limits = (plan.width, plan.width)
         wider: dict[int, tuple[list[SideAction], list[SideAction]]] = {}
         wide = [agent.oracle] if agent.oracle is not None and plan.deepen_ms > 0 else []
@@ -2042,7 +2042,7 @@ class HumanGame:
     ) -> Position | None:
         """`selfplay._advance_turn`, with the person answering their own mid-turn switch."""
         reg, record = self.reg, self.record
-        weights = engine.weights(reg, pos, chosen, Budget.exact())
+        weights = engine.weights(reg, pos, chosen, ChanceConfig.exact())
         record.unmodelled.extend(weights.unmodelled)
         counts = np.array(weights.branches + weights.suspended, dtype=np.float64)
         if not counts.size or float(counts.sum()) <= 0:
@@ -2052,8 +2052,8 @@ class HumanGame:
         #: transcript (`timematch.TimedGame`); nothing in the game reads it.
         self.drawn = (index, index < len(weights.branches))
         if index < len(weights.branches):
-            return engine.branch(reg, pos, chosen, Budget.exact(), index)
-        paused = engine.turn(reg, pos, chosen, Budget.exact(), select=index).pause
+            return engine.branch(reg, pos, chosen, ChanceConfig.exact(), index)
+        paused = engine.turn(reg, pos, chosen, ChanceConfig.exact(), select=index).pause
         if paused is None:
             raise engine.EngineRefused(f"the port gave no pause at index {index} of the turn")
         result = None

@@ -19,7 +19,7 @@ from typing import Any
 from pokeuraou import engine_client
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 
 
 def given(pos: Position) -> Position:
@@ -47,7 +47,7 @@ def port_reply(
     node: engine_client.RustNode,
     pos: Position,
     actions: list[Any],
-    budget: Budget,
+    budget: ChanceConfig,
     select: int | None = None,
 ) -> dict[str, Any]:
     """The port's raw answer; a refusal keeps its reason, which `RustNode.resolve` drops."""
@@ -63,7 +63,7 @@ def port_reply(
 
 
 def port_weights(
-    node: engine_client.RustNode, pos: Position, actions: list[Any], budget: Budget
+    node: engine_client.RustNode, pos: Position, actions: list[Any], budget: ChanceConfig
 ) -> dict[str, Any]:
     """Branch weights, suspended weights and the unmodelled notes; fails on a refusal."""
     reply = port_reply(node, pos, actions, budget)
@@ -75,7 +75,7 @@ def port_branch(
     node: engine_client.RustNode,
     pos: Position,
     actions: list[Any],
-    budget: Budget,
+    budget: ChanceConfig,
     index: int,
 ) -> Position:
     reply = port_reply(node, pos, actions, budget, select=index)
@@ -87,7 +87,7 @@ def port_branches(
     node: engine_client.RustNode,
     pos: Position,
     actions: list[Any],
-    budget: Budget,
+    budget: ChanceConfig,
 ) -> list[tuple[float, Position]]:
     """Every finished branch as (probability, position); fails on a refusal or a pause."""
     reply = port_weights(node, pos, actions, budget)
@@ -102,14 +102,14 @@ def port_turn(
     node: engine_client.RustNode,
     pos: Position,
     actions: list[Any],
-    budget: Budget | None = None,
+    budget: ChanceConfig | None = None,
 ) -> Position:
     """The one finished outcome under ``budget`` (default: Showdown's pins, roll 0).
 
     Fails when the port refuses, stops at a mid-turn replacement, or branches: the twin
     of a Python test that took the single branch has to get a single branch too.
     """
-    budget = budget or Budget.deterministic(0)
+    budget = budget or ChanceConfig.deterministic(0)
     reply = port_reply(node, pos, actions, budget, select=0)
     if reply.get("refused") == "branch index out of range":
         reply = port_reply(node, pos, actions, budget)

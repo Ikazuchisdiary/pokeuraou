@@ -45,7 +45,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 from .test_self_destruct_oracle import bridged  # noqa: F401
 
@@ -119,7 +119,7 @@ HP_UNMODELLED = {
 
 #: Showdown's pins and a pinned roll; chance is not branched, so the draw takes the first.
 BUDGET = replace(
-    Budget.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
+    ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
 ).with_fixed_roll(0)
 #: The same with chance branched: the draw is one branch per bench Pokemon.
 DRAWN = replace(BUDGET, enumerate_secondary=True)

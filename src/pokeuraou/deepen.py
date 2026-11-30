@@ -28,8 +28,8 @@ from typing import Any
 
 import numpy as np
 
+from .action_filter import slot_options
 from .actions import SideAction
-from .narrow import slot_options
 from .regulation import Regulation
 
 #: Levels below the root a refined cell may open. A guard, not a tuning knob: at the

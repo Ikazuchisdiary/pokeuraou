@@ -60,7 +60,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Pokemon, Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -277,5 +277,5 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, port, name: str) -> None
     chosen = _chosen(reg, start, case.steps[-1])
     pinned = port_turn(port, start, chosen)
     assert _board(pinned) == _board(Position.from_json(after)), name
-    notes = port_weights(port, start, chosen, Budget.deterministic(0)).get("unmodelled") or []
+    notes = port_weights(port, start, chosen, ChanceConfig.deterministic(0)).get("unmodelled") or []
     assert [n for n in notes if any(i in n for i in IDS)] == []

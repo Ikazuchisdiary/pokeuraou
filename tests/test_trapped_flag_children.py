@@ -25,7 +25,7 @@ from pokeuraou.actions import SwitchAction, side_actions, switch_actions_after_f
 from pokeuraou.oracle import Oracle, RandomnessPolicy
 from pokeuraou.position import Effect, Position
 
-from ._port import Budget, replacements_needed, resolve_replacements, resolve_turn
+from ._port import ChanceConfig, replacements_needed, resolve_replacements, resolve_turn
 from .conftest import FORMAT_ID
 from .test_trap_sources import (
     MEGA_TURN,
@@ -85,7 +85,7 @@ def test_a_child_does_not_inherit_the_flag(reg) -> None:  # noqa: ANN001
     bench = pos.sides[1].pokemon[2]
     assert not bench.is_active
     bench.trapped = True  # a benched Pokemon has none in Showdown; dropped all the same
-    result = resolve_turn(reg, pos, _choose(reg, pos, QUIET_TURN), budget=Budget.matrix())
+    result = resolve_turn(reg, pos, _choose(reg, pos, QUIET_TURN), budget=ChanceConfig.matrix())
     assert result.branches and not result.suspended
     assert pos.sides[0].pokemon[0].trapped, "the root itself is not touched"
     for branch in result.branches:
@@ -99,7 +99,7 @@ def test_a_trap_on_the_position_survives_into_the_child(reg) -> None:  # noqa: A
     pos = _flagged(reg)
     mon = pos.sides[0].pokemon[pos.sides[0].active[0]]
     mon.volatiles.append(Effect(id="ingrain"))
-    result = resolve_turn(reg, pos, _choose(reg, pos, QUIET_TURN), budget=Budget.matrix())
+    result = resolve_turn(reg, pos, _choose(reg, pos, QUIET_TURN), budget=ChanceConfig.matrix())
     for branch in result.branches:
         child = branch.position
         assert not any(_flags(child))
@@ -154,7 +154,7 @@ def test_a_fainted_trapper_frees_the_child(reg, oracle: Oracle) -> None:  # noqa
     gengar = root.sides[1].pokemon[root.sides[1].active[0]]
     assert gengar.species == "gengarmega" and gengar.ability == "shadowtag"
     gengar.hp = 1
-    result = resolve_turn(reg, root, _choose(reg, root, KO_TURN), budget=Budget.matrix())
+    result = resolve_turn(reg, root, _choose(reg, root, KO_TURN), budget=ChanceConfig.matrix())
     assert result.branches
     for branch in result.branches:
         child = branch.position
@@ -167,7 +167,7 @@ def test_a_fainted_trapper_frees_the_child(reg, oracle: Oracle) -> None:  # noqa
 def test_a_standing_trapper_still_traps_the_child(reg, oracle: Oracle) -> None:  # noqa: ANN001
     """The control: Shadow Tag is read off the child, not off the flag."""
     root = _tagged_root(oracle)
-    result = resolve_turn(reg, root, _choose(reg, root, PROTECT_TURN), budget=Budget.matrix())
+    result = resolve_turn(reg, root, _choose(reg, root, PROTECT_TURN), budget=ChanceConfig.matrix())
     assert result.branches
     for branch in result.branches:
         child = branch.position

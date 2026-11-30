@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 
 from pokeuraou import engine_client
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 
 from .test_rust_node import _node, _pausing_cells, _with_parting_shot, bridged  # noqa: F401
 
@@ -36,8 +36,8 @@ def _exact(spans: list) -> list:
 
 
 def _both(child: Any, pos: Any, row: list, col: list) -> tuple[Any, Any]:  # noqa: ANN401
-    binary = child.fill_encoded(pos, row, col, Budget.matrix(), ["hp-share"], None)
-    text = child.fill_encoded(pos, row, col, Budget.matrix(), ["hp-share"], None, json_spans=True)
+    binary = child.fill_encoded(pos, row, col, ChanceConfig.matrix(), ["hp-share"], None)
+    text = child.fill_encoded(pos, row, col, ChanceConfig.matrix(), ["hp-share"], None, json_spans=True)
     return binary, text
 
 
@@ -78,7 +78,7 @@ def test_a_pausing_node_keeps_its_folds_beside_the_block(bridged: None) -> None:
     reg, pos, row, col = _node()
     pos.sides[0].active_pokemon()[1].boosts["spe"] = 6
     row = _with_parting_shot(reg, pos, row)
-    assert _pausing_cells(reg, pos, row, col, Budget.matrix()), "no cell pauses"
+    assert _pausing_cells(reg, pos, row, col, ChanceConfig.matrix()), "no cell pauses"
     child = engine_client.node_for(reg)
     binary, text = _both(child, pos, row, col)
     assert binary.folded, "no folded cell"

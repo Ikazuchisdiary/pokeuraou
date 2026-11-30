@@ -29,18 +29,18 @@ import numpy as np
 import pytest
 
 from pokeuraou import engine_client, selfplay
-from pokeuraou.budget import Budget
+from pokeuraou.action_filter import narrow
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
 from pokeuraou.equilibrium import solve_bayesian
 from pokeuraou.hidden import (
     DEFAULT_BENCH_DROP,
-    Completion,
+    Determinization,
     completions,
     drop_light,
     parse_bench_drop,
 )
-from pokeuraou.narrow import narrow
 from pokeuraou.provenance import LEGACY_BENCH_DROP, agent_name, provenance
 from pokeuraou.regulation import load_regulation
 from pokeuraou.search import belief_solve
@@ -60,15 +60,15 @@ def setup():  # noqa: ANN201
     return reg, sheet, position_from_sets(reg, sheet[:4], sheet[:4])
 
 
-def _worlds(weights: list[float]) -> list[Completion]:
+def _worlds(weights: list[float]) -> list[Determinization]:
     """Completions with these weights and nothing else; positions are not read here."""
     return [
-        Completion(position=None, species=(f"s{i}", f"t{i}"), slots=(2, 3), weight=w)  # type: ignore[arg-type]
+        Determinization(position=None, species=(f"s{i}", f"t{i}"), slots=(2, 3), weight=w)  # type: ignore[arg-type]
         for i, w in enumerate(weights)
     ]
 
 
-def _assert_a_belief(kept: list[Completion], full: list[Completion], label: str) -> None:
+def _assert_a_belief(kept: list[Determinization], full: list[Determinization], label: str) -> None:
     """What any drop must hand the search: a subset in order, the heaviest in it, and
     weights that are the full belief's conditioned on the subset."""
     rule, fraction = parse_bench_drop(label)
@@ -135,7 +135,7 @@ def test_nothing_to_drop_is_the_same_list() -> None:
     assert drop_light(full, "none") is full
     assert drop_light(full, "w5") is full
     assert drop_light(full, "m99") is full
-    exact = [Completion(position=None, species=(), slots=(), weight=1.0, exact=True)]  # type: ignore[arg-type]
+    exact = [Determinization(position=None, species=(), slots=(), weight=1.0, exact=True)]  # type: ignore[arg-type]
     assert drop_light(exact, "w10") is exact
 
 
@@ -185,7 +185,7 @@ def test_the_solve_over_what_is_left_is_the_full_node_restricted(setup) -> None:
     reg, sheet, position = setup
     ours = narrow(reg, position, 0, limit=6).actions
     theirs = narrow(reg, position, 1, limit=6).actions
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     leaf = _Leaf(Encoder(reg))
     full = {side: _skewed(reg, position, sheet, side) for side in (0, 1)}
     dropped = selfplay._believed(full, ("m90", "w3"))
@@ -235,7 +235,7 @@ def test_the_menu_ranks_from_the_same_completion(setup, monkeypatch) -> None:  #
         asked.clear()
         spreads = selfplay._believed(full, drops)
         menus.append(selfplay._menus(
-            reg, position, (4, 4), _stub, Budget.matrix(), True, spreads=spreads, used=used,
+            reg, position, (4, 4), _stub, ChanceConfig.matrix(), True, spreads=spreads, used=used,
             rank_fill="refs2",
         ))
         views.append((list(asked), {s: used[s][1] for s in used}))

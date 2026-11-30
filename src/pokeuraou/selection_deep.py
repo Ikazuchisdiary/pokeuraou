@@ -45,7 +45,7 @@ from typing import Any
 import numpy as np
 
 from . import engine_lp
-from .budget import Budget
+from .chance import ChanceConfig
 from .equilibrium import BayesianEquilibrium
 from .priors import SampledSet
 from .selection import SelectionAnalysis, SpreadClass, solve_selection
@@ -152,12 +152,12 @@ def read_cell(  # noqa: PLR0913 - a cell and how it is read
     total = 0.0
     weight = 0.0
     for w, pos in branches:
-        ours, theirs = _menus(reg, pos, (reading.width, reading.width), leaf, Budget.matrix(),
+        ours, theirs = _menus(reg, pos, (reading.width, reading.width), leaf, ChanceConfig.matrix(),
                               rank_by_leaf, None, None, rank_fill=rank_fill)
         if not ours or not theirs:
             raise RuntimeError("a selection cell has no menu")
         solved = humanplay.solve_move(
-            reg, pos, 0, list(ours), list(theirs), None, leaf, budget=Budget.matrix(), exact=True,
+            reg, pos, 0, list(ours), list(theirs), None, leaf, budget=ChanceConfig.matrix(), exact=True,
         )
         total += float(w) * float(solved.value)
         weight += float(w)

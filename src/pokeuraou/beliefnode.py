@@ -56,7 +56,7 @@ import numpy as np
 
 from . import engine, timing
 from .actions import MoveAction, SideAction, SwitchAction
-from .budget import Budget
+from .chance import ChanceConfig
 from .engine_client import PortBranch
 from .position import Position
 from .regulation import Regulation
@@ -254,7 +254,7 @@ def belief_payoffs(
     theirs: Sequence[SideAction],
     evaluate: Callable[[list[Position]], np.ndarray],
     *,
-    budget: Budget,
+    budget: ChanceConfig,
     spreads: dict[int, list],
     solve: Sequence[int] = (),
 ) -> BeliefNode:
@@ -362,7 +362,7 @@ def _node_in_port(  # noqa: PLR0913 - the node's pieces
     position: Position,
     row: list[SideAction],
     col: list[SideAction],
-    budget: Budget,
+    budget: ChanceConfig,
     rules,  # noqa: ANN001 - EncodingRules
     hidden: dict[int, tuple[int, ...]],
     spreads: dict[int, list],
@@ -416,7 +416,7 @@ def node_request(  # noqa: PLR0913 - the node's pieces
     position: Position,
     row: list[SideAction],
     col: list[SideAction],
-    budget: Budget,
+    budget: ChanceConfig,
     rules,  # noqa: ANN001 - EncodingRules
     hidden: dict[int, tuple[int, ...]],
     spreads: dict[int, list],
@@ -593,7 +593,7 @@ def _patched(
     reference,  # noqa: ANN001 - Encoded, imported lazily
     side: int,
     slots: tuple[int, ...],
-    item,  # noqa: ANN001 - Completion
+    item,  # noqa: ANN001 - Determinization
     reg: Regulation,
     position: Position,
     encoder=None,  # noqa: ANN001 - Encoder, imported lazily

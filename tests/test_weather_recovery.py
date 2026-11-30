@@ -48,7 +48,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -87,7 +87,7 @@ CASES["control-recover-in-rain"] = ("recover", "rain", 0, 85)
 TURN_1 = ["move 3 -2, move 2", "move 1 1, move 2"]
 TURN_2 = ["move 4, move 3 -1", "move 3 -2, move 3 -1"]
 
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 def _teams(name: str) -> tuple[list[TeamSet], list[TeamSet]]:

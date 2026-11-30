@@ -52,7 +52,7 @@ SLOTS = 2
 
 def legal_pool(reg: Any, pos: Position, side: int) -> list[SideAction]:  # noqa: ANN401
     """Every candidate `narrow` would rank: `side_actions` less `drop_dead_actions`."""
-    from .narrow import drop_dead_actions
+    from .action_filter import drop_dead_actions
 
     return drop_dead_actions(reg, pos, side, side_actions(reg, pos, side))
 

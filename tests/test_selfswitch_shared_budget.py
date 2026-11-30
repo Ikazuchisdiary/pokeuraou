@@ -2,7 +2,7 @@
 
 The self-switch node flattens every option's rest of the turn (`alternativesEncoded`), and
 a rest of the turn can pause again: a Parting Shot, then a Heat Wave that takes an
-Emergency Exit Golisopod below half. Under `Budget.exact()` -- the budget a game advances
+Emergency Exit Golisopod below half. Under `ChanceConfig.exact()` -- the budget a game advances
 on, and so the one every self-switch node's pause carries -- that second pause happened in
 hundreds of ways (every roll, crit and burn of the Heat Wave that crossed half), and each
 was resumed at the whole 512-branch budget. A board game (IKA-282, seed 28201, game 159)
@@ -25,7 +25,7 @@ import pytest
 
 from pokeuraou import engine as door
 from pokeuraou.actions import side_actions
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
@@ -99,7 +99,7 @@ def _node(reg, before: Position):  # noqa: ANN001, ANN202
         next(a for a in side_actions(reg, before, side) if a.to_choice() == TURN[side])
         for side in (0, 1)
     ]
-    turn = door.turn(reg, before, actions, Budget.exact(), full=True)
+    turn = door.turn(reg, before, actions, ChanceConfig.exact(), full=True)
     assert not turn.outcomes and len(turn.pauses) == 1, "Parting Shot pauses first, once"
     return turn.pauses[0]
 

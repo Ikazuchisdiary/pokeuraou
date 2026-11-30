@@ -13,17 +13,17 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from pokeuraou.action_filter import narrow
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.engine import batched_payoff
 from pokeuraou.equilibrium import solve
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
 from pokeuraou.position import Position
 from pokeuraou.search import leaf_ranking, search
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.teams import load_roster
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 
 #: The parameter-free objective in batch form stands in for a learned value function.
 #: Every claim here is about the search, not about the leaf, and a leaf with no weights
@@ -66,7 +66,7 @@ def _played(roster, turns: int = 5, seed: int = 3) -> list[Position]:  # noqa: A
             reg,
             pos,
             [ours[int(rng.integers(len(ours)))], theirs[int(rng.integers(len(theirs)))]],
-            budget=Budget.exact(),
+            budget=ChanceConfig.exact(),
         )
         if result.suspended or not result.branches:
             break
@@ -88,9 +88,9 @@ def test_depth_one_is_the_old_search_exactly(roster) -> None:  # noqa: ANN001
         if not ours or not theirs:
             continue
         expected, notes = batched_payoff(
-            reg, pos, ours, theirs, LEAF, budget=Budget.matrix()
+            reg, pos, ours, theirs, LEAF, budget=ChanceConfig.matrix()
         )
-        got = search(reg, pos, ours, theirs, LEAF, budget=Budget.matrix())
+        got = search(reg, pos, ours, theirs, LEAF, budget=ChanceConfig.matrix())
         assert np.array_equal(got.payoff, expected), "the matrix must be identical"
         assert got.unmodelled == notes
         reference = solve(expected)
@@ -118,7 +118,7 @@ def test_a_leaf_ranking_keeps_the_coverage_guarantee(roster) -> None:  # noqa: A
     checked = 0
     for pos in positions:
         for side in (0, 1):
-            ranking = leaf_ranking(reg, pos, side, LEAF, budget=Budget.matrix())
+            ranking = leaf_ranking(reg, pos, side, LEAF, budget=ChanceConfig.matrix())
             wide = narrow(reg, pos, side, limit=99, rank=ranking)
             assert wide.uncovered == (), (
                 f"nothing should be left out at a budget of 99: {wide.uncovered}"
@@ -151,7 +151,7 @@ def test_a_leaf_ranking_actually_reorders(roster) -> None:  # noqa: ANN001
                 pos,
                 side,
                 limit=6,
-                rank=leaf_ranking(reg, pos, side, LEAF, budget=Budget.matrix()),
+                rank=leaf_ranking(reg, pos, side, LEAF, budget=ChanceConfig.matrix()),
             )
             if plain.complete:
                 continue  # nothing was narrowed, so nothing could be reordered
@@ -173,13 +173,13 @@ def test_the_leaf_ranking_scores_what_it_says_it_scores(roster) -> None:  # noqa
     reg = roster.reg
     pos = _played(roster)[1]
     for side in (0, 1):
-        rank = leaf_ranking(reg, pos, side, LEAF, budget=Budget.matrix(), references=2)
+        rank = leaf_ranking(reg, pos, side, LEAF, budget=ChanceConfig.matrix(), references=2)
         pool = narrow(reg, pos, side, limit=99).actions[:5]
         got = np.asarray(rank(pool), dtype=np.float64)
         replies = narrow(reg, pos, 1 - side, limit=8).actions[:2]
         ours, theirs = (pool, replies) if side == 0 else (replies, pool)
         payoff, _notes = batched_payoff(
-            reg, pos, ours, theirs, LEAF, budget=Budget.matrix()
+            reg, pos, ours, theirs, LEAF, budget=ChanceConfig.matrix()
         )
         # Side 0's payoff either way, so side 1 wants it small and its score is negated.
         want = payoff.mean(axis=1) if side == 0 else -payoff.mean(axis=0)

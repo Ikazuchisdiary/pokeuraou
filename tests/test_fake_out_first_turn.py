@@ -32,12 +32,12 @@ from dataclasses import replace
 import pytest
 
 from pokeuraou import engine_client
+from pokeuraou.action_filter import drop_dead_actions
 from pokeuraou.actions import MoveAction, side_actions
-from pokeuraou.narrow import drop_dead_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 
@@ -87,7 +87,7 @@ CASES = {
 }
 
 #: Deterministic: the fixed roll and no enumerated secondaries or crits.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 def _showdown_menu(request: dict) -> list[set[str]]:

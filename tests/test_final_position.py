@@ -27,7 +27,7 @@ from pokeuraou.selfplay import (
 )
 from tests._harness import load_tool
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from ._worker_games import worker_games
 
 # `tools/encode_dataset.py` imports `pokeuraou.value`, which imports torch at module
@@ -73,7 +73,7 @@ def _branches(reg, decision: dict) -> list[list]:  # noqa: ANN001
     pos = Position.from_json(decision["position"])
     menus = [{a.to_choice(): a for a in side_actions(reg, pos, i)} for i in (0, 1)]
     chosen = [menus[0][decision["ownChosen"]], menus[1][decision["foeChosen"]]]
-    result = resolve_turn(reg, pos, chosen, budget=Budget.exact())
+    result = resolve_turn(reg, pos, chosen, budget=ChanceConfig.exact())
     return [_board(b.position.to_json()) for b in result.branches]
 
 

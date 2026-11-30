@@ -387,13 +387,13 @@ class TimedGame(humanplay.HumanGame):
         game itself is not touched (the draw was made, and the game's rng is not read here).
         A turn that paused for a mid-turn switch has only the trace up to the pause; what
         the rest of it did is in the positions around it."""
-        from .budget import Budget
+        from .chance import ChanceConfig
         from .engine import turn as engine_turn
 
         if self.drawn is None:
             return
         index, is_branch = self.drawn
-        answer = engine_turn(self.reg, pos, list(chosen), Budget.exact(), select=index, events=True)
+        answer = engine_turn(self.reg, pos, list(chosen), ChanceConfig.exact(), select=index, events=True)
         if is_branch:
             same = advanced is not None and answer.position is not None and (
                 answer.position.to_json() == advanced.to_json()

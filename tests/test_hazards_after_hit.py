@@ -51,7 +51,7 @@ from pokeuraou.actions import MoveAction, SideAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -191,7 +191,7 @@ CASES = {
 }
 
 BUDGET = replace(
-    Budget.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
+    ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
 ).with_fixed_roll(0)
 #: The miss control: accuracy enumerated, and the miss is the second branch.
 BUDGET_ACCURACY = replace(BUDGET, enumerate_accuracy=True)
@@ -272,7 +272,7 @@ def _actions(reg, pos: Position, choices: tuple[str, str]) -> list:  # noqa: ANN
     return [_side_action(reg, pos, side, choices[side]) for side in (0, 1)]
 
 
-def _budget_and_branch(name: str, turn: int) -> tuple[Budget, int, int]:
+def _budget_and_branch(name: str, turn: int) -> tuple[ChanceConfig, int, int]:
     """The budget, the branch Showdown's policy took, and how many there are."""
     if CASES[name].accuracy == "miss" and turn == 0:
         return BUDGET_ACCURACY, 1, 2

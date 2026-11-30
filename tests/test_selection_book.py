@@ -29,7 +29,7 @@ import numpy as np
 import pytest
 
 from pokeuraou.selection import SpreadClass, book_entry, solve_selection
-from pokeuraou.selection_book import (
+from pokeuraou.selection_cache import (
     BenchPrior,
     BookEntry,
     bench_weights,
@@ -37,8 +37,8 @@ from pokeuraou.selection_book import (
     explore_mixture,
     perplexity,
 )
-from pokeuraou.standin import RowStub
 from pokeuraou.standings import Standings, TeamMember, TournamentTeam
+from pokeuraou.stubs import RowStub
 from pokeuraou.teams import all_selections, load_roster
 
 SELECTIONS = tuple(all_selections(6, 4))

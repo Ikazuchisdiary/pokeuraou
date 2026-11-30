@@ -13,9 +13,9 @@ import numpy as np
 import pytest
 
 from pokeuraou import engine_deepen, humanplay, qrank
-from pokeuraou.budget import Budget
+from pokeuraou.action_filter import narrow
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.encode import Encoder
-from pokeuraou.narrow import narrow
 from pokeuraou.selfplay import position_from_sets
 
 from ._exact_standins import ExactQStub, exact_leaf
@@ -32,7 +32,7 @@ def _one_cell_a_step(monkeypatch) -> None:  # noqa: ANN001
 @pytest.fixture
 def served(pool):  # noqa: ANN001, ANN201, F811
     from pokeuraou.inference import RemoteValue
-    from pokeuraou.standin import serve
+    from pokeuraou.stubs import serve
 
     encoder = Encoder(pool.reg)
     stub = ExactQStub(encoder.vocab.fingerprint())
@@ -69,7 +69,7 @@ def _read(pool, pos, me, leaf, cells, **kwargs):  # noqa: ANN001, ANN003, ANN202
     ours = narrow(pool.reg, pos, 0, limit=6).actions
     theirs = narrow(pool.reg, pos, 1, limit=6).actions
     return humanplay.solve_move(pool.reg, pos, me, list(ours), list(theirs), None, leaf,
-                                budget=Budget.matrix(), exact=True, cells=cells,
+                                budget=ChanceConfig.matrix(), exact=True, cells=cells,
                                 **kwargs)
 
 
@@ -309,13 +309,13 @@ def test_a_read_widened_mid_way_keeps_its_tree(pool, served) -> None:  # noqa: A
         asked.append(spent)
         return (extra, []) if len(asked) == 2 else None
 
-    got = humanplay.solve_move(pool.reg, pos, 0, ours, theirs, None, served, budget=Budget.matrix(),
+    got = humanplay.solve_move(pool.reg, pos, 0, ours, theirs, None, served, budget=ChanceConfig.matrix(),
                                exact=True, cells=3000, levels=4, grow=grow)
     assert len(asked) >= 2 and got.deepened.grown == len(extra) == 2
     assert got.deepened.grown_cells == 2 * len(theirs)
     assert len(got.ours) == len(ours) + 2 and got.deepened.expanded > 0
     plain = humanplay.solve_move(pool.reg, pos, 0, ours, theirs, None, served,
-                                 budget=Budget.matrix(), exact=True, cells=3000, levels=4)
+                                 budget=ChanceConfig.matrix(), exact=True, cells=3000, levels=4)
     assert plain.deepened.grown == 0 and len(plain.ours) == len(ours)
 
 
@@ -323,7 +323,7 @@ def _move(pool, pos, served, cells, cost, **kwargs):  # noqa: ANN001, ANN003, AN
     ours = list(narrow(pool.reg, pos, 0, limit=6).actions)
     theirs = list(narrow(pool.reg, pos, 1, limit=6).actions)
     return humanplay.solve_move(pool.reg, pos, 0, ours, theirs, None, served,
-                                budget=Budget.matrix(), exact=True, cells=cells, cost=cost,
+                                budget=ChanceConfig.matrix(), exact=True, cells=cells, cost=cost,
                                 levels=4, **kwargs)
 
 
@@ -559,12 +559,12 @@ def test_belief_solve_computes_no_payoff_unless_asked(pool, served) -> None:  # 
     theirs = list(narrow(pool.reg, pos, 1, limit=6).actions)
     spreads = humanplay.open_spreads(pos)
     leaves = {0: served, 1: served}
-    plain = belief_solve(pool.reg, pos, ours, theirs, spreads, leaves, budget=Budget.matrix())
+    plain = belief_solve(pool.reg, pos, ours, theirs, spreads, leaves, budget=ChanceConfig.matrix())
     for side in (0, 1):
         assert plain[side].ev_loss is None
         assert plain[side].col_ev_loss is None
         assert plain[side].payoff is None
-    asked = belief_solve(pool.reg, pos, ours, theirs, spreads, leaves, budget=Budget.matrix(),
+    asked = belief_solve(pool.reg, pos, ours, theirs, spreads, leaves, budget=ChanceConfig.matrix(),
                          want_payoff=True)
     for side in (0, 1):
         assert asked[side].ev_loss is not None
@@ -604,7 +604,7 @@ def test_solve_move_payoff_is_the_weighted_sum_over_hidden_completions(pool, ser
 
     def read(spr: dict, cells: int, **kwargs) -> humanplay.SolvedMove:  # noqa: ANN003
         return humanplay.solve_move(pool.reg, pos, 0, ours, theirs, spr, served,
-                                    budget=Budget.matrix(), exact=False, cells=cells,
+                                    budget=ChanceConfig.matrix(), exact=False, cells=cells,
                                     include_payoff=True, **kwargs)
 
     # Each completion alone (weight 1): its own matrix in side 0's [0, 1] units.

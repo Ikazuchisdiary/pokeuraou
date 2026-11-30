@@ -17,12 +17,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pokeuraou.budget import Budget
+from pokeuraou.action_filter import narrow
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.engine import batched_payoff
 from pokeuraou.equilibrium import solve
 from pokeuraou.hidden import completions
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
 from pokeuraou.regulation import load_regulation
 from pokeuraou.search import belief_solve, search
@@ -62,7 +62,7 @@ def _leaves():  # noqa: ANN202
 def test_nothing_hidden_is_the_old_search_exactly(setup) -> None:  # noqa: ANN001
     reg, sheet, position = setup
     ours, theirs = _menus(reg, position)
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     before = search(reg, position, ours, theirs, HP_SHARE.batch, budget=budget)
     after = belief_solve(
         reg, position, ours, theirs,
@@ -82,7 +82,7 @@ def test_each_side_gets_a_distribution_over_its_own_menu(setup) -> None:  # noqa
     spreads = _spreads(reg, position, sheet)
     assert len(spreads[0]) == 6 and len(spreads[1]) == 6
     answers = belief_solve(
-        reg, position, ours, theirs, spreads, _leaves(), budget=Budget.matrix()
+        reg, position, ours, theirs, spreads, _leaves(), budget=ChanceConfig.matrix()
     )
     assert answers[0].strategy.shape == (len(ours),)
     assert answers[1].strategy.shape == (len(theirs),)
@@ -100,7 +100,7 @@ def test_the_opponent_answers_per_bench_not_once(setup) -> None:  # noqa: ANN001
     ours, theirs = _menus(reg, position)
     answers = belief_solve(
         reg, position, ours, theirs, _spreads(reg, position, sheet), _leaves(),
-        budget=Budget.matrix(),
+        budget=ChanceConfig.matrix(),
     )
     assert all(y.shape == (len(theirs),) for y in answers[0].replies)
     assert all(y.sum() == pytest.approx(1.0) for y in answers[0].replies)
@@ -111,7 +111,7 @@ def test_it_does_not_claim_what_averaging_would(setup) -> None:  # noqa: ANN001
     bench. So it must not return that game's value."""
     reg, sheet, position = setup
     ours, theirs = _menus(reg, position)
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     spreads = _spreads(reg, position, sheet)
     parts = [
         batched_payoff(reg, item.position, ours, theirs, HP_SHARE.batch, budget=budget)[0]
@@ -130,7 +130,7 @@ def test_knowing_the_bench_is_never_worth_less_than_nothing(setup) -> None:  # n
     out ahead by *not* knowing has a sign error somewhere."""
     reg, sheet, position = setup
     ours, theirs = _menus(reg, position)
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     spreads = _spreads(reg, position, sheet)
     informed = sum(
         item.weight
@@ -165,7 +165,7 @@ def test_the_menu_is_ranked_from_a_completion_and_not_from_the_position(setup) -
     from pokeuraou.selfplay import _menus
 
     reg, sheet, position = setup
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     spreads = _spreads(reg, position, sheet)
     assert len(spreads[1]) > 1, "nothing is hidden here, so there is nothing to test"
 
@@ -193,7 +193,7 @@ def test_the_menu_is_ranked_from_a_completion_and_not_from_the_position(setup) -
 
 def test_a_menu_with_nothing_hidden_is_the_old_menu(setup) -> None:  # noqa: ANN001
     reg, sheet, position = setup
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     seen = _spreads(reg, position, sheet, seen=SEEN_ALL)
     before, before_foe = _menus_of(reg, position, budget, None)
     after, after_foe = _menus_of(reg, position, budget, seen)

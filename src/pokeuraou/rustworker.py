@@ -23,7 +23,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .budget import Budget
+from .chance import ChanceConfig
 from .deepen import DEFAULT_DEEPEN
 from .hidden import DEFAULT_BENCH_DROP
 from .regulation import repo_root
@@ -99,7 +99,7 @@ def agent_node(model: Any, limit: int, leaf: Any) -> dict[str, Any]:  # noqa: AN
     from .rootmenus import static_request
 
     return static_node(static_request(model, (limit, limit), "qServer"), leaf, leaf.encoder,
-                       rules_of(leaf), Budget.matrix())
+                       rules_of(leaf), ChanceConfig.matrix())
 
 
 def static_node(menus: dict[str, Any], leaf: Any, encoder: Any, rules: Any, budget: Any) -> dict[str, Any]:  # noqa: ANN401
@@ -141,7 +141,7 @@ def exact_budget() -> dict[str, Any]:
     """The budget of the exact resolution that advances a game (both workers)."""
     from .engine_client import dump_budget
 
-    return dump_budget(Budget.exact())
+    return dump_budget(ChanceConfig.exact())
 
 
 def max_turns(args: Any) -> int:  # noqa: ANN401
@@ -174,7 +174,7 @@ def build_config(  # noqa: PLR0913 - the run's settings
     from .encode import rules_of
     from .inference import BUFFER_BYTES
     from .qrank import Q_BUFFER_BYTES
-    from .selection_book import set_to_json
+    from .selection_cache import set_to_json
     from .selfplay import _HiddenBench, _self_switch_request, _set_json
 
     reg = pool.reg
@@ -322,7 +322,7 @@ def board_config(  # noqa: PLR0913 - the board's settings
     from . import qrank
     from .beliefnode import _stack_leaf
     from .encode import rules_of
-    from .selection_book import set_to_json
+    from .selection_cache import set_to_json
     from .selfplay import _HiddenBench, _self_switch_request, _set_json
 
     reg = pool.reg

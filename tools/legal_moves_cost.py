@@ -1,7 +1,7 @@
 """What building the legal set costs, alone and inside `narrow` (IKA-319).
 
 `narrow` is timed as one stage, and inside it the legal set (`actions.side_actions`), the
-dead-move filter (`narrow.drop_dead_actions`), the damage score (a crossing to the port),
+dead-move filter (`action_filter.drop_dead_actions`), the damage score (a crossing to the port),
 the ordering and the cover are not told apart. This times each of them *itself*, on
 recorded positions, as the CPU time of this thread -- the machine is shared while this
 runs, so a wall clock would read whatever else was scheduled.
@@ -17,7 +17,7 @@ options), so what is timed is what `narrow` does. The ranking (`rank=`) is not r
 the leaf's fill and forward pass, which IKA-32 counts in its own parts.
 
 Since IKA-321 the request's candidate list is `engine_client._candidates`, the sort's keys are
-`narrow._choices`, the cover is `narrow._cover`, and the detail lines are written when read,
+`action_filter._choices`, the cover is `action_filter._cover`, and the detail lines are written when read,
 so `t_detail` is making the candidates and `t_detail_write` (not part of `narrow`) is
 writing every line of them.
 
@@ -44,9 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from pokeuraou import engine_client  # noqa: E402
-from pokeuraou.actions import MoveAction, SwitchAction, locked_move, side_actions  # noqa: E402
-from pokeuraou.damage import register_mega_stones  # noqa: E402
-from pokeuraou.narrow import (  # noqa: E402
+from pokeuraou.action_filter import (  # noqa: E402
     Candidate,
     Narrowed,
     _choices,
@@ -56,6 +54,8 @@ from pokeuraou.narrow import (  # noqa: E402
     drop_dead_actions,
     narrow,
 )
+from pokeuraou.actions import MoveAction, SwitchAction, locked_move, side_actions  # noqa: E402
+from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.position import Position  # noqa: E402
 from pokeuraou.regulation import load_regulation  # noqa: E402
 
@@ -121,7 +121,7 @@ def depth2_children(reg, roots: list[Position], seed: int, wanted: int) -> list[
     the depth-2 refine (`search._refine_cells`, until IKA-464) handed `narrow_many` (its
     cells were the root's best, these are drawn uniformly from the menus)."""
     from pokeuraou import engine
-    from pokeuraou.budget import Budget
+    from pokeuraou.chance import ChanceConfig
 
     rng = random.Random(seed)
     out: list[Position] = []
@@ -131,7 +131,7 @@ def depth2_children(reg, roots: list[Position], seed: int, wanted: int) -> list[
         if not rows or not cols:
             continue
         cell = [rng.choice(rows), rng.choice(cols)]
-        (answer,) = engine.turns(reg, [(pos, cell)], Budget.matrix(), full=True)
+        (answer,) = engine.turns(reg, [(pos, cell)], ChanceConfig.matrix(), full=True)
         if isinstance(answer, engine.EngineRefused) or answer.suspended or not answer.outcomes:
             continue
         for branch in sorted(answer.outcomes, key=lambda b: -b.probability)[:SUB_BRANCHES]:
@@ -169,7 +169,7 @@ def legal_bucket(n: int) -> str:
 
 def cover(reg, pool, scored, limit: int, order: list[int]):  # noqa: ANN001, ANN201
     """`narrow`'s cover and fill after its sort, as written there (checked against it).
-    Since IKA-321 the cover is `narrow._cover` itself."""
+    Since IKA-321 the cover is `action_filter._cover` itself."""
     if len(pool) <= limit:
         kept = [scored[i] for i in order]
         return Narrowed(kept=kept, considered=len(pool), for_score=len(kept))
@@ -300,7 +300,7 @@ def main() -> None:  # noqa: C901, PLR0915
                 rows.append(row)
                 continue
 
-            # The candidates as `narrow._bridged_scores` makes them: the detail lines are
+            # The candidates as `action_filter._bridged_scores` makes them: the detail lines are
             # written when read (IKA-321), so what they cost is timed apart, not in `narrow`.
             def detail(pool=pool, scored_raw=scored_raw):  # noqa: ANN001, ANN202
                 return [

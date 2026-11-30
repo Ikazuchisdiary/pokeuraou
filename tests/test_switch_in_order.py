@@ -42,7 +42,7 @@ from pokeuraou.actions import side_actions, switch_actions_after_faint
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget, replacements_needed, resolve_replacements, resolve_turn
+from ._port import ChanceConfig, replacements_needed, resolve_replacements, resolve_turn
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -118,7 +118,7 @@ def test_an_in_turn_double_switch_is_interleaved(reg, oracle: Oracle) -> None:  
 
     ours = next(a for a in side_actions(reg, before, 0) if a.to_choice() == choices[0])
     theirs = next(a for a in side_actions(reg, before, 1) if a.to_choice() == choices[1])
-    result = resolve_turn(reg, before, [ours, theirs], budget=Budget.exact())
+    result = resolve_turn(reg, before, [ours, theirs], budget=ChanceConfig.exact())
     mine = _attack_boosts(max(result.branches, key=lambda b: b.probability).position)
     assert mine == theirs_answer, f"showdown {theirs_answer} != ours {mine}"
 

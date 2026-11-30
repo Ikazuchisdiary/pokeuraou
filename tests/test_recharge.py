@@ -29,7 +29,7 @@ from pokeuraou.actions import MoveAction, SwitchAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -167,7 +167,7 @@ def test_the_ports_recharge_turn_lifts_the_lock_and_spends_no_pp(reg, oracle: Or
         )
     )
     theirs = side_actions(reg, pos, 1)[0]
-    branches = port_branches(port, pos, [ours, theirs], Budget.exact())
+    branches = port_branches(port, pos, [ours, theirs], ChanceConfig.exact())
     assert branches, "the recharge turn has to resolve"
     after_pos = max(branches, key=lambda b: b[0])[1]
     mon = after_pos.sides[0].pokemon[after_pos.sides[0].active[0]]

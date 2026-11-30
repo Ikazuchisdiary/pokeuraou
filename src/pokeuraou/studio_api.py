@@ -814,14 +814,14 @@ def simulate_what_if(
     """Run Rust `engine.turn` on one `(ownChoice, foeChoice)` pair for instant what-if preview."""
     from . import engine
     from .actions import side_actions
-    from .budget import Budget
+    from .chance import ChanceConfig
     from .humanplay import parse_choice
 
     loc_obj = loc or localiser(reg, "ja")
     pos = Position.from_json(position_dict)
     own_act = parse_choice(own_choice, side_actions(reg, pos, 0))
     foe_act = parse_choice(foe_choice, side_actions(reg, pos, 1))
-    res = engine.turn(reg, pos, [own_act, foe_act], Budget(), full=True)
+    res = engine.turn(reg, pos, [own_act, foe_act], ChanceConfig(), full=True)
     if not res.outcomes:
         raise ValueError("シミュレーション結果が空でした")
 

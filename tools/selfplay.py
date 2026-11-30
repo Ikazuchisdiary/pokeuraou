@@ -37,7 +37,7 @@ from pokeuraou.search import (
     parse_rank_fill,
     resolve_rank_fill,
 )
-from pokeuraou.selection_book import (
+from pokeuraou.selection_cache import (
     DEFAULT_EPSILON,
     DEFAULT_TEMPERATURE,
 )

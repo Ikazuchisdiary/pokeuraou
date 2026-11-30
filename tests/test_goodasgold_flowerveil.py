@@ -51,7 +51,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Pokemon, Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 FAST = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 32}
@@ -250,7 +250,7 @@ def test_the_ports_turn_from_showdowns_position(reg, oracle: Oracle, port, name:
     before, after = _play(oracle, case)
     start = _loaded(before)
     chosen = _chosen(reg, start, case.step)
-    landed = {case.landed(p) for _, p in port_branches(port, start, chosen, Budget.matrix())}
+    landed = {case.landed(p) for _, p in port_branches(port, start, chosen, ChanceConfig.matrix())}
     assert (True in landed) == case.want, landed
     if case.secondary:
         return  # Showdown's policy fires the chance secondary; the pinned budget never does

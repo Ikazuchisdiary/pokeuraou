@@ -37,15 +37,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from pokeuraou.action_filter import narrow
 from pokeuraou.actions import MoveAction, SideAction
 from pokeuraou.damage import register_mega_stones
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
 from pokeuraou.position import Position
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.teams import load_roster
 
-from ._port import Budget, resolve_turn, turn_expectation
+from ._port import ChanceConfig, resolve_turn, turn_expectation
 
 REGULATION = "gen9championsvgc2026regmb"
 
@@ -80,7 +80,7 @@ def _played_positions(roster, turns: int = 6, seed: int = 3) -> list[Position]: 
             reg,
             pos,
             [ours[int(rng.integers(len(ours)))], theirs[int(rng.integers(len(theirs)))]],
-            budget=Budget.exact(),
+            budget=ChanceConfig.exact(),
         )
         if result.suspended or not result.branches:
             break
@@ -118,12 +118,12 @@ def test_swapping_the_sides_swaps_the_answer(roster) -> None:  # noqa: ANN001
             assert a in mirror_col, f"narrowing is seat-dependent: {a} missing"
             assert b in mirror_row, f"narrowing is seat-dependent: {b} missing"
             forward, _ = turn_expectation(
-                reg, resolve_turn(reg, pos, [ours, theirs], budget=Budget.matrix()), HP_SHARE
+                reg, resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.matrix()), HP_SHARE
             )
             backward, _ = turn_expectation(
                 reg,
                 resolve_turn(
-                    reg, mirror, [mirror_row[b], mirror_col[a]], budget=Budget.matrix()
+                    reg, mirror, [mirror_row[b], mirror_col[a]], budget=ChanceConfig.matrix()
                 ),
                 HP_SHARE,
             )
@@ -174,7 +174,7 @@ def test_a_mutual_knockout_goes_to_the_side_that_ran_out_last(roster) -> None:  
         slots=(MoveAction(slot=0, move_index=0, move_id="flareblitz", target=1),)
     )
     pos = one_each()
-    result = resolve_turn(reg, pos, [action, action], budget=Budget.matrix(), events=True)
+    result = resolve_turn(reg, pos, [action, action], budget=ChanceConfig.matrix(), events=True)
     assert result.branches
     for branch in result.branches:
         after = branch.position
@@ -197,7 +197,7 @@ def test_a_mutual_knockout_goes_to_the_side_that_ran_out_last(roster) -> None:  
     # in both orientations, for a residual of exactly +1.
     forward, _ = turn_expectation(reg, result, HP_SHARE)
     mirrored = resolve_turn(
-        reg, one_each().swapped(), [action, action], budget=Budget.matrix()
+        reg, one_each().swapped(), [action, action], budget=ChanceConfig.matrix()
     )
     backward, _ = turn_expectation(reg, mirrored, HP_SHARE)
     assert forward + backward == pytest.approx(1.0, abs=1e-12)
@@ -244,7 +244,7 @@ def test_a_one_sided_knockout_goes_to_the_survivor(roster) -> None:  # noqa: ANN
         if flipped:
             pos, actions = pos.swapped(), [slide, claw]
         survivor = 1 if flipped else 0
-        result = resolve_turn(reg, pos, actions, budget=Budget.matrix())
+        result = resolve_turn(reg, pos, actions, budget=ChanceConfig.matrix())
         assert result.branches and not result.suspended
         for branch in result.branches:
             after = branch.position
@@ -254,7 +254,7 @@ def test_a_one_sided_knockout_goes_to_the_survivor(roster) -> None:  # noqa: ANN
     # Nobody out: the battle goes on (the Garchomp behind has its full HP this time).
     full = last_each(1)
     full.sides[1].pokemon[0].hp = full.sides[1].pokemon[0].maxhp
-    result = resolve_turn(reg, full, [slide, slide], budget=Budget.matrix())
+    result = resolve_turn(reg, full, [slide, slide], budget=ChanceConfig.matrix())
     assert result.branches
     for branch in result.branches:
         assert not branch.position.ended and branch.position.winner is None
@@ -337,7 +337,7 @@ def test_a_poison_type_never_misses_toxic(roster) -> None:  # noqa: ANN001
                 MoveAction(slot=1, move_index=3, move_id="protect", target=None),
             )
         )
-        result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.exact(), events=True)
+        result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.exact(), events=True)
         return {
             any("Toxic" in line and "missed" in line for line in branch.events)
             for branch in result.branches

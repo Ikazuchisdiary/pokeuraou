@@ -31,11 +31,11 @@ import numpy as np
 import pytest
 
 from pokeuraou import qhead, qrank, selfplay
-from pokeuraou.budget import Budget
+from pokeuraou.action_filter import narrow
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
 from pokeuraou.equilibrium import solve
-from pokeuraou.narrow import narrow
 from pokeuraou.pool import load_pool
 from pokeuraou.poolplay import PoolArm
 from pokeuraou.search import parse_rank_fill, rank_fill_covers
@@ -148,7 +148,7 @@ def test_the_root_menu_is_ranked_against_the_foes_half_of_the_q_solve(
     pool, pos, stub_q  # noqa: ANN001
 ) -> None:
     reg = pool.reg
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     expect = {}
     for cover in (True, False):
         expect[cover] = tuple(
@@ -184,7 +184,7 @@ def test_a_q_label_without_a_q_stops(pool, pos) -> None:  # noqa: ANN001
     qrank._INSTALLED.clear()  # noqa: SLF001
     with pytest.raises(RuntimeError, match="needs a Q"):
         selfplay._menus(  # noqa: SLF001
-            pool.reg, pos, (4, 4), _stub, Budget.matrix(), True, rank_fill="q-nocover"
+            pool.reg, pos, (4, 4), _stub, ChanceConfig.matrix(), True, rank_fill="q-nocover"
         )
 
 

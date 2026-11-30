@@ -28,13 +28,13 @@ from pokeuraou.oracle import TeamSet
 from pokeuraou.position import Position
 from pokeuraou.regulation import Regulation
 
-from ._port import Budget, TurnResult, resolve_turn
+from ._port import ChanceConfig, TurnResult, resolve_turn
 from .test_actions import _synthetic_position
 
 #: Enough branching to be worth merging, small enough that neither arm hits the cap: four
 #: rolls per hit and nothing else enumerated, so a four-action turn is at most 256
 #: branches unmerged, and a cap far above that.
-ROOMY = Budget(
+ROOMY = ChanceConfig(
     damage_rolls=4,
     enumerate_crit=False,
     enumerate_accuracy=False,
@@ -78,7 +78,7 @@ def test_a_guaranteed_knockout_stops_being_sixteen_branches(
     # Only the damage roll may branch, and the cap is the shipped one. Unmerged, four
     # damaging actions are 16^4 states and the cap takes what it can; merged, the rolls
     # that decided nothing are gone and the turn fits.
-    rolls_only = Budget(
+    rolls_only = ChanceConfig(
         enumerate_crit=False,
         enumerate_accuracy=False,
         enumerate_status_checks=False,
@@ -111,7 +111,7 @@ def test_merging_leaves_the_distribution_alone(reg: Regulation, team_a: list[Tea
     pos = _synthetic_position(reg, team_a)
     checked = 0
     for ours, theirs in pairs(reg, pos):
-        for budget in (Budget.matrix(), ROOMY):
+        for budget in (ChanceConfig.matrix(), ROOMY):
             plain = resolve_turn(
                 reg, pos, [ours, theirs], budget=replace(budget, merge_duplicates=False)
             )
@@ -134,8 +134,8 @@ def test_merging_never_makes_a_turn_less_exact(reg: Regulation, team_a: list[Tea
     pos = _synthetic_position(reg, team_a)
     for ours, theirs in pairs(reg, pos):
         # The shipped pair plus one that caps hard on purpose: the property is about what
-        # happens when the cap binds, and `Budget.exact()` on a mirror is minutes.
-        for budget in (Budget.matrix(), Budget.fast(), replace(ROOMY, max_branches=24)):
+        # happens when the cap binds, and `ChanceConfig.exact()` on a mirror is minutes.
+        for budget in (ChanceConfig.matrix(), ChanceConfig.fast(), replace(ROOMY, max_branches=24)):
             plain = resolve_turn(
                 reg, pos, [ours, theirs], budget=replace(budget, merge_duplicates=False)
             )
@@ -161,7 +161,7 @@ def test_a_speed_tie_that_ends_the_same_way_is_one_outcome(
     pos = _synthetic_position(reg, team_a)
     tied = 0
     for ours, theirs in pairs(reg, pos):
-        budget = Budget.matrix()
+        budget = ChanceConfig.matrix()
         plain = resolve_turn(
             reg, pos, [ours, theirs], budget=replace(budget, merge_duplicates=False)
         )

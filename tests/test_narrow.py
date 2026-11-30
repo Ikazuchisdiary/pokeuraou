@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import pytest
 
+from pokeuraou.action_filter import narrow
 from pokeuraou.actions import side_actions
-from pokeuraou.narrow import narrow
 from pokeuraou.oracle import TeamSet
 from pokeuraou.regulation import Regulation
 
@@ -23,7 +23,7 @@ from .test_actions import _synthetic_position
 
 
 def _slot_keys(actions: list[object]) -> set[str]:
-    from pokeuraou.narrow import _slot_key
+    from pokeuraou.action_filter import _slot_key
 
     return {
         _slot_key(action, index)  # type: ignore[arg-type]
@@ -124,9 +124,9 @@ def test_a_fake_out_that_cannot_work_is_not_offered_as_a_candidate() -> None:
     equilibrium put 41.6% of a node's weight on a Fake Out that could not fire, because the
     value function's cells do not know the move is dead.
     """
+    from pokeuraou.action_filter import drop_dead_actions
     from pokeuraou.actions import side_actions
     from pokeuraou.damage import register_mega_stones
-    from pokeuraou.narrow import drop_dead_actions
     from pokeuraou.selfplay import position_from_sets
     from pokeuraou.teams import load_roster
 

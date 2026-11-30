@@ -40,7 +40,7 @@ from pokeuraou.position import Position
 from pokeuraou.priors import SampledSet
 from pokeuraou.selfplay import position_from_sets
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -182,7 +182,7 @@ TURNS: dict[str, tuple] = {
 }
 
 #: No crit, no chance-based secondary, the maximum roll -- what the oracle's policy pins.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 def _board(pos: Position) -> tuple:

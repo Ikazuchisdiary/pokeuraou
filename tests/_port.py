@@ -35,13 +35,13 @@ import pytest
 
 from pokeuraou import engine, engine_client
 from pokeuraou.actions import SideAction
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.fold import TurnLeaves
 from pokeuraou.position import Position
 from pokeuraou.regulation import Regulation, load_regulation
 
 __all__ = [
-    "Budget",
+    "ChanceConfig",
     "Branch",
     "EngineRefused",
     "ReplacementResult",
@@ -237,11 +237,11 @@ def resolve_turn(
     pos: Position,
     side_actions: Sequence[SideAction],
     *,
-    budget: Budget | None = None,
+    budget: ChanceConfig | None = None,
     events: bool = False,
 ) -> TurnResult:
     """`resolve.resolve_turn`, answered by the port: every branch and every pause."""
-    budget = budget or Budget.exact()
+    budget = budget or ChanceConfig.exact()
     if os.environ.get(ENV_BEFORE_TURN) == "1":
         return _resolve_before_turn(reg, pos, side_actions, budget)
     shown = given(pos)
@@ -255,7 +255,7 @@ def resolve_turn(
 
 
 def _resolve_before_turn(
-    reg: Regulation, pos: Position, side_actions: Sequence[SideAction], budget: Budget
+    reg: Regulation, pos: Position, side_actions: Sequence[SideAction], budget: ChanceConfig
 ) -> TurnResult:
     """`resolve_turn` from a binary older than the `turn` command (IKA-211), for a positive
     control only: the weights, then each branch by `select` (`RustNode.resolve`). A pause

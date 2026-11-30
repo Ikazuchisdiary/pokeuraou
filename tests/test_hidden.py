@@ -223,13 +223,13 @@ def _action(reg, position, side, choice):  # noqa: ANN001, ANN202
 
 def _charizard_went_back(reg, position):  # noqa: ANN001, ANN202
     """The turn-2 position, resolved from `position` by the port."""
-    from ._port import Budget, resolve_turn
+    from ._port import ChanceConfig, resolve_turn
 
     result = resolve_turn(
         reg,
         position,
         [_action(reg, position, side, TURN_ONE[side]) for side in (0, 1)],
-        budget=Budget.exact(),
+        budget=ChanceConfig.exact(),
     )
     assert result.branches and not result.suspended
     after = max(result.branches, key=lambda branch: branch.probability).position
@@ -307,7 +307,7 @@ def test_a_pause_resumed_in_a_completion_is_that_world_resolved_from_scratch(set
     from pokeuraou.hidden import completions
 
     from ._port import (
-        Budget,
+        ChanceConfig,
         paused_in,
         resolve_turn,
         resume_alternatives,
@@ -318,7 +318,7 @@ def test_a_pause_resumed_in_a_completion_is_that_world_resolved_from_scratch(set
     sheet = _sheet(roster)
     start = _uturn_start(reg, sheet[:4], sheet[:4])
     chosen = [_action(reg, start, side, UTURN_TURN[side]) for side in (0, 1)]
-    truth = resolve_turn(reg, start, chosen, budget=Budget.deterministic(8))
+    truth = resolve_turn(reg, start, chosen, budget=ChanceConfig.deterministic(8))
     assert truth.suspended, "the U-turn has to pause the turn"
 
     def leaves_of(pause):  # noqa: ANN001, ANN202
@@ -334,7 +334,7 @@ def test_a_pause_resumed_in_a_completion_is_that_world_resolved_from_scratch(set
     worlds = completions(reg, start, 1, sheet)
     assert len(worlds) == 6
     for world in worlds:
-        scratch = resolve_turn(reg, world.position, chosen, budget=Budget.deterministic(8))
+        scratch = resolve_turn(reg, world.position, chosen, budget=ChanceConfig.deterministic(8))
         assert len(scratch.suspended) == len(truth.suspended)
         for true_pause, their_pause in zip(truth.suspended, scratch.suspended, strict=True):
             rebuilt = completions(
@@ -395,8 +395,8 @@ def test_the_menu_is_ranked_from_the_heaviest_completion_not_the_first(
     import numpy as np
 
     from pokeuraou import selfplay
-    from pokeuraou.budget import Budget
-    from pokeuraou.narrow import narrow
+    from pokeuraou.action_filter import narrow
+    from pokeuraou.chance import ChanceConfig
 
     reg, roster = setup
     sheet = _sheet(roster)
@@ -406,7 +406,7 @@ def test_the_menu_is_ranked_from_the_heaviest_completion_not_the_first(
     asked = _ranking_by_world(monkeypatch, theirs[4].position)
 
     ours, _ = selfplay._menus(
-        reg, position, (6, 6), None, Budget.matrix(), True, None, spreads, rank_fill="refs2"
+        reg, position, (6, 6), None, ChanceConfig.matrix(), True, None, spreads, rank_fill="refs2"
     )
 
     side0 = [at for side, at in asked if side == 0]
@@ -426,7 +426,7 @@ def test_the_old_rule_is_kept_and_uniform_weights_pick_the_first(
     monkeypatch,  # noqa: ANN001
 ) -> None:
     from pokeuraou import selfplay
-    from pokeuraou.budget import Budget
+    from pokeuraou.chance import ChanceConfig
 
     reg, roster = setup
     sheet = _sheet(roster)
@@ -438,7 +438,7 @@ def test_the_old_rule_is_kept_and_uniform_weights_pick_the_first(
 
     used: dict = {}
     selfplay._menus(
-        reg, position, (6, 6), None, Budget.matrix(), True, None, spreads,
+        reg, position, (6, 6), None, ChanceConfig.matrix(), True, None, spreads,
         rank_view="first", used=used,
         rank_fill="refs2",
     )
@@ -448,7 +448,7 @@ def test_the_old_rule_is_kept_and_uniform_weights_pick_the_first(
     asked.clear()
     used = {}
     selfplay._menus(
-        reg, position, (6, 6), None, Budget.matrix(), True, None, spreads, used=used,
+        reg, position, (6, 6), None, ChanceConfig.matrix(), True, None, spreads, used=used,
         rank_fill="refs2",
     )
     assert used[0] == (4, theirs[4].species)
@@ -458,7 +458,7 @@ def test_the_old_rule_is_kept_and_uniform_weights_pick_the_first(
 
     with pytest.raises(ValueError, match="rank_view"):
         selfplay._menus(
-            reg, position, (6, 6), None, Budget.matrix(), True, None, spreads,
+            reg, position, (6, 6), None, ChanceConfig.matrix(), True, None, spreads,
             rank_view="sampled",
             rank_fill="refs2",
         )

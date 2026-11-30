@@ -1,6 +1,6 @@
 """Which half of an interrupted turn the log reproduces.
 
-A self-switching move stops the turn for a replacement choice, and `Budget.exact()`
+A self-switching move stops the turn for a replacement choice, and `ChanceConfig.exact()`
 enumerates the damage rolls, so an attack that lands *before* the interrupt splits the
 pause into hundreds of suspensions. The record names one of them: the `selfswitch`
 decision's position is the state at the pause, exactly as generation sampled it.
@@ -26,13 +26,13 @@ from __future__ import annotations
 import pytest
 
 from pokeuraou import engine_client
+from pokeuraou.action_filter import narrow
 from pokeuraou.damage import register_mega_stones
-from pokeuraou.narrow import narrow
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.teams import load_roster
 
 from ._harness import load_tool
-from ._port import Budget, require_binary, resolve_turn, resume_alternatives
+from ._port import ChanceConfig, require_binary, resolve_turn, resume_alternatives
 
 #: Garchomp's Stomping Tantrum at foe 1, Incineroar's Parting Shot at foe 1.
 OURS = "move 3 1, move 3 1"
@@ -59,7 +59,7 @@ def interrupted():  # noqa: ANN201
     ours = {a.to_choice(): a for a in narrow(reg, pos, 0, limit=512).actions}
     theirs = {a.to_choice(): a for a in narrow(reg, pos, 1, limit=512).actions}
     result = resolve_turn(
-        reg, pos, [ours[OURS], theirs[THEIRS]], budget=Budget.exact(), events=True
+        reg, pos, [ours[OURS], theirs[THEIRS]], budget=ChanceConfig.exact(), events=True
     )
     return reg, pos, result
 

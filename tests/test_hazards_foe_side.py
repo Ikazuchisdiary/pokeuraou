@@ -36,7 +36,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -85,7 +85,7 @@ TURN1_B = "move 1, move 1"
 TURN2_A = "move {protect}, move 2"
 TURN2_B = "switch 3, move 2"
 
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 def _conditions(pos: Position) -> list[list[tuple]]:

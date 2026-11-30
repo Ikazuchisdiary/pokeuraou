@@ -49,7 +49,7 @@ from pokeuraou.actions import MoveAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 SP = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
@@ -244,13 +244,13 @@ def test_the_port_agrees(
     try:
         node = engine_client.node_for(reg)
         assert node is not None
-        ported = node.resolve(start, chosen, Budget.matrix(), select=0)
+        ported = node.resolve(start, chosen, ChanceConfig.matrix(), select=0)
     finally:
         engine_client.reset()
     assert ported is not None and ported.position is not None, "the port refused the turn"
     assert _lock(ported.position) == case.locks[step]
     assert _menu(reg, ported.position) == menus[step + 1]
-    result = resolve_turn(reg, start, chosen, budget=Budget.matrix())
+    result = resolve_turn(reg, start, chosen, budget=ChanceConfig.matrix())
     assert not result.suspended
     assert {_lock(b.position) for b in result.branches} == {case.locks[step]}
     for branch in result.branches:
@@ -275,7 +275,7 @@ def test_a_recorded_lock_on_struggle_does_not_hold(reg) -> None:  # noqa: ANN001
     holder.volatiles.append(Effect(id="choicelock", move="struggle"))
     assert len(_menu(reg, pos)) == 4
     result = resolve_turn(
-        reg, pos, _chosen(reg, pos, ["move 1 2, move 2", "move 3, move 2"]), budget=Budget.matrix()
+        reg, pos, _chosen(reg, pos, ["move 1 2, move 2", "move 3, move 2"]), budget=ChanceConfig.matrix()
     )
     assert {_lock(b.position) for b in result.branches} == {"dragonclaw"}
 
@@ -294,5 +294,5 @@ def test_the_games_the_port_generates(reg, oracle: Oracle, port, name: str) -> N
     positions, menus = _play(oracle, case)
     pos = _start(positions, 0)
     for step, want in enumerate(case.locks[: case.generated]):
-        pos = port_branch(port, pos, _chosen(reg, pos, case.steps[step]), Budget.matrix(), 0)
+        pos = port_branch(port, pos, _chosen(reg, pos, case.steps[step]), ChanceConfig.matrix(), 0)
         assert (_lock(pos), _menu(reg, pos)) == (want, menus[step + 1]), step

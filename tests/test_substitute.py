@@ -40,7 +40,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -233,7 +233,7 @@ CASES: dict[str, tuple] = {
 }
 
 #: No crit, the maximum roll, no chance-based secondary -- what the oracle's policy pins.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 #: What each case's compared turn is held to, per Pokemon.
 TRACKED_VOLATILES = ("partiallytrapped", "taunt", "encore", "yawn")
 

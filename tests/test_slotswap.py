@@ -21,18 +21,18 @@ import numpy as np
 import pytest
 
 from pokeuraou import slotswap
+from pokeuraou.action_filter import narrow
 from pokeuraou.actions import MoveAction, SideAction
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
 from pokeuraou.engine import batched_payoff
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
 from pokeuraou.position import Effect, Position
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.slotswap import SwapSlots, swap_action, swap_batch, swap_encoded, swap_positions
 from pokeuraou.teams import load_roster
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 
 VARIANTS = [(True, False), (False, True), (True, True)]
 
@@ -63,7 +63,7 @@ def _played(roster, turns: int = 7, seed: int = 5) -> list[Position]:  # noqa: A
             reg,
             pos,
             [ours[int(rng.integers(len(ours)))], theirs[int(rng.integers(len(theirs)))]],
-            budget=Budget.exact(),
+            budget=ChanceConfig.exact(),
         )
         if result.suspended or not result.branches:
             break
@@ -195,7 +195,7 @@ def test_a_position_that_reads_its_position_is_never_exchanged(roster) -> None: 
 
 
 def _matrix(reg, pos, ours, theirs):  # noqa: ANN001, ANN202
-    return batched_payoff(reg, pos, ours, theirs, HP_SHARE.batch, budget=Budget.matrix())[0]
+    return batched_payoff(reg, pos, ours, theirs, HP_SHARE.batch, budget=ChanceConfig.matrix())[0]
 
 
 def test_the_port_agrees_the_swap_leaves_the_turn_alone(roster) -> None:  # noqa: ANN001

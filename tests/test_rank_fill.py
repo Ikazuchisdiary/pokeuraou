@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 
 from pokeuraou import qrank, selfplay
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.pool import load_pool
 from pokeuraou.poolplay import PoolArm
@@ -39,7 +39,7 @@ def pool(tmp_path_factory):  # noqa: ANN001, ANN201
 
 def _recording_ranking(monkeypatch):  # noqa: ANN001, ANN202
     """Stub `leaf_ranking`: records (side, references, budget) and orders nothing."""
-    asked: list[tuple[int, int, Budget]] = []
+    asked: list[tuple[int, int, ChanceConfig]] = []
 
     def stub(reg, at, side, evaluate, *, budget, references=DEFAULT_REFERENCES):  # noqa: ANN001, ANN202, ARG001
         asked.append((side, references, budget))
@@ -64,7 +64,7 @@ def test_the_menus_rank_with_the_fill_they_are_given(pool, monkeypatch) -> None:
     reg = pool.reg
     team = list(pool.teams[0].sets)
     pos = selfplay.position_from_sets(reg, team[:4], team[:4], rng=np.random.default_rng(0))
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
 
     # Null: refs2, named, is what ranked before -- the default reply count and the very
     # budget object the node fills with. Unnamed it is q-nocover since IKA-341, and with
@@ -85,10 +85,10 @@ def test_the_menus_rank_with_the_fill_they_are_given(pool, monkeypatch) -> None:
     asked.clear()
     selfplay._menus(reg, pos, (4, 4), _stub, budget, True, rank_fill="refs2-fast")
     assert [r for _s, r, _b in asked] == [2, 2]
-    assert all(b == Budget.fast() for _s, _r, b in asked)
+    assert all(b == ChanceConfig.fast() for _s, _r, b in asked)
     # Positive control: the fast budget is not the matrix one, so the assertion above
     # could have failed.
-    assert Budget.fast() != budget
+    assert ChanceConfig.fast() != budget
 
     # The damage ranking fills nothing, whatever the label.
     asked.clear()

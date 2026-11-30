@@ -26,8 +26,8 @@ from collections.abc import Sequence
 from typing import Any
 
 from . import engine, engine_candidates, engine_client, engine_lp, qrank, timing
+from .action_filter import note_coverless_count
 from .actions import SideAction
-from .narrow import note_coverless_count
 from .position import Position
 from .regulation import Regulation
 

@@ -24,7 +24,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget, resolve_turn, self_switches_needed
+from ._port import ChanceConfig, resolve_turn, self_switches_needed
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -94,7 +94,7 @@ CASES = {
 
 #: No crit, no chance-based secondary, the maximum roll -- what the oracle's policy pins.
 #: Accuracy is enumerated, and the branches where everything hit are the ones compared.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 #: The volatiles a case can leave behind. The rest are bookkeeping one side or the other
 #: keeps and the other does not. The bridge dumps Throat Chop under `unmodelledVolatiles`,

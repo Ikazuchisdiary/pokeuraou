@@ -1,4 +1,4 @@
-"""How much of a turn's randomness to enumerate: the `Budget` every road hands the port.
+"""How much of a turn's randomness to enumerate: the `ChanceConfig` every road hands the port.
 
 Moved out of resolve.py (IKA-209) so that the production roads, which no longer resolve a
 turn in Python, did not import the resolver for it. resolve.py is gone since IKA-212.
@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field, replace
 
-#: The default for `Budget.merge_duplicates`, read once at import.
+#: The default for `ChanceConfig.merge_duplicates`, read once at import.
 #:
 #: An environment variable rather than only a field because the comparison that matters is
 #: a whole generation run against itself -- every worker process, both budgets, and the
@@ -25,7 +25,7 @@ MERGE_BRANCHES_DEFAULT = os.environ.get("POKEURAOU_MERGE_BRANCHES", "1") not in 
 
 
 @dataclass(frozen=True, slots=True)
-class Budget:
+class ChanceConfig:
     """How much of the randomness to enumerate.
 
     ``damage_rolls`` is how many of the 16 rolls to keep. Fewer means a stratified subset
@@ -77,17 +77,17 @@ class Budget:
     enumerate_knockouts: bool = False
 
     @staticmethod
-    def exact() -> Budget:
+    def exact() -> ChanceConfig:
         """Every source of chance enumerated.
 
         The branch tree is the *product* over every damaging hit in the turn, so with 16
         rolls and four hits this is tens of thousands of states. Measured at roughly five
         seconds a turn; use it to check one interesting line, not to fill a matrix.
         """
-        return Budget()
+        return ChanceConfig()
 
     @staticmethod
-    def matrix(roll: int = 8) -> Budget:
+    def matrix(roll: int = 8) -> ChanceConfig:
         """The median damage roll, and Speed ties enumerated because they must be.
 
         Measured at about 1.5 ms a turn, so a 24x24 matrix is under a second. The damage
@@ -141,7 +141,7 @@ class Budget:
 
         In an endgame that number decides a knock-out, and IKA-359 measured it there
         (`tools/crit_effect.py`, recorded M-C positions by standing Pokemon, depth 1 with
-        the learned leaf, against `Budget.exact()`; loss is the NashConv of the collapsed
+        the learned leaf, against `ChanceConfig.exact()`; loss is the NashConv of the collapsed
         equilibrium in the exact matrix):
 
             stage             this budget   + crit          + 16 rolls      + knock-outs
@@ -158,7 +158,7 @@ class Budget:
         # policy does" mode -- a Champions sleep read as its one-in-three short outcome
         # rather than its modal one.
         return replace(
-            Budget.deterministic(roll),
+            ChanceConfig.deterministic(roll),
             enumerate_speed_ties=True,
             enumerate_status_checks=True,
             enumerate_secondary=True,
@@ -168,13 +168,13 @@ class Budget:
         )
 
     @staticmethod
-    def fast() -> Budget:
+    def fast() -> ChanceConfig:
         """Enough resolution to rank actions, cheap enough for a whole matrix."""
         # Two rolls, not four: the branch tree is the product over every damaging hit in
         # the turn, so four rolls across four hits is 256 states and each one is a copied
         # position. Two rolls keeps the high/low spread that decides knock-outs while
         # keeping a whole matrix affordable.
-        return Budget(
+        return ChanceConfig(
             damage_rolls=2,
             enumerate_crit=False,
             enumerate_status_checks=False,
@@ -183,13 +183,13 @@ class Budget:
         )
 
     @staticmethod
-    def deterministic(roll: int = 0) -> Budget:
+    def deterministic(roll: int = 0) -> ChanceConfig:
         """One branch: a fixed damage roll, always hits, never crits.
 
         This is the setting the differential test uses, because it is the one Showdown's
         pinned randomness policy reproduces exactly.
         """
-        return Budget(
+        return ChanceConfig(
             damage_rolls=1,
             enumerate_crit=False,
             enumerate_accuracy=False,
@@ -200,7 +200,7 @@ class Budget:
             max_branches=1,
         ).with_fixed_roll(roll)
 
-    def with_fixed_roll(self, roll: int) -> Budget:
+    def with_fixed_roll(self, roll: int) -> ChanceConfig:
         return replace(self, damage_rolls=-1 - max(0, min(15, roll)))
 
     def per_action_branches(self) -> int:
@@ -220,7 +220,7 @@ class Budget:
             factor *= 2
         return factor
 
-    def narrowed(self, room: int) -> Budget:
+    def narrowed(self, room: int) -> ChanceConfig:
         """This budget, reduced until one action produces at most ``room`` outcomes.
 
         Gives up, in order: damage-roll resolution, then crit, then the status checks,
@@ -250,4 +250,4 @@ class Budget:
         return None if self.damage_rolls >= 0 else -self.damage_rolls - 1
 
 
-__all__ = ["MERGE_BRANCHES_DEFAULT", "Budget"]
+__all__ = ["MERGE_BRANCHES_DEFAULT", "ChanceConfig"]

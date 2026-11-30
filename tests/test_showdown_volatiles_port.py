@@ -30,14 +30,14 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 from .test_self_destruct_oracle import _state, bridged  # noqa: F401
 
 pytestmark = pytest.mark.oracle
 
 BUDGET = replace(
-    Budget.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
+    ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
 ).with_fixed_roll(0)
 FILL = ["protect", "helpinghand", "irondefense", "substitute"]
 

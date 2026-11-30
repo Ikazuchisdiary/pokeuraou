@@ -56,7 +56,7 @@ def _slot_leaf(reg):  # noqa: ANN001, ANN202
 def _self_switch_pause(reg, sheet, *, both: bool):  # noqa: ANN001, ANN202
     """Turn 1's pause after our U-turn; with `both`, side 1 U-turns later in the turn."""
     from pokeuraou import engine
-    from pokeuraou.budget import Budget
+    from pokeuraou.chance import ChanceConfig
     from pokeuraou.position import MoveSlot
 
     start = _uturn_start(reg, sheet[:4], sheet[:4])
@@ -66,7 +66,7 @@ def _self_switch_pause(reg, sheet, *, both: bool):  # noqa: ANN001, ANN202
         turn[1] = "move 1 1, move 4"
     chosen = [_action(reg, start, side, turn[side]) for side in (0, 1)]
     # The port's pause: the self-switch node carries it on over there (IKA-209).
-    truth = engine.turn(reg, start, chosen, Budget.deterministic(8), full=True)
+    truth = engine.turn(reg, start, chosen, ChanceConfig.deterministic(8), full=True)
     assert len(truth.pauses) == 1, "the U-turn has to pause the turn once"
     return truth.pauses[0]
 

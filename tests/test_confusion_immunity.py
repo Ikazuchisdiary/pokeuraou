@@ -50,7 +50,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 SP = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
@@ -241,7 +241,7 @@ def test_safeguard_does_not_stop_the_fatigue(reg) -> None:  # noqa: ANN001
         Effect(id="lockedmove", duration=1, move="outrage", extra={"trueDuration": 1})
     )
     step = ["move 4, move 1", "move 1, move 3"]
-    result = resolve_turn(reg, pos, _chosen(reg, pos, step), budget=Budget.matrix())
+    result = resolve_turn(reg, pos, _chosen(reg, pos, step), budget=ChanceConfig.matrix())
     assert all(_target(b.position).has_volatile("confusion") for b in result.branches)
 
 
@@ -249,7 +249,7 @@ def test_safeguard_does_not_stop_the_fatigue(reg) -> None:  # noqa: ANN001
 # The port against Showdown, not against Python (IKA-207).
 
 
-def _port_self_hits(reg, port, start: Position, step: list[str], budget: Budget) -> dict[int, float]:  # noqa: ANN001
+def _port_self_hits(reg, port, start: Position, step: list[str], budget: ChanceConfig) -> dict[int, float]:  # noqa: ANN001
     """`_self_hits` with the port's branches."""
     from ._port_showdown import port_branches
 
@@ -271,7 +271,8 @@ def test_the_ports_turn_from_showdowns_position(reg, oracle: Oracle, port, name:
     case = CASES[name]
     positions = _play(oracle, case.p1, case.p2, case.steps, _policy(case))
     start = _loaded(positions[1])
-    branches = [p for _, p in port_branches(port, start, _chosen(reg, start, case.steps[1]), Budget.matrix())]
+    chosen = _chosen(reg, start, case.steps[1])
+    branches = [p for _, p in port_branches(port, start, chosen, ChanceConfig.matrix())]
     confused = {_target(p).has_volatile("confusion") for p in branches}
     assert (True in confused) == case.confused, confused
     if case.move == "swagger":
@@ -291,7 +292,7 @@ def test_the_ports_self_hit_takes_the_budgets_roll(reg, oracle: Oracle, port, ro
     start = _loaded(positions[1])
     want = _target(Position.from_json(positions[2])).hp
     assert want < _target(start).hp
-    got = _port_self_hits(reg, port, start, played[1], Budget.matrix(roll))
+    got = _port_self_hits(reg, port, start, played[1], ChanceConfig.matrix(roll))
     assert got == pytest.approx({want: CONFUSION_SELF_HIT_CHANCE})
 
 
@@ -307,5 +308,5 @@ def test_the_ports_exact_budget_branches_every_roll(reg, oracle: Oracle, port) -
         want[dealt] = want.get(dealt, 0.0) + CONFUSION_SELF_HIT_CHANCE / 16
     assert len(want) > 1
     start = _loaded(_hurt(oracle, 0, HURT)[1])
-    got = _port_self_hits(reg, port, start, HURT[1], Budget.exact())
+    got = _port_self_hits(reg, port, start, HURT[1], ChanceConfig.exact())
     assert {_target(start).hp - hp: p for hp, p in got.items()} == pytest.approx(want)

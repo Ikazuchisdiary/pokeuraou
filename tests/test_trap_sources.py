@@ -44,7 +44,7 @@ from pokeuraou.actions import MoveAction, SwitchAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 SP = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
@@ -466,7 +466,7 @@ def test_the_position_the_port_builds(reg, oracle: Oracle, port, name: str) -> N
         menu = {a.to_choice(): a for a in side_actions(reg, start, side)}
         assert choice in menu, (choice, sorted(menu))
         chosen.append(menu[choice])
-    branches = port_branches(port, start, chosen, Budget.matrix())
+    branches = port_branches(port, start, chosen, ChanceConfig.matrix())
     assert branches
     for _weight, child in branches:
         assert all(not m.trapped for s in child.sides for m in s.pokemon)

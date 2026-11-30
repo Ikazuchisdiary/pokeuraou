@@ -25,13 +25,13 @@ import numpy as np
 import pytest
 
 from pokeuraou import engine, engine_client
+from pokeuraou.action_filter import narrow
 from pokeuraou.actions import side_actions
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.cli import _modal, build_beliefs
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
 from pokeuraou.fold import _fold_from_json, fold_value
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import OBJECTIVES
 from pokeuraou.position import validate_position
 from pokeuraou.setup import load_scenario, with_spreads
@@ -72,7 +72,7 @@ def _node(limit: int = 6):
 
 
 def _by_turn(
-    reg: Any, pos: Any, row: list, col: list, evaluators: list, budget: Budget,
+    reg: Any, pos: Any, row: list, col: list, evaluators: list, budget: ChanceConfig,
     cells: list | None = None,
 ) -> tuple[list[np.ndarray], set[str], np.ndarray]:
     """The definition: every cell from the `turn` command (and `alternatives` for a pause),
@@ -82,7 +82,7 @@ def _by_turn(
 
 
 def _filled(
-    reg: Any, pos: Any, row: list, col: list, evaluators: list, budget: Budget,
+    reg: Any, pos: Any, row: list, col: list, evaluators: list, budget: ChanceConfig,
     cells: list | None = None,
 ) -> tuple[list[np.ndarray], set[str], np.ndarray]:
     """`engine.batched_payoffs`: `fill` for named objectives, `fill_encoded` for a leaf."""
@@ -104,7 +104,7 @@ def _objectives() -> tuple[list, list[str]]:
     return [o.batch for o in objectives], [o.name for o in objectives]
 
 
-def _pausing_cells(reg: Any, pos: Any, row: list, col: list, budget: Budget) -> list:
+def _pausing_cells(reg: Any, pos: Any, row: list, col: list, budget: ChanceConfig) -> list:
     """The cells whose turn stops for a mid-turn replacement: where the folds differ from a
     plain mean, so a node that has none cannot tell a wrong fold from a right one."""
     return [
@@ -119,8 +119,8 @@ def test_a_node_is_its_turns_folded(bridged: None) -> None:
     """`fill` against the definition, both objectives, every cell, and the exact mask."""
     reg, pos, row, col = _node()
     evaluators, names = _objectives()
-    filled, notes, exact = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    turned, turn_notes, turn_exact = _by_turn(reg, pos, row, col, evaluators, Budget.matrix())
+    filled, notes, exact = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    turned, turn_notes, turn_exact = _by_turn(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     _assert_same(filled, turned, names)
     assert np.array_equal(exact, turn_exact)
     assert notes == turn_notes
@@ -145,7 +145,8 @@ def _choice_matters(reg: Any, pos: Any, row: list, col: list, cells: list) -> bo
     """Whether some pause among `cells` offers replacements worth different hp-shares: a
     node where every option is worth the same cannot tell choosing from averaging."""
     for i, j in cells:
-        plan = engine.turn_leaves(reg, engine.turn(reg, pos, [row[i], col[j]], Budget.matrix(), full=True))
+        turned = engine.turn(reg, pos, [row[i], col[j]], ChanceConfig.matrix(), full=True)
+        plan = engine.turn_leaves(reg, turned)
         values = OBJECTIVES["hp-share"].batch(plan.positions)
         for _weight, part in plan.root.parts:
             options = getattr(part, "options", None)
@@ -166,11 +167,11 @@ def test_a_node_with_replacements_is_its_turns_folded(bridged: None) -> None:
     pos.sides[0].active_pokemon()[1].boosts["spe"] = 6
     row = _with_parting_shot(reg, pos, row)
     evaluators, names = _objectives()
-    cells = _pausing_cells(reg, pos, row, col, Budget.matrix())
+    cells = _pausing_cells(reg, pos, row, col, ChanceConfig.matrix())
     assert cells, "no cell pauses"
     assert _choice_matters(reg, pos, row, col, cells), "no pause offers a choice worth making"
-    filled, notes, exact = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    turned, turn_notes, turn_exact = _by_turn(reg, pos, row, col, evaluators, Budget.matrix())
+    filled, notes, exact = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    turned, turn_notes, turn_exact = _by_turn(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     _assert_same(filled, turned, names)
     assert np.array_equal(exact, turn_exact)
     assert notes == turn_notes
@@ -209,8 +210,8 @@ def test_a_leaf_that_reads_the_encoding_crosses_as_arrays(bridged: None) -> None
     reg, pos, row, col = _node()
     row = _with_parting_shot(reg, pos, row)
     leaf = _EncodedLeaf(Encoder(reg))
-    encoded, _notes, exact = _filled(reg, pos, row, col, [leaf], Budget.matrix())
-    turned, _turn_notes, turn_exact = _by_turn(reg, pos, row, col, [leaf], Budget.matrix())
+    encoded, _notes, exact = _filled(reg, pos, row, col, [leaf], ChanceConfig.matrix())
+    turned, _turn_notes, turn_exact = _by_turn(reg, pos, row, col, [leaf], ChanceConfig.matrix())
     _assert_same(encoded, turned, ["the encoded leaf"])
     assert np.array_equal(exact, turn_exact)
 
@@ -225,8 +226,8 @@ def test_a_named_objective_rides_along_with_a_learned_leaf(bridged: None) -> Non
     """
     reg, pos, row, col = _node()
     evaluators = [_EncodedLeaf(Encoder(reg)), OBJECTIVES["hp-share"].batch]
-    encoded, _notes, _exact = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    turned, _turn_notes, _turn_exact = _by_turn(reg, pos, row, col, evaluators, Budget.matrix())
+    encoded, _notes, _exact = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    turned, _turn_notes, _turn_exact = _by_turn(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     _assert_same(encoded, turned, ["the encoded leaf", "hp-share"])
 
 
@@ -275,7 +276,7 @@ def test_a_menu_scored_from_beliefs_stays_here(bridged: None) -> None:
     caller that passes `battlers` is not offered the crossing -- which is why this checks
     that the bridged path is not even consulted rather than that the answer matches.
     """
-    from pokeuraou.narrow import _battlers_from_position, _bridged_scores
+    from pokeuraou.action_filter import _battlers_from_position, _bridged_scores
 
     reg, pos, _row, _col = _node()
     table = _battlers_from_position(reg, pos)
@@ -302,9 +303,9 @@ def test_asking_for_some_cells_answers_those_cells(bridged: None) -> None:
     wanted = [(i, j) for i, j in wanted if i < len(row) and j < len(col)]
 
     for road in (_filled, _by_turn):
-        whole, _n, whole_exact = road(reg, pos, row, col, evaluators, Budget.matrix())
+        whole, _n, whole_exact = road(reg, pos, row, col, evaluators, ChanceConfig.matrix())
         some, _n2, some_exact = road(
-            reg, pos, row, col, evaluators, Budget.matrix(), cells=wanted
+            reg, pos, row, col, evaluators, ChanceConfig.matrix(), cells=wanted
         )
         for index in range(len(evaluators)):
             for i, j in wanted:
@@ -345,7 +346,7 @@ def test_the_arrays_take_both_roads_and_are_the_same_bytes(bridged: None) -> Non
             filled = None
             for _ in range(2):
                 filled = child.fill_encoded(
-                    pos, row, col, Budget.matrix(), ["hp-share"], None
+                    pos, row, col, ChanceConfig.matrix(), ["hp-share"], None
                 )
             return roads, filled
         finally:
@@ -404,7 +405,7 @@ def test_leaf_sharing_switched_off_stores_every_leaf_and_changes_no_cell(
         engine_client.reset()
         child = engine_client.node_for(reg)
         assert child is not None
-        return child.fill_encoded(pos, row, col, Budget.matrix(), ["hp-share"], None)
+        return child.fill_encoded(pos, row, col, ChanceConfig.matrix(), ["hp-share"], None)
 
     shared = fill()
     monkeypatch.setenv("POKEURAOU_RUST_LEAF_SHARING", "0")
@@ -421,8 +422,8 @@ def test_leaf_sharing_switched_off_stores_every_leaf_and_changes_no_cell(
 def test_a_resumed_turn_is_resolved_on_the_turns_own_budget(bridged: None) -> None:
     """A turn paused by Parting Shot resumes at the resolution it was asked for (IKA-140).
 
-    Every other test here runs `Budget.matrix()`, whose pinned roll is never narrowed, so
-    none of them can see what budget a resumed turn gets. `Budget()` can: Kowtow Cleave's
+    Every other test here runs `ChanceConfig.matrix()`, whose pinned roll is never narrowed, so
+    none of them can see what budget a resumed turn gets. `ChanceConfig()` can: Kowtow Cleave's
     and Close Combat's rolls are live branches by the time Incineroar's Parting Shot pauses
     the turn, so that step runs on a narrowed budget. The turn resumes on the budget it was
     asked for; `fill_encoded` used to resume it on the narrowed one, and made 110 leaves of
@@ -434,7 +435,7 @@ def test_a_resumed_turn_is_resolved_on_the_turns_own_budget(bridged: None) -> No
         a for a in side_actions(reg, pos, 0) if a.to_choice() == "move 2 1, move 2 1"
     )
     theirs = next(a for a in col if a.to_choice() == "move 1 2, move 2")
-    budget = Budget()
+    budget = ChanceConfig()
 
     whole = engine.turn(reg, pos, [ours, theirs], budget, full=True)
     assert whole.pauses, "this cell no longer pauses; it tests nothing"
@@ -454,9 +455,9 @@ def test_a_resumed_turn_is_resolved_on_the_turns_own_budget(bridged: None) -> No
 
 
 def test_a_node_is_its_turns_folded_under_the_fast_budget(bridged: None) -> None:
-    """A whole node under `Budget.fast()`, whose branch budget is divided as a turn unfolds.
+    """A whole node under `ChanceConfig.fast()`, whose branch budget is divided as a turn unfolds.
 
-    `Budget.matrix()` pins the roll and never narrows, so the node test above cannot see
+    `ChanceConfig.matrix()` pins the roll and never narrows, so the node test above cannot see
     the path that narrows or the budget a paused turn resumes on (IKA-146). This node adds
     to the narrowed menu the rows and columns where Parting Shot pauses a turn after the
     rolls have already branched: IKA-140's line moved 12 cells of scenario-turn5's whole
@@ -477,7 +478,7 @@ def test_a_node_is_its_turns_folded_under_the_fast_budget(bridged: None) -> None
 
     row = joined(row, pick(0, PAUSING_ROWS))
     col = joined(col, pick(1, ["move 1 2, move 1", "move 3 2, move 1"]))
-    budget = Budget.fast()
+    budget = ChanceConfig.fast()
 
     # What makes the node worth holding to: a cell that narrows before it pauses.
     cell = pick(0, ["move 2 1, move 2 1"]) + pick(1, ["move 1 2, move 1"])
@@ -507,19 +508,19 @@ def test_a_node_that_dies_is_replaced_rather_than_given_up_on(bridged: None) -> 
     """
     reg, pos, row, col = _node()
     evaluators = [OBJECTIVES["hp-share"].batch]
-    before, _notes, _exact = _filled(reg, pos, row, col, evaluators, Budget.matrix())
+    before, _notes, _exact = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
 
     node = engine_client.node_for(reg)
     assert node is not None
     node._process.kill()  # noqa: SLF001 - the failure a generation run saw
 
-    after, _n2, _e2 = _filled(reg, pos, row, col, evaluators, Budget.matrix())
+    after, _n2, _e2 = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     assert np.array_equal(np.asarray(after[0]), np.asarray(before[0])), "the answer changed"
     assert engine_client.available(), "one failure gave up on the bridge"
 
     replacement = engine_client.node_for(reg)
     assert replacement is not None and replacement is not node
-    filled = replacement.fill(pos, row, col, ["hp-share"], Budget.matrix())
+    filled = replacement.fill(pos, row, col, ["hp-share"], ChanceConfig.matrix())
     assert not filled.refused
 
 
@@ -535,7 +536,7 @@ def test_a_refused_cell_stops_the_node(bridged: None) -> None:
     evaluators, _names = _objectives()
     leaf = _EncodedLeaf(Encoder(reg))
     for road, asked in ((_filled, evaluators), (_filled, [leaf]), (_by_turn, evaluators)):
-        road(reg, pos, row, col, asked, Budget.matrix())
+        road(reg, pos, row, col, asked, ChanceConfig.matrix())
 
     mine = pos.sides[0].active_pokemon()[0]
     assert mine is not None
@@ -543,7 +544,7 @@ def test_a_refused_cell_stops_the_node(bridged: None) -> None:
     assert not validate_position(pos, reg.meta.active_per_side)
     for road, asked in ((_filled, evaluators), (_filled, [leaf]), (_by_turn, evaluators)):
         with pytest.raises(engine.EngineRefused, match="iceface"):
-            road(reg, pos, row, col, asked, Budget.matrix())
+            road(reg, pos, row, col, asked, ChanceConfig.matrix())
 
 
 def test_a_white_herb_holder_is_not_refused(bridged: None) -> None:
@@ -562,11 +563,11 @@ def test_a_white_herb_holder_is_not_refused(bridged: None) -> None:
 
     node = engine_client.node_for(reg)
     assert node is not None
-    filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
+    filled = node.fill(pos, row, col, ["hp-share", "faints"], ChanceConfig.matrix())
     assert not [why for _i, _j, why in filled.refused if "whiteherb" in why]
 
-    got, _n, _e = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, Budget.matrix())
+    got, _n, _e = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     _assert_same(got, want, names)
 
 
@@ -579,7 +580,7 @@ def _turn_differences(node: Any, reg: Any, pos: Any, a: Any, b: Any) -> list[str
     position -- from the `turn` command (what the rule tests and the definition read) and
     from the `resolve` command (what generation draws a game's next position from).
     """
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     here = engine.turn(reg, pos, [a, b], budget, full=True)
     there = node.resolve(pos, [a, b], budget)
     if there is None:
@@ -610,8 +611,8 @@ def _moved_by(reg: Any, pos: Any, bare: Any, row: list, col: list) -> np.ndarray
     """The cells whose hp-share `fill` moves between `pos` and `bare`: the control that the
     thing taken away in `bare` is exercised by this node at all."""
     evaluators = [OBJECTIVES["hp-share"].batch]
-    with_it, _n, _e = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    without, _n0, _e0 = _filled(reg, bare, row, col, evaluators, Budget.matrix())
+    with_it, _n, _e = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    without, _n0, _e0 = _filled(reg, bare, row, col, evaluators, ChanceConfig.matrix())
     return np.argwhere(np.abs(np.asarray(with_it[0]) - np.asarray(without[0])) > 1e-12)
 
 
@@ -639,11 +640,11 @@ def test_a_quick_claw_holder_is_resolved_over_there_and_rolls_the_same(bridged: 
 
     node = engine_client.node_for(reg)
     assert node is not None
-    filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
+    filled = node.fill(pos, row, col, ["hp-share", "faints"], ChanceConfig.matrix())
     assert not filled.refused, f"refused: {sorted({why for _i, _j, why in filled.refused})}"
     evaluators, names = _objectives()
-    got, _n, _e = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, Budget.matrix())
+    got, _n, _e = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     _assert_same(got, want, names)
     for i, j in moved:
         assert not _turn_differences(node, reg, pos, row[i], col[j]), (int(i), int(j))
@@ -679,8 +680,8 @@ def test_a_claw_holders_status_move_rolls_over_there_too(bridged: None) -> None:
     for i, j in moved:
         assert not _turn_differences(node, reg, pos, row[i], col[j]), (int(i), int(j))
     evaluators, names = _objectives()
-    got, _n, _e = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, Budget.matrix())
+    got, _n, _e = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     _assert_same(got, want, names)
 
 
@@ -704,17 +705,17 @@ def test_a_focus_band_holder_falls_the_same_way_over_there(bridged: None) -> Non
         (i, j)
         for i in range(len(row))
         for j in range(len(col))
-        if note in engine.turn(reg, pos, [row[i], col[j]], Budget.matrix()).unmodelled
+        if note in engine.turn(reg, pos, [row[i], col[j]], ChanceConfig.matrix()).unmodelled
     ]
     assert fired, "no cell reached the band, so agreeing would say nothing"
 
     node = engine_client.node_for(reg)
     assert node is not None
-    filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
+    filled = node.fill(pos, row, col, ["hp-share", "faints"], ChanceConfig.matrix())
     assert not filled.refused, f"refused: {sorted({why for _i, _j, why in filled.refused})}"
     assert note in filled.unmodelled
-    got, notes, _e = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    want, turn_notes, _e2 = _by_turn(reg, pos, row, col, evaluators, Budget.matrix())
+    got, notes, _e = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    want, turn_notes, _e2 = _by_turn(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     assert notes == turn_notes
     _assert_same(got, want, names)
     for i, j in fired:
@@ -784,7 +785,7 @@ def test_feint_breaks_the_guard_the_same_way_over_there(bridged: None) -> None:
         if any(
             " broke " in line
             for branch in resolve_turn(
-                reg, pos, [row[i], col[j]], budget=Budget.matrix(), events=True
+                reg, pos, [row[i], col[j]], budget=ChanceConfig.matrix(), events=True
             ).branches
             for line in branch.events
         )
@@ -793,11 +794,11 @@ def test_feint_breaks_the_guard_the_same_way_over_there(bridged: None) -> None:
 
     node = engine_client.node_for(reg)
     assert node is not None
-    filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
+    filled = node.fill(pos, row, col, ["hp-share", "faints"], ChanceConfig.matrix())
     assert not filled.refused, f"refused: {sorted({why for _i, _j, why in filled.refused})}"
     evaluators, names = _objectives()
-    got, _n, _e = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, Budget.matrix())
+    got, _n, _e = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     _assert_same(got, want, names)
     for i, j in fired:
         assert not _turn_differences(node, reg, pos, row[i], col[j]), (i, j)
@@ -825,7 +826,7 @@ def test_disguise_and_ice_face_are_refused_by_name(bridged: None, ability: str) 
     engine_client.reset()
     node = engine_client.node_for(reg)
     assert node is not None
-    filled = node.fill(pos, row, col, ["hp-share"], Budget.matrix())
+    filled = node.fill(pos, row, col, ["hp-share"], ChanceConfig.matrix())
     if ability == "disguise":
         assert not filled.refused, sorted({why for _i, _j, why in filled.refused})
         return
@@ -852,11 +853,11 @@ def test_stance_change_takes_the_forme_over_there_too(bridged: None) -> None:
 
     node = engine_client.node_for(reg)
     assert node is not None
-    filled = node.fill(pos, row, col, ["hp-share", "faints"], Budget.matrix())
+    filled = node.fill(pos, row, col, ["hp-share", "faints"], ChanceConfig.matrix())
     assert not [why for _i, _j, why in filled.refused if "stancechange" in why]
 
-    got, _n, _e = _filled(reg, pos, row, col, evaluators, Budget.matrix())
-    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, Budget.matrix())
+    got, _n, _e = _filled(reg, pos, row, col, evaluators, ChanceConfig.matrix())
+    want, _n2, _e2 = _by_turn(reg, pos, row, col, evaluators, ChanceConfig.matrix())
     _assert_same(got, want, [o.name for o in (OBJECTIVES["hp-share"], OBJECTIVES["faints"])])
 
 
@@ -874,7 +875,7 @@ def test_an_impossible_position_is_refused(bridged: None) -> None:
     assert validate_position(pos, reg.meta.active_per_side)
 
     node = engine_client.node_for(reg)
-    filled = node.fill(pos, row, col, ["hp-share"], Budget.matrix())
+    filled = node.fill(pos, row, col, ["hp-share"], ChanceConfig.matrix())
     assert len(filled.refused) == len(row) * len(col)
     assert all("hp" in why for _i, _j, why in filled.refused)
 
@@ -911,7 +912,7 @@ def _after_the_stone_holder_switches_in():  # noqa: ANN202
             for one in action.slots
         )
     )
-    turn = engine.turn(reg, before, [ours, theirs], Budget.exact(), full=True)
+    turn = engine.turn(reg, before, [ours, theirs], ChanceConfig.exact(), full=True)
     after = turn.outcomes[0].position
     assert after.sides[0].mega_capable_slots == [2]
     assert after.sides[0].pokemon[0].species == "charizard", "the premise: it moved"
@@ -933,7 +934,7 @@ def test_the_port_puts_can_mega_on_the_stone_holder_after_a_switch(bridged: None
     col = narrow(reg, pos, 1, limit=6).actions
     node = engine_client.node_for(reg)
     assert node is not None
-    encoded = node.fill_encoded(pos, row, col, Budget.matrix(), [], None).encoded
+    encoded = node.fill_encoded(pos, row, col, ChanceConfig.matrix(), [], None).encoded
 
     encoder = Encoder(reg)
     species_of = {index: sid for sid, index in encoder.vocab.species.items()}
@@ -977,10 +978,10 @@ def test_the_port_applies_the_old_can_mega_rule_only_when_asked(bridged: None) -
     node = engine_client.node_for(reg)
     assert node is not None
     old = node.fill_encoded(
-        pos, row, col, Budget.matrix(), [], None, rules=EncodingRules(mega_from_slots=True)
+        pos, row, col, ChanceConfig.matrix(), [], None, rules=EncodingRules(mega_from_slots=True)
     )
-    new = node.fill_encoded(pos, row, col, Budget.matrix(), [], None, rules=EncodingRules())
-    plain = node.fill_encoded(pos, row, col, Budget.matrix(), [], None)
+    new = node.fill_encoded(pos, row, col, ChanceConfig.matrix(), [], None, rules=EncodingRules())
+    plain = node.fill_encoded(pos, row, col, ChanceConfig.matrix(), [], None)
     assert old.mega_from_slots is True
     assert new.mega_from_slots is False and plain.mega_from_slots is False
 
@@ -1033,8 +1034,8 @@ def test_two_leaves_in_one_process_each_get_their_own_rule(bridged: None) -> Non
 
     old = Leaf(Encoder(reg, rules=EncodingRules(mega_from_slots=True)))
     new = Leaf(Encoder(reg))
-    old_payoff, _notes, _exact = _filled(reg, pos, row, col, [old], Budget.matrix())
-    new_payoff, _notes, _exact = _filled(reg, pos, row, col, [new], Budget.matrix())
+    old_payoff, _notes, _exact = _filled(reg, pos, row, col, [old], ChanceConfig.matrix())
+    new_payoff, _notes, _exact = _filled(reg, pos, row, col, [new], ChanceConfig.matrix())
     assert "rust can_mega=slots" in old.encoder.used, old.encoder.used
     assert "rust can_mega=holder" not in old.encoder.used, old.encoder.used
     assert "rust can_mega=holder" in new.encoder.used, new.encoder.used
@@ -1049,7 +1050,7 @@ def test_two_leaves_in_one_process_each_get_their_own_rule(bridged: None) -> Non
 
     engine._encoded = refuse  # noqa: SLF001
     try:
-        mixed, _notes, _exact = _filled(reg, pos, row, col, [old, new], Budget.matrix())
+        mixed, _notes, _exact = _filled(reg, pos, row, col, [old, new], ChanceConfig.matrix())
     finally:
         engine._encoded = real  # noqa: SLF001
     _assert_same(mixed, [old_payoff[0], new_payoff[0]], ["revision 1", "current"])

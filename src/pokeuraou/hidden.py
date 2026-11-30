@@ -51,7 +51,7 @@ if TYPE_CHECKING:  # pragma: no cover - imported for types only; selfplay import
 
 
 @dataclass(frozen=True, slots=True)
-class Completion:
+class Determinization:
     """One way the unseen slots could be filled, and how much belief it carries."""
 
     position: Position
@@ -195,7 +195,7 @@ def completions(
     *,
     seen: frozenset[int] | None = None,
     weights: dict[tuple[str, ...], float] | None = None,
-) -> list[Completion]:
+) -> list[Determinization]:
     """Every position consistent with what has been seen of `side_index`'s team.
 
     `sheet` is that side's six. Members whose species is already on the board are the ones
@@ -221,7 +221,7 @@ def completions(
     shown = seen_slots(position, side_index) if seen is None else seen
     hidden = [mon.slot for mon in side.pokemon if mon.slot not in shown]
     if not hidden:
-        return [Completion(position, (), (), 1.0, exact=True)]
+        return [Determinization(position, (), (), 1.0, exact=True)]
 
     from .regulation import to_id
 
@@ -236,12 +236,12 @@ def completions(
             f"{len(candidates)} sheet members unaccounted for"
         )
 
-    made: list[Completion] = []
+    made: list[Determinization] = []
     for choice in combinations(range(len(candidates)), len(hidden)):
         picked = [candidates[index] for index in choice]
         key = tuple(sorted(entry.species for entry in picked))
         made.append(
-            Completion(
+            Determinization(
                 position=substitute(reg, position, side_index, hidden, picked, _make_pokemon),
                 species=tuple(entry.species for entry in picked),
                 slots=tuple(hidden),
@@ -252,10 +252,10 @@ def completions(
     if total <= 0.0:
         share = 1.0 / len(made)
         return [
-            Completion(item.position, item.species, item.slots, share) for item in made
+            Determinization(item.position, item.species, item.slots, share) for item in made
         ]
     return [
-        Completion(item.position, item.species, item.slots, item.weight / total)
+        Determinization(item.position, item.species, item.slots, item.weight / total)
         for item in made
     ]
 
@@ -295,7 +295,7 @@ def parse_bench_drop(label: str) -> tuple[str, float]:
     return got.group(1), fraction
 
 
-def drop_light(items: list[Completion], label: str) -> list[Completion]:
+def drop_light(items: list[Determinization], label: str) -> list[Determinization]:
     """`items` less the completions `label` drops, the rest's weights renormalised.
 
     The same list object when nothing is dropped, so an agent that drops nothing -- the
@@ -379,7 +379,7 @@ def substitute(
 
 __all__ = [
     "DEFAULT_BENCH_DROP",
-    "Completion",
+    "Determinization",
     "completions",
     "drop_light",
     "identity",

@@ -11,9 +11,9 @@ from __future__ import annotations
 import pytest
 
 from pokeuraou import engine, engine_client
-from pokeuraou.budget import Budget
+from pokeuraou.action_filter import narrow
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
 from pokeuraou.regulation import load_regulation
 from pokeuraou.selfplay import position_from_sets
@@ -43,7 +43,7 @@ def test_the_roads_answer_with_the_bridge_on(reg, monkeypatch: pytest.MonkeyPatc
     pos = position_from_sets(reg, *_sets())
     row = narrow(reg, pos, 0, limit=2).actions
     col = narrow(reg, pos, 1, limit=2).actions
-    payoff, _notes = engine.batched_payoff(reg, pos, row, col, HP_SHARE.batch, budget=Budget.matrix())
+    payoff, _notes = engine.batched_payoff(reg, pos, row, col, HP_SHARE.batch, budget=ChanceConfig.matrix())
     assert payoff.shape == (len(row), len(col))
     engine_client.reset()
 
@@ -62,7 +62,7 @@ def test_switched_off_the_roads_stop(reg, monkeypatch: pytest.MonkeyPatch) -> No
         with pytest.raises(engine_client.EngineUnavailable):
             position_from_sets(reg, *_sets())
         with pytest.raises(engine_client.EngineUnavailable):
-            engine.batched_payoff(reg, pos, row, col, HP_SHARE.batch, budget=Budget.matrix())
+            engine.batched_payoff(reg, pos, row, col, HP_SHARE.batch, budget=ChanceConfig.matrix())
         with pytest.raises(engine_client.EngineUnavailable):
             engine.replacements_needed(reg, pos)
     finally:

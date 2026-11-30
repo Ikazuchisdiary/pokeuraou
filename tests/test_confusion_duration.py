@@ -44,7 +44,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 SP = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
@@ -229,7 +229,7 @@ def _hand_built(reg, extra: dict | None, item: str | None = None):  # noqa: ANN0
 )
 def test_the_try_that_cures(reg, extra: dict, cured: float) -> None:  # noqa: ANN001
     pos = _hand_built(reg, extra)
-    result = resolve_turn(reg, pos, _chosen(reg, pos, SET_UP), budget=Budget.matrix())
+    result = resolve_turn(reg, pos, _chosen(reg, pos, SET_UP), budget=ChanceConfig.matrix())
     got = sum(b.probability for b in result.branches
               if not _target(b.position).has_volatile("confusion"))
     assert got == pytest.approx(cured)
@@ -239,11 +239,11 @@ def test_a_pokemon_that_cannot_try_spends_nothing(reg) -> None:  # noqa: ANN001
     """Flinch (priority 8) answers before confusion (3): no try, no cure, no roll."""
     pos = _hand_built(reg, {"time": 1})
     _target(pos).volatiles.append(Effect(id="flinch", duration=1))
-    result = resolve_turn(reg, pos, _chosen(reg, pos, SET_UP), budget=Budget.matrix())
+    result = resolve_turn(reg, pos, _chosen(reg, pos, SET_UP), budget=ChanceConfig.matrix())
     assert {_time(b.position) for b in result.branches} == {1}
     pos = _hand_built(reg, {"tries": 1})
     _target(pos).volatiles.append(Effect(id="flinch", duration=1))
-    result = resolve_turn(reg, pos, _chosen(reg, pos, SET_UP), budget=Budget.matrix())
+    result = resolve_turn(reg, pos, _chosen(reg, pos, SET_UP), budget=ChanceConfig.matrix())
     assert len(result.branches) == 1
     held = _target(result.branches[0].position).volatile("confusion")
     assert held is not None and held.extra.get("tries") == 1
@@ -253,7 +253,7 @@ def test_unnerve_keeps_the_berry(reg) -> None:  # noqa: ANN001
     """The control of the berry: an opposing Unnerve forbids eating it."""
     pos = _hand_built(reg, None, item="persimberry")
     pos.sides[0].pokemon[pos.sides[0].active[0]].ability = "unnerve"
-    result = resolve_turn(reg, pos, _chosen(reg, pos, CONFUSE), budget=Budget.matrix())
+    result = resolve_turn(reg, pos, _chosen(reg, pos, CONFUSE), budget=ChanceConfig.matrix())
     for branch in result.branches:
         assert _target(branch.position).item == "persimberry"
         assert _target(branch.position).has_volatile("confusion")
@@ -263,7 +263,7 @@ def test_unnerve_keeps_the_berry(reg) -> None:  # noqa: ANN001
 # The port against Showdown, not against Python (IKA-207).
 
 
-def _port_tree(reg, port, start: Position, steps: list[list[str]], budget: Budget) -> list[float]:  # noqa: ANN001
+def _port_tree(reg, port, start: Position, steps: list[list[str]], budget: ChanceConfig) -> list[float]:  # noqa: ANN001
     """`_tree` with the port resolving every branch."""
     from ._port_showdown import port_branches
 
@@ -292,7 +292,7 @@ def test_the_ports_turn_from_showdowns_position(reg, oracle: Oracle, port, name:
     for index, step in enumerate(case.steps):
         start = _loaded(positions[index])
         after = Position.from_json(positions[index + 1])
-        branches = port_branches(port, start, _chosen(reg, start, step), Budget.matrix())
+        branches = port_branches(port, start, _chosen(reg, start, step), ChanceConfig.matrix())
         want = _time(after)
         got = {_time(p) for _, p in branches}
         items = {_target(p).item for _, p in branches}
@@ -309,7 +309,7 @@ def test_the_games_the_port_generates(reg, oracle: Oracle, port) -> None:  # noq
     """`test_the_games_we_generate` with the port: P(time > k) = (5 - k) / 4."""
     case = CASES["confuse ray"]
     positions, _ = _play(oracle, case, "short")
-    ours = _port_tree(reg, port, _loaded(positions[0]), case.steps, Budget.matrix())
+    ours = _port_tree(reg, port, _loaded(positions[0]), case.steps, ChanceConfig.matrix())
     assert ours == pytest.approx([1.0, 0.75, 0.5, 0.25, 0.0, 0.0])
 
 
@@ -322,7 +322,7 @@ def test_the_port_axe_kicks_confusion_from_its_own_position(reg, oracle: Oracle,
     held = _target(start).volatile("confusion")
     assert held is not None
     held.extra = {"tries": 1, "min": 3}
-    ours = _port_tree(reg, port, start, case.steps[1:], Budget.matrix())
+    ours = _port_tree(reg, port, start, case.steps[1:], ChanceConfig.matrix())
     assert ours == pytest.approx([1.0, 2 / 3, 1 / 3, 0.0, 0.0])
 
 
@@ -332,7 +332,7 @@ def test_the_ports_pinned_budget_rolls_the_lowest(reg, oracle: Oracle, port, nam
     """`test_the_pinned_budget_rolls_the_lowest` with the port."""
     case = CASES[name]
     positions, _ = _play(oracle, case, "short")
-    pinned = dataclasses.replace(Budget.deterministic(), pinned_policy=True)
+    pinned = dataclasses.replace(ChanceConfig.deterministic(), pinned_policy=True)
     first = 0 if name == "confuse ray" else 1
     start = _loaded(positions[first])
     if first:
@@ -356,7 +356,7 @@ def test_the_port_rolls_confusion_before_paralysis(reg, oracle: Oracle, port) ->
     assert _target(start).status == "par" and _time(start) == 4
     before = _target(start)
     by_kind: dict[str, float] = {}
-    for weight, pos in port_branches(port, start, _chosen(reg, start, SET_UP), Budget.matrix()):
+    for weight, pos in port_branches(port, start, _chosen(reg, start, SET_UP), ChanceConfig.matrix()):
         mon = _target(pos)
         kind = ("self-hit" if mon.hp < before.hp
                 else "acted" if mon.boosts.get("atk", 0) > before.boosts.get("atk", 0)

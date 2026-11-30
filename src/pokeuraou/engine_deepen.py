@@ -25,7 +25,7 @@ import numpy as np
 
 from . import engine, engine_lp
 from .actions import MoveAction, PassAction, SideAction, SwitchAction
-from .budget import Budget
+from .chance import ChanceConfig
 from .deepen import Deepened, Root, Step, _lost_options, _Meter
 from .equilibrium import BayesianEquilibrium
 from .position import Position
@@ -204,7 +204,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     items: list[Any],
     leaf: Any,  # noqa: ANN401 - an inference.RemoteValue
     *,
-    budget: Budget,
+    budget: ChanceConfig,
     cells: float,
     cost: Any = None,  # noqa: ANN401 - deepen.Cost, WallCost or a wrapper
     levels: int | None = None,

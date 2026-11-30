@@ -32,10 +32,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from pokeuraou.action_filter import _bridged_scores, score_action  # noqa: E402
 from pokeuraou.actions import side_actions  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.encode import Encoder  # noqa: E402
-from pokeuraou.narrow import _bridged_scores, score_action  # noqa: E402
 
 # The feature layout lives in `pokeuraou.policy` because the search uses it too, and a
 # model is only correct if the rows it is shown at search time are built by the same

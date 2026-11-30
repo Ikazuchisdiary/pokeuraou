@@ -18,7 +18,7 @@ Showdown a5df827, data/conditions.ts (no champions override)::
 
 The oracle's `installPolicy` answers every `randomChance(n, 100)` as an accuracy roll: `hit`,
 the policy `diff_turn` and `diverge_report` use, so its confused Pokemon hits itself every
-time. `Budget.deterministic` collapsed the check to "it acts", so every confused turn in those
+time. `ChanceConfig.deterministic` collapsed the check to "it acts", so every confused turn in those
 tools diverged without a note -- IKA-316 met one, an Electro Shot fired from its charge; the
 charge is not what matters (the plain case below is the same). A searched budget, which
 branches the self-hit at 33%, is unchanged: that is the control. The positive control is the
@@ -33,7 +33,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget, require_binary, resolve_turn
+from ._port import ChanceConfig, require_binary, resolve_turn
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -107,7 +107,7 @@ def test_pinned_confusion_hits_itself_as_showdown_does(reg, oracle: Oracle, name
     require_binary()
     before, ours, after, log = _play(oracle, name)
     assert any("[from] confusion" in line for line in log), log
-    result = resolve_turn(reg, before, _actions(reg, before, ours), budget=Budget.deterministic(0))
+    result = resolve_turn(reg, before, _actions(reg, before, ours), budget=ChanceConfig.deterministic(0))
     assert len(result.branches) == 1, result.branches
     assert _hp(result.branches[0].position) == _hp(after), name
 
@@ -117,7 +117,9 @@ def test_a_searched_budget_still_branches_the_self_hit(reg, oracle: Oracle, name
     """The control: not pinned, the self-hit is a 33% branch, as before."""
     require_binary()
     before, ours, _after, _log = _play(oracle, name)
-    result = resolve_turn(reg, before, _actions(reg, before, ours), budget=Budget.exact().with_fixed_roll(0))
+    result = resolve_turn(
+        reg, before, _actions(reg, before, ours), budget=ChanceConfig.exact().with_fixed_roll(0)
+    )
     user = before.sides[0].pokemon[before.sides[0].active[0]]
     hurt = sum(
         b.probability for b in result.branches

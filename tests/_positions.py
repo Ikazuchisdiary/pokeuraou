@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from pokeuraou.budget import Budget
+from pokeuraou.action_filter import narrow
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
-from pokeuraou.narrow import narrow
 from pokeuraou.position import Position
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.setup import parse_scenario
@@ -33,7 +33,7 @@ def played(roster, turns: int = 4, seed: int = 3) -> list[Position]:  # noqa: AN
         result = resolve_turn(
             reg, pos,
             [ours[int(rng.integers(len(ours)))], theirs[int(rng.integers(len(theirs)))]],
-            budget=Budget.exact(),
+            budget=ChanceConfig.exact(),
         )
         if result.suspended or not result.branches:
             break

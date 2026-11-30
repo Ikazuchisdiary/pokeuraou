@@ -18,11 +18,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pokeuraou import narrow as narrowing
-from pokeuraou import selfplay
-from pokeuraou.budget import Budget
+from pokeuraou import action_filter, selfplay
+from pokeuraou.action_filter import narrow, slot_options
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
-from pokeuraou.narrow import narrow, slot_options
 from pokeuraou.pool import load_pool
 from pokeuraou.poolplay import PoolArm
 from pokeuraou.search import DEFAULT_REFERENCES, parse_rank_fill, rank_fill_covers
@@ -107,7 +106,7 @@ def test_the_root_menu_is_built_without_the_cover_only_when_asked(
 ) -> None:
     _ranking_by_order(monkeypatch)
     reg = pool.reg
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     ranking = lambda pool_, _scored=None: np.arange(len(pool_), dtype=float)  # noqa: E731
     expect = {
         cover: tuple(
@@ -118,13 +117,13 @@ def test_the_root_menu_is_built_without_the_cover_only_when_asked(
     }
     assert expect[True] != expect[False]  # the flag can be seen in the menus
 
-    before = {k: dict(v) for k, v in narrowing.COVERLESS.items()}
+    before = {k: dict(v) for k, v in action_filter.COVERLESS.items()}
     assert selfplay._menus(reg, pos, (4, 4), _stub, budget, True, rank_fill="refs2") == expect[True]
-    assert before == narrowing.COVERLESS  # the default counts nothing
+    assert before == action_filter.COVERLESS  # the default counts nothing
 
     menus = selfplay._menus(reg, pos, (4, 4), _stub, budget, True, rank_fill="refs2-nocover")
     assert menus == expect[False]
-    got = dict(narrowing.COVERLESS["refs2-nocover"])
+    got = dict(action_filter.COVERLESS["refs2-nocover"])
     was = before.get("refs2-nocover", {"menus": 0, "dropping": 0, "dropped": 0})
     assert got["menus"] - was["menus"] == 2
     assert got["dropping"] - was["dropping"] >= 1
@@ -139,7 +138,7 @@ def test_the_root_menu_is_built_without_the_cover_only_when_asked(
     assert wider[6] == tuple(
         narrow(reg, pos, side, limit=6, rank=ranking, cover=False).actions for side in (0, 1)
     )
-    assert narrowing.COVERLESS["refs2-nocover"]["menus"] - got["menus"] == 2
+    assert action_filter.COVERLESS["refs2-nocover"]["menus"] - got["menus"] == 2
 
     # The damage ranking has no leaf to trust, so the label changes nothing there.
     damage = selfplay._menus(reg, pos, (4, 4), _stub, budget, False, rank_fill="refs2-nocover")
@@ -152,4 +151,4 @@ def _arm(fill: str, solver) -> PoolArm:  # noqa: ANN001
 
 
 def _counted() -> dict[str, int]:
-    return {k: v["menus"] for k, v in narrowing.COVERLESS.items()}
+    return {k: v["menus"] for k, v in action_filter.COVERLESS.items()}

@@ -1,4 +1,4 @@
-"""`narrow.dead_field_move` against Showdown (IKA-395).
+"""`action_filter.dead_field_move` against Showdown (IKA-395).
 
 A field move whose field is already up fails in Showdown (`-fail`); Trick Room, Magic Room,
 Wonder Room (a recast ends them), Spikes and Toxic Spikes (they stack) do not. But a failed
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import pytest
 
-from pokeuraou import narrow
+from pokeuraou import action_filter
 from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
@@ -63,7 +63,10 @@ class _Game:
 
 def _verdict(reg, pos: Position, choice: str, side: int = 0):  # noqa: ANN001, ANN202
     action = next(a for a in side_actions(reg, pos, side) if a.to_choice() == choice)
-    return narrow.dead_field_move(reg, pos, side, action), narrow.dead_field_moves(reg, pos, side, action)
+    return (
+        action_filter.dead_field_move(reg, pos, side, action),
+        action_filter.dead_field_moves(reg, pos, side, action),
+    )
 
 
 def _failed(log: list[str], who: str) -> bool:
@@ -99,7 +102,7 @@ def test_a_recast_fails_in_showdown_and_is_reported_dead(reg, oracle: Oracle, mo
         verdict, per_slot = _verdict(reg, pos, "move 1, move 4")
         second = game.turn("move 1, move 4")
         assert _failed(second, "p1a"), f"showdown did not fail the recast of {move}: {second}"
-        assert verdict == narrow.DEAD, (move, verdict, per_slot)
+        assert verdict == action_filter.DEAD, (move, verdict, per_slot)
     finally:
         game.close()
 
@@ -124,7 +127,7 @@ def test_aurora_veil_fails_without_snow_and_after_it_is_up(reg, oracle: Oracle) 
         pos = game.position()
         verdict, _ = _verdict(reg, pos, "move 1, move 4")
         assert _failed(game.turn("move 1, move 4"), "p1a"), "Aurora Veil without snow must fail"
-        assert verdict == narrow.DEAD
+        assert verdict == action_filter.DEAD
         game.turn("move 2, move 4")  # Snowscape
         pos = game.position()
         verdict, _ = _verdict(reg, pos, "move 1, move 4")
@@ -133,7 +136,7 @@ def test_aurora_veil_fails_without_snow_and_after_it_is_up(reg, oracle: Oracle) 
         pos = game.position()
         verdict, _ = _verdict(reg, pos, "move 1, move 4")
         assert _failed(game.turn("move 1, move 4"), "p1a")
-        assert verdict == narrow.DEAD
+        assert verdict == action_filter.DEAD
     finally:
         game.close()
 
@@ -167,7 +170,7 @@ def test_sucker_punch_is_dodged_by_the_failed_cast(reg, oracle: Oracle) -> None:
         verdict, _ = _verdict(reg, pos, "move 1, move 4")
         log = game.turn("move 1, move 4", "move 4, move 1 1")
         assert _failed(log, "p2b"), f"Sucker Punch should fail against a failed Tailwind: {log}"
-        assert verdict == narrow.DEAD_BUT_DODGES_SUCKER_PUNCH
+        assert verdict == action_filter.DEAD_BUT_DODGES_SUCKER_PUNCH
     finally:
         game.close()
     control = _Game(oracle, mine, foes)
@@ -214,7 +217,7 @@ def test_stomping_tantrum_doubles_after_the_failed_cast(reg, oracle: Oracle) -> 
         game.turn("move 1, move 4")
         pos = game.position()
         verdict, _ = _verdict(reg, pos, "move 1, move 4")
-        assert verdict == narrow.DEAD_BUT_FEEDS_STOMPING_TANTRUM
+        assert verdict == action_filter.DEAD_BUT_FEEDS_STOMPING_TANTRUM
     finally:
         game.close()
 
@@ -233,7 +236,7 @@ def test_a_faster_foe_can_take_the_screen_down_first(reg, oracle: Oracle, breake
         verdict, _ = _verdict(reg, pos, "move 1, move 4")
         log = game.turn("move 1, move 4", "move 4, move 1 1")
         assert not _failed(log, "p1a"), f"the recast should work after {breaker}: {log}"
-        assert verdict == narrow.DEAD_BUT_CHANGEABLE
+        assert verdict == action_filter.DEAD_BUT_CHANGEABLE
     finally:
         game.close()
 
@@ -250,7 +253,7 @@ def test_the_weather_flips_and_the_recast_works(reg, oracle: Oracle) -> None:  #
         verdict, _ = _verdict(reg, pos, "move 1, move 4")
         log = game.turn("move 1, move 4", "move 4, move 1")
         assert not _failed(log, "p1a"), log
-        assert verdict == narrow.DEAD_BUT_CHANGEABLE
+        assert verdict == action_filter.DEAD_BUT_CHANGEABLE
     finally:
         game.close()
 
@@ -267,7 +270,8 @@ def test_two_allies_casting_the_same_field_is_a_hedge(reg, oracle: Oracle) -> No
         verdict, per_slot = _verdict(reg, pos, "move 1, move 1")
         log = plain.turn("move 1, move 1")
         assert _failed(log, "p1b") and not _failed(log, "p1a"), log
-        assert per_slot == [None, narrow.DEAD_IF_FIRST_ACTS] and verdict == narrow.DEAD_IF_FIRST_ACTS
+        first_acts = action_filter.DEAD_IF_FIRST_ACTS
+        assert per_slot == [None, first_acts] and verdict == first_acts
     finally:
         plain.close()
     flinched = _Game(oracle, mine, _foes(["fakeout", "protect", "helpinghand", "irondefense"], spe=32))

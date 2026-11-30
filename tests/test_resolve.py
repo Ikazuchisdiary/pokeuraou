@@ -32,7 +32,7 @@ from pokeuraou.position import Effect, MoveSlot, Position
 from pokeuraou.regulation import Regulation, to_id
 
 from ._port import (
-    Budget,
+    ChanceConfig,
     EngineRefused,
     resolve_turn,
     resume_turn,
@@ -88,7 +88,7 @@ def _move_action(pos: Position, side: int, slot: int, move_id: str, target: int 
 
 def test_probabilities_sum_to_one(reg: Regulation, team_a: list[TeamSet]) -> None:
     pos = _synthetic_position(reg, team_a)
-    for budget in (Budget.matrix(), Budget.fast()):
+    for budget in (ChanceConfig.matrix(), ChanceConfig.fast()):
         for side_index in (0, 1):
             actions = side_actions(reg, pos, side_index)
             assert actions
@@ -153,7 +153,7 @@ def test_a_priority_roll_weighs_the_same_whoever_is_queued_first(
     assert sorted(q[0].branch_probability for q in queues) == pytest.approx(
         [chance, 1 - chance]
     )
-    result = resolve_turn(reg, pos, actions, budget=Budget.matrix())
+    result = resolve_turn(reg, pos, actions, budget=ChanceConfig.matrix())
     assert result.total_probability == pytest.approx(1.0)
 
 
@@ -238,7 +238,7 @@ def test_a_claw_holders_status_move_splits_the_queue(
 def test_a_deterministic_budget_gives_one_branch(reg: Regulation, team_a: list[TeamSet]) -> None:
     pos = _synthetic_position(reg, team_a)
     both = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
-    result = resolve_turn(reg, pos, both, budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, both, budget=ChanceConfig.deterministic(8))
     assert len(result.branches) == 1
     assert result.branches[0].probability == pytest.approx(1.0)
 
@@ -248,7 +248,7 @@ def test_the_resolver_does_not_mutate_the_position(reg: Regulation, team_a: list
     pos = _synthetic_position(reg, team_a)
     before = pos.to_json()
     both = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
-    resolve_turn(reg, pos, both, budget=Budget.fast())
+    resolve_turn(reg, pos, both, budget=ChanceConfig.fast())
     assert pos.to_json() == before
 
 
@@ -259,7 +259,7 @@ def test_a_hidden_spread_is_refused_not_guessed(reg: Regulation, team_a: list[Te
     pos.sides[1].pokemon[0].stats_override = None
     both = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
     with pytest.raises(EngineRefused, match="hidden SP spread"):
-        resolve_turn(reg, pos, both, budget=Budget.deterministic(0))
+        resolve_turn(reg, pos, both, budget=ChanceConfig.deterministic(0))
 
 
 def test_a_switch_swaps_party_slots(reg: Regulation, team_a: list[TeamSet]) -> None:
@@ -280,7 +280,7 @@ def test_a_switch_swaps_party_slots(reg: Regulation, team_a: list[TeamSet]) -> N
     )
     opposing = side_actions(reg, pos, 1)[0]
 
-    result = resolve_turn(reg, pos, [switch, opposing], budget=Budget.deterministic(0))
+    result = resolve_turn(reg, pos, [switch, opposing], budget=ChanceConfig.deterministic(0))
     after = result.branches[0].position.sides[0]
     assert after.active[0] == 0
     assert after.pokemon[0].species == bench.species
@@ -306,7 +306,7 @@ def test_protect_blocks_a_damaging_move(reg: Regulation, team_a: list[TeamSet]) 
         and a.slots[0].target == 1
     )
     result = resolve_turn(
-        reg, pos, [attacking, side_actions(reg, pos, 1)[0]], budget=Budget.deterministic(0)
+        reg, pos, [attacking, side_actions(reg, pos, 1)[0]], budget=ChanceConfig.deterministic(0)
     )
     # Every move hits under the pinned budget, so an unchanged HP is the block.
     assert len(result.branches) == 1
@@ -332,7 +332,7 @@ def test_protect_used_twice_is_a_branch(reg: Regulation, team_a: list[TeamSet]) 
         reg,
         pos,
         [action, side_actions(reg, pos, 1)[0]],
-        budget=Budget(
+        budget=ChanceConfig(
             damage_rolls=1, enumerate_crit=False, enumerate_accuracy=False,
             enumerate_secondary=False, max_branches=16,
         ),
@@ -395,7 +395,7 @@ def test_wide_guard_raises_the_protect_counter(
         slots=(_move_action(pos, 0, 0, "wideguard", None), PassAction(slot=1))
     )
     result = resolve_turn(
-        reg, pos, [action, side_actions(reg, pos, 1)[0]], budget=Budget.deterministic(0)
+        reg, pos, [action, side_actions(reg, pos, 1)[0]], budget=ChanceConfig.deterministic(0)
     )
     after = result.branches[0].position.sides[0]
     user = after.pokemon[after.active[0]]
@@ -417,7 +417,7 @@ def test_wide_guard_never_fails_itself(reg: Regulation, team_a: list[TeamSet]) -
         reg,
         pos,
         [action, side_actions(reg, pos, 1)[0]],
-        budget=Budget(
+        budget=ChanceConfig(
             damage_rolls=1, enumerate_crit=False, enumerate_accuracy=False,
             enumerate_secondary=False, max_branches=16,
         ),
@@ -446,7 +446,7 @@ def test_endure_consults_and_raises_the_counter(
         slots=(_move_action(pos, 0, 0, "endure", None), PassAction(slot=1))
     )
     result = resolve_turn(
-        reg, pos, [action, side_actions(reg, pos, 1)[0]], budget=Budget.deterministic(0)
+        reg, pos, [action, side_actions(reg, pos, 1)[0]], budget=ChanceConfig.deterministic(0)
     )
     after = result.branches[0].position.sides[0]
     user = after.pokemon[after.active[0]]
@@ -471,7 +471,7 @@ def test_perish_song_counts_down_and_kills(reg: Regulation, team_a: list[TeamSet
     mon.volatiles.append(Effect(id="perishsong", duration=2))
     both = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
 
-    result = resolve_turn(reg, pos, both, budget=Budget.deterministic(0))
+    result = resolve_turn(reg, pos, both, budget=ChanceConfig.deterministic(0))
     after = result.branches[0].position.sides[1]
     survivor = after.pokemon[after.active[0]]
     perish = next(v for v in survivor.volatiles if v.id == "perishsong")
@@ -479,7 +479,7 @@ def test_perish_song_counts_down_and_kills(reg: Regulation, team_a: list[TeamSet
     assert not survivor.fainted
 
     result = resolve_turn(
-        reg, result.branches[0].position, both, budget=Budget.deterministic(0)
+        reg, result.branches[0].position, both, budget=ChanceConfig.deterministic(0)
     )
     after = result.branches[0].position.sides[1]
     assert after.pokemon[after.active[0]].fainted
@@ -493,7 +493,7 @@ def test_perish_song_hits_both_sides(reg: Regulation, team_a: list[TeamSet]) -> 
         slots=(_move_action(pos, 0, 0, "perishsong", None), PassAction(slot=1))
     )
     result = resolve_turn(
-        reg, pos, [action, side_actions(reg, pos, 1)[0]], budget=Budget.deterministic(0)
+        reg, pos, [action, side_actions(reg, pos, 1)[0]], budget=ChanceConfig.deterministic(0)
     )
     after = result.branches[0].position
     for side in (0, 1):
@@ -510,7 +510,7 @@ def test_perish_song_hits_both_sides(reg: Regulation, team_a: list[TeamSet]) -> 
 def test_collapse_groups_outcomes_readably(reg: Regulation, team_a: list[TeamSet]) -> None:
     pos = _synthetic_position(reg, team_a)
     both = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
-    result = resolve_turn(reg, pos, both, budget=Budget.fast())
+    result = resolve_turn(reg, pos, both, budget=ChanceConfig.fast())
 
     def who_fainted(p: Position) -> tuple[str, ...]:
         return tuple(
@@ -530,7 +530,7 @@ def test_expected_value_is_a_probability_weighted_mean(
 ) -> None:
     pos = _synthetic_position(reg, team_a)
     both = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
-    result = resolve_turn(reg, pos, both, budget=Budget.fast())
+    result = resolve_turn(reg, pos, both, budget=ChanceConfig.fast())
 
     def our_hp_fraction(p: Position) -> float:
         mons = [m for m in p.sides[0].pokemon]
@@ -563,7 +563,7 @@ def test_the_matrix_budget_gives_the_lp_a_zero_sum_game(reg: Regulation) -> None
     minimax for the column player. That is only coherent if the matrix is zero-sum, and in
     a mirror -- same four, same spreads, same action list -- the identity above is forced.
 
-    `Budget.matrix()` used to resolve Speed ties one way instead of enumerating them, which
+    `ChanceConfig.matrix()` used to resolve Speed ties one way instead of enumerating them, which
     broke it: measured at up to 0.042 per cell, mean 0.011, biased +0.005 toward side 0,
     because the side the canonical order puts first plans as though it wins every tie while
     the other plans as though it loses every one. Compounded over a game that showed up as
@@ -575,7 +575,7 @@ def test_the_matrix_budget_gives_the_lp_a_zero_sum_game(reg: Regulation) -> None
     """
     import numpy as np
 
-    from pokeuraou.narrow import narrow
+    from pokeuraou.action_filter import narrow
     from pokeuraou.payoff import HP_SHARE
     from pokeuraou.selfplay import position_from_sets
     from pokeuraou.teams import load_roster
@@ -595,7 +595,7 @@ def test_the_matrix_budget_gives_the_lp_a_zero_sum_game(reg: Regulation) -> None
     matrix = np.zeros((len(ours), len(theirs)))
     for i, a in enumerate(ours):
         for j, b in enumerate(theirs):
-            matrix[i, j] = resolve_turn(reg, pos, [a, b], budget=Budget.matrix()).expected(
+            matrix[i, j] = resolve_turn(reg, pos, [a, b], budget=ChanceConfig.matrix()).expected(
                 HP_SHARE
             )
     error = np.abs(matrix + matrix.T - 1.0)
@@ -661,7 +661,7 @@ def test_a_bind_expires_and_blocks_switching_until_it_does(
     seen: list[int | None] = [5]
     for _ in range(6):
         both = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
-        result = resolve_turn(reg, pos, both, budget=Budget.matrix())
+        result = resolve_turn(reg, pos, both, budget=ChanceConfig.matrix())
         pos = max(result.branches, key=lambda b: b.probability).position
         volatile = pos.sides[1].pokemon[pos.sides[1].active[0]].volatile("partiallytrapped")
         seen.append(volatile.duration if volatile else None)
@@ -762,7 +762,7 @@ def test_a_self_switch_suspends_the_turn_instead_of_finishing_it(
         )
     )
     theirs = side_actions(reg, pos, 1)[0]
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
 
     assert result.suspended, "a self-switching move has to suspend the turn"
     assert result.total_probability == pytest.approx(1.0), (
@@ -812,7 +812,7 @@ def test_a_chunked_fill_scores_the_same_node(
     )
     ours = [uturn, *side_actions(reg, pos, 0)[:3]]
     theirs = side_actions(reg, pos, 1)[:4]
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     assert resolve_turn(reg, pos, [uturn, theirs[0]], budget=budget).suspended, (
         "the node has to contain a suspended turn for the fold to be under test"
     )
@@ -861,7 +861,7 @@ def test_a_chunk_boundary_never_falls_inside_a_cell(
     pos = _synthetic_position(reg, team_a)
     ours = side_actions(reg, pos, 0)[:3]
     theirs = side_actions(reg, pos, 1)[:3]
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     def leaves_of(a: SideAction, b: SideAction) -> int:
         result = resolve_turn(reg, pos, [a, b], budget=budget, events=False)
         if result.suspended:
@@ -917,7 +917,7 @@ def test_the_replacement_takes_the_residual_and_not_the_departing_pokemon(
     handle.step([ours.to_choice(), theirs.to_choice()])
     assert not handle.choice_errors, handle.choice_errors
 
-    result = resolve_turn(reg, before, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, before, [ours, theirs], budget=ChanceConfig.deterministic(8))
     assert result.suspended, "Parting Shot must suspend the turn"
     assert any(r and r.get("forceSwitch") for r in handle.requests), (
         "Showdown must be asking for a replacement at the same point"
@@ -971,7 +971,7 @@ def test_parting_shot_stays_in_when_its_drops_do_nothing(
         )
     )
     theirs = side_actions(reg, pos, 1)[0]
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     assert not result.suspended, (
         "Parting Shot that lowered nothing must not switch its user out"
     )
@@ -1001,7 +1001,7 @@ def test_defiant_answers_every_stat_a_foe_lowers(
         )
     )
     theirs = side_actions(reg, pos, 1)[0]
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     after = (result.suspended[0].position if result.suspended else result.branches[0].position)
     hit = after.sides[1].pokemon[after.sides[1].active[0]]
     assert hit.boosts.get("atk") == 3, (
@@ -1041,7 +1041,7 @@ def test_a_prankster_status_move_does_not_reach_a_dark_type(
         )
     )
     theirs = side_actions(reg, pos, 1)[0]
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     after = result.branches[0].position
     hit = after.sides[1].pokemon[after.sides[1].active[0]]
     assert not hit.boosts, f"Charm must not reach a Dark type from Prankster: {hit.boosts}"
@@ -1049,7 +1049,7 @@ def test_a_prankster_status_move_does_not_reach_a_dark_type(
     # Without Prankster the same Charm lands, so the test is about the ability and not
     # about Charm being broken.
     mover.ability = "chlorophyll"
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     after = result.branches[0].position
     hit = after.sides[1].pokemon[after.sides[1].active[0]]
     assert hit.boosts.get("atk") == -2, f"Charm should have landed: {hit.boosts}"
@@ -1077,7 +1077,7 @@ def test_throat_chop_locks_sound_moves(reg: Regulation, team_a: list[TeamSet]) -
         )
     )
     theirs = SideAction(slots=(PassAction(slot=0), PassAction(slot=1)))
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     after = max(result.branches, key=lambda b: b.probability).position
     hit = after.sides[1].pokemon[after.sides[1].active[0]]
     if hit.fainted:
@@ -1282,7 +1282,7 @@ def test_speed_boost_raises_speed_every_turn_but_not_on_arrival(
     # Fresh off a switch: no raise.
     holder.newly_switched = True
     result = resolve_turn(
-        reg, pos, [_protect_both(pos, 0), _protect_both(pos, 1)], budget=Budget.matrix()
+        reg, pos, [_protect_both(pos, 0), _protect_both(pos, 1)], budget=ChanceConfig.matrix()
     )
     after = max(result.branches, key=lambda b: b.probability).position
     assert after.sides[0].pokemon[after.sides[0].active[0]].boosts.get("spe", 0) == 0, (
@@ -1293,7 +1293,7 @@ def test_speed_boost_raises_speed_every_turn_but_not_on_arrival(
     pos = after
     for expected in (1, 2, 3):
         result = resolve_turn(
-            reg, pos, [_protect_both(pos, 0), _protect_both(pos, 1)], budget=Budget.matrix()
+            reg, pos, [_protect_both(pos, 0), _protect_both(pos, 1)], budget=ChanceConfig.matrix()
         )
         pos = max(result.branches, key=lambda b: b.probability).position
         mon = pos.sides[0].pokemon[pos.sides[0].active[0]]
@@ -1330,7 +1330,7 @@ def test_a_secondary_effect_is_a_branch_with_the_right_weight(
         )
     )
     theirs = _protect_both(pos, 1)  # both use the move in slot 1, i.e. Swords Dance
-    budget = replace(Budget.matrix(), enumerate_secondary=True, max_branches=64)
+    budget = replace(ChanceConfig.matrix(), enumerate_secondary=True, max_branches=64)
     result = resolve_turn(reg, pos, [ours, theirs], budget=budget)
     assert result.total_probability == pytest.approx(1.0)
 
@@ -1347,7 +1347,7 @@ def test_a_secondary_effect_is_a_branch_with_the_right_weight(
     # And with the knob off it is collapsed to "did not happen" *and* said out loud. That
     # is what the cheap budgets buy; the search's own budget now enumerates them.
     collapsed = resolve_turn(
-        reg, pos, [ours, theirs], budget=replace(Budget.matrix(), enumerate_secondary=False)
+        reg, pos, [ours, theirs], budget=replace(ChanceConfig.matrix(), enumerate_secondary=False)
     )
     assert not any(
         b.position.sides[1].pokemon[b.position.sides[1].active[0]].status == "psn"
@@ -1383,7 +1383,7 @@ def test_a_flinch_actually_costs_the_target_its_action(
         )
     )
     theirs = _protect_both(pos, 1)
-    budget = replace(Budget.matrix(), enumerate_secondary=True, max_branches=64)
+    budget = replace(ChanceConfig.matrix(), enumerate_secondary=True, max_branches=64)
     result = resolve_turn(reg, pos, [ours, theirs], budget=budget)
 
     # The witness is the consequence, not the volatile: the volatile is single-turn and is
@@ -1445,7 +1445,7 @@ def test_aegislash_takes_the_forme_that_matches_its_move(
         )
     )
     theirs = _protect_both(pos, 1)
-    budget = replace(Budget.matrix(), enumerate_secondary=False)
+    budget = replace(ChanceConfig.matrix(), enumerate_secondary=False)
     result = resolve_turn(reg, pos, [ours, theirs], budget=budget)
     after = max(result.branches, key=lambda b: b.probability).position
     changed = after.sides[0].pokemon[after.sides[0].active[0]]
@@ -1519,7 +1519,7 @@ def test_cursed_body_can_disable_the_move_that_hit_it(
             _move_action(pos, 0, 1, "protect", None),
         )
     )
-    budget = replace(Budget.matrix(), max_branches=64)
+    budget = replace(ChanceConfig.matrix(), max_branches=64)
     result = resolve_turn(reg, pos, [ours, _protect_both(pos, 1)], budget=budget)
     assert result.total_probability == pytest.approx(1.0)
 
@@ -1620,7 +1620,7 @@ def test_light_clay_extends_a_screen_and_the_dump_says_so(
             ),
             None,
         )
-        result = resolve_turn(reg, before, [ours, theirs], budget=Budget.deterministic(8))
+        result = resolve_turn(reg, before, [ours, theirs], budget=ChanceConfig.deterministic(8))
         mine = next(
             (
                 c.duration
@@ -1705,7 +1705,7 @@ def test_a_weather_duration_follows_its_rock(
     seen = {}
     for item in (None, rock):
         pos.sides[0].pokemon[pos.sides[0].active[0]].item = item
-        result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+        result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
         after = result.branches[0].position.field
         assert after.weather == "sunnyday"
         seen[item] = after.weather_duration
@@ -1756,7 +1756,7 @@ def test_a_grass_type_ignores_a_powder_move(
         target.status = None
         target.ability = str(overrides.get("ability", "blaze"))
         target.item = overrides.get("item")  # type: ignore[assignment]
-        result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+        result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
         after = result.branches[0].position.sides[1]
         return after.pokemon[after.active[0]].status == "slp"
 
@@ -1797,7 +1797,7 @@ def test_prankster_immunity_survived_being_folded_together(
     theirs = _protect_both(pos, 1)
 
     target.types = ("Fire",)
-    landed = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    landed = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     hit = landed.branches[0].position.sides[1]
     assert hit.pokemon[hit.active[0]].boosts.get("atk", 0) < 0, (
         "the setup has to be able to land Charm at all"
@@ -1805,7 +1805,7 @@ def test_prankster_immunity_survived_being_folded_together(
 
     target.types = ("Dark",)
     target.boosts = {}
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     after = result.branches[0].position.sides[1]
     blocked = after.pokemon[after.active[0]].boosts
     assert blocked.get("atk", 0) >= 0, (
@@ -1849,7 +1849,7 @@ def test_feint_tears_the_guard_down_for_the_rest_of_the_turn(
         )
     )
     theirs = _protect_both(pos, 1)
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     after = result.branches[0].position
     hit = after.sides[1].pokemon[after.sides[1].active[0]]
 
@@ -1869,7 +1869,9 @@ def test_feint_tears_the_guard_down_for_the_rest_of_the_turn(
             _move_action(alone, 0, 1, "protect", None),
         )
     )
-    single = resolve_turn(reg, alone, [only_feint, _protect_both(alone, 1)], budget=Budget.deterministic(8))
+    single = resolve_turn(
+        reg, alone, [only_feint, _protect_both(alone, 1)], budget=ChanceConfig.deterministic(8)
+    )
     feinted = single.branches[0].position.sides[1].pokemon[alone.sides[1].active[0]]
     assert hit.hp < feinted.hp < target.maxhp, (hit.hp, feinted.hp, target.maxhp)
 
@@ -1898,7 +1900,7 @@ def test_feint_also_strips_wide_guard_from_the_side(
         )
     )
     result = resolve_turn(
-        reg, pos, [ours, _protect_both(pos, 1)], budget=Budget.deterministic(8)
+        reg, pos, [ours, _protect_both(pos, 1)], budget=ChanceConfig.deterministic(8)
     )
     after = result.branches[0].position
     assert not after.sides[1].has_side_condition("wideguard"), "Feint has to strip Wide Guard"
@@ -2026,7 +2028,7 @@ def test_fake_out_only_works_on_the_turn_its_user_came_in(
 
     def flinched(position: Position) -> bool:
         """Whether the target lost its action -- Swords Dance never raised its Attack."""
-        result = resolve_turn(reg, position, [ours, theirs], budget=Budget.deterministic(8))
+        result = resolve_turn(reg, position, [ours, theirs], budget=ChanceConfig.deterministic(8))
         after = result.branches[0].position.sides[1]
         return after.pokemon[after.active[0]].boosts.get("atk", 0) <= 0
 
@@ -2115,7 +2117,7 @@ def test_using_a_move_with_a_choice_item_sets_the_lock(
         )
     )
     result = resolve_turn(
-        reg, pos, [ours, _protect_both(pos, 1)], budget=Budget.deterministic(8)
+        reg, pos, [ours, _protect_both(pos, 1)], budget=ChanceConfig.deterministic(8)
     )
     after = result.branches[0].position
     holder = after.sides[0].pokemon[after.sides[0].active[0]]
@@ -2162,7 +2164,7 @@ def _act(pos: Position, side: int, *chosen: tuple[str, int | None]) -> SideActio
 
 
 def _one(reg: Regulation, pos: Position, ours: SideAction, theirs: SideAction) -> Position:
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(0))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(0))
     assert len(result.branches) == 1 and not result.suspended, result
     return result.branches[0].position
 
@@ -2260,7 +2262,7 @@ def test_focus_band_is_a_chance_and_is_reported_not_guessed(
             _act(pos, 0, ("airslash", 1), ("protect", None)),
             _act(pos, 1, ("swordsdance", None), ("protect", None)),
         ],
-        budget=Budget.deterministic(0),
+        budget=ChanceConfig.deterministic(0),
     )
     mon = _slot(result.branches[0].position, 1, 0)
     assert mon.fainted
@@ -2277,7 +2279,7 @@ def _quiet(pos: Position, target_move: str = "swordsdance") -> list[SideAction]:
 
 
 def _heaviest(reg: Regulation, pos: Position, actions: list[SideAction]) -> Position:
-    result = resolve_turn(reg, pos, actions, budget=Budget.matrix())
+    result = resolve_turn(reg, pos, actions, budget=ChanceConfig.matrix())
     assert result.branches and not result.suspended
     return max(result.branches, key=lambda b: b.probability).position
 
@@ -2388,7 +2390,8 @@ def test_encore_leaves_exactly_one_move_on_offer(
         _set_move(pos, 1, 0, 3, "swordsdance")
         theirs = _act(pos, 1, ("swordsdance", None), ("protect", None))
     result = resolve_turn(
-        reg, pos, [_act(pos, 0, ("protect", None), ("encore", 1)), theirs], budget=Budget.deterministic(0)
+        reg, pos, [_act(pos, 0, ("protect", None), ("encore", 1)), theirs],
+        budget=ChanceConfig.deterministic(0),
     )
     assert result.branches
     for branch in result.branches:

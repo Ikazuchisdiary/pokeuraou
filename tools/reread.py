@@ -29,13 +29,13 @@ from typing import Any
 import numpy as np
 
 from pokeuraou import timematch
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.hidden import completions, seen_slots, shown_species
 from pokeuraou.position import Position
 from pokeuraou.provenance import LEGACY_BENCH_DROP, LEGACY_DEEPEN, LEGACY_RANK_FILL
 from pokeuraou.regulation import Regulation, to_id
 from pokeuraou.search import belief_solve
-from pokeuraou.selection_book import BenchPrior
+from pokeuraou.selection_cache import BenchPrior
 from pokeuraou.selfplay import _believed, _menus
 from pokeuraou.teams import all_selections
 
@@ -153,7 +153,7 @@ def reread_game(
     fill = (record.get("rankFill") or [LEGACY_RANK_FILL])[0]
     priors = bench_priors(record)
     leads = _leads(record)
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     out: dict[int, Reread] = {}
     for index, d in enumerate(record["decisions"]):
         if d["kind"] != "move":

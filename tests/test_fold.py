@@ -18,7 +18,7 @@ from pokeuraou.oracle import TeamSet
 from pokeuraou.position import MoveSlot
 from pokeuraou.regulation import Regulation
 
-from ._port import Budget, resolve_turn, resume_alternatives, turn_expectation, turn_leaves
+from ._port import ChanceConfig, resolve_turn, resume_alternatives, turn_expectation, turn_leaves
 from .test_actions import _synthetic_position
 
 
@@ -41,7 +41,7 @@ def test_summarising_a_suspended_turn_is_refused(
         )
     )
     theirs = side_actions(reg, pos, 1)[0]
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     assert result.suspended
 
     with pytest.raises(ValueError, match="suspended"):
@@ -73,7 +73,7 @@ def test_the_mid_turn_replacement_is_a_choice_and_not_an_average(
         )
     )
     theirs = side_actions(reg, pos, 1)[0]
-    result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(8))
+    result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(8))
     assert result.suspended
 
     chooser, alternatives = resume_alternatives(reg, result.suspended[0])

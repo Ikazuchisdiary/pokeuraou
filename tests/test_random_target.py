@@ -36,7 +36,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 SP = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
@@ -72,8 +72,8 @@ POWDER = [
 STEP = ["move 1, move 1", "move 1, move 1"]
 #: Every source of chance enumerated but the crit, at the oracle's damage roll. The
 #: rampage's length is on Showdown's position, so it does not branch.
-BUDGET = replace(Budget.exact(), enumerate_crit=False).with_fixed_roll(0)
-PINNED = Budget.deterministic()
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False).with_fixed_roll(0)
+PINNED = ChanceConfig.deterministic()
 
 
 def _play(oracle: Oracle, foes: list[TeamSet], sample: str, turns: int) -> tuple[list[Position], list]:
@@ -117,7 +117,7 @@ def _actions(reg, pos: Position) -> list:  # noqa: ANN001
     return chosen
 
 
-def _port(reg, start: Position, budget: Budget) -> dict[tuple, float]:  # noqa: ANN001
+def _port(reg, start: Position, budget: ChanceConfig) -> dict[tuple, float]:  # noqa: ANN001
     start = Position.from_json(start.to_json())
     # Showdown's stats ride along as an override, which the port reads as a Transform.
     for side in start.sides:

@@ -64,7 +64,7 @@ from pokeuraou.actions import MoveAction, SideAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -236,7 +236,7 @@ CASES: dict[str, tuple] = {
 }
 
 BUDGET = replace(
-    Budget.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
+    ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
 ).with_fixed_roll(0)
 
 

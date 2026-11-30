@@ -51,7 +51,7 @@ from pokeuraou.actions import MoveAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 SP = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
@@ -82,7 +82,7 @@ FOES_QUIET = "move 1, move 1"
 FOES_PROTECT = "move 2, move 2"
 
 #: Deterministic: the fixed roll and no enumerated secondaries or crits.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 def _lead(first: TeamSet) -> list[TeamSet]:

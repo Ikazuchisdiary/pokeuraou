@@ -32,7 +32,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -84,7 +84,7 @@ def _resolve(reg, pos: Position, choices: list[str]) -> list[Position]:  # noqa:
         next(a for a in side_actions(reg, pos, side) if a.to_choice() == choices[side])
         for side in (0, 1)
     ]
-    result = resolve_turn(reg, pos, actions, budget=Budget.exact())
+    result = resolve_turn(reg, pos, actions, budget=ChanceConfig.exact())
     assert result.branches, "the turn has to resolve"
     return [b.position for b in result.branches]
 
@@ -126,7 +126,7 @@ def test_a_fainted_planter_drains_nothing(reg, oracle: Oracle, encoding: str) ->
         next(a for a in side_actions(reg, pos, side) if a.to_choice().endswith(choices[side]))
         for side in (0, 1)
     ]
-    for branch in resolve_turn(reg, pos, actions, budget=Budget.exact()).branches:
+    for branch in resolve_turn(reg, pos, actions, budget=ChanceConfig.exact()).branches:
         milotic = branch.position.sides[0].pokemon[branch.position.sides[0].active[0]]
         assert milotic.hp == milotic_hp, "nothing to leech into, so nothing is drained"
 
@@ -176,7 +176,7 @@ def test_the_port_drains_by_either_encoding_and_not_into_a_fainted_slot(
         next(a for a in side_actions(reg, pos, side) if a.to_choice().endswith(choices[side]))
         for side in (0, 1)
     ]
-    here = resolve_turn(reg, pos, actions, budget=Budget.matrix())
+    here = resolve_turn(reg, pos, actions, budget=ChanceConfig.matrix())
     assert here.branches
     drained = [b.position.sides[0].pokemon[b.position.sides[0].active[0]].hp for b in here.branches]
     if planter == "fainted":
@@ -196,7 +196,7 @@ def _port_resolve(reg, port, pos: Position, choices: list[str]) -> list[Position
         next(a for a in side_actions(reg, pos, side) if a.to_choice() == choices[side])
         for side in (0, 1)
     ]
-    out = [p for _, p in port_branches(port, pos, actions, Budget.exact())]
+    out = [p for _, p in port_branches(port, pos, actions, ChanceConfig.exact())]
     assert out, "the turn has to resolve"
     return out
 

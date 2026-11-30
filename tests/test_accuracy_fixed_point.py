@@ -37,7 +37,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Pokemon, Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -291,7 +291,7 @@ def test_the_port_matches_showdown_accuracy(reg, oracle: Oracle, port, name: str
         menu = {a.to_choice(): a for a in side_actions(reg, start, side)}
         assert choice in menu, (choice, sorted(menu))
         chosen.append(menu[choice])
-    budget = replace(Budget.deterministic(0), enumerate_accuracy=True, max_branches=8)
+    budget = replace(ChanceConfig.deterministic(0), enumerate_accuracy=True, max_branches=8)
     start_hp = _p(start, 1, 0).hp
     hit_hp = _p(Position.from_json(after), 1, 0).hp
     assert hit_hp < start_hp

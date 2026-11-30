@@ -27,10 +27,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from pokeuraou.action_filter import narrow
 from pokeuraou.belief import build_belief, live_stats_for, reduce_for_position
 from pokeuraou.cli import analyse
 from pokeuraou.damage import register_mega_stones
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import FAINTS, HP_SHARE
 from pokeuraou.priors import find_cached_chaos, load_chaos, sample_team
 from pokeuraou.regulation import load_regulation

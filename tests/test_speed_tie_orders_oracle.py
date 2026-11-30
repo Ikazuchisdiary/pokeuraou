@@ -33,14 +33,14 @@ from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 from pokeuraou.priors import SampledSet
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
 
 #: What the oracle's policy pins -- no crit, no chance-based secondary, the maximum roll --
 #: with Speed ties enumerated.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 #: Attack and bulk, no Speed: every Pokemon below at base 85 stands at one Speed.
 SLOW = {"hp": 32, "atk": 32, "def": 2, "spa": 0, "spd": 0, "spe": 0}

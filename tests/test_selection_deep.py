@@ -38,7 +38,7 @@ from pokeuraou.payoff import HP_SHARE
 from pokeuraou.pool import load_pool
 from pokeuraou.regulation import repo_root
 from pokeuraou.selection import SelectionAnalysis
-from pokeuraou.selection_book import BenchPrior
+from pokeuraou.selection_cache import BenchPrior
 from pokeuraou.selection_deep import Reading, fit_shift, parse_reading, prices, solve_selection_deep
 from pokeuraou.teams import all_selections
 from pokeuraou.timematch import Match, parse_condition

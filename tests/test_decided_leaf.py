@@ -25,10 +25,10 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from pokeuraou import engine  # noqa: E402
-from pokeuraou.budget import Budget  # noqa: E402
+from pokeuraou.action_filter import narrow  # noqa: E402
+from pokeuraou.chance import ChanceConfig  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.encode import Encoder  # noqa: E402
-from pokeuraou.narrow import narrow  # noqa: E402
 from pokeuraou.payoff import _decided  # noqa: E402
 from pokeuraou.setup import parse_scenario  # noqa: E402
 from pokeuraou.value import BatchedValue, ValueConfig, build  # noqa: E402
@@ -97,7 +97,7 @@ def _cells(reg, pos, row, col):  # noqa: ANN001, ANN202
     out = {}
     for i, r in enumerate(row):
         for j, c in enumerate(col):
-            turn = engine.turn(reg, pos, [r, c], Budget.matrix(), full=True)
+            turn = engine.turn(reg, pos, [r, c], ChanceConfig.matrix(), full=True)
             leaves = [b.position for b in turn.outcomes or []]
             out[i, j] = (
                 _decided(leaves[0])
@@ -120,7 +120,7 @@ def test_an_ended_position_is_one_or_zero_to_the_leaf(game) -> None:
     ended, open_ = [], []
     for r in row:
         for c in col:
-            for b in engine.turn(reg, pos, [r, c], Budget.matrix(), full=True).outcomes:
+            for b in engine.turn(reg, pos, [r, c], ChanceConfig.matrix(), full=True).outcomes:
                 (ended if b.position.ended else open_).append(b.position)
     assert ended and open_
     want = np.array([_decided(p) for p in ended])
@@ -142,7 +142,7 @@ def test_an_ended_position_is_one_or_zero_to_the_leaf(game) -> None:
 def test_a_decided_cell_is_one_or_zero_in_the_node(game, road: str) -> None:
     """The port's encoded leaves (`_encoded`) and the Python road (`_scored_here`)."""
     reg, pos, _encoder, _net, leaf, row, col = game
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     if road == "encoded":
         payoffs, _notes, _exact = engine.batched_payoffs(reg, pos, row, col, [leaf], budget=budget)
     else:
@@ -158,7 +158,7 @@ def test_a_decided_cell_is_one_or_zero_in_the_node(game, road: str) -> None:
 def test_the_ports_encoded_leaves_carry_the_end(game) -> None:
     reg, pos, _encoder, _net, leaf, row, col = game
     filled = engine.ask(
-        reg, lambda node: node.fill_encoded(pos, list(row), list(col), Budget.matrix(), [], None)
+        reg, lambda node: node.fill_encoded(pos, list(row), list(col), ChanceConfig.matrix(), [], None)
     )
     decided = filled.encoded.decided
     assert decided.shape == (len(filled.encoded),)
@@ -174,7 +174,7 @@ def test_the_served_leaf_substitutes_too(game) -> None:
     from ._served import model_of, serve
 
     reg, pos, encoder, net, leaf, row, col = game
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     local, _n, _e = engine.batched_payoffs(reg, pos, row, col, [leaf], budget=budget)
     value = BatchedValue(net, encoder, device=torch.device("cpu"))
     server, address = serve({"value": model_of(value.from_encoded)})
@@ -199,7 +199,7 @@ def test_the_hidden_node_keeps_the_end_through_its_stacking(game) -> None:
 
     reg, pos, _encoder, _net, _leaf, row, col = game
     filled = engine.ask(
-        reg, lambda node: node.fill_encoded(pos, list(row), list(col), Budget.matrix(), [], None)
+        reg, lambda node: node.fill_encoded(pos, list(row), list(col), ChanceConfig.matrix(), [], None)
     )
     reference = filled.encoded
     rows = list(range(len(reference)))[::-1]
@@ -222,7 +222,7 @@ def test_the_old_rule_leaves_the_nets_number_and_counts_the_same(game) -> None:
         device=torch.device("cpu"),
     )
     assert old.encoder.rules.label() == "old-ends"
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     before = leaf.ended
     new_payoff = engine.batched_payoffs(reg, pos, row, col, [leaf], budget=budget)[0][0]
     old_payoff = engine.batched_payoffs(reg, pos, row, col, [old], budget=budget)[0][0]

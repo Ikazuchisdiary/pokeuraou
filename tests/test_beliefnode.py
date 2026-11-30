@@ -25,19 +25,19 @@ import numpy as np
 import pytest
 
 from pokeuraou import engine_client
+from pokeuraou.action_filter import narrow
 from pokeuraou.actions import side_actions
 from pokeuraou.beliefnode import _patched, belief_payoffs, reaches_bench
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
 from pokeuraou.engine import batched_payoff
 from pokeuraou.hidden import completions
-from pokeuraou.narrow import narrow
 from pokeuraou.regulation import load_regulation, to_id
 from pokeuraou.search import belief_solve
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.teams import load_roster
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from ._served import leaf_of
 
 
@@ -106,7 +106,7 @@ def test_the_shared_node_equals_a_matrix_per_completion(setup) -> None:  # noqa:
     reg, sheet, position = setup
     ours, theirs = _menus(reg, position, 10)
     leaf = _Leaf(Encoder(reg))
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     spreads = {
         0: completions(reg, position, 0, sheet),
         1: completions(reg, position, 1, sheet),
@@ -140,7 +140,7 @@ def test_it_shares_most_of_the_node(setup) -> None:  # noqa: ANN001
         1: completions(reg, position, 1, sheet),
     }
     node = belief_payoffs(
-        reg, position, ours, theirs, leaf, budget=Budget.matrix(), spreads=spreads
+        reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix(), spreads=spreads
     )
     cells = len(ours) * len(theirs)
     per_completion = sum(len(items) for items in spreads.values()) * cells
@@ -176,10 +176,10 @@ def test_nothing_hidden_costs_nothing(setup) -> None:  # noqa: ANN001
         side: completions(reg, position, side, sheet, seen=seen) for side in (0, 1)
     }
     node = belief_payoffs(
-        reg, position, ours, theirs, leaf, budget=Budget.matrix(), spreads=spreads
+        reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix(), spreads=spreads
     )
     expected, _notes = batched_payoff(
-        reg, position, ours, theirs, leaf, budget=Budget.matrix()
+        reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix()
     )
     for side in (0, 1):
         assert len(node.matrices[side]) == 1
@@ -228,7 +228,7 @@ def test_nothing_hidden_on_either_side_is_resolved_once(setup) -> None:  # noqa:
     ours, theirs = _menus(reg, position, 8)
     theirs = theirs[:6]
     assert len(ours) != len(theirs)
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     spreads = _nothing_hidden(reg, position, sheet)
 
     leaf = leaf_of(_CountedScores(), Encoder(reg))
@@ -271,7 +271,7 @@ def test_the_node_both_sides_share_gives_each_what_its_own_would(setup) -> None:
     reg, sheet, position = setup
     ours, theirs = _menus(reg, position, 8)
     theirs = theirs[:6]
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     spreads = _nothing_hidden(reg, position, sheet)
     leaf = leaf_of(_CountedScores(), Encoder(reg))
     twin = leaf_of(_CountedScores(), Encoder(reg))
@@ -441,7 +441,7 @@ def test_the_shared_node_equals_a_matrix_per_completion_with_a_mega_and_damage(
     ours, theirs = _menus(reg, position, 10)
     assert any(action.declares_mega for action in theirs), "side 1's menu has no mega"
     leaf = _Leaf(Encoder(reg))
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     spreads = {
         0: completions(reg, position, 0, sheet),
         1: completions(reg, position, 1, sheet),
@@ -598,7 +598,7 @@ def midgame(setup):  # noqa: ANN001, ANN201
     legal = [{a.to_choice(): a for a in side_actions(reg, root, s)} for s in (0, 1)]
     # Heat Wave and Earthquake into Incineroar going out for Toxapex.
     chosen = [legal[0]["move 1, move 1"], legal[1]["switch 3, move 1"]]
-    turn = resolve_turn(reg, root, chosen, budget=Budget.matrix())
+    turn = resolve_turn(reg, root, chosen, budget=ChanceConfig.matrix())
     position = max(turn.branches, key=lambda branch: branch.probability).position
 
     shown = [
@@ -631,7 +631,7 @@ def midgame(setup):  # noqa: ANN001, ANN201
 
 
 def _node_mismatches(reg, position, ours, theirs, spreads, leaf):  # noqa: ANN001, ANN202
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     node = belief_payoffs(reg, position, ours, theirs, leaf, budget=budget, spreads=spreads)
     assert node.shared > 0, "the fast path did not run; the comparison would be vacuous"
     wrong: dict[str, int] = {}
@@ -656,7 +656,7 @@ def test_a_midgame_patched_leaf_equals_the_ports_own_leaf(midgame) -> None:  # n
     """The inputs rather than the payoffs: for every shared cell, each patched leaf against
     the port's leaf of the same cell resolved on the completion, every array, exactly."""
     reg, position, ours, theirs, spreads, _sheet, _seen = midgame
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     port = engine_client.node_for(reg)
     reference = port.fill_encoded(position, ours, theirs, budget)
     hidden = {side: items[0].slots for side, items in spreads.items()}
@@ -730,7 +730,7 @@ def test_a_hidden_node_is_scored_in_one_forward_pass(midgame) -> None:  # noqa: 
     reg, position, ours, theirs, spreads, _sheet, _seen = midgame
     leaf = leaf_of(_CountedSlotScores(), Encoder(reg))
     node = belief_payoffs(
-        reg, position, ours, theirs, leaf, budget=Budget.matrix(), spreads=spreads
+        reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix(), spreads=spreads
     )
     assert node.shared > 0 and node.redone > 0, "no shared or no dirty cell; nothing batched"
     assert leaf.scores.passes == 1, leaf.scores.passes
@@ -742,7 +742,7 @@ def test_the_node_can_differ_from_the_definition(midgame) -> None:  # noqa: ANN0
     """The control that the equality tests can fail: another server's values give other
     matrices, so a comparison between two servers is not vacuous."""
     reg, position, ours, theirs, spreads, _sheet, _seen = midgame
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     one = belief_payoffs(
         reg, position, ours, theirs, _SlotLeaf(Encoder(reg)), budget=budget, spreads=spreads
     )

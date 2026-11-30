@@ -25,7 +25,7 @@ from __future__ import annotations
 import pytest
 
 from pokeuraou import engine_client
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.oracle import ORACLE_JS, Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
@@ -149,5 +149,5 @@ def test_the_port_keeps_light_clays_screen_as_showdown_does(reg, oracle: Oracle,
         def screen(pos: Position) -> int | None:
             return next((c.duration for c in pos.sides[0].side_conditions if c.id == "lightscreen"), None)
 
-        mine = screen(port_turn(port, before, [ours, theirs], Budget.deterministic(8)))
+        mine = screen(port_turn(port, before, [ours, theirs], ChanceConfig.deterministic(8)))
         assert mine == screen(after) == expected - 1, (item, mine, screen(after))

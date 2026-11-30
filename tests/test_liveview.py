@@ -28,10 +28,10 @@ import numpy as np
 import pytest
 
 from pokeuraou import humanplay, liveview
-from pokeuraou.budget import Budget
+from pokeuraou.action_filter import narrow
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.humanplay import Agent, NodeTime, PolicyPerson, ScriptPerson
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
 from pokeuraou.pool import load_pool
 from pokeuraou.progress import Reader, Recorder, Snapshot
@@ -144,7 +144,7 @@ def test_the_principal_variation_marks_the_pairs_read_deeper(pool) -> None:  # n
 
 def _move(reg, pos, me, rows, cols, cells, progress=None):  # noqa: ANN001, ANN202
     return humanplay.solve_move(reg, pos, me, list(rows), list(cols), None, HP_SHARE.batch,
-                                budget=Budget.matrix(), exact=True, cells=cells, levels=4,
+                                budget=ChanceConfig.matrix(), exact=True, cells=cells, levels=4,
                                 progress=progress)
 
 

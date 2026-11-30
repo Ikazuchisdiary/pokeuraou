@@ -25,11 +25,11 @@ import numpy as np
 
 from . import deepen as _deepen
 from . import engine_lp, rank_scores, timing
+from .action_filter import narrow
 from .actions import SideAction
-from .budget import Budget
+from .chance import ChanceConfig
 from .engine import batched_payoff
 from .equilibrium import Equilibrium, solve
-from .narrow import narrow
 from .position import Position
 from .regulation import Regulation
 
@@ -43,7 +43,7 @@ DEFAULT_REFERENCES = 2
 
 #: How a leaf ranking fills its cells, as one label per agent (IKA-268): ``refs<N>`` resolves
 #: each candidate against the first N damage replies at the node's own matrix budget, and a
-#: ``-fast`` suffix fills those cells at `Budget.fast` instead.
+#: ``-fast`` suffix fills those cells at `ChanceConfig.fast` instead.
 #:
 #:     2026-09-25, IKA-268: neither is cheaper for nothing. In M-C generation (width 12,
 #:     hidden, served) ``refs1`` halves the ranking's fill and runs 1.08-1.13x the games a
@@ -55,7 +55,7 @@ DEFAULT_REFERENCES = 2
 #: A ``-nocover`` suffix (IKA-323) builds the leaf-ranked root menu from the ranking alone:
 #: the top ``limit`` candidates, with no greedy cover of every slot option first. The
 #: options that leaves off the menu are reported in `Narrowed.uncovered`, as the budget's
-#: are (narrow.py's principles). Only the root's leaf-ranked menu reads it; the damage
+#: are (action_filter.py's principles). Only the root's leaf-ranked menu reads it; the damage
 #: menus -- a sub-game's, a deepened child's, the ranking's own references -- keep the cover.
 #:
 #: The refs fills (and `leaf_ranking` behind them) are kept, played only when named
@@ -143,7 +143,7 @@ def leaf_ranking(
     side: int,
     evaluate: LeafEvaluator,
     *,
-    budget: Budget,
+    budget: ChanceConfig,
     references: int = DEFAULT_REFERENCES,
     reference_limit: int = 8,
 ) -> Callable[..., np.ndarray]:
@@ -242,7 +242,7 @@ def search(
     theirs: Sequence[SideAction],
     evaluate: LeafEvaluator,
     *,
-    budget: Budget,
+    budget: ChanceConfig,
 ) -> SearchResult:
     """Solve this turn's matrix game: the depth-1 node, `batched_payoff` and `solve`.
 
@@ -346,7 +346,7 @@ def belief_solve(
     completions_by_side: dict[int, list],
     evaluators: dict[int, LeafEvaluator],
     *,
-    budget: Budget,
+    budget: ChanceConfig,
     sides: Sequence[int] = (0, 1),
     progress: _deepen.Progress | None = None,
     want_payoff: bool = False,

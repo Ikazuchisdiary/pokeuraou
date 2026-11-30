@@ -31,7 +31,7 @@ import numpy as np
 
 from . import engine_client, timing
 from .actions import SideAction
-from .budget import Budget
+from .chance import ChanceConfig
 from .engine_client import (
     EncodedAlternatives,
     EngineUnavailable,
@@ -94,7 +94,7 @@ def turn(
     reg: Regulation,
     pos: Position,
     actions: Sequence[SideAction],
-    budget: Budget,
+    budget: ChanceConfig,
     *,
     full: bool = False,
     select: int | None = None,
@@ -116,7 +116,7 @@ def turn(
 def turns(
     reg: Regulation,
     asks: Sequence[tuple[Position, Sequence[SideAction]]],
-    budget: Budget,
+    budget: ChanceConfig,
     *,
     full: bool = True,
 ) -> list[PortTurn | EngineRefused]:
@@ -140,7 +140,7 @@ def turns(
     return ask(reg, call)
 
 
-def weights(reg: Regulation, pos: Position, actions: Sequence[SideAction], budget: Budget):  # noqa: ANN201
+def weights(reg: Regulation, pos: Position, actions: Sequence[SideAction], budget: ChanceConfig):  # noqa: ANN201
     """The turn's branch and pause weights, without the positions (`RustNode.resolve`)."""
 
     def call(node: RustNode):  # noqa: ANN202
@@ -156,7 +156,7 @@ def advance(
     reg: Regulation,
     pos: Position,
     actions: Sequence[SideAction],
-    budget: Budget,
+    budget: ChanceConfig,
     rng: Any,  # noqa: ANN401 - numpy.random.Generator
     self_switch: dict[str, Any] | None = None,
 ) -> engine_client.AdvancedTurn:
@@ -181,7 +181,7 @@ def advance(
 
 
 def branch(
-    reg: Regulation, pos: Position, actions: Sequence[SideAction], budget: Budget, index: int
+    reg: Regulation, pos: Position, actions: Sequence[SideAction], budget: ChanceConfig, index: int
 ) -> Position:
     """The position of branch `index` (branches first, as `weights` lists them)."""
 
@@ -551,7 +551,7 @@ def batched_payoff(
     theirs: Sequence[SideAction],
     evaluate: Callable[[list[Position]], np.ndarray],
     *,
-    budget: Budget,
+    budget: ChanceConfig,
 ) -> tuple[np.ndarray, set[str]]:
     """One payoff matrix; see `batched_payoffs`."""
     matrices, unmodelled, _exact = batched_payoffs(
@@ -567,7 +567,7 @@ def batched_payoffs(
     theirs: Sequence[SideAction],
     evaluators: Sequence[Callable[[list[Position]], np.ndarray]],
     *,
-    budget: Budget,
+    budget: ChanceConfig,
     cells: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[list[np.ndarray], set[str], np.ndarray]:
     """One payoff matrix per evaluator, and which cells the budget resolved exactly.
@@ -608,7 +608,7 @@ def _filled(
     ours: Sequence[SideAction],
     theirs: Sequence[SideAction],
     names: list[str],
-    budget: Budget,
+    budget: ChanceConfig,
     cells: Sequence[tuple[int, int]] | None,
 ) -> tuple[list[np.ndarray], set[str], np.ndarray]:
     filled = ask(reg, lambda node: node.fill(pos, list(ours), list(theirs), names, budget, cells))
@@ -637,7 +637,7 @@ def _encoded(
     theirs: Sequence[SideAction],
     plan: list[tuple[str | None, Callable | None]],
     learned: list[Callable],
-    budget: Budget,
+    budget: ChanceConfig,
     cells: Sequence[tuple[int, int]] | None,
 ) -> tuple[list[np.ndarray], set[str], np.ndarray]:
     """`resolve._rust_encoded_payoffs`, the same folds in the same order."""
@@ -661,7 +661,7 @@ def _fill_encoded(
     theirs: Sequence[SideAction],
     plan: list[tuple[str | None, Callable | None]],
     learned: list[Callable],
-    budget: Budget,
+    budget: ChanceConfig,
     cells: Sequence[tuple[int, int]] | None,
 ) -> Any:  # noqa: ANN401 - engine_client's EncodedNode
     """The port's half of `_encoded`: the node resolved and its leaves encoded, unscored."""
@@ -710,7 +710,7 @@ class HeldLeaves:
         theirs: Sequence[SideAction],
         i: int,
         j: int,
-        budget: Budget,
+        budget: ChanceConfig,
         exact: np.ndarray,
         unmodelled: set[str],
     ) -> None:
@@ -756,7 +756,7 @@ def _scored_here(
     ours: Sequence[SideAction],
     theirs: Sequence[SideAction],
     evaluators: Sequence[Callable[[list[Position]], np.ndarray]],
-    budget: Budget,
+    budget: ChanceConfig,
     cells: Sequence[tuple[int, int]] | None,
 ) -> tuple[list[np.ndarray], set[str], np.ndarray]:
     """Each cell's turn from the port, its leaves scored here by every evaluator.

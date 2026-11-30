@@ -52,7 +52,7 @@ from pokeuraou.actions import MoveAction, SideAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -156,7 +156,7 @@ CASES = {
 #: IKA-165, which put Spikes on the foe's side.
 HAZARD_CASES: frozenset[str] = frozenset()
 
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 def _state(pos: Position, *, sides: bool = True) -> dict[str, tuple]:

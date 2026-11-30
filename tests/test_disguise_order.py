@@ -28,7 +28,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -92,7 +92,7 @@ CASES = {
 
 #: No crit, no secondary, the maximum roll -- what the oracle's policy pins. Accuracy is
 #: enumerated so the missed Rock Slide has a branch of its own.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 def _state(pos: Position) -> dict[str, tuple[str, int]]:

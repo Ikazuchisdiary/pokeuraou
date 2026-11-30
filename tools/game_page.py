@@ -40,7 +40,7 @@ from typing import Any
 
 import show_game
 
-from pokeuraou import narrow, timematch
+from pokeuraou import action_filter, timematch
 from pokeuraou.actions import side_actions
 from pokeuraou.hpdisplay import displayed_percent, uses_floor_display
 from pokeuraou.humanplay import sprite_id
@@ -282,14 +282,14 @@ def board(
 # ----------------------------------------------------------------------------- the choices
 
 
-#: What a field move that is sure to fail is called (`narrow.dead_field_move`, IKA-395): the
+#: What a field move that is sure to fail is called (`action_filter.dead_field_move`, IKA-395): the
 #: candidate sets are unchanged, the page only says so.
 DEAD_TEXT = {
-    narrow.DEAD: "失敗が決まっている",
-    narrow.DEAD_BUT_DODGES_SUCKER_PUNCH: "失敗するがふいうちは外す",
-    narrow.DEAD_BUT_FEEDS_STOMPING_TANTRUM: "失敗するがじだんだを強める",
-    narrow.DEAD_BUT_CHANGEABLE: "先に場が消えれば成功",
-    narrow.DEAD_IF_FIRST_ACTS: "味方が先に張れば失敗",
+    action_filter.DEAD: "失敗が決まっている",
+    action_filter.DEAD_BUT_DODGES_SUCKER_PUNCH: "失敗するがふいうちは外す",
+    action_filter.DEAD_BUT_FEEDS_STOMPING_TANTRUM: "失敗するがじだんだを強める",
+    action_filter.DEAD_BUT_CHANGEABLE: "先に場が消えれば成功",
+    action_filter.DEAD_IF_FIRST_ACTS: "味方が先に張れば失敗",
 }
 _ACTIONS: dict[tuple[int, int], dict[str, Any]] = {}
 
@@ -309,7 +309,7 @@ def dead_labels(reg: Regulation, position: dict[str, Any], side: int, choice: st
     if action is None:
         return []
     try:
-        verdicts = narrow.dead_field_moves(reg, got["pos"], side, action)
+        verdicts = action_filter.dead_field_moves(reg, got["pos"], side, action)
     except Exception:  # noqa: BLE001 - a note must not stop a page
         return []
     return [DEAD_TEXT.get(v) if v else None for v in verdicts]
@@ -1583,11 +1583,11 @@ def _table(model: dict[str, Any]) -> str:
 
 #: What each mark on a field move that fails means (the words the marks carry, one line each).
 DEAD_MEANING = {
-    narrow.DEAD: "すでに張ってある場を張り直す技で、失敗する（失敗を変える事情は見つからない）。",
-    narrow.DEAD_BUT_DODGES_SUCKER_PUNCH: "失敗するが、相手のふいうちは変化技を選んだ相手に当たらないので、外す意味が残る。",
-    narrow.DEAD_BUT_FEEDS_STOMPING_TANTRUM: "失敗するが、味方のじだんだ・テンパーフレア・メトロノームの威力を上げる。",
-    narrow.DEAD_BUT_CHANGEABLE: "場を消す・変える技（かわらわり等）を相手が先に出せば、張り直しが成功する。",
-    narrow.DEAD_IF_FIRST_ACTS: "同じターンの 2 体目の手。1 体目が止まらなければ失敗する（保険の組）。",
+    action_filter.DEAD: "すでに張ってある場を張り直す技で、失敗する（失敗を変える事情は見つからない）。",
+    action_filter.DEAD_BUT_DODGES_SUCKER_PUNCH: "失敗するが、相手のふいうちは変化技を選んだ相手に当たらないので、外す意味が残る。",
+    action_filter.DEAD_BUT_FEEDS_STOMPING_TANTRUM: "失敗するが、味方のじだんだ・テンパーフレア・メトロノームの威力を上げる。",
+    action_filter.DEAD_BUT_CHANGEABLE: "場を消す・変える技（かわらわり等）を相手が先に出せば、張り直しが成功する。",
+    action_filter.DEAD_IF_FIRST_ACTS: "同じターンの 2 体目の手。1 体目が止まらなければ失敗する（保険の組）。",
 }
 
 

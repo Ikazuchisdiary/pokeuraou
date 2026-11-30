@@ -38,7 +38,7 @@ from .rankedentry import (
     selection_summary,
 )
 from .regulation import STAT_IDS, Regulation, to_id
-from .selection_book import BookEntry
+from .selection_cache import BookEntry
 from .teams import Roster
 
 WEB = Path(__file__).resolve().parent / "web"

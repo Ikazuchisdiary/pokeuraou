@@ -57,7 +57,7 @@ from typing import Any
 
 from . import timing
 from .actions import MoveAction, PassAction, SideAction, SwitchAction
-from .budget import Budget
+from .chance import ChanceConfig
 from .position import Position
 from .regulation import Regulation, repo_root
 
@@ -226,7 +226,7 @@ def dump_action(action: object) -> dict[str, Any]:
     raise TypeError(f"unknown action {action!r}")
 
 
-def dump_budget(budget: Budget) -> dict[str, Any]:
+def dump_budget(budget: ChanceConfig) -> dict[str, Any]:
     return {
         "damageRolls": budget.damage_rolls,
         "enumerateCrit": budget.enumerate_crit,
@@ -878,7 +878,7 @@ class RustNode:
         self,
         pos: Position,
         actions: list[SideAction],
-        budget: Budget,
+        budget: ChanceConfig,
         select: int | None = None,
     ) -> ResolvedTurn | None:
         """One turn, for advancing a game. None when the port declines it.
@@ -911,7 +911,7 @@ class RustNode:
 
     @timing.timed("rust.resolve")
     def advance_turn(
-        self, pos: Position, actions: list[SideAction], budget: Budget, rng: Any,  # noqa: ANN401
+        self, pos: Position, actions: list[SideAction], budget: ChanceConfig, rng: Any,  # noqa: ANN401
         self_switch: dict[str, Any] | None = None,
     ) -> AdvancedTurn | str | None:
         """IKA-458 stage 3.1: `resolve`'s weights, the draw among them with `rng`'s PCG64 state
@@ -1215,7 +1215,7 @@ class RustNode:
 
     @timing.timed("rust.turn")
     def turn_many(
-        self, asks: Sequence[tuple[Position, list[SideAction]]], budget: Budget, *, full: bool,
+        self, asks: Sequence[tuple[Position, list[SideAction]]], budget: ChanceConfig, *, full: bool,
     ) -> list[PortTurn | str]:
         """`turn` for many (position, actions) in one crossing (IKA-295). A refused turn is
         its refusal's text in place of the answer, where `turn` would have returned None."""
@@ -1395,7 +1395,7 @@ class RustNode:
         pos: Position,
         ours: list[SideAction],
         theirs: list[SideAction],
-        budget: Budget,
+        budget: ChanceConfig,
         objectives: list[str] | None = None,
         cells: Sequence[tuple[int, int]] | None = None,
         *,
@@ -1502,7 +1502,7 @@ class RustNode:
         ours: list[SideAction],
         theirs: list[SideAction],
         objectives: list[str],
-        budget: Budget,
+        budget: ChanceConfig,
         cells: Sequence[tuple[int, int]] | None = None,
     ) -> NodeResult:
         started = timing.clock()
@@ -1548,7 +1548,7 @@ class RustNode:
         self,
         pos: Position,
         actions: list[SideAction],
-        budget: Budget,
+        budget: ChanceConfig,
         *,
         full: bool = False,
         select: int | None = None,

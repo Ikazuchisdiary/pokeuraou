@@ -286,7 +286,7 @@ def load_policy(
         # `narrow` computes the damage candidates before it calls a ranker and now hands
         # them over, so there is no second crossing to the port for them.
         if scored is None:
-            from .narrow import _bridged_scores, score_action
+            from .action_filter import _bridged_scores, score_action
 
             scored = _bridged_scores(reg, pos, side, list(actions))
             if scored is None:

@@ -20,12 +20,12 @@ import pytest
 
 from pokeuraou import engine
 from pokeuraou.actions import side_actions
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.hidden import completions, seen_identities, seen_slots, shown_species
 from pokeuraou.priors import SampledSet
 from pokeuraou.regulation import Regulation, to_id
-from pokeuraou.selection_book import bench_weights
+from pokeuraou.selection_cache import bench_weights
 from pokeuraou.selfplay import position_from_sets
 
 #: (set species, stone): the two formes the old base species lost, and Charizard as the
@@ -78,7 +78,7 @@ def test_the_completions_do_not_grow_when_a_lead_mega_evolves(
 
     ours = next(a for a in side_actions(mreg, position, 0) if not a.declares_mega)
     theirs = next(a for a in side_actions(mreg, position, 1) if a.declares_mega)
-    answer = engine.turn(mreg, position, [ours, theirs], Budget.exact(), full=True)
+    answer = engine.turn(mreg, position, [ours, theirs], ChanceConfig.exact(), full=True)
     after_position = answer.outcomes[0].position
     mega = after_position.sides[1].pokemon[0]
     assert mega.is_mega and mega.species == mreg.mega_target(species, sheet[0].item), "no Mega"

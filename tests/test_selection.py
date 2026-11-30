@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from pokeuraou.selection import SpreadClass, cyclic_share, render, solve_selection
-from pokeuraou.standin import RowStub
+from pokeuraou.stubs import RowStub
 from pokeuraou.teams import all_selections, load_roster
 
 from ._equilibrium import VALUE_TOL, is_bayesian_equilibrium

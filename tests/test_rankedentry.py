@@ -45,7 +45,7 @@ from pokeuraou.rankedentry import (
 )
 from pokeuraou.rankedweb import RankedApp, RankedServer
 from pokeuraou.regulation import STAT_IDS, to_id
-from pokeuraou.selection_book import BookEntry
+from pokeuraou.selection_cache import BookEntry
 from pokeuraou.standings import Standings, TeamMember, TournamentTeam
 from pokeuraou.teams import Roster, all_selections
 
@@ -308,7 +308,7 @@ def _hp_leads(rows):  # noqa: ANN001, ANN202
 def _stub_of(reg):  # noqa: ANN001, ANN202
     """HP summed per side, the active pair counted twice, read off the encoded rows: the port
     scores the selection game on a stand-in inference server (`standin.RowStub`, IKA-463)."""
-    from pokeuraou.standin import RowStub
+    from pokeuraou.stubs import RowStub
 
     return RowStub(reg, _hp_leads)
 

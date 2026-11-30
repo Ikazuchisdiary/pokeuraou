@@ -28,7 +28,7 @@ import pytest
 
 from pokeuraou import rank_scores, selfplay
 from pokeuraou.actions import side_actions
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.hidden import completions
 from pokeuraou.pool import load_pool
@@ -69,12 +69,12 @@ def test_the_score_is_the_one_narrow_ordered_by(pool, monkeypatch) -> None:  # n
 
     monkeypatch.setattr(selfplay, "narrow", spy)
     # Null: nothing gathers outside the block, and the ranking is the very same function.
-    selfplay._menus(reg, pos, (3, 3), _stub, Budget.matrix(), True, rank_fill="refs2")
+    selfplay._menus(reg, pos, (3, 3), _stub, ChanceConfig.matrix(), True, rank_fill="refs2")
     assert len(seen) == 2
     seen.clear()
     with rank_scores.collecting() as sink:
         rank_scores.at_node(0, pos.turn, 0)
-        selfplay._menus(reg, pos, (3, 3), _stub, Budget.matrix(), True, rank_fill="refs2")
+        selfplay._menus(reg, pos, (3, 3), _stub, ChanceConfig.matrix(), True, rank_fill="refs2")
     assert [row["side"] for row in sink.rows] == [0, 1]
     for row, narrowed in zip(sink.rows, seen, strict=True):
         assert narrowed.considered == len(row["candidates"])
@@ -103,7 +103,7 @@ def test_more_than_one_completion_folds_as_believed_ranking(pool) -> None:  # no
     assert len(worlds) > 2
     weights = [0.3, 0.7]
     parts = [
-        (leaf_ranking(reg, w.position, 0, _stub, budget=Budget.matrix()), weight)
+        (leaf_ranking(reg, w.position, 0, _stub, budget=ChanceConfig.matrix()), weight)
         for w, weight in zip(worlds[:2], weights, strict=True)
     ]
     pool_actions = side_actions(reg, pos, 0)

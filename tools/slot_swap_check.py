@@ -26,10 +26,10 @@ from pathlib import Path
 import numpy as np
 
 from pokeuraou import slotswap
-from pokeuraou.budget import Budget
+from pokeuraou.action_filter import narrow
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.engine import batched_payoff
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
 from pokeuraou.position import Position
 from pokeuraou.regulation import load_regulation
@@ -114,7 +114,7 @@ def main() -> None:
     samples = sample_positions(Path(args.dir), args.count, args.seed)
     reg = load_regulation(Position.from_json(samples[0]["position"]).format)
     register_mega_stones(reg)
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     started = time.time()
     tally: dict[str, Counter] = {v: Counter() for v in VARIANTS}
     sizes: dict[str, list[float]] = {v: [] for v in VARIANTS}

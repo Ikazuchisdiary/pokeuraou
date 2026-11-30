@@ -32,7 +32,7 @@ from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
 from . import _port
-from ._port import Budget, replacements_needed
+from ._port import ChanceConfig, replacements_needed
 from .conftest import FORMAT_ID
 
 FAST = {"hp": 2, "atk": 32, "def": 0, "spa": 0, "spd": 0, "spe": 32}
@@ -54,7 +54,7 @@ INTIMIDATE_AND_DROUGHT = [INCIN, TORK, KING, CHOMP]
 
 #: What the oracle's policy pins, and the same with the draws branched.
 BUDGET = replace(
-    Budget.exact(),
+    ChanceConfig.exact(),
     enumerate_crit=False,
     enumerate_secondary=False,
     enumerate_accuracy=False,

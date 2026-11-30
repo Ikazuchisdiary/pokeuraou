@@ -42,7 +42,7 @@ from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
 from ._port import (
-    Budget,
+    ChanceConfig,
     replacements_needed,
     resolve_turn,
     resume_alternatives,
@@ -151,7 +151,7 @@ CASES: dict[str, tuple] = {
 }
 
 #: No crit, no chance-based secondary, the maximum roll -- what the oracle's policy pins.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 def _force(request: dict | None) -> tuple[bool, ...]:

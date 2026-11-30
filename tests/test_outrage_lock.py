@@ -53,7 +53,7 @@ from pokeuraou.actions import MoveAction, SwitchAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 SP = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
@@ -208,11 +208,11 @@ def test_the_port_branches_the_roll(reg, oracle: Oracle) -> None:  # noqa: ANN00
     half each, `random(2, 4)`, each half split again by the foe drawn (IKA-178)."""
     positions = _play(oracle, CASES["turn 2"], "short")
     first = Position.from_json(positions[0])
-    ours = resolve_turn(reg, first, _chosen(reg, first, RAMP), budget=Budget.matrix())
+    ours = resolve_turn(reg, first, _chosen(reg, first, RAMP), budget=ChanceConfig.matrix())
     # Hippowdon or Milotic took the first Outrage (IKA-178); either starts the rampage.
     assert len(ours.branches) == 2
     start = ours.branches[0].position
-    result = resolve_turn(reg, start, _chosen(reg, start, RAMP), budget=Budget.matrix())
+    result = resolve_turn(reg, start, _chosen(reg, start, RAMP), budget=ChanceConfig.matrix())
     by_lock: dict = {}
     for branch in result.branches:
         lock = _lock(branch.position)
@@ -242,7 +242,7 @@ def _flinched_on_turn_two(reg, true_duration: int):  # noqa: ANN001, ANN202
         Effect(id="lockedmove", duration=1, move="outrage", extra={"trueDuration": true_duration})
     )
     mon.volatiles.append(Effect(id="flinch", duration=1))
-    result = resolve_turn(reg, pos, _chosen(reg, pos, RAMP), budget=Budget.matrix())
+    result = resolve_turn(reg, pos, _chosen(reg, pos, RAMP), budget=ChanceConfig.matrix())
     return {_lock(b.position) for b in result.branches}
 
 
@@ -262,7 +262,7 @@ def test_a_recorded_bare_lock_is_replaced(reg) -> None:  # noqa: ANN001
     _rampager(pos).volatiles.append(Effect(id="lockedmove"))
     moves, switches = _menu(reg, pos)
     assert len(moves) == 4 and switches
-    result = resolve_turn(reg, pos, _chosen(reg, pos, RAMP), budget=Budget.matrix())
+    result = resolve_turn(reg, pos, _chosen(reg, pos, RAMP), budget=ChanceConfig.matrix())
     assert {_lock(b.position, with_roll=False) for b in result.branches} == {(("outrage", 1), False)}
 
 
@@ -270,7 +270,7 @@ def test_a_recorded_bare_lock_is_replaced(reg) -> None:  # noqa: ANN001
 # The port against Showdown, not against Python (IKA-207).
 
 
-def _port_generated(reg, port, positions: list[dict], case: Case, budget: Budget):  # noqa: ANN001, ANN202
+def _port_generated(reg, port, positions: list[dict], case: Case, budget: ChanceConfig):  # noqa: ANN001, ANN202
     """`_generated` with the port resolving every branch."""
     from ._port_showdown import given, port_branches
 
@@ -301,7 +301,7 @@ def test_the_ports_turn_from_showdowns_position(reg, oracle: Oracle, port, name:
         for mon in side.pokemon:
             mon.trapped = False
     chosen = _chosen(reg, start, case.steps[-1])
-    branches = [p for _, p in port_branches(port, start, chosen, Budget.matrix())]
+    branches = [p for _, p in port_branches(port, start, chosen, ChanceConfig.matrix())]
     want = _expected(case, roll)
     started = _rampager(start).volatile("lockedmove") is None
     if started and want[0] is not None:
@@ -329,7 +329,7 @@ def test_the_games_the_port_generates(reg, oracle: Oracle, port, name: str) -> N
         lock, confused = _expected(case, roll)
         key = (None if lock is None else lock[:2], confused)
         want[key] = want.get(key, 0.0) + 0.5
-    ours = _port_generated(reg, port, positions, case, Budget.matrix())
+    ours = _port_generated(reg, port, positions, case, ChanceConfig.matrix())
     assert ours.keys() == want.keys(), (ours, want)
     for key, weight in want.items():
         assert ours[key] == pytest.approx(weight), (key, ours, want)
@@ -343,5 +343,5 @@ def test_the_ports_pinned_budget_rolls_two(reg, oracle: Oracle, port, name: str)
     positions = _play(oracle, case, "short")
     lock, confused = case.short
     want = {(None if lock is None else lock[:2], confused): 1.0}
-    pinned = dataclasses.replace(Budget.deterministic(), pinned_policy=True)
+    pinned = dataclasses.replace(ChanceConfig.deterministic(), pinned_policy=True)
     assert _port_generated(reg, port, positions, case, pinned) == pytest.approx(want)

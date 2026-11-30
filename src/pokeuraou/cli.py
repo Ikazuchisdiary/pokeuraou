@@ -27,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .action_filter import DEFAULT_LIMIT, Narrowed, narrow
 from .actions import SideAction, TargetNames, target_names
 from .belief import (
     Reduction,
@@ -36,13 +37,12 @@ from .belief import (
     reduce_for_position,
 )
 from .belief import battler_for as belief_battler
-from .budget import Budget
+from .chance import ChanceConfig
 from .damage import register_mega_stones
 from .engine import batched_payoffs
 from .equilibrium import BayesianEquilibrium, solve_bayesian
 from .hpdisplay import Band
 from .names import Localiser, localiser
-from .narrow import DEFAULT_LIMIT, Narrowed, narrow
 from .observe import Observation, UpdateReport, parse_observations, update
 from .payoff import OBJECTIVES, Objective
 from .position import Position
@@ -292,13 +292,13 @@ def joint_classes(
     return kept, covered / total, tuple(sorted(set(bench)))
 
 
-def _budget(name: str) -> Budget:
+def _budget(name: str) -> ChanceConfig:
     if name == "matrix":
-        return Budget.matrix()
+        return ChanceConfig.matrix()
     if name == "fast":
-        return Budget.fast()
+        return ChanceConfig.fast()
     if name == "exact":
-        return Budget.exact()
+        return ChanceConfig.exact()
     raise SystemExit(f"unknown budget {name!r}; use matrix, fast or exact")
 
 

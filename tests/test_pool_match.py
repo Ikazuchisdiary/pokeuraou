@@ -20,7 +20,7 @@ from pokeuraou.damage import register_mega_stones
 from pokeuraou.pool import load_pool
 from pokeuraou.poolplay import SolvedSelections
 from pokeuraou.regulation import load_regulation
-from pokeuraou.standin import RowStub
+from pokeuraou.stubs import RowStub
 
 from ._harness import load_tool
 from .test_poolplay import _stub, _variants, _write_pool

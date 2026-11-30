@@ -42,7 +42,7 @@ import diff_turn  # noqa: E402
 from diff_turn import canonical, field_kind  # noqa: E402
 
 from pokeuraou.actions import MoveAction, SideAction, side_actions  # noqa: E402
-from pokeuraou.budget import Budget  # noqa: E402
+from pokeuraou.chance import ChanceConfig  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet  # noqa: E402
 from pokeuraou.position import Position  # noqa: E402
@@ -441,7 +441,7 @@ def _score_port(
         agg.skipped["action overridden mid-turn"] += 1
         return
     given = diff_turn.port_position(before.to_json())
-    budget = Budget.deterministic(roll)
+    budget = ChanceConfig.deterministic(roll)
     reply = diff_turn.port_exchange(node, given, chosen, budget, select=0)
     if reply.get("refused") == "branch index out of range":
         # The turn stopped: `turn` hands the pause back with the weights (IKA-217).

@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 from pokeuraou import engine_client
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 
 from .test_rust_node import _node, _with_parting_shot
 
@@ -75,7 +75,7 @@ def _node_request(pos: Any, row: list, col: list, **extra: Any) -> dict[str, Any
         "position": pos.to_json(),
         "ours": [[engine_client.dump_action(a) for a in side.slots] for side in row],
         "theirs": [[engine_client.dump_action(a) for a in side.slots] for side in col],
-        "budget": engine_client.dump_budget(Budget.matrix()),
+        "budget": engine_client.dump_budget(ChanceConfig.matrix()),
         "objectives": ["hp-share", "faints"],
         **extra,
     }
@@ -98,7 +98,7 @@ def test_the_answers_are_the_same_bytes_at_one_and_at_four_threads(processes) ->
                         [engine_client.dump_action(a) for a in row[i].slots],
                         [engine_client.dump_action(a) for a in col[j].slots],
                     ],
-                    "budget": engine_client.dump_budget(Budget.matrix()),
+                    "budget": engine_client.dump_budget(ChanceConfig.matrix()),
                     "full": True,
                     "select": None,
                     "events": False,

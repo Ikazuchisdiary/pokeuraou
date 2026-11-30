@@ -24,13 +24,13 @@ import numpy as np
 import pytest
 
 from pokeuraou import engine, engine_client, qhead
+from pokeuraou.action_filter import narrow
 from pokeuraou.actions import PassAction, SideAction, side_actions, switch_actions_after_faint
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.cli import _modal, build_beliefs
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.encode import Encoder
 from pokeuraou.hidden import completions
-from pokeuraou.narrow import narrow
 from pokeuraou.regulation import load_regulation
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.setup import load_scenario, with_spreads
@@ -164,10 +164,10 @@ def _paused():  # noqa: ANN202
     reg, pos, row, col = _node()
     pos.sides[0].active_pokemon()[1].boosts["spe"] = 6
     row = _with_parting_shot(reg, pos, row)
-    cells = _pausing_cells(reg, pos, row, col, Budget.matrix())
+    cells = _pausing_cells(reg, pos, row, col, ChanceConfig.matrix())
     assert cells
     i, j = cells[0]
-    turn = engine.turn(reg, pos, [row[i], col[j]], Budget.matrix(), full=True)
+    turn = engine.turn(reg, pos, [row[i], col[j]], ChanceConfig.matrix(), full=True)
     assert turn.pauses
     return reg, turn.pauses[0]
 
@@ -270,7 +270,7 @@ def test_a_completion_is_held_as_its_base_and_its_pokemon(bridged: None) -> None
     col = narrow(reg, pos, 1, limit=3).actions
 
     def answers(position):  # noqa: ANN001, ANN202
-        encoded = node.fill_encoded(position, row, col, Budget.matrix(), [], None).encoded
+        encoded = node.fill_encoded(position, row, col, ChanceConfig.matrix(), [], None).encoded
         return (
             node.score(position, 1, side_actions(reg, position, 1)),
             [getattr(encoded, name).tobytes() for name in ARRAYS],

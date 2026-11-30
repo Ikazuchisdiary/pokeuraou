@@ -38,12 +38,12 @@ from pokeuraou.actions import ally_targets, side_actions, switch_actions_after_f
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget, resolve_turn, resume_turn
+from ._port import ChanceConfig, resolve_turn, resume_turn
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
 
-BUDGET = Budget.deterministic(0)
+BUDGET = ChanceConfig.deterministic(0)
 
 #: The user's sets (examples/diag-team-ika419.json), with moves picked for the cases.
 RAICHU = TeamSet(

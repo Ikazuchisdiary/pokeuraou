@@ -31,7 +31,7 @@ import pytest
 
 from pokeuraou import engine
 from pokeuraou.actions import side_actions
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.engine_client import _candidates, _position, dump_budget
 from pokeuraou.position import Position
 
@@ -73,8 +73,8 @@ def _check(  # noqa: ANN001
             "kind": "sampleCheck",
             "position": _position(pos),
             "actions": _candidates(chosen),
-            "budget": dump_budget(replace(Budget.exact(), max_branches=cap)),
-            "sampleBudget": dump_budget(Budget.exact()),
+            "budget": dump_budget(replace(ChanceConfig.exact(), max_branches=cap)),
+            "sampleBudget": dump_budget(ChanceConfig.exact()),
             "maxPaths": max_paths,
             "samples": samples,
             "seed": seed,

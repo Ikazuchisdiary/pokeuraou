@@ -62,7 +62,7 @@ from typing import Any
 import numpy as np
 
 from .actions import SideAction
-from .budget import Budget
+from .chance import ChanceConfig
 from .deepen import ALL_ACTIONS, MAX_LEVELS, Step
 from .equilibrium import EquilibriumError
 from .hidden import DEFAULT_BENCH_DROP, completions, seen_slots
@@ -79,7 +79,7 @@ from .payoff import HP_SHARE
 from .position import Position
 from .progress import Reader, Recorder
 from .regulation import Regulation
-from .selection_book import BenchPrior, set_from_json
+from .selection_cache import BenchPrior, set_from_json
 from .selfplay import GameRecord, _believed, _bench_weights, _menus, _set_json
 from .teams import Roster
 
@@ -983,7 +983,7 @@ class Analyzer:
                 },
             })
         emit("board", board_view(reg, pos, me, point.seen[you], self.loc, names=names))
-        budget = Budget.matrix()
+        budget = ChanceConfig.matrix()
         wider: dict[int, tuple[list[SideAction], list[SideAction]]] = {}
         oracle = settings.oracle
         ours, theirs = _menus(

@@ -40,10 +40,11 @@ from typing import Any, Protocol
 import numpy as np
 
 from . import engine, engine_client, qrank, rank_scores, timing
+from .action_filter import narrow, note_coverless
 from .actions import (
     SideAction,
 )
-from .budget import Budget
+from .chance import ChanceConfig
 from .engine_client import PortPause, PortTurn, ResumedTurn
 from .fold import TurnLeaves
 from .hidden import (
@@ -55,7 +56,6 @@ from .hidden import (
     seen_slots,
     shown_species,
 )
-from .narrow import narrow, note_coverless
 from .payoff import HP_SHARE, Objective
 from .policy import policy_ranking
 from .position import Field, MoveSlot, Pokemon, Position, Side
@@ -75,7 +75,7 @@ from .search import (
     rank_fill_covers,
     resolve_rank_fill,
 )
-from .selection_book import (
+from .selection_cache import (
     BenchPrior,
 )
 from .stats import nature_multipliers, stats_from_sp
@@ -324,7 +324,7 @@ class GameRecord:
     depth: list[int] = field(default_factory=lambda: [1, 1])
     solve_restricted: list[bool] = field(default_factory=lambda: [False, False])
     #: Whether each side's matrix budget took the knock-out branch
-    #: (`Budget.enumerate_knockouts`, IKA-359). Written only when a side did.
+    #: (`ChanceConfig.enumerate_knockouts`, IKA-359). Written only when a side did.
     knockouts: list[bool] = field(default_factory=lambda: [False, False])
     #: Each side's port executable when it was not the process's own (`play_game`'s
     #: ``rust_binary``, IKA-413): its fingerprint (path, size, sha256, build time), else
@@ -751,7 +751,7 @@ def _menus(
     pos: Position,
     limits: tuple[int, int],
     evaluate: LeafEvaluator,
-    budget: Budget,
+    budget: ChanceConfig,
     rank_by_leaf: bool,
     policy: Any = None,
     spreads: dict[int, list] | None = None,
@@ -777,10 +777,10 @@ def _menus(
 
     ``rank_fill`` is how the leaf ranking fills its cells (`search.parse_rank_fill`,
     IKA-268): how many damage replies each candidate is resolved against, and whether at
-    this budget or at `Budget.fast`. It changes nothing with the damage or policy ranking.
+    this budget or at `ChanceConfig.fast`. It changes nothing with the damage or policy ranking.
     A ``-nocover`` label (IKA-323) builds the leaf-ranked menus -- the wider ones too --
     from the ranking alone, with no cover of every slot option first; what that leaves
-    off is in each `Narrowed.uncovered` and tallied in `narrow.COVERLESS`. A ``q`` or
+    off is in each `Narrowed.uncovered` and tallied in `action_filter.COVERLESS`. A ``q`` or
     ``q-nocover`` label (IKA-274, `qrank`) ranks by the process's Q instead of filling
     cells with the leaf: Q over both whole pools on the same view, each candidate scored
     against the other side's half of its solve. Unnamed (None), a leaf-ranked menu
@@ -797,7 +797,7 @@ def _menus(
     rank_fill = resolve_rank_fill(rank_fill, rank_by_leaf and policy is None)
     references, fast_fill = parse_rank_fill(rank_fill)
     cover = rank_fill_covers(rank_fill)
-    rank_budget = Budget.fast() if fast_fill else budget
+    rank_budget = ChanceConfig.fast() if fast_fill else budget
     widths = sorted(set(wide))
     if widths and wider is None:
         raise ValueError("wide menus need a `wider` to be written into")

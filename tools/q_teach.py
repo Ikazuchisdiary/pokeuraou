@@ -3,7 +3,7 @@
 For recorded positions of a generation, the depth-1 matrix over EVERY legal action of
 both sides (`qhead.legal_pool`: what `narrow` ranks, about 45 a side past turn 2), filled
 by the port and the shipped leaf exactly as `search.search` fills a menu's matrix
-(`engine.batched_payoff` at `Budget.matrix()`). Not a width-12 search and not the ranking's
+(`engine.batched_payoff` at `ChanceConfig.matrix()`). Not a width-12 search and not the ranking's
 two replies: the model is to learn the cells the menu never sees.
 
 Under a hidden bench each side ranked its menu from its own heaviest completion of the
@@ -185,10 +185,10 @@ def _children_cpu() -> float:
 def fill_position(ctx: dict[str, Any], k: int, check: bool) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Every view of position `k`: its matrix, encoding, actions, costs, and the control."""
     from pokeuraou import engine, qhead
-    from pokeuraou.budget import Budget
+    from pokeuraou.chance import ChanceConfig
 
     reg, pool, leaf, encoder, index = (ctx["reg"], ctx["pool"], ctx["leaf"], ctx["encoder"], ctx["index"])
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     notes = {"views": 0, "skipped_one_action": 0, "refused": 0}
     game = index.game(k)
     decision = game["decisions"][int(index.arrays["decision"][k])]
@@ -301,12 +301,12 @@ def control(ctx: dict[str, Any], pos: Any, pools: tuple[list, list], matrix: np.
     are refs2's (`leaf_ranking`): the generation node's own for games played at refs2 only
     (M-C gen-0); a game played at q-nocover had other menus (IKA-341).
     """
-    from pokeuraou.budget import Budget
-    from pokeuraou.narrow import narrow
+    from pokeuraou.action_filter import narrow
+    from pokeuraou.chance import ChanceConfig
     from pokeuraou.search import leaf_ranking, search
 
     reg, leaf = ctx["reg"], ctx["leaf"]
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     whole = search(reg, pos, pools[0], pools[1], leaf, budget=budget).payoff
     menus = [
         narrow(
@@ -346,13 +346,13 @@ def port_cells(ctx: dict[str, Any], pos: Any, pools, menus, rows, cols) -> list[
     scored alone, folded (paused) cells not compared]
     """
     from pokeuraou import engine
-    from pokeuraou.budget import Budget
+    from pokeuraou.chance import ChanceConfig
 
     reg, leaf = ctx["reg"], ctx["leaf"]
     plan = engine.encoded_leaf_plan([leaf])
     if plan is None or plan[0][1] is None:
         return [np.nan] * 4
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     big = engine._fill_encoded(reg, pos, pools[0], pools[1], plan, [plan[0][1]], budget, None)
     small = engine._fill_encoded(reg, pos, menus[0], menus[1], plan, [plan[0][1]], budget, None)
     spans = {(i, j): (idx, w) for i, j, idx, w in big.spans}
@@ -688,9 +688,9 @@ def run_features(args: argparse.Namespace) -> None:
 
 def run_menus(args: argparse.Namespace) -> None:
     from pokeuraou import qhead
-    from pokeuraou.budget import Budget
+    from pokeuraou.action_filter import narrow
+    from pokeuraou.chance import ChanceConfig
     from pokeuraou.damage import register_mega_stones
-    from pokeuraou.narrow import narrow
     from pokeuraou.pool import load_pool
     from pokeuraou.search import leaf_ranking
 
@@ -700,7 +700,7 @@ def run_menus(args: argparse.Namespace) -> None:
     reg = pool.reg
     register_mega_stones(reg)
     leaf, _encoder = build_leaf(args, reg)
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     same = differ = hidden = 0
     rows = []
     for k in range(args.start, args.stop):

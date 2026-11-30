@@ -43,7 +43,7 @@ from .equilibrium import BayesianEquilibrium
 from .position import Position
 from .priors import SampledSet
 from .regulation import Regulation
-from .selection_book import BookEntry
+from .selection_cache import BookEntry
 from .teams import all_selections
 
 
@@ -243,7 +243,7 @@ def book_entry(
     place: int = 0,
     model: str = "",
 ) -> BookEntry:
-    """The solved game in cache form, for :mod:`pokeuraou.selection_book`.
+    """The solved game in cache form, for :mod:`pokeuraou.selection_cache`.
 
     Nothing is recomputed: the row strategy, the per-class column strategies and both EV
     loss vectors are exactly what the LP returned. What the entry adds is the *key* -- the

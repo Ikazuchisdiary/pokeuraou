@@ -31,7 +31,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget, resolve_turn, self_switches_needed
+from ._port import ChanceConfig, resolve_turn, self_switches_needed
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -99,7 +99,7 @@ CASES = {
 }
 
 #: No crit, no chance-based secondary, the maximum roll -- what the oracle's policy pins.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 def _force(request: dict | None) -> bool:
@@ -149,7 +149,7 @@ def test_the_port_switches_the_attacker_as_showdown_does(reg, oracle: Oracle, po
     ]
     # The attacker's own slot, in every outcome: the holder's exit pauses the turn too
     # (IKA-191), so whether the port paused at all does not say whose switch it is (IKA-210).
-    result = resolve_turn(reg, before, actions, budget=Budget.deterministic(0))
+    result = resolve_turn(reg, before, actions, budget=ChanceConfig.deterministic(0))
     outcomes = [b.position for b in result.branches] + [s.position for s in result.suspended]
     assert outcomes
     for pos in outcomes:

@@ -22,11 +22,11 @@ from pathlib import Path
 import pytest
 
 from pokeuraou import engine, engine_client, regulation, timing
+from pokeuraou.action_filter import narrow
 from pokeuraou.actions import side_actions
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.cli import _modal, build_beliefs
 from pokeuraou.damage import register_mega_stones
-from pokeuraou.narrow import narrow
 from pokeuraou.setup import load_scenario, with_spreads
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scenario-turn5.json"
@@ -214,7 +214,7 @@ def test_the_branch_after_the_weights_is_the_branch_a_fresh_port_gives(bridged: 
     row = narrow(reg, pos, 0, limit=4).actions
     col = narrow(reg, pos, 1, limit=4).actions
     chosen, other = [row[0], col[0]], [row[1], col[1]]
-    budget = Budget.exact()
+    budget = ChanceConfig.exact()
 
     weights = engine.weights(reg, pos, chosen, budget)
     assert len(weights.branches) > 1, "want a turn with more than one branch"
@@ -272,14 +272,14 @@ def test_a_turns_branches_are_named_by_the_port(bridged: None) -> None:
     row = narrow(reg, pos, 0, limit=3).actions
     col = narrow(reg, pos, 1, limit=3).actions
     asks = [(pos, [a, b]) for a in row for b in col]
-    plain = engine.turns(reg, asks, Budget.matrix())
+    plain = engine.turns(reg, asks, ChanceConfig.matrix())
     branches = [o.position for t in plain for o in t.outcomes]
     want = [narrow(reg, b, 1, limit=4).actions for b in branches if not b.ended]
 
     node = engine_client.node_for(reg)
     sent = _lines(node)
     engine_client.hold_positions()
-    turns = engine.turns(reg, asks, Budget.matrix())
+    turns = engine.turns(reg, asks, ChanceConfig.matrix())
     held = [o.position for t in turns for o in t.outcomes]
     assert [b.to_json() for b in held] == [b.to_json() for b in branches]
     keys = [engine_client._position(b).key for b in held]

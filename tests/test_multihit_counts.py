@@ -25,7 +25,7 @@ from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 from pokeuraou.regulation import Regulation
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 
@@ -60,7 +60,7 @@ CHOICES = ["move 1 1, move 1 2", "move 1, move 1"]
 
 #: What the oracle's policy pins: no crit, no chance secondary, the maximum roll, and the
 #: first element of every `sample`.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
 
 
 @pytest.mark.oracle
@@ -99,7 +99,7 @@ def test_the_port_counts_the_hits_the_simulator_samples(reg: Regulation, oracle:
         next(a for a in side_actions(reg, before, side) if a.to_choice() == CHOICES[side])
         for side in (0, 1)
     ]
-    budget = replace(Budget.matrix(), enumerate_accuracy=False)
+    budget = replace(ChanceConfig.matrix(), enumerate_accuracy=False)
     result = resolve_turn(reg, before, actions, budget=budget)
     assert not result.suspended
     charizard = result.collapse(lambda p: p.sides[1].pokemon[0].hp)

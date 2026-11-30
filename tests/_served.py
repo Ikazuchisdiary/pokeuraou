@@ -1,7 +1,7 @@
-"""The tests' stand-in inference server: `pokeuraou.standin` (moved there in IKA-458 stage 3.7, so
+"""The tests' stand-in inference server: `pokeuraou.stubs` (moved there in IKA-458 stage 3.7, so
 that `tools/agent_drift.py` can use it without importing the tests). Its public names, as before."""
 
-from pokeuraou.standin import (  # noqa: F401
+from pokeuraou.stubs import (  # noqa: F401
     QStub,
     close_all,
     encoded_of,

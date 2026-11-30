@@ -31,7 +31,7 @@ from pokeuraou.priors import find_cached_chaos, load_chaos
 from pokeuraou.regulation import Regulation
 from pokeuraou.setup import load_scenario, with_spreads
 
-from ._port import Budget, resolve_turn, turn_expectation
+from ._port import ChanceConfig, resolve_turn, turn_expectation
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scenario-turn1.json"
 
@@ -179,7 +179,7 @@ def test_the_reduction_is_lossless(scenario) -> None:  # noqa: ANN001
             row = []
             for a in ours:
                 for b in theirs:
-                    result = resolve_turn(reg, pos, [a, b], budget=Budget.deterministic(0))
+                    result = resolve_turn(reg, pos, [a, b], budget=ChanceConfig.deterministic(0))
                     # `turn_expectation` rather than `expected`: a self-switching move
                     # suspends the turn for a replacement choice, and two members of one
                     # equivalence class have to agree on that choice too.

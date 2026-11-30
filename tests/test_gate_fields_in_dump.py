@@ -32,7 +32,7 @@ from pokeuraou.oracle import ORACLE_JS, TeamSet
 from pokeuraou.position import MoveSlot, Position
 from pokeuraou.regulation import Regulation
 
-from ._port import Budget, EngineRefused, resolve_turn
+from ._port import ChanceConfig, EngineRefused, resolve_turn
 from .test_actions import _synthetic_position
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -182,7 +182,7 @@ def test_a_gated_move_is_refused_or_noted(reg: Regulation, team_a: list[TeamSet]
     pos, ours = _with_move(reg, team_a, move_id)
     theirs = side_actions(reg, pos, 1)[0]
     try:
-        result = resolve_turn(reg, pos, [ours, theirs], budget=Budget.deterministic(0))
+        result = resolve_turn(reg, pos, [ours, theirs], budget=ChanceConfig.deterministic(0))
     except EngineRefused as refused:
         assert f"move field {field}: {move_id}" in str(refused), refused
         return
@@ -203,6 +203,6 @@ def test_struggle_is_not_refused(reg: Regulation, team_a: list[TeamSet]) -> None
         if isinstance(c.slots[0], MoveAction) and c.slots[0].move_id == "struggle"
     )
     theirs = side_actions(reg, pos, 1)[0]
-    result = resolve_turn(reg, pos, [choice, theirs], budget=Budget.deterministic(0))
+    result = resolve_turn(reg, pos, [choice, theirs], budget=ChanceConfig.deterministic(0))
     assert result.branches
     assert not [n for n in result.unmodelled if "struggle" in n.lower()], result.unmodelled

@@ -34,8 +34,8 @@ from pokeuraou.damage import register_mega_stones
 from pokeuraou.pool import draw_pair, load_pool, unordered_pairs
 from pokeuraou.poolplay import SolvedSelections
 from pokeuraou.regulation import load_regulation, repo_root
-from pokeuraou.selection_book import BenchPrior
-from pokeuraou.standin import RowStub
+from pokeuraou.selection_cache import BenchPrior
+from pokeuraou.stubs import RowStub
 from pokeuraou.teams import TeamError
 
 from ._harness import load_tool

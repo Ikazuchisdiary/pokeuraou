@@ -78,7 +78,7 @@ from pokeuraou.actions import side_actions, switch_actions_after_faint
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Pokemon, Position
 
-from ._port import Budget, apply_lead_abilities, resolve_replacements
+from ._port import ChanceConfig, apply_lead_abilities, resolve_replacements
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -278,7 +278,7 @@ def test_the_port_matches_showdown_ruin(reg, oracle: Oracle, port, name: str) ->
     chosen = _chosen(reg, start, (f"{case.attack}, move 1", RUIN_STEP_P2))
     pinned = port_turn(port, start, chosen)
     assert _p(pinned, 1, 0).hp == _p(Position.from_json(after), 1, 0).hp, name
-    assert _notes(port_weights(port, start, chosen, Budget.deterministic(0))) == []
+    assert _notes(port_weights(port, start, chosen, ChanceConfig.deterministic(0))) == []
 
 
 # A spread move's damage is computed for every target before any is dealt, and a Pokemon it
@@ -384,7 +384,7 @@ def test_the_port_matches_showdown_sniper(reg, oracle: Oracle, port, name: str) 
     before, after, _ = _play_crit(oracle, mon, crit)
     start = _loaded(before)
     chosen = _chosen(reg, start, ("move 1 1, move 1", "move 1, move 1"))
-    budget = replace(Budget.deterministic(0), enumerate_crit=True, max_branches=4)
+    budget = replace(ChanceConfig.deterministic(0), enumerate_crit=True, max_branches=4)
     hps = {_p(p, 1, 0).hp for _, p in port_branches(port, start, chosen, budget)}
     assert len(hps) == 2, hps  # a crit and a non-crit
     assert _p(Position.from_json(after), 1, 0).hp in hps, (name, hps)
@@ -460,7 +460,7 @@ def test_the_port_matches_showdown_overlord_hit(reg, oracle: Oracle, port, name:
     chosen = _chosen(reg, start, ("move 1 1, move 1", "move 1, move 1"))
     pinned = port_turn(port, start, chosen)
     assert _p(pinned, 1, 0).hp == _p(Position.from_json(played["after"]), 1, 0).hp, name
-    assert _notes(port_weights(port, start, chosen, Budget.deterministic(0))) == []
+    assert _notes(port_weights(port, start, chosen, ChanceConfig.deterministic(0))) == []
 
 
 @pytest.mark.parametrize("name", ["overlord, one fallen", "defiant, one fallen"])
@@ -574,7 +574,7 @@ def test_the_port_matches_showdown_snow_cloak(reg, oracle: Oracle, port, name: s
     _, missed, _ = _play_cloak(oracle, case, "miss")
     start = _loaded(before)
     chosen = _chosen(reg, start, (f"{case.attack}, move 1", "move 1, move 1"))
-    budget = replace(Budget.deterministic(0), enumerate_accuracy=True, max_branches=4)
+    budget = replace(ChanceConfig.deterministic(0), enumerate_accuracy=True, max_branches=4)
     branches = port_branches(port, start, chosen, budget)
     by_hp: dict[int, float] = {}
     for weight, pos in branches:

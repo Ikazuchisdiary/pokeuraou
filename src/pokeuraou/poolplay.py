@@ -53,7 +53,7 @@ import numpy as np
 from . import timing
 from .regulation import Regulation
 from .search import resolve_rank_fill
-from .selection_book import BookEntry
+from .selection_cache import BookEntry
 from .selfplay import LeafEvaluator
 from .teams import Roster
 

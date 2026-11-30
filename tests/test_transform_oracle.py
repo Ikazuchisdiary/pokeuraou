@@ -41,7 +41,7 @@ from pokeuraou.priors import SampledSet
 from pokeuraou.regulation import to_id
 from pokeuraou.selfplay import _opening
 
-from ._port import Budget, apply_lead_abilities
+from ._port import ChanceConfig, apply_lead_abilities
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -346,6 +346,6 @@ def test_the_port_matches_showdown_transform(reg, oracle: Oracle, port, name: st
     chosen = _chosen(reg, start, case.steps[-1])
     ours = port_turn(port, start, chosen)
     assert _everyone(reg, ours) == _everyone(reg, Position.from_json(after))
-    notes = port_weights(port, start, chosen, Budget.deterministic(0)).get("unmodelled") or []
+    notes = port_weights(port, start, chosen, ChanceConfig.deterministic(0)).get("unmodelled") or []
     assert [n for n in notes if "transform" in n or "imposter" in n] == []
 

@@ -75,12 +75,12 @@ from pokeuraou.actions import PassAction, SideAction, side_actions, switch_actio
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget, resolve_turn, resume_turn
+from ._port import ChanceConfig, resolve_turn, resume_turn
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
 
-BUDGET = Budget.deterministic(0)
+BUDGET = ChanceConfig.deterministic(0)
 
 
 def _mon(species: str, ability: str, moves: list[str], spe: int, **sp: int) -> TeamSet:

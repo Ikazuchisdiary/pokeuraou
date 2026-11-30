@@ -18,7 +18,7 @@ What is the same as ``refs2``: the pool (`narrow`'s own, handed in; the other si
 ranking would read, `selfplay._menus.views`), the cover rule (``q`` keeps it, ``q-nocover``
 does not, as IKA-323's ``-nocover``), and where it reaches: only the root's leaf-ranked
 menus. Everything that sees the matrix after that is untouched, so a Q never becomes an
-output -- it only chooses which cells the leaf fills (narrow.py's principles).
+output -- it only chooses which cells the leaf fills (action_filter.py's principles).
 
 Where the Q lives: in the inference server, as one more arm (the Rust server's
 `--q-arm`), so a served worker still holds no torch (`RemoteQ`). A worker that loads its
@@ -90,7 +90,7 @@ def q_covers(label: str) -> bool:
 
 #: Per rank-fill label, what the Q ranking did in this process: rankings asked, and the
 #: cells of the Q matrices behind them. The positive control that a ``q`` label reached a
-#: menu, read as a change by a match's echo (as `narrow.COVERLESS`).
+#: menu, read as a change by a match's echo (as `action_filter.COVERLESS`).
 QRANKED: dict[str, dict[str, int]] = {}
 
 #: The process's Qs by name: "" is the default (``q``, ``q-nocover``), any other name the

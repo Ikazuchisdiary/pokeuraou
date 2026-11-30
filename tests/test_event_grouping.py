@@ -26,15 +26,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from pokeuraou.action_filter import narrow
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.engine import turn
-from pokeuraou.narrow import narrow
 from pokeuraou.position import Position
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.teams import load_roster
 
 from ._harness import load_tool
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 
 RESIDUAL_PHASE = load_tool("show_game").RESIDUAL_PHASE
 
@@ -65,7 +65,7 @@ def _mirror_turns(roster, turns: int = 5, seed: int = 3):  # noqa: ANN001, ANN20
             reg,
             pos,
             [ours[int(rng.integers(len(ours)))], theirs[int(rng.integers(len(theirs)))]],
-            budget=Budget.exact(),
+            budget=ChanceConfig.exact(),
         )
         if result.suspended or not result.branches:
             break
@@ -86,7 +86,7 @@ def test_acts_cover_every_event_exactly_once(roster) -> None:  # noqa: ANN001
         for ours in row[:2]:
             for theirs in col[:2]:
                 result = resolve_turn(
-                    reg, pos, [ours, theirs], budget=Budget.matrix(), events=True
+                    reg, pos, [ours, theirs], budget=ChanceConfig.matrix(), events=True
                 )
                 for branch in result.branches:
                     acts = branch.acts
@@ -136,7 +136,7 @@ def test_a_mirror_attributes_the_same_move_to_both_sides(roster) -> None:  # noq
         assert wanted is not None, f"{shared} should be offered to side {side}"
         actions.append(wanted)
 
-    result = resolve_turn(reg, pos, actions, budget=Budget.exact(), events=True)
+    result = resolve_turn(reg, pos, actions, budget=ChanceConfig.exact(), events=True)
     branch = max(result.branches, key=lambda b: b.probability)
     name = reg.moves[shared].name
     # A slot can appear more than once in a turn -- a Mega Evolution is its own queued
@@ -170,7 +170,7 @@ def test_the_log_groups_without_losing_a_line(roster) -> None:  # noqa: ANN001
         for ours in row[:2]:
             for theirs in col[:2]:
                 result = resolve_turn(
-                    reg, pos, [ours, theirs], budget=Budget.exact(), events=True
+                    reg, pos, [ours, theirs], budget=ChanceConfig.exact(), events=True
                 )
                 for branch in result.branches:
                     groups = show_game.group_events(
@@ -206,6 +206,6 @@ def test_the_port_keeps_nothing_unless_asked(roster) -> None:  # noqa: ANN001
     pos = _mirror_turns(roster, turns=1)[0]
     ours = narrow(reg, pos, 0, limit=1).actions[0]
     theirs = narrow(reg, pos, 1, limit=1).actions[0]
-    port = turn(reg, pos, [ours, theirs], Budget.matrix(), full=True)
+    port = turn(reg, pos, [ours, theirs], ChanceConfig.matrix(), full=True)
     assert port.outcomes
     assert all(not b.events and not b.acts for b in port.outcomes)

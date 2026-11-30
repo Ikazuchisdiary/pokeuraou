@@ -286,7 +286,7 @@ def _after_the_stone_holder_switches_in():  # noqa: ANN202
     """
     from pokeuraou.actions import MoveAction, SwitchAction, side_actions
 
-    from ._port import Budget, resolve_turn
+    from ._port import ChanceConfig, resolve_turn
 
     reg = load_regulation("gen9championsvgc2026regmb")
     sheet = {entry.species: entry for entry in load_roster("rizabanadohido").sets}
@@ -311,7 +311,7 @@ def _after_the_stone_holder_switches_in():  # noqa: ANN202
             for one in action.slots
         )
     )
-    turn = resolve_turn(reg, before, [ours, theirs], budget=Budget.exact())
+    turn = resolve_turn(reg, before, [ours, theirs], budget=ChanceConfig.exact())
     assert not turn.suspended and turn.branches
     return reg, [branch.position for branch in turn.branches]
 

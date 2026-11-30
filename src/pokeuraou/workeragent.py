@@ -1,7 +1,7 @@
 """IKA-458 stage 3.7: generation's agent and the board's, built from the same flags and compared.
 
 `tools/agent_drift.py --check` and `tests/test_worker_drift.py` use this. It writes a small pool,
-starts the stand-in inference server (`pokeuraou.standin`: a leaf and a Q, no GPU), runs
+starts the stand-in inference server (`pokeuraou.stubs`: a leaf and a Q, no GPU), runs
 `tools/selfplay.py --rust-config` and `tools/pool_match.py --rust-config` in this process with
 generation's flags (both board arms on generation's leaf, Q, width, seed and store), and compares
 the two configs by value: every key of both, read per board arm the way the board's worker hands it
@@ -116,7 +116,7 @@ def serving(pool_path: Path) -> Iterator[str]:
     """The stand-in server for the pool's regulation: leaf arm `value`, Q arm `q`."""
     from .encode import Encoder
     from .pool import load_pool
-    from .standin import hp_share_model, model_of, serve
+    from .stubs import hp_share_model, model_of, serve
 
     encoder = Encoder(load_pool(pool_path).reg)
     server, address = serve(

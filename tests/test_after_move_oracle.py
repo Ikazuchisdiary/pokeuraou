@@ -49,7 +49,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget
+from ._port import ChanceConfig
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -253,8 +253,8 @@ CASES = {
 
 #: No crit, the maximum roll -- what the oracle's policy pins. Chance-based secondaries are
 #: branched only where the policy lets them happen.
-BUDGET = replace(Budget.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
-CHANCE_BUDGET = replace(Budget.exact(), enumerate_crit=False).with_fixed_roll(0)
+BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False).with_fixed_roll(0)
+CHANCE_BUDGET = replace(ChanceConfig.exact(), enumerate_crit=False).with_fixed_roll(0)
 
 
 def _state(pos: Position) -> dict[str, tuple]:
@@ -290,7 +290,7 @@ def _actions(reg, pos: Position, choices: list[str]) -> list:  # noqa: ANN001
     ]
 
 
-def _budget(name: str) -> Budget:
+def _budget(name: str) -> ChanceConfig:
     return CHANCE_BUDGET if CASES[name][3] is CHANCE else BUDGET
 
 

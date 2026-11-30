@@ -31,7 +31,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget, resolve_turn
+from ._port import ChanceConfig, resolve_turn
 from .conftest import FORMAT_ID
 
 TIE_NOTE = "residual speed tie (Showdown breaks it at random)"
@@ -104,7 +104,7 @@ def _resolved(reg, positions: list[dict], turn: int):  # noqa: ANN001, ANN202
     start = _loaded(positions[turn - 1])
     chosen = _chosen(reg, start, STEPS[turn - 1])
     return start, chosen, resolve_turn(
-        reg, start, chosen, budget=Budget.matrix(), events=True
+        reg, start, chosen, budget=ChanceConfig.matrix(), events=True
     )
 
 
@@ -164,9 +164,9 @@ def test_the_port_notes_the_ties_showdown_rolls(reg, oracle: Oracle, port, case:
     for turn in TURNS:
         start = _loaded(positions[turn - 1])
         chosen = _chosen(reg, start, STEPS[turn - 1])
-        notes = set(port_weights(port, start, chosen, Budget.deterministic(0))["unmodelled"])
+        notes = set(port_weights(port, start, chosen, ChanceConfig.deterministic(0))["unmodelled"])
         assert notes == ({TIE_NOTE} if TIED[case][turn] else set()), turn
-        branched = set(port_weights(port, start, chosen, Budget.matrix())["unmodelled"])
+        branched = set(port_weights(port, start, chosen, ChanceConfig.matrix())["unmodelled"])
         assert TIE_NOTE not in branched, turn
 
 

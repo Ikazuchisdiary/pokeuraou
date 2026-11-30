@@ -30,7 +30,7 @@ from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
-from ._port import Budget, require_binary, resolve_turn
+from ._port import ChanceConfig, require_binary, resolve_turn
 from .conftest import FORMAT_ID
 
 pytestmark = pytest.mark.oracle
@@ -39,7 +39,7 @@ NOTE = "ability: moody (end-of-turn +2/-1 not applied)"
 STATS = ("atk", "def", "spa", "spd", "spe")
 
 BUDGET = replace(
-    Budget.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
+    ChanceConfig.exact(), enumerate_crit=False, enumerate_secondary=False, enumerate_accuracy=False
 ).with_fixed_roll(0)
 
 

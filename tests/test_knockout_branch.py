@@ -1,6 +1,6 @@
-"""The knock-out branch (`Budget.enumerate_knockouts`, IKA-359).
+"""The knock-out branch (`ChanceConfig.enumerate_knockouts`, IKA-359).
 
-`Budget.matrix()` pins the median roll and never crits, so a hit that knocks out only on a
+`ChanceConfig.matrix()` pins the median roll and never crits, so a hit that knocks out only on a
 high roll or a crit reads as never knocking out. With `enumerate_knockouts` a single hit
 whose knock-out the 2 x 16 (crit, roll) draws disagree on forks in two: knocked out and
 not, each carried by one real draw and weighted by its class's share.
@@ -28,11 +28,11 @@ from pokeuraou.oracle import TeamSet
 from pokeuraou.position import Position
 from pokeuraou.regulation import Regulation
 
-from ._port import Budget, TurnResult, resolve_turn
+from ._port import ChanceConfig, TurnResult, resolve_turn
 from .test_actions import _synthetic_position
 
 #: Nothing but the hit's own draws: no accuracy, secondary, status or speed-tie branch.
-QUIET = Budget(
+QUIET = ChanceConfig(
     damage_rolls=-1 - 8,
     enumerate_crit=False,
     enumerate_accuracy=False,
@@ -136,6 +136,6 @@ def test_a_sash_at_full_hp_does_not_fork(reg: Regulation, uncertain: tuple[Posit
 def test_the_field_crosses_only_when_on() -> None:
     from pokeuraou.engine_client import dump_budget
 
-    assert "enumerateKnockouts" not in dump_budget(Budget.matrix())
-    assert dump_budget(replace(Budget.matrix(), enumerate_knockouts=True))["enumerateKnockouts"]
-    assert not Budget.matrix().enumerate_knockouts
+    assert "enumerateKnockouts" not in dump_budget(ChanceConfig.matrix())
+    assert dump_budget(replace(ChanceConfig.matrix(), enumerate_knockouts=True))["enumerateKnockouts"]
+    assert not ChanceConfig.matrix().enumerate_knockouts

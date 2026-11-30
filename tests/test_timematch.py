@@ -412,17 +412,18 @@ def test_the_page_says_which_field_moves_fail(pool, monkeypatch) -> None:  # noq
     show_game = load_tool("show_game")
     import game_page
 
-    from pokeuraou import narrow
+    from pokeuraou import action_filter
 
     assert set(game_page.DEAD_TEXT) == {
-        narrow.DEAD, narrow.DEAD_BUT_CHANGEABLE, narrow.DEAD_BUT_DODGES_SUCKER_PUNCH,
-        narrow.DEAD_BUT_FEEDS_STOMPING_TANTRUM, narrow.DEAD_IF_FIRST_ACTS,
+        action_filter.DEAD, action_filter.DEAD_BUT_CHANGEABLE, action_filter.DEAD_BUT_DODGES_SUCKER_PUNCH,
+        action_filter.DEAD_BUT_FEEDS_STOMPING_TANTRUM, action_filter.DEAD_IF_FIRST_ACTS,
     }
     _plain, on, _m, _t = _played_with_transcript(pool)
     loc = show_game.Localiser(pool.reg, show_game.load_names("ja"))
     clean = game_page.render_html(pool.reg, loc, on[0])
     assert 'class="tag dead"' not in clean
-    monkeypatch.setattr(narrow, "dead_field_moves", lambda reg, pos, side, action: [narrow.DEAD, None])
+    dead = [action_filter.DEAD, None]
+    monkeypatch.setattr(action_filter, "dead_field_moves", lambda reg, pos, side, action: dead)
     game_page._ACTIONS.clear()
     marked = game_page.render_html(pool.reg, loc, on[0])
     assert marked.count('class="tag dead"') > 0 and "失敗が決まっている" in marked

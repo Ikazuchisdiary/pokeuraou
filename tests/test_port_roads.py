@@ -22,11 +22,11 @@ import numpy as np
 import pytest
 
 from pokeuraou import beliefnode, engine, engine_client, engine_lp
+from pokeuraou.action_filter import narrow
 from pokeuraou.beliefnode import UnservedLeaf, belief_payoffs
-from pokeuraou.budget import Budget
+from pokeuraou.chance import ChanceConfig
 from pokeuraou.encode import Encoder
 from pokeuraou.hidden import completions
-from pokeuraou.narrow import narrow
 from pokeuraou.payoff import HP_SHARE
 
 from ._served import hp_share_leaf
@@ -45,7 +45,7 @@ def test_the_node_is_the_ports(setup) -> None:  # noqa: ANN001, F811
     reg, position, ours, theirs, spreads = _node(setup)
     before = dict(engine_lp.COUNTS)
     got = belief_payoffs(
-        reg, position, ours, theirs, hp_share_leaf(), budget=Budget.matrix(), spreads=spreads,
+        reg, position, ours, theirs, hp_share_leaf(), budget=ChanceConfig.matrix(), spreads=spreads,
         solve=(0, 1),
     )
     assert engine_lp.COUNTS["nodes"] == before["nodes"] + 1
@@ -57,10 +57,10 @@ def test_a_fault_of_the_port_stops_with_its_words(setup, monkeypatch) -> None:  
     reg, position, ours, theirs, spreads = _node(setup)
     leaf = hp_share_leaf()
     # The control: nothing injected, nothing raised.
-    belief_payoffs(reg, position, ours, theirs, leaf, budget=Budget.matrix(), spreads=spreads)
+    belief_payoffs(reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix(), spreads=spreads)
     monkeypatch.setattr(engine_client.RustNode, "belief_node", lambda self, request: {"fault": "injected"})
     with pytest.raises(engine_lp.EngineFault, match="beliefNode.*injected") as caught:
-        belief_payoffs(reg, position, ours, theirs, leaf, budget=Budget.matrix(), spreads=spreads)
+        belief_payoffs(reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix(), spreads=spreads)
     assert caught.value.where == "beliefNode" and caught.value.why == "injected"
 
 
@@ -77,10 +77,10 @@ def test_the_advance_of_a_turn_stops_on_a_fault(setup, monkeypatch) -> None:  # 
     reg, position, ours, theirs, _spreads = _node(setup)
     rng = np.random.default_rng(1)
     chosen = [ours[0], theirs[0]]
-    assert engine.advance(reg, position, chosen, Budget.exact(), rng).index is not None
+    assert engine.advance(reg, position, chosen, ChanceConfig.exact(), rng).index is not None
     monkeypatch.setattr(engine_client.RustNode, "advance_turn", lambda self, *a, **k: "injected")
     with pytest.raises(engine_lp.EngineFault, match="advanceTurn.*injected"):
-        engine.advance(reg, position, chosen, Budget.exact(), rng)
+        engine.advance(reg, position, chosen, ChanceConfig.exact(), rng)
 
 
 @pytest.mark.unserved
@@ -88,7 +88,7 @@ def test_a_leaf_held_here_is_refused(setup) -> None:  # noqa: ANN001, F811
     reg, position, ours, theirs, spreads = _node(setup)
     with pytest.raises(UnservedLeaf, match="inference.RemoteValue"):
         belief_payoffs(
-            reg, position, ours, theirs, HP_SHARE.batch, budget=Budget.matrix(), spreads=spreads
+            reg, position, ours, theirs, HP_SHARE.batch, budget=ChanceConfig.matrix(), spreads=spreads
         )
     with pytest.raises(UnservedLeaf):
         beliefnode.served_leaf(lambda positions: np.zeros(len(positions)))

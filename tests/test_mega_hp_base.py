@@ -31,7 +31,7 @@ from pokeuraou.selfplay import position_from_sets
 from pokeuraou.teams import load_roster
 from pokeuraou.view import battler
 
-from ._port import Budget
+from ._port import ChanceConfig
 
 FORMATS = ("gen9championsvgc2026regmb", "gen9championsvgc2026regmc")
 
@@ -145,7 +145,7 @@ def test_a_mega_that_changes_its_hp_base_keeps_its_maximum_over_there_too(
         )
     )
     assert megas, "the premise: Charizard can mega"
-    budget = Budget.matrix()
+    budget = ChanceConfig.matrix()
     evolved = 0
     for ours in megas[:6]:
         there = node.resolve(pos, [ours, theirs], budget)

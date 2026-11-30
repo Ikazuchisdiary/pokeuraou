@@ -25,14 +25,14 @@ from typing import Any
 
 from . import engine
 from .actions import MoveAction, SideAction, SlotAction, SwitchAction, side_actions
-from .budget import Budget
+from .chance import ChanceConfig
 from .engine_client import PortBranch, PortPause
 from .names import Localiser, localiser
 from .position import Pokemon, Position
 from .progress import action_label
 from .regulation import Regulation
 
-DEFAULT_VERIFY_BUDGET = Budget(
+DEFAULT_VERIFY_BUDGET = ChanceConfig(
     damage_rolls=16,
     enumerate_crit=True,
     enumerate_accuracy=True,
@@ -501,7 +501,7 @@ def verify_turn(
     outcome: float | None = None,
     is_ots: bool = False,
     loc: Localiser | None = None,
-    budget: Budget = DEFAULT_VERIFY_BUDGET,
+    budget: ChanceConfig = DEFAULT_VERIFY_BUDGET,
     max_pairs: int = MAX_PAIRS,
     max_resumes: int = MAX_RESUMES,
 ) -> dict[str, Any]:
@@ -669,7 +669,7 @@ def verify_match(
     *,
     loc: Localiser | None = None,
     update_choices: bool = True,
-    budget: Budget = DEFAULT_VERIFY_BUDGET,
+    budget: ChanceConfig = DEFAULT_VERIFY_BUDGET,
 ) -> dict[str, Any]:
     """Verify every turn of a ``pokeuraou-match-v2`` dict in place and return summary stats.
 

@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from pokeuraou.action_filter import narrow
 from pokeuraou.actions import side_actions
-from pokeuraou.narrow import narrow
 from pokeuraou.oracle import TeamSet
 from pokeuraou.policy import (
     FEATURES,
