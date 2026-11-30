@@ -596,3 +596,31 @@ def test_a_condition_names_the_decided_stop() -> None:
     match = Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None, leaf_name="x",
                   rank_fill="q-nocover", bench_drop="none", tested=off, other=on, seed=0, max_turns=1)
     assert match.agent(off).decided == 0.0 and match.agent(on).decided is None
+
+
+def test_a_condition_names_the_child_oracle() -> None:
+    """H2: ``coracle=base:pool:rounds[:tol]`` is the deepening's eager child oracle, ``off``
+    none; left out, the condition reads `engine_deepen.CHILD_ORACLE` (None) and its echo says
+    nothing of it. A bad spec is refused before a game starts."""
+    from pokeuraou.engine_deepen import ChildOracle
+
+    on = parse_condition("on:seconds=4,clock=count,coracle=6:12:1")
+    assert on.child_oracle == ChildOracle(6, 12, 1, 1e-3)
+    assert "child oracle 6:12:1" in on.describe()
+    assert on.to_json()["child_oracle"] == {"base": 6, "pool": 12, "rounds": 1, "tol": 1e-3}
+    tol = parse_condition("t:seconds=4,coracle=6:16:2:0.002")
+    assert tol.child_oracle == ChildOracle(6, 16, 2, 0.002) and "6:16:2:0.002" in tol.describe()
+    off = parse_condition("off:seconds=4,clock=count,coracle=off")
+    plain = parse_condition("plain:seconds=4,clock=count")
+    assert off.child_oracle is None and plain.child_oracle is None
+    assert "child oracle" not in off.describe() and "child oracle" not in plain.describe()
+    for bad in ("6:5:1", "0:4:1", "6:12:0", "6:12", "six:12:1", "6:12:1:-0.1", "6:12:1:nan"):
+        with pytest.raises(ValueError, match="child oracle"):
+            parse_condition(f"bad:seconds=4,coracle={bad}")
+    from pokeuraou.regulation import load_regulation
+
+    match = Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None, leaf_name="x",
+                  rank_fill="q-nocover", bench_drop="none", tested=on, other=plain, seed=0,
+                  max_turns=1)
+    assert match.agent(on).child_oracle == ChildOracle(6, 12, 1)
+    assert match.agent(plain).child_oracle is None

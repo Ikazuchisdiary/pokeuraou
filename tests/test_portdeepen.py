@@ -720,3 +720,106 @@ def test_a_move_names_its_own_decided_threshold(pool, served, monkeypatch) -> No
     monkeypatch.setattr(engine_deepen, "DECIDED", 0.26)
     _read_on, plain = _last_snapshot(pool, pos, 0, served, 3000, decided=0.0)
     assert plain["expanded"] > 0 and plain["decided"] is False
+
+
+# ----------------------------------------------------------------------------- H2's child oracle
+
+_ORACLE_KEYS = ("cells", "steps", "expanded", "refused", "fills", "nodes", "depth", "rootSolves",
+                "value", "x", "ys", "prices", "deep", "levelSum", "rootSum", "own", "other")
+
+
+def test_a_child_oracle_off_or_no_wider_than_the_child_is_the_read_without_it(pool, served) -> None:  # noqa: ANN001, F811
+    """H2: ``child_oracle`` None is the read before it, to the bit, and so is an oracle whose
+    base and pool are both `CHILD_WIDTH` (the same menus, no candidate: each child is filled
+    in one request, as before). Only the snapshot's ``childOracle`` names it, with nothing done.
+    The comparison can fail: an oracle of base 7 reads another tree (the positive control)."""
+    same = engine_deepen.ChildOracle(engine_deepen.CHILD_WIDTH, engine_deepen.CHILD_WIDTH, 1)
+    narrower = engine_deepen.ChildOracle(engine_deepen.CHILD_WIDTH - 1, engine_deepen.CHILD_WIDTH, 1)
+    moved = 0
+    for pos in _positions(pool, 2, seed=29):
+        for me in (0, 1):
+            _a, plain = _last_snapshot(pool, pos, me, served, 2000, batch=4)
+            _b, off = _last_snapshot(pool, pos, me, served, 2000, batch=4, child_oracle=None)
+            _c, wide = _last_snapshot(pool, pos, me, served, 2000, batch=4, child_oracle=same)
+            _d, other = _last_snapshot(pool, pos, me, served, 2000, batch=4, child_oracle=narrower)
+            assert "childOracle" not in plain and "childOracle" not in off
+            assert wide["childOracle"]["nodes"] == 0 and wide["childOracle"]["added"] == 0
+            for key in _ORACLE_KEYS:
+                assert plain[key] == off[key] == wide[key], key
+            assert other["childOracle"]["nodes"] > 0
+            moved += any(plain[key] != other[key] for key in ("cells", "prices", "deep"))
+    assert moved > 0, "an oracle of another base read the same trees"
+
+
+def _capture_children(monkeypatch, store: list, base: int) -> None:  # noqa: ANN001
+    """Before each read ends: its refined root cells' children (`deepenRun`'s ``dump``) and,
+    for each, two fills without the oracle (``fill``): its menus as the read left them, and the
+    first ``base`` of each (the menus the oracle started from)."""
+    from pokeuraou.engine_client import RustNode
+
+    original = RustNode._exchange  # noqa: SLF001
+
+    def exchange(self, request):  # noqa: ANN001, ANN202
+        if isinstance(request, dict) and request.get("kind") == "deepenEnd":
+            run = {"kind": "deepenRun", "id": request["id"], "steps": 0, "walk": False}
+            last = original(self, run)
+            dumped = original(self, {**run, "dump": last["deep"]})
+            nodes = [b["node"] for cell in dumped["dump"] for b in cell["branches"] or []
+                     if "node" in b]
+            asks = [{"position": n["position"], "rows": n["rows"], "cols": n["cols"]} for n in nodes]
+            asks += [{"position": n["position"], "rows": n["rows"][:base], "cols": n["cols"][:base]}
+                     for n in nodes]
+            filled = original(self, {**run, "fill": asks})["fill"]
+            store.append((nodes, filled[:len(nodes)], filled[len(nodes):], last))
+        return original(self, request)
+
+    monkeypatch.setattr(RustNode, "_exchange", exchange)
+
+
+def test_a_child_the_oracle_grew_is_its_menus_filled_at_once(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
+    """H2: a child the oracle grew (from 3 a side, out of the Q's 8) holds the matrix one fill of
+    its final menus gives, to the bit, and the value of that matrix's game: its cells, asked in
+    pieces (the base, the probes, the added row and column), are each the cell a whole fill
+    gives. On 1 thread (each child filled as it is adopted) and on 3 (on the cell threads). The
+    positive control: some grown child's value is not its base's, so the rows and columns
+    ranked past the base by the Q moved it."""
+    oracle = engine_deepen.ChildOracle(3, 8, 2)
+    store: list = []
+    _capture_children(monkeypatch, store, oracle.base)
+    try:
+        for threads in (1, 3):
+            humanplay.use_threads(threads)
+            for pos in _positions(pool, 2, seed=41):
+                _read(pool, pos, 0, served, 1500, levels=1, batch=4, child_oracle=oracle)
+    finally:
+        humanplay.use_threads(1)
+    grown = moved = 0
+    for nodes, whole, base, last in store:
+        assert last["childOracle"]["nodes"] > 0
+        for node, fill, start in zip(nodes, whole, base, strict=True):
+            assert not node["refined"], "a level-1 child was refined under levels=1"
+            assert fill["payoff"] == node["payoff"]
+            assert fill["value"] == node["value"]
+            if len(node["rows"]) > oracle.base or len(node["cols"]) > oracle.base:
+                grown += 1
+                moved += abs(start["value"] - node["value"]) > oracle.tol
+    assert grown > 0, "the oracle grew no child"
+    assert moved > 0, "no grown child's value left its base's"
+
+
+def test_the_child_oracle_adds_what_the_base_missed(pool, served) -> None:  # noqa: ANN001, F811
+    """H2's positive control on a read: an oracle from 2 a side over the Q's 8 adds rows or
+    columns (and probes for them, counted among the read's cells), and the read's root is not
+    the one a child of 2 a side alone gives (``2:2:1``: the same base, no candidate)."""
+    added = probed = moved = 0
+    for pos in _positions(pool, 2, seed=43):
+        _a, alone = _last_snapshot(pool, pos, 0, served, 2000, batch=4,
+                                   child_oracle=engine_deepen.ChildOracle(2, 2, 1))
+        _b, grown = _last_snapshot(pool, pos, 0, served, 2000, batch=4,
+                                   child_oracle=engine_deepen.ChildOracle(2, 8, 1))
+        assert alone["childOracle"]["added"] == 0 and alone["childOracle"]["probeCells"] == 0
+        added += grown["childOracle"]["added"]
+        probed += grown["childOracle"]["probeCells"]
+        moved += alone["prices"] != grown["prices"] or alone["value"] != grown["value"]
+        assert grown["cells"] >= 2000
+    assert added > 0 and probed > 0 and moved > 0, (added, probed, moved)
