@@ -91,9 +91,17 @@ Value モデルが対戦評価で本番採用されたあと、世代ごとに�
   uv run python tools/match_queue.py ... --resume
   ```
 - `--gate value` は `SPRT(0, 10)`、`--gate q` は `SPRT(-10, 0)` を `configs/shipped.json` から自動適用する（`--served` は既定オン）。
-- 実行中はペアが進むたびに `<out>/sprt.json` を原子的かつ LF でライブ更新し、`<out>/run.json` にも実行来歴を残す。
+- 実行中は 2 秒間隔（`--poll` で変更可）で `<out>/sprt.json` を原子的かつ LF でライブ更新し、判定確定時は進行中ワーカーを即時打ち切る（旧来の完了待ちは `--drain-on-stop`）。未計算の選出組はペア単位のロックファイルで排他計算し重複解決を防ぐ。`<out>/run.json` にも実行来歴を残す。
+- 補助オプション: `--compact`（決定ごとの `position` を省略しログ容量を約 86% 削減、既定オフ）、`-- --keyed-rng`（ターン・目的別の共通乱数ストリーム、既定オフ）。`time_match.py` はカウント時計時に `--parallel auto` で論理コア数を自動使用する。
 - ワーカーは Rust エンジンの `pokeuraou-engine pool-match-worker`（`rust/src/match_worker.rs`）。`--rust-binary` 指定時は該当 exe を子プロセス起動して `moveNode` を送る（`rust/src/candidate_exe.rs`）。
 - レーティング集計は `tools/ratings.py`（`DONE` / `FAILED` マーカーを自動認識）。
+
+### プロセス内 AIVAT による分散削減（`--aivat` / `--sprt-aivat`）
+- `tools/time_match.py` および `tools/match_queue.py` の両方で、行動項＋確率項の運補正（AIVAT）による分散削減に対応している。
+  - **`--aivat`（シャドウ計測）:** 現行の 3 値 SPRT で停止判定を行いつつ、`NormalSprt`（Welford 母分散、burn-in 30 ペア）の LLR・分散比・ペア単位クラスター z 検定を `sprt.json` に並行記録する。検証・較正は `tools/sprt_replay.py --aivat` を使う。
+  - **`--sprt-aivat`（AIVAT 停止駆動・オプトイン）:** `NormalSprt` により早期停止する。
+  - **実装方式の違い:** `time_match.py` は正確な確率列挙（`ChanceConfig.exact()`）と探索ルート行列を使い、`match_queue.py` は Rust プロセス内で独立乱数による MC 確率項（既定 $K = 8$、`--aivat-samples` で変更可）＋行動項を計算する（実測オーバーヘッド約 3.5%、分散比約 0.40 ≒ 有効サンプル数約 2.5 倍）。
+- **昇格ゲートの安全ガード:** `tools/promote.py` は `aivat.drive == "aivat"` の実行を明示的に拒否する（`--aivat` のシャドウ実行は可）。まずは実運用で 5 件以上のシャドウ実績（バイアス z 値と α/β 較正）を蓄積してから本番ゲート昇格可否を判断する。なお、実時間 `time_match.py` で `--other-value` を併用すると参照モデルの評価負荷が片側サーバに偏るため、実時間比較ではカウント時計を推奨する。
 
 ### 本番モデルへの昇格（`tools/promote.py`）
 SPRT ゲート（`H1`）を通過したモデルを `data/models/` と `configs/shipped.json` へ安全に昇格する：
