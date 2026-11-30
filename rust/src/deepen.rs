@@ -20,6 +20,7 @@
 //!   "replace": bool,                // IKA-476: a branch owing a replacement read after it (default true)
 //!   "decided": t,                   // stop on a decided root: every equilibrium cell's d(1 - d) < t
 //!                                   // (default `DECIDED`, 1e-6; 0: off); the snapshot's `decided`
+//!   "childOracle": { "base", "pool", "rounds", "tol"? } | null,  // H2's eager child oracle (off)
 //!   "qServer": S, "properties": bool, "megaFromSlots": bool }
 //! { "kind": "deepenRun", "id": n, "ms": t?, "cells": c?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool?,                   // false: the lines of the last walk (default true)
@@ -27,7 +28,8 @@
 //! { "kind": "deepenEnd", "id": n }
 //! ```
 //!
-//! `deepenStart` and `deepenRun` answer the read as it stands (`snapshot`). `cells` is the
+//! `deepenStart` and `deepenRun` answer the read as it stands (`snapshot`; `leafRequests` and
+//! `qRequests` count the requests the read made of the two servers). `cells` is the
 //! read's whole budget in counted cells (a refined cell's turn, each child matrix's cells and
 //! each cell the oracle fills), so a read on counted cells is the same read on any machine;
 //! `ms` is this slice's wall time; `steps` caps the steps of this slice.
@@ -52,9 +54,12 @@
 //! **A batch** (IKA-467, `batch` K, default 8): a step refines the K best cells, each picked
 //! as the best with the ones picked before it in this step set aside. Their turns are resolved
 //! one after another, the children's menus of all of them are one `menus_of`, and the
-//! children's fills and LPs run on the port's cell threads (`par::Pool`, each thread with its
-//! own encoder and its own block for the leaf's arrays) or, on one thread, in order. They are
-//! applied in the order picked, and the tree is solved again once: each node on a refined
+//! children are filled together (`fill_children`): each child's fills are a machine of stages
+//! (`ChildRun`: the menus, or under the child oracle the base, the probes and the grown menus),
+//! every child's rectangles of a stage resolved and encoded (on the port's cell threads,
+//! `par::Pool`, each thread with its own encoder, or on one thread in order) and scored in one
+//! request to the leaf's server, so a step asks the server once a stage, not once a fill. They
+//! are applied in the order picked, and the tree is solved again once: each node on a refined
 //! cell's path, deepest first, once, and the root once. A step's answer is the same at any
 //! thread count; K = 1 is the read before IKA-467. Counted once a step: `rootSum` (the root's
 //! cells), `childPasses` (one Q request), `guarded` (the first pick's guard). Counted once a
@@ -310,11 +315,12 @@ enum Replacing {
     Fault(Value),
 }
 
-/// A `beliefNode` answer as the tree reads it: its notes, its wait on the server, and the
-/// matrices, a refusal (`Ok(Err)`) or a fault (`Err`).
+/// A `beliefNode` answer as the tree reads it: its notes, its wait on the server, the requests it
+/// made of the server, and the matrices, a refusal (`Ok(Err)`) or a fault (`Err`).
 struct Filled {
     notes: Vec<String>,
     wait_us: f64,
+    served: u64,
     got: Result<Result<Vec<f64>, String>, Value>,
 }
 
@@ -397,212 +403,437 @@ impl ChildOracleCount {
     }
 }
 
-/// H2: one child's fills under the oracle, the cells known so far by (row, column) of the
-/// ranked lists. `fill` answers rows x columns of the ranked lists (a `beliefNode` request).
-struct OracleFill<'f> {
-    fill: &'f mut dyn FnMut(&[usize], &[usize]) -> Filled,
-    known: HashMap<(usize, usize), f64>,
-    notes: Vec<String>,
-    wait_us: f64,
-    cells: u64,
-    requests: u64,
+/// A rectangle of a child's ranked lists to fill: rows x columns, as indices of the lists.
+#[derive(Clone, Debug, PartialEq)]
+struct Rect {
+    rows: Vec<usize>,
+    cols: Vec<usize>,
 }
 
-impl OracleFill<'_> {
-    /// Rows `rs` x columns `cs` of the ranked lists filled, each cell remembered: a refusal
-    /// (`Ok(Err)`) or a fault (`Err`).
-    fn ask(&mut self, rs: &[usize], cs: &[usize]) -> Result<Result<(), String>, Value> {
-        let Filled { notes, wait_us, got } = (self.fill)(rs, cs);
-        self.requests += 1;
-        let flat = match got? {
-            Ok(flat) => flat,
-            Err(why) => {
-                self.notes.extend(notes);
-                return Ok(Err(why));
-            }
-        };
-        if flat.len() != rs.len() * cs.len() {
-            return Err(json!({ "fault": "a child oracle's fill answered another size" }));
-        }
-        self.notes.extend(notes);
-        self.wait_us += wait_us;
-        for (a, &i) in rs.iter().enumerate() {
-            for (b, &j) in cs.iter().enumerate() {
-                self.known.insert((i, j), flat[a * cs.len() + b]);
-            }
-        }
-        self.cells += flat.len() as u64;
-        Ok(Ok(()))
-    }
+/// A rectangle's fill as a child reads it: its matrix (row-major) and notes, a refusal
+/// (`Ok(Err)`) or a fault (`Err`).
+type RectGot = Result<Result<(Vec<f64>, Vec<String>), String>, Value>;
 
-    /// The cells of `rs` x `cs` not known yet, asked as few rectangles as rows share the
-    /// columns they miss (in the rows' order): no cell is evaluated twice.
-    fn ask_missing(&mut self, rs: &[usize], cs: &[usize]) -> Result<Result<(), String>, Value> {
-        let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
-        for &i in rs {
-            let missing: Vec<usize> = cs.iter().copied().filter(|&j| !self.known.contains_key(&(i, j))).collect();
-            if missing.is_empty() {
-                continue;
-            }
-            match groups.iter_mut().find(|(cols, _)| *cols == missing) {
-                Some((_, rows)) => rows.push(i),
-                None => groups.push((missing, vec![i])),
-            }
+/// Where a child's fills stand (`ChildRun`): its first matrix, a round's probes, a round's
+/// grown menus, or done.
+enum Stage {
+    Base,
+    Probe { sx: Vec<(usize, f64)>, sy: Vec<(usize, f64)>, cand_rows: Vec<usize>, cand_cols: Vec<usize>, before: u64 },
+    Grow { rows: Vec<usize>, cols: Vec<usize> },
+    Done,
+}
+
+/// One child's fills as a machine of stages (H2, batched): each stage names the rectangles of
+/// the ranked lists it wants (`asks`), and `take` reads their fills in that order, as one
+/// request after another would have been answered, up to the first refusal or fault. A step
+/// runs every child's stage at once, so the children's rectangles of a stage go to the server
+/// in one request (`Read::fill_children`). Without the oracle a child is its menus filled in
+/// one rectangle (the `Base` stage alone). With it (`oracle_core` before): the first `base` of
+/// each side filled and solved; then up to `rounds` times the candidates (ranked `base` to
+/// `pool`) probed against the other side's support, the row and the column that gain most, by
+/// more than `tol`, added and the grown menus' missing cells filled. A refused probe or fill
+/// ends the oracle with the child as it was before that round (a note says so); a round whose
+/// game the LP cannot solve is put back the same way. A refusal or a fault of the base is the
+/// child's. The cells known so far are kept by (row, column) of the ranked lists, so no cell
+/// is asked twice.
+struct ChildRun {
+    oracle: Option<ChildOracle>,
+    lens: [usize; 2],
+    rows: Vec<usize>,
+    cols: Vec<usize>,
+    payoff: Vec<f64>,
+    eq: Option<Eq>,
+    known: HashMap<(usize, usize), f64>,
+    notes: Vec<String>,
+    /// The cells evaluated, each (row, column) once, and the rectangles asked.
+    cells: u64,
+    requests: u64,
+    count: ChildOracleCount,
+    round: usize,
+    stage: Stage,
+    /// The rectangles this stage wants filled, in order (none once done).
+    asks: Vec<Rect>,
+    /// Once done: matrices (`Ok(Ok)`), a refusal of the base, or a fault.
+    got: Option<Result<Result<(), String>, Value>>,
+}
+
+impl ChildRun {
+    /// A child of ranked lists `lens` long: under `oracle` from the first `base` of each side
+    /// (the lists are cut at its `pool`), else the whole lists.
+    fn new(lens: [usize; 2], oracle: Option<ChildOracle>) -> ChildRun {
+        let lens = match &oracle {
+            Some(o) => [lens[0].min(o.pool), lens[1].min(o.pool)],
+            None => lens,
+        };
+        let start = |len: usize| -> Vec<usize> { (0..oracle.map_or(len, |o| o.base.min(len))).collect() };
+        let (rows, cols) = (start(lens[0]), start(lens[1]));
+        ChildRun {
+            oracle,
+            lens,
+            asks: vec![Rect { rows: rows.clone(), cols: cols.clone() }],
+            rows,
+            cols,
+            payoff: Vec::new(),
+            eq: None,
+            known: HashMap::new(),
+            notes: Vec::new(),
+            cells: 0,
+            requests: 0,
+            count: ChildOracleCount::default(),
+            round: 0,
+            stage: Stage::Base,
+            got: None,
         }
-        for (cols, rows) in groups {
-            if let Err(why) = self.ask(&rows, &cols)? {
-                return Ok(Err(why));
-            }
-        }
-        Ok(Ok(()))
     }
 
     /// The matrix of `rs` x `cs`, row-major, every cell known.
     fn matrix(&self, rs: &[usize], cs: &[usize]) -> Vec<f64> {
         rs.iter().flat_map(|&i| cs.iter().map(move |&j| self.known[&(i, j)])).collect()
     }
-}
 
-/// `oracle_core`'s answer: the child's fill and LP, its menus as indices of the ranked lists,
-/// and what was spent and done.
-struct OracleOut {
-    filled: Filled,
-    eq: Option<Eq>,
-    rows: Vec<usize>,
-    cols: Vec<usize>,
-    cells: u64,
-    requests: u64,
-    count: ChildOracleCount,
-}
-
-/// H2: the child oracle over ranked lists of `lens` actions, `fill` answering rows x columns
-/// of them: the first `base` of each side filled and solved, then the oracle's rounds. A
-/// refused fill in a round ends the oracle with the child as it was before that round (a note
-/// says so); a round whose game the LP cannot solve is put back the same way. A refusal or a
-/// fault before the oracle is the child's, as `child_fill`'s.
-fn oracle_core(lens: [usize; 2], oracle: &ChildOracle, fill: &mut dyn FnMut(&[usize], &[usize]) -> Filled) -> OracleOut {
-    // The candidates are the first `pool` (the ranked lists are cut there already).
-    let lens = [lens[0].min(oracle.pool), lens[1].min(oracle.pool)];
-    let mut rows: Vec<usize> = (0..oracle.base.min(lens[0])).collect();
-    let mut cols: Vec<usize> = (0..oracle.base.min(lens[1])).collect();
-    let mut fill = OracleFill { fill, known: HashMap::new(), notes: Vec::new(), wait_us: 0.0, cells: 0, requests: 0 };
-    let mut count = ChildOracleCount::default();
-    let done = |fill: OracleFill, got, eq, rows, cols, count| OracleOut {
-        filled: Filled { notes: fill.notes, wait_us: fill.wait_us, got },
-        eq,
-        rows,
-        cols,
-        cells: fill.cells,
-        requests: fill.requests,
-        count,
-    };
-    match fill.ask(&rows, &cols) {
-        Err(fault) => return done(fill, Err(fault), None, rows, cols, count),
-        Ok(Err(why)) => return done(fill, Ok(Err(why)), None, rows, cols, count),
-        Ok(Ok(())) => {}
+    /// The cells of `rs` x `cs` not known yet, as few rectangles as rows share the columns
+    /// they miss (in the rows' order): no cell is evaluated twice.
+    fn missing(&self, rs: &[usize], cs: &[usize]) -> Vec<Rect> {
+        let mut groups: Vec<Rect> = Vec::new();
+        for &i in rs {
+            let missing: Vec<usize> = cs.iter().copied().filter(|&j| !self.known.contains_key(&(i, j))).collect();
+            if missing.is_empty() {
+                continue;
+            }
+            match groups.iter_mut().find(|g| g.cols == missing) {
+                Some(g) => g.rows.push(i),
+                None => groups.push(Rect { rows: vec![i], cols: missing }),
+            }
+        }
+        groups
     }
-    let mut payoff = fill.matrix(&rows, &cols);
-    let Some(mut eq) = solve_zero(&payoff, rows.len(), cols.len()) else {
-        return done(fill, Ok(Ok(payoff)), None, rows, cols, count);
-    };
-    let wider = lens[0] > rows.len() || lens[1] > cols.len();
-    if lens[0] > 1 && lens[1] > 1 && wider {
-        count.nodes = 1;
-        for _ in 0..oracle.rounds {
-            // Each side's support, as the ranked lists' indices with their weights.
-            let sx: Vec<(usize, f64)> =
-                (0..rows.len()).filter(|&k| eq.x[k] > SUPPORT).map(|k| (rows[k], eq.x[k])).collect();
-            let sy: Vec<(usize, f64)> =
-                (0..cols.len()).filter(|&k| eq.ys[0][k] > SUPPORT).map(|k| (cols[k], eq.ys[0][k])).collect();
-            let cand_rows: Vec<usize> = (0..lens[0]).filter(|i| !rows.contains(i)).collect();
-            let cand_cols: Vec<usize> = (0..lens[1]).filter(|j| !cols.contains(j)).collect();
-            let sx_rows: Vec<usize> = sx.iter().map(|(i, _)| *i).collect();
-            let sy_cols: Vec<usize> = sy.iter().map(|(j, _)| *j).collect();
-            let before = fill.cells;
-            let probed = match fill.ask_missing(&cand_rows, &sy_cols) {
-                Ok(Ok(())) => fill.ask_missing(&sx_rows, &cand_cols),
-                other => other,
-            };
-            count.probe_cells += fill.cells - before;
-            match probed {
-                Err(fault) => return done(fill, Err(fault), None, rows, cols, count),
-                Ok(Err(why)) => {
-                    fill.notes.push(format!("a child oracle kept the child's menus: a probe was refused ({why})"));
-                    count.refused += 1;
+
+    fn finish(&mut self, got: Result<Result<(), String>, Value>) {
+        if got.is_err() {
+            self.eq = None;
+        }
+        self.got = Some(got);
+        self.stage = Stage::Done;
+        self.asks.clear();
+    }
+
+    /// A round's probes: the candidates against the other side's support. The row probes
+    /// (candidate rows x the columns' support) and the column probes (the rows' support x
+    /// candidate columns) share no cell, so both are asked in the one stage.
+    fn probe(&mut self) {
+        let eq = self.eq.as_ref().expect("a solved child before its probes");
+        let sx: Vec<(usize, f64)> =
+            (0..self.rows.len()).filter(|&k| eq.x[k] > SUPPORT).map(|k| (self.rows[k], eq.x[k])).collect();
+        let sy: Vec<(usize, f64)> =
+            (0..self.cols.len()).filter(|&k| eq.ys[0][k] > SUPPORT).map(|k| (self.cols[k], eq.ys[0][k])).collect();
+        let cand_rows: Vec<usize> = (0..self.lens[0]).filter(|i| !self.rows.contains(i)).collect();
+        let cand_cols: Vec<usize> = (0..self.lens[1]).filter(|j| !self.cols.contains(j)).collect();
+        let sx_rows: Vec<usize> = sx.iter().map(|(i, _)| *i).collect();
+        let sy_cols: Vec<usize> = sy.iter().map(|(j, _)| *j).collect();
+        let mut asks = self.missing(&cand_rows, &sy_cols);
+        asks.extend(self.missing(&sx_rows, &cand_cols));
+        self.asks = asks;
+        self.stage = Stage::Probe { sx, sy, cand_rows, cand_cols, before: self.cells };
+    }
+
+    /// The fills of this stage's rectangles, in order, up to the first refusal or fault (or
+    /// every one): the next stage set up. A stage that asks nothing is taken at once.
+    fn take(&mut self, answers: Vec<RectGot>) {
+        let asks = std::mem::take(&mut self.asks);
+        let mut outcome: Result<Result<(), String>, Value> = Ok(Ok(()));
+        for (rect, got) in asks.iter().zip(answers) {
+            self.requests += 1;
+            match got {
+                Err(fault) => {
+                    outcome = Err(fault);
                     break;
                 }
-                Ok(Ok(())) => {}
-            }
-            // The best row and column, by more than `tol`; the first in the Q's order on a tie.
-            let mut best_row: Option<(f64, usize)> = None;
-            for &i in &cand_rows {
-                let got: f64 = sy.iter().map(|&(j, y)| y * fill.known[&(i, j)]).sum();
-                let gain = got - eq.value;
-                if gain > oracle.tol && best_row.is_none_or(|(g, _)| gain > g) {
-                    best_row = Some((gain, i));
-                }
-            }
-            let mut best_col: Option<(f64, usize)> = None;
-            for &j in &cand_cols {
-                let got: f64 = sx.iter().map(|&(i, x)| x * fill.known[&(i, j)]).sum();
-                let gain = eq.value - got;
-                if gain > oracle.tol && best_col.is_none_or(|(g, _)| gain > g) {
-                    best_col = Some((gain, j));
-                }
-            }
-            if best_row.is_none() && best_col.is_none() {
-                count.still += 1;
-                break;
-            }
-            let mut grown_rows = rows.clone();
-            let mut grown_cols = cols.clone();
-            grown_rows.extend(best_row.map(|(_, i)| i));
-            grown_cols.extend(best_col.map(|(_, j)| j));
-            match fill.ask_missing(&grown_rows, &grown_cols) {
-                Err(fault) => return done(fill, Err(fault), None, rows, cols, count),
                 Ok(Err(why)) => {
-                    fill.notes.push(format!("a child oracle kept the child's menus: a fill was refused ({why})"));
-                    count.refused += 1;
+                    outcome = Ok(Err(why));
                     break;
                 }
-                Ok(Ok(())) => {}
+                Ok(Ok((flat, notes))) => {
+                    if flat.len() != rect.rows.len() * rect.cols.len() {
+                        outcome = Err(json!({ "fault": "a child's fill answered another size" }));
+                        break;
+                    }
+                    self.notes.extend(notes);
+                    for (a, &i) in rect.rows.iter().enumerate() {
+                        for (b, &j) in rect.cols.iter().enumerate() {
+                            self.known.insert((i, j), flat[a * rect.cols.len() + b]);
+                        }
+                    }
+                    self.cells += flat.len() as u64;
+                }
             }
-            let grown = fill.matrix(&grown_rows, &grown_cols);
-            let Some(solved) = solve_zero(&grown, grown_rows.len(), grown_cols.len()) else {
-                count.still += 1;
-                break;
-            };
-            count.added += (grown_rows.len() - rows.len() + grown_cols.len() - cols.len()) as u64;
-            (rows, cols, payoff, eq) = (grown_rows, grown_cols, grown, solved);
+        }
+        match std::mem::replace(&mut self.stage, Stage::Done) {
+            Stage::Done => {}
+            Stage::Base => {
+                if let Err(fault) = outcome {
+                    return self.finish(Err(fault));
+                }
+                if let Ok(Err(why)) = outcome {
+                    return self.finish(Ok(Err(why)));
+                }
+                self.payoff = self.matrix(&self.rows, &self.cols);
+                self.eq = solve_zero(&self.payoff, self.rows.len(), self.cols.len());
+                let wider = self.lens[0] > self.rows.len() || self.lens[1] > self.cols.len();
+                if self.oracle.is_some() && self.eq.is_some() && self.lens[0] > 1 && self.lens[1] > 1 && wider {
+                    self.count.nodes = 1;
+                    self.probe();
+                } else {
+                    self.finish(Ok(Ok(())));
+                }
+            }
+            Stage::Probe { sx, sy, cand_rows, cand_cols, before } => {
+                self.count.probe_cells += self.cells - before;
+                match outcome {
+                    Err(fault) => return self.finish(Err(fault)),
+                    Ok(Err(why)) => {
+                        self.notes.push(format!("a child oracle kept the child's menus: a probe was refused ({why})"));
+                        self.count.refused += 1;
+                        return self.finish(Ok(Ok(())));
+                    }
+                    Ok(Ok(())) => {}
+                }
+                let (eq, tol) = (self.eq.as_ref().expect("a solved child"), self.oracle.expect("an oracle").tol);
+                // The best row and column, by more than `tol`; the first in the Q's order on a tie.
+                let mut best_row: Option<(f64, usize)> = None;
+                for &i in &cand_rows {
+                    let got: f64 = sy.iter().map(|&(j, y)| y * self.known[&(i, j)]).sum();
+                    let gain = got - eq.value;
+                    if gain > tol && best_row.is_none_or(|(g, _)| gain > g) {
+                        best_row = Some((gain, i));
+                    }
+                }
+                let mut best_col: Option<(f64, usize)> = None;
+                for &j in &cand_cols {
+                    let got: f64 = sx.iter().map(|&(i, x)| x * self.known[&(i, j)]).sum();
+                    let gain = eq.value - got;
+                    if gain > tol && best_col.is_none_or(|(g, _)| gain > g) {
+                        best_col = Some((gain, j));
+                    }
+                }
+                if best_row.is_none() && best_col.is_none() {
+                    self.count.still += 1;
+                    return self.finish(Ok(Ok(())));
+                }
+                let mut rows = self.rows.clone();
+                let mut cols = self.cols.clone();
+                rows.extend(best_row.map(|(_, i)| i));
+                cols.extend(best_col.map(|(_, j)| j));
+                self.asks = self.missing(&rows, &cols);
+                self.stage = Stage::Grow { rows, cols };
+            }
+            Stage::Grow { rows, cols } => {
+                match outcome {
+                    Err(fault) => return self.finish(Err(fault)),
+                    Ok(Err(why)) => {
+                        self.notes.push(format!("a child oracle kept the child's menus: a fill was refused ({why})"));
+                        self.count.refused += 1;
+                        return self.finish(Ok(Ok(())));
+                    }
+                    Ok(Ok(())) => {}
+                }
+                let grown = self.matrix(&rows, &cols);
+                let Some(solved) = solve_zero(&grown, rows.len(), cols.len()) else {
+                    self.count.still += 1;
+                    return self.finish(Ok(Ok(())));
+                };
+                self.count.added += (rows.len() - self.rows.len() + cols.len() - self.cols.len()) as u64;
+                (self.rows, self.cols, self.payoff, self.eq) = (rows, cols, grown, Some(solved));
+                self.round += 1;
+                if self.round < self.oracle.expect("an oracle").rounds {
+                    self.probe();
+                } else {
+                    self.finish(Ok(Ok(())));
+                }
+            }
+        }
+        // A stage with nothing to ask (every cell known already) is taken at once.
+        if self.got.is_none() && self.asks.is_empty() {
+            self.take(Vec::new());
         }
     }
-    done(fill, Ok(Ok(payoff)), Some(eq), rows, cols, count)
+
+    /// The child's fill: its matrix (or refusal, or fault), LP and menus (picked out of
+    /// `ranked` under the oracle; None without it: the menus asked for).
+    fn into_fill(self, ranked: [&[SideAct]; 2]) -> ChildFill {
+        let got = match self.got.expect("a child filled to the end") {
+            Err(fault) => Err(fault),
+            Ok(Err(why)) => Ok(Err(why)),
+            Ok(Ok(())) => Ok(Ok(self.payoff)),
+        };
+        let pick = |side: usize, idx: &[usize]| -> Vec<SideAct> { idx.iter().map(|&i| ranked[side][i].clone()).collect() };
+        ChildFill {
+            menus: self.oracle.map(|_| [pick(0, &self.rows), pick(1, &self.cols)]),
+            filled: Filled { notes: self.notes, wait_us: 0.0, served: 0, got },
+            eq: self.eq,
+            cells: self.cells,
+            requests: self.requests,
+            oracle: self.count,
+        }
+    }
 }
 
-/// H2: a child's fill under the child oracle (`oracle_core`), from `ranked` (each side's menu
-/// at the oracle's `pool`, in the Q's order) and `request` (the child's `beliefNode` request,
-/// whose lists each fill replaces).
-fn child_fill_oracle(
+/// A stage's one request (H2, batched): of each child's rectangles, those up to its first
+/// refusal or fault (a machine reads no rectangle after it), in order; each one's place among
+/// the values, (start, rows).
+fn stage_places<L>(prepped: &[Vec<Result<Result<L, String>, Value>>], rows: impl Fn(&L) -> usize) -> Vec<Vec<(usize, usize)>> {
+    let mut at = 0usize;
+    prepped
+        .iter()
+        .map(|preps| {
+            let mut mine = Vec::new();
+            for prep in preps {
+                let Ok(Ok(leaves)) = prep else { break };
+                let n = rows(leaves);
+                mine.push((at, n));
+                at += n;
+            }
+            mine
+        })
+        .collect()
+}
+
+/// Each child's answers to a stage, in its rectangles' order up to its first refusal or fault:
+/// a served rectangle folded (`fold`) from its place among `values`, or the request's fault.
+/// One child's refusal or fault ends that child's answers alone.
+fn stage_answers<L>(
+    prepped: Vec<Vec<Result<Result<L, String>, Value>>>,
+    places: Vec<Vec<(usize, usize)>>,
+    values: &Result<Vec<f64>, Value>,
+    fold: impl Fn(L, &[f64]) -> RectGot,
+) -> Vec<Vec<RectGot>> {
+    prepped
+        .into_iter()
+        .zip(places)
+        .map(|(preps, mine)| {
+            let mut answers: Vec<RectGot> = Vec::with_capacity(preps.len());
+            let mut mine = mine.into_iter();
+            for prep in preps {
+                let got = match prep {
+                    Err(fault) => Err(fault),
+                    Ok(Err(why)) => Ok(Err(why)),
+                    Ok(Ok(leaves)) => {
+                        let (start, n) = mine.next().expect("a place per rectangle served");
+                        match values {
+                            Err(fault) => Err(fault.clone()),
+                            Ok(values) => fold(leaves, &values[start..start + n]),
+                        }
+                    }
+                };
+                let stop = !matches!(got, Ok(Ok(_)));
+                answers.push(got);
+                if stop {
+                    break;
+                }
+            }
+            answers
+        })
+        .collect()
+}
+
+/// A rectangle's cells resolved and encoded (`encoded_node::fill`, as a child's `beliefNode`
+/// fills them), waiting for the server's values: the leaves' arrays, which of them ended, the
+/// cells' spans and fold trees, and the notes.
+struct RectLeaves {
+    encoded: crate::encode::Encoded,
+    decided: Vec<f64>,
+    spans: crate::beliefnode::Spans,
+    folds: Vec<(usize, usize, crate::lp::FoldTree)>,
+    notes: Vec<String>,
+    m: usize,
+    n: usize,
+}
+
+/// A rectangle resolved and encoded, or the port's refusal of a cell (the text a `beliefNode`
+/// refusal gives), or a fault.
+type RectPrep = Result<Result<RectLeaves, String>, Value>;
+
+/// The rows-by-columns rectangle `rect` of `ranked` in `pos` resolved and encoded, as a child's
+/// `beliefNode` request (one exact completion, nothing hidden) fills it, without the request.
+fn rect_leaves(
     reg: &Reg,
     encoder: &crate::encode::Encoder,
-    request: &Value,
+    pos: &Position,
     ranked: [&[SideAct]; 2],
-    oracle: &ChildOracle,
-) -> ChildFill {
-    let mut ask = |rs: &[usize], cs: &[usize]| -> Filled {
-        let ours: Vec<SideAct> = rs.iter().map(|&i| ranked[0][i].clone()).collect();
-        let theirs: Vec<SideAct> = cs.iter().map(|&j| ranked[1][j].clone()).collect();
-        filled(reg, encoder, &fill_request(reg, request.clone(), &ours, &theirs))
+    rect: &Rect,
+    budget: Budget,
+    encoding: crate::encode::EncodeRules,
+) -> RectPrep {
+    let fault = |e: String| json!({ "fault": e });
+    let request = crate::node::Request {
+        position: pos.clone(),
+        ours: rect.rows.iter().map(|&i| slot_actions(&ranked[0][i])).collect(),
+        theirs: rect.cols.iter().map(|&j| slot_actions(&ranked[1][j])).collect(),
+        budget,
+        objectives: Vec::new(),
+        encode: true,
+        cells: None,
+        shm: None,
+        encoding,
+        position_json: Value::Null,
+        json_spans: false,
     };
-    let out = oracle_core([ranked[0].len(), ranked[1].len()], oracle, &mut ask);
-    let pick = |side: usize, idx: &[usize]| -> Vec<SideAct> { idx.iter().map(|&i| ranked[side][i].clone()).collect() };
-    ChildFill {
-        menus: Some([pick(0, &out.rows), pick(1, &out.cols)]),
-        filled: out.filled,
-        eq: out.eq,
-        cells: out.cells,
-        requests: out.requests,
-        oracle: out.count,
+    let (header, encoded, _values, bytes) = crate::encoded_node::fill(reg, encoder, &request);
+    if header["refused"].as_array().is_some_and(|r| !r.is_empty()) {
+        return Ok(Err(format!("the port refused a cell: {}", header["refused"])));
+    }
+    let count = header["spanCount"].as_u64().unwrap_or(0) as usize;
+    let total = header["spanLeaves"].as_u64().unwrap_or(0) as usize;
+    let spans = crate::beliefnode::Spans::read(&bytes, count, total).map_err(fault)?;
+    let mut folds = Vec::new();
+    for cell in header["folded"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let p = cell.as_array().filter(|p| p.len() == 3).ok_or_else(|| fault("a folded cell is not [row, column, tree]".into()))?;
+        let (i, j) = (p[0].as_u64().unwrap_or(u64::MAX) as usize, p[1].as_u64().unwrap_or(u64::MAX) as usize);
+        folds.push((i, j, crate::lp::fold_tree_from_value(&p[2]).map_err(fault)?));
+    }
+    let notes = header["unmodelled"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+    Ok(Ok(RectLeaves {
+        decided: crate::beliefnode::decided_of(&header),
+        encoded,
+        spans,
+        folds,
+        notes,
+        m: rect.rows.len(),
+        n: rect.cols.len(),
+    }))
+}
+
+impl RectLeaves {
+    /// Leaves: the rows this rectangle lays in the server's request.
+    fn rows(&self, widths: &crate::encode::Widths) -> usize {
+        self.encoded.species.len() / (2 * widths.mons_per_side).max(1)
+    }
+
+    /// The rectangle's matrix, row-major, from its leaves' `values` (`beliefFold`'s on a child:
+    /// an ended leaf is its result; a cell is its span's dot or its tree's fold, an empty one 0).
+    fn matrix(&self, values: &[f64]) -> Result<Vec<f64>, String> {
+        if values.len() != self.decided.len() {
+            return Err(format!("the server answered {} values for {} leaves", values.len(), self.decided.len()));
+        }
+        let settled: Vec<f64> = values.iter().zip(&self.decided).map(|(v, d)| if d.is_nan() { *v } else { *d }).collect();
+        let (m, n) = (self.m, self.n);
+        let mut out = vec![0.0; m * n];
+        let spans = &self.spans;
+        for s in 0..spans.rows.len() {
+            let (i, j) = (spans.rows[s], spans.cols[s]);
+            if i >= m || j >= n {
+                return Err("a span outside its node".into());
+            }
+            if spans.lengths[s] > 0 {
+                out[i * n + j] = spans.dot(s, &settled)?;
+            }
+        }
+        for (i, j, tree) in &self.folds {
+            if *i >= m || *j >= n {
+                return Err("a folded cell outside its node".into());
+            }
+            out[i * n + j] = crate::lp::fold_value(tree, &settled)?;
+        }
+        Ok(out)
     }
 }
 
@@ -738,15 +969,18 @@ struct Read {
     /// children (`childOracle` in the snapshot).
     child_oracle: Option<ChildOracle>,
     child_oracle_count: ChildOracleCount,
+    /// The children's fills' budget and encoding rule (the node's `budget` and `encoding`, as a
+    /// child's `beliefNode` request reads them).
+    child_budget: Budget,
+    child_rules: crate::encode::EncodeRules,
+    /// Requests made of the leaf's server (`leafRequests`) and of the Q's (`qRequests`).
+    leaf_requests: u64,
+    q_requests: u64,
 }
 
 thread_local! {
     static READS: RefCell<HashMap<u64, Read>> = RefCell::new(HashMap::new());
     static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
-    /// A cell thread's own blocks for the leaf's arrays (IKA-467), each beside the name of the
-    /// block it stands in for: the caller's block is the asking thread's, and two threads
-    /// writing one block would read each other's values.
-    static OWN_BLOCKS: RefCell<Vec<(String, crate::shm::Shared)>> = const { RefCell::new(Vec::new()) };
     /// A cell thread's encoder between steps (IKA-467), without its regulation, beside the
     /// regulation it was built for (its address and format): its vocabulary and its caches stay.
     static OWN_ENCODER: RefCell<Option<((usize, String), crate::encode::EncoderParts)>> = const { RefCell::new(None) };
@@ -785,35 +1019,6 @@ impl Drop for ThreadEncoder<'_> {
     }
 }
 
-/// The cell threads' blocks made so far, for their names.
-static OWN_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Blocks a cell thread keeps at most.
-const OWN_KEPT: usize = 4;
-
-/// `server` (a leaf's) with this thread's own block of the same size in place of its block.
-fn own_server(server: &Value) -> Result<Value, String> {
-    let name = server["shm"].as_str().ok_or("the leaf's server names no block")?;
-    let bytes = server["bytes"].as_u64().ok_or("the leaf's server gives no block size")? as usize;
-    let own = OWN_BLOCKS.with(|blocks| -> Result<String, String> {
-        let mut blocks = blocks.borrow_mut();
-        if let Some((_, block)) = blocks.iter().find(|(of, block)| of == name && block.capacity() >= bytes) {
-            return Ok(block.name().to_string());
-        }
-        let k = OWN_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let block = crate::shm::Shared::create(&format!("pokeuraou_d{}_{k}", std::process::id()), bytes)
-            .ok_or("a cell thread could not make a block of its own")?;
-        let made = block.name().to_string();
-        if blocks.len() >= OWN_KEPT {
-            blocks.remove(0);
-        }
-        blocks.push((name.to_string(), block));
-        Ok(made)
-    })?;
-    let mut server = server.clone();
-    server["shm"] = json!(own);
-    Ok(server)
-}
-
 /// `request` (a `beliefNode`'s) with the two lists (side 0's, side 1's) and their features.
 fn fill_request(reg: &Reg, mut request: Value, ours: &[SideAct], theirs: &[SideAct]) -> Value {
     request["ours"] = request_actions(ours);
@@ -830,15 +1035,16 @@ fn fill_request(reg: &Reg, mut request: Value, ours: &[SideAct], theirs: &[SideA
 fn filled(reg: &Reg, encoder: &crate::encode::Encoder, request: &Value) -> Filled {
     let answer = crate::beliefplan::belief_node(reg, encoder, request);
     if let Some(bad) = failed(&answer) {
-        return Filled { notes: Vec::new(), wait_us: 0.0, got: Err(bad) };
+        return Filled { notes: Vec::new(), wait_us: 0.0, served: 0, got: Err(bad) };
     }
     let notes = answer["unmodelled"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
     let wait_us = answer["served"]["waitUs"].as_f64().unwrap_or(0.0);
+    let served = answer["served"]["requests"].as_u64().unwrap_or(0);
     let got = match answer.get("refused") {
         Some(refused) => Ok(Err(format!("the port refused a cell: {refused}"))),
         None => f64s(&answer["matrices"]).map(Ok).map_err(|e| json!({ "fault": e })),
     };
-    Filled { notes, wait_us, got }
+    Filled { notes, wait_us, served, got }
 }
 
 /// A child's request: `base` (the read's `child_base`) on the position, held by number for
@@ -856,7 +1062,8 @@ fn child_request(base: &Value, reg: &Reg, pos: &Position, rows: &[SideAct], cols
     fill_request(reg, request, rows, cols)
 }
 
-/// A child's fill and, where it has matrices, its zero-sum LP.
+/// A child's fill on its menus as a `beliefNode` request, and, where it has matrices, its
+/// zero-sum LP: `deepenRun`'s `fill` check, a road apart from the read's (`fill_children`).
 fn child_fill(reg: &Reg, encoder: &crate::encode::Encoder, request: &Value, rows: usize, cols: usize) -> ChildFill {
     let filled = filled(reg, encoder, request);
     let eq = match &filled.got {
@@ -864,22 +1071,6 @@ fn child_fill(reg: &Reg, encoder: &crate::encode::Encoder, request: &Value, rows
         _ => None,
     };
     ChildFill { filled, eq, menus: None, cells: (rows * cols) as u64, requests: 1, oracle: ChildOracleCount::default() }
-}
-
-/// A child's fill: `child_fill` on its menus, or under the child oracle `child_fill_oracle` on
-/// its ranked lists.
-fn child_fill_any(
-    reg: &Reg,
-    encoder: &crate::encode::Encoder,
-    request: &Value,
-    rows: &[SideAct],
-    cols: &[SideAct],
-    oracle: Option<&ChildOracle>,
-) -> ChildFill {
-    match oracle {
-        None => child_fill(reg, encoder, request, rows.len(), cols.len()),
-        Some(oracle) => child_fill_oracle(reg, encoder, request, [rows, cols], oracle),
-    }
 }
 
 /// The process's reads started and steps taken: the positive control a test reads.
@@ -943,7 +1134,8 @@ impl Read {
 
     /// A fill's notes and wait taken in; its matrices, refusal or fault.
     fn absorb(&mut self, filled: Filled) -> Result<Result<Vec<f64>, String>, Value> {
-        let Filled { notes, wait_us, got } = filled;
+        let Filled { notes, wait_us, served, got } = filled;
+        self.leaf_requests += served;
         if got.is_err() {
             return got;
         }
@@ -1277,6 +1469,7 @@ impl Read {
             .pop()
             .ok_or_else(|| Replacing::Fault(json!({ "fault": "the replacement node was not scored" })))?;
         self.wait_us += stats.wait_ns as f64 / 1e3;
+        self.leaf_requests += stats.requests;
         let mut ended = 0u64;
         let (cells, _) = crate::replacenode::job_matrix(&job, values, false, &mut ended, m, n)
             .map_err(|v| refused(v.to_string()))?;
@@ -1439,6 +1632,7 @@ impl Read {
                 values = crate::served::finish(&server, batch, &mut stats)
                     .map_err(|f| Replacing::Fault(crate::beliefnode::server_failed(f)))?;
                 self.wait_us += stats.wait_ns as f64 / 1e3;
+                self.leaf_requests += stats.requests;
                 scored += live.len() as u64;
             }
             let mut next = values.into_iter();
@@ -1507,6 +1701,7 @@ impl Read {
                 reg, encoder, &positions, self.menu_width(), &server, self.rules, self.properties, EPS, Q_CHUNK,
             )?;
             self.wait_us += got.stats.wait_ns as f64 / 1e3;
+            self.q_requests += got.stats.requests;
             self.child_passes += 1;
             self.child_ranked += positions.len() as u64;
             got.menus
@@ -1523,59 +1718,25 @@ impl Read {
             menus_of.push(mine);
         }
         clock = self.phase(2, clock);
-        // The children's fills: on the cell threads, every one at once; else each as it is
-        // adopted, so a cell refused at a child fills none after it.
-        let pool = crate::par::Pool::global().filter(|_| self.batch > 1);
-        let base = self.child_base.clone();
-        let oracle = self.child_oracle;
-        let mut ready: Vec<std::vec::IntoIter<ChildFill>> = Vec::with_capacity(preps.len());
-        if let Some(pool) = pool {
-            let mut jobs: Vec<(usize, Value, &[SideAct], &[SideAct])> = Vec::new();
-            for (p, prep) in preps.iter().enumerate() {
-                let Some((branches, _)) = &prep.branches else { continue };
-                let mut mine = menus_of[p].iter();
-                for (_, pos) in branches.iter().filter(|b| !b.1.ended) {
-                    let [rows, cols] = mine.next().expect("a menu per live branch");
-                    jobs.push((p, child_request(&base, reg, pos, rows, cols, false), rows, cols));
-                }
+        // The children's fills (H2, batched): every live branch's child of every picked cell at
+        // once, their stages together (`fill_children`), each stage one request to the server.
+        // A child after the budget, or after a refused sibling, is filled and not adopted.
+        let mut children: Vec<(usize, &Position, &[SideAct], &[SideAct])> = Vec::new();
+        for (p, prep) in preps.iter().enumerate() {
+            let Some((branches, _)) = &prep.branches else { continue };
+            let mut mine = menus_of[p].iter();
+            for (_, pos) in branches.iter().filter(|b| !b.1.ended) {
+                let [rows, cols] = mine.next().expect("a menu per live branch");
+                children.push((p, pos, rows, cols));
             }
-            let done = pool.map_with(
-                jobs.len(),
-                || ThreadEncoder::of(reg),
-                |own_encoder, k| {
-                    let own_encoder = own_encoder.get();
-                    let (_, request, rows, cols) = &jobs[k];
-                    if !crate::par::on_worker() {
-                        return child_fill_any(reg, own_encoder, request, rows, cols, oracle.as_ref());
-                    }
-                    let mut request = request.clone();
-                    match own_server(&request["server"]) {
-                        Ok(server) => request["server"] = server,
-                        Err(why) => {
-                            let fault = Filled { notes: Vec::new(), wait_us: 0.0, got: Err(json!({ "fault": why })) };
-                            return ChildFill {
-                                filled: fault,
-                                eq: None,
-                                menus: None,
-                                cells: 0,
-                                requests: 0,
-                                oracle: ChildOracleCount::default(),
-                            };
-                        }
-                    }
-                    child_fill_any(reg, own_encoder, &request, rows, cols, oracle.as_ref())
-                },
-            );
-            self.parallel_fills += jobs.len() as u64;
-            let mut each: Vec<Vec<ChildFill>> = (0..preps.len()).map(|_| Vec::new()).collect();
-            for ((p, ..), got) in jobs.iter().zip(done) {
-                each[*p].push(got);
-            }
-            ready.extend(each.into_iter().map(Vec::into_iter));
-        } else {
-            ready.extend((0..preps.len()).map(|_| Vec::new().into_iter()));
         }
-        let lazy = pool.is_none();
+        let done = self.fill_children(reg, encoder, &children);
+        let mut each: Vec<Vec<ChildFill>> = (0..preps.len()).map(|_| Vec::new()).collect();
+        for ((p, ..), got) in children.iter().zip(done) {
+            each[*p].push(got);
+        }
+        drop(children);
+        let mut ready: Vec<std::vec::IntoIter<ChildFill>> = each.into_iter().map(Vec::into_iter).collect();
         let mut refined: Vec<Target> = Vec::with_capacity(preps.len());
         for (k, ((prep, menus), ready)) in preps.into_iter().zip(menus_of).zip(ready.iter_mut()).enumerate() {
             // On a budget of counted cells a step stops where a step of one cell would: the
@@ -1600,17 +1761,8 @@ impl Read {
             let took = match prep.branches {
                 None => false,
                 Some((branches, total)) => {
-                    let mut fill = |pos: &Position, rows: &[SideAct], cols: &[SideAct]| -> ChildFill {
-                        if lazy {
-                            let request = child_request(&base, reg, pos, rows, cols, true);
-                            let got = child_fill_any(reg, encoder, &request, rows, cols, oracle.as_ref());
-                            if let Some(id) = crate::held::held_id(&request["position"]) {
-                                crate::held::drop_kept(&[id]);
-                            }
-                            got
-                        } else {
-                            ready.next().expect("a fill per live branch")
-                        }
+                    let mut fill = |_: &Position, _: &[SideAct], _: &[SideAct]| -> ChildFill {
+                        ready.next().expect("a fill per live branch")
                     };
                     self.adopt(target, prep.level, branches, total, menus, &mut fill)?
                 }
@@ -1634,6 +1786,96 @@ impl Read {
         self.propagate(&refined);
         self.phase(4, clock);
         Ok(())
+    }
+
+    /// The children's fills (H2, batched): each child (its prep, position and two menus) a
+    /// `ChildRun`; stage by stage, every child's rectangles resolved and encoded (on the cell
+    /// threads where there are several children and a pool, each thread with its own encoder and
+    /// its own copy of the position), all of them scored in one request to the leaf's server
+    /// from this thread, and each child's matrices folded and handed back to its machine. A
+    /// child's answer is the one its rectangles asked one request at a time give: the server
+    /// scores a row by the row alone (the stand-in leaf; a GPU's sums may move in their last bit
+    /// with the batch). A failed request is a fault of every child that asked in it.
+    fn fill_children(
+        &mut self,
+        reg: &Reg,
+        encoder: &crate::encode::Encoder,
+        children: &[(usize, &Position, &[SideAct], &[SideAct])],
+    ) -> Vec<ChildFill> {
+        let mut runs: Vec<ChildRun> =
+            children.iter().map(|(_, _, r, c)| ChildRun::new([r.len(), c.len()], self.child_oracle)).collect();
+        let ranked: Vec<[&[SideAct]; 2]> = children.iter().map(|(_, _, r, c)| [*r, *c]).collect();
+        let pool = crate::par::Pool::global().filter(|_| children.len() > 1);
+        let written: Vec<Value> = match pool {
+            Some(_) => children.iter().map(|c| c.1.to_json()).collect(),
+            None => Vec::new(),
+        };
+        if pool.is_some() {
+            self.parallel_fills += children.len() as u64;
+        }
+        let (budget, encoding) = (self.child_budget, self.child_rules);
+        let server = crate::served::Server::from_json(&self.child_base["server"]);
+        let widths = &encoder.widths;
+        loop {
+            let active: Vec<usize> = (0..runs.len()).filter(|&k| !runs[k].asks.is_empty()).collect();
+            if active.is_empty() {
+                break;
+            }
+            let prepped: Vec<Vec<RectPrep>> = match pool {
+                Some(pool) => {
+                    let (runs, ranked, written, active) = (&runs, &ranked, &written, &active);
+                    pool.map_with(
+                        active.len(),
+                        || ThreadEncoder::of(reg),
+                        |own, a| {
+                            let k = active[a];
+                            let pos = Position::from_json(&written[k]);
+                            runs[k].asks.iter().map(|rect| rect_leaves(reg, own.get(), &pos, ranked[k], rect, budget, encoding)).collect()
+                        },
+                    )
+                }
+                None => active
+                    .iter()
+                    .map(|&k| {
+                        runs[k].asks.iter().map(|rect| rect_leaves(reg, encoder, children[k].1, ranked[k], rect, budget, encoding)).collect()
+                    })
+                    .collect(),
+            };
+            // Every rectangle a machine will read (each child's up to its first refusal), one
+            // request.
+            let places = stage_places(&prepped, |leaves| leaves.rows(widths));
+            let mut blocks: Vec<&crate::encode::Encoded> = Vec::new();
+            let mut rows: Vec<usize> = Vec::new();
+            for (preps, mine) in prepped.iter().zip(&places) {
+                for (prep, &(_, n)) in preps.iter().zip(mine) {
+                    let Ok(Ok(leaves)) = prep else { unreachable!("a place is a filled rectangle's") };
+                    blocks.push(&leaves.encoded);
+                    rows.push(n);
+                }
+            }
+            let values: Result<Vec<f64>, Value> = match (&server, blocks.is_empty()) {
+                (_, true) => Ok(Vec::new()),
+                (Err(e), false) => Err(json!({ "fault": e })),
+                (Ok(server), false) => {
+                    let mut stats = crate::served::Stats::default();
+                    let got = crate::served::begin(server, widths, &blocks, &rows, &mut stats)
+                        .and_then(|batch| crate::served::finish(server, batch, &mut stats))
+                        .map_err(crate::beliefnode::server_failed);
+                    self.wait_us += stats.wait_ns as f64 / 1e3;
+                    self.leaf_requests += stats.requests;
+                    got
+                }
+            };
+            drop(blocks);
+            let answers = stage_answers(prepped, places, &values, |leaves, values| match leaves.matrix(values) {
+                Ok(matrix) => Ok(Ok((matrix, leaves.notes))),
+                Err(e) => Err(json!({ "fault": e })),
+            });
+            for (&k, answers) in active.iter().zip(answers) {
+                runs[k].take(answers);
+            }
+        }
+        runs.into_iter().zip(&ranked).map(|(run, r)| run.into_fill(*r)).collect()
     }
 
     /// Adds the time since `since` to phase `k`; now.
@@ -2181,6 +2423,8 @@ impl Read {
         out["resumed"] = json!(self.resumed_count);
         out["iterLevels"] = json!(self.iterative.map(|_| self.iter_levels));
         out["decided"] = json!(self.decided);
+        out["leafRequests"] = json!(self.leaf_requests);
+        out["qRequests"] = json!(self.q_requests);
         if let Some(oracle) = &self.child_oracle {
             let c = &self.child_oracle_count;
             out["childOracle"] = json!({
@@ -2525,6 +2769,16 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
         decided: false,
         child_oracle,
         child_oracle_count: ChildOracleCount::default(),
+        child_budget: Budget::from_json(&node["budget"]),
+        child_rules: crate::encode::EncodeRules {
+            mega_from_slots: node
+                .get("encoding")
+                .and_then(|e| e.get("megaFromSlots"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
+        leaf_requests: 0,
+        q_requests: 0,
     };
     let (own, other) = (read.root.own.clone(), read.root.other.clone());
     read.root.prices = read.root_fill(reg, encoder, &own, &other)?;
@@ -2661,8 +2915,20 @@ mod tests {
         assert!(zero.row_loss.iter().all(|l| l.abs() < 1e-9));
     }
 
-    /// A game of `m` x `n` actions in the Q's order whose cells are `cell(i, j)`, answered
-    /// through `oracle_core`'s fill; every cell asked is recorded, and asking one twice fails.
+    /// A child's machine run to its end, its fills in its rows and columns and what it spent.
+    struct OracleOut {
+        filled: Filled,
+        eq: Option<Eq>,
+        rows: Vec<usize>,
+        cols: Vec<usize>,
+        cells: u64,
+        requests: u64,
+        count: ChildOracleCount,
+    }
+
+    /// A game of `m` x `n` actions in the Q's order whose cells are `cell(i, j)`, read by a
+    /// `ChildRun` under `oracle` whose rectangles are answered one at a time, as requests in
+    /// order, up to the first refusal; every cell asked is recorded, and asking one twice fails.
     fn read_oracle(
         m: usize,
         n: usize,
@@ -2671,20 +2937,40 @@ mod tests {
         refuse: &dyn Fn(usize, usize) -> bool,
     ) -> (OracleOut, Vec<(usize, usize)>) {
         let mut asked: Vec<(usize, usize)> = Vec::new();
-        let mut fill = |rs: &[usize], cs: &[usize]| -> Filled {
-            for &i in rs {
-                for &j in cs {
-                    assert!(!asked.contains(&(i, j)), "({i}, {j}) asked twice");
-                    asked.push((i, j));
+        let mut run = ChildRun::new([m, n], Some(oracle));
+        while run.got.is_none() {
+            let mut answers: Vec<RectGot> = Vec::new();
+            for rect in &run.asks {
+                for &i in &rect.rows {
+                    for &j in &rect.cols {
+                        assert!(!asked.contains(&(i, j)), "({i}, {j}) asked twice");
+                        asked.push((i, j));
+                    }
                 }
+                if rect.rows.iter().any(|&i| rect.cols.iter().any(|&j| refuse(i, j))) {
+                    answers.push(Ok(Err("refused".into())));
+                    break;
+                }
+                let flat = rect.rows.iter().flat_map(|&i| rect.cols.iter().map(move |&j| cell(i, j))).collect();
+                answers.push(Ok(Ok((flat, Vec::new()))));
             }
-            if rs.iter().any(|&i| cs.iter().any(|&j| refuse(i, j))) {
-                return Filled { notes: Vec::new(), wait_us: 0.0, got: Ok(Err("refused".into())) };
-            }
-            let flat = rs.iter().flat_map(|&i| cs.iter().map(move |&j| cell(i, j))).collect();
-            Filled { notes: Vec::new(), wait_us: 0.0, got: Ok(Ok(flat)) }
+            run.take(answers);
+        }
+        let got = match run.got.take().expect("done") {
+            Err(fault) => Err(fault),
+            Ok(Err(why)) => Ok(Err(why)),
+            Ok(Ok(())) => Ok(Ok(run.payoff.clone())),
         };
-        let out = oracle_core([m, n], &oracle, &mut fill);
+        let filled = Filled { notes: run.notes, wait_us: 0.0, served: 0, got };
+        let out = OracleOut {
+            filled,
+            eq: run.eq,
+            rows: run.rows,
+            cols: run.cols,
+            cells: run.cells,
+            requests: run.requests,
+            count: run.count,
+        };
         (out, asked)
     }
 
@@ -2766,6 +3052,83 @@ mod tests {
         let flat = out.filled.got.as_ref().unwrap().as_ref().unwrap();
         let want: Vec<f64> = out.rows.iter().flat_map(|&i| out.cols.iter().map(move |&j| cell(i, j))).collect();
         assert_eq!(flat, &want);
+    }
+
+    #[test]
+    fn a_child_refused_in_a_stage_leaves_the_others_their_values() {
+        // Four children's rectangles in one request (each "leaves" its own values): B's second is
+        // refused, C's first is a fault. A and D read their own places; B reads its first and
+        // stops at the refusal (its third is not served); C stops at once.
+        type P = Result<Result<Vec<f64>, String>, Value>;
+        let ok = |v: &[f64]| -> P { Ok(Ok(v.to_vec())) };
+        let prepped: Vec<Vec<P>> = vec![
+            vec![ok(&[0.0, 0.0]), ok(&[0.0, 0.0, 0.0])],
+            vec![ok(&[0.0]), Ok(Err("no".into())), ok(&[0.0; 4])],
+            vec![Err(json!({ "fault": "c" })), ok(&[0.0])],
+            vec![ok(&[0.0, 0.0])],
+        ];
+        let places = stage_places(&prepped, |l| l.len());
+        assert_eq!(places, vec![vec![(0, 2), (2, 3)], vec![(5, 1)], vec![], vec![(6, 2)]]);
+        let fold = |_: Vec<f64>, v: &[f64]| -> RectGot { Ok(Ok((v.to_vec(), Vec::new()))) };
+        let values: Result<Vec<f64>, Value> = Ok((0..8).map(f64::from).collect());
+        let got = stage_answers(prepped.clone(), places.clone(), &values, fold);
+        let flat = |a: &RectGot| a.as_ref().ok().and_then(|r| r.as_ref().ok()).map(|(m, _)| m.clone());
+        assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2, 1, 1]);
+        assert_eq!((flat(&got[0][0]), flat(&got[0][1])), (Some(vec![0.0, 1.0]), Some(vec![2.0, 3.0, 4.0])));
+        assert_eq!(flat(&got[1][0]), Some(vec![5.0]));
+        assert!(matches!(&got[1][1], Ok(Err(why)) if why == "no"));
+        assert!(matches!(&got[2][0], Err(f) if f["fault"] == "c"));
+        assert_eq!(flat(&got[3][0]), Some(vec![6.0, 7.0]));
+        // A failed request is a fault of every child that asked in it; C's own fault stands.
+        let failed: Result<Vec<f64>, Value> = Err(json!({ "fault": "server" }));
+        let got = stage_answers(prepped, places, &failed, fold);
+        assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 1, 1, 1]);
+        for (k, want) in ["server", "server", "c", "server"].iter().enumerate() {
+            assert!(matches!(&got[k][0], Err(f) if f["fault"] == *want), "{k}");
+        }
+        // The machines read their own answers: a child whose grown menus' fill is refused (row 9
+        // against a column past the base) keeps its base, while the one beside it in the same
+        // stages grows.
+        let cell = |i: usize, j: usize| match (i, j) {
+            (9, 7) => 0.3,
+            (9, _) => 0.95,
+            _ => plain(i, j),
+        };
+        let oracle = ChildOracle { base: 6, pool: 12, rounds: 1, tol: 1e-3 };
+        let mut runs = [ChildRun::new([12, 12], Some(oracle)), ChildRun::new([12, 12], Some(oracle))];
+        while runs.iter().any(|r| r.got.is_none()) {
+            let prepped: Vec<Vec<P>> = runs
+                .iter()
+                .enumerate()
+                .map(|(k, run)| {
+                    run.asks
+                        .iter()
+                        .map(|rect| {
+                            if k == 0 && rect.rows.contains(&9) && !rect.cols.iter().all(|&j| j < 6) {
+                                return Ok(Err("refused".into()));
+                            }
+                            Ok(Ok(rect.rows.iter().flat_map(|&i| rect.cols.iter().map(move |&j| cell(i, j))).collect()))
+                        })
+                        .collect()
+                })
+                .collect();
+            let places = stage_places(&prepped, |l| l.len());
+            let values: Vec<f64> = prepped.iter().zip(&places).flat_map(|(p, m)| {
+                p.iter().take(m.len()).flat_map(|x| x.as_ref().unwrap().as_ref().unwrap().clone())
+            }).collect();
+            let answers = stage_answers(prepped, places, &Ok(values), fold);
+            for (run, answers) in runs.iter_mut().zip(answers) {
+                if run.got.is_none() {
+                    run.take(answers);
+                }
+            }
+        }
+        let (refused, grown) = (&runs[0], &runs[1]);
+        assert!(matches!(refused.got, Some(Ok(Ok(())))));
+        assert_eq!(refused.count.refused, 1);
+        assert_eq!(refused.rows, (0..6).collect::<Vec<_>>());
+        assert_eq!(grown.count.refused, 0);
+        assert!(grown.rows.contains(&9) && grown.count.added >= 2);
     }
 
     #[test]
