@@ -707,3 +707,13 @@ def test_the_decided_stop_leaves_an_undecided_read_as_it_was(pool, served, monke
         np.testing.assert_array_equal(on.strategy, off.strategy)
         assert on.value == off.value and snap_on["expanded"] == snap_off["expanded"]
         assert snap_on["cells"] == snap_off["cells"]
+
+
+def test_a_move_names_its_own_decided_threshold(pool, served) -> None:  # noqa: ANN001, F811
+    """`solve_move`'s ``decided`` (a time match's per-condition knob) replaces
+    `portdeepen.DECIDED` for that read: 0.26 stops the read at once, 0 lets it refine."""
+    pos = _positions(pool, 1, seed=31)[0]
+    _stopped, snap = _last_snapshot(pool, pos, 0, served, 3000, decided=0.26)
+    assert snap["expanded"] == 0 and snap["decided"] is True
+    _read_on, plain = _last_snapshot(pool, pos, 0, served, 3000, decided=0.0)
+    assert plain["expanded"] > 0 and plain["decided"] is False

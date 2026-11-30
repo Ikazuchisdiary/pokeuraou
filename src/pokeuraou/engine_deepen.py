@@ -220,6 +220,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     replace: bool | None = None,
     knockouts: bool | None = None,
     iterative: float | None = None,
+    decided: float | None = None,
     outside: tuple[Sequence[SideAction], Sequence[SideAction]] | None = None,
     progress: Callable[[Step], None] | None = None,
     hidden: bool = True,
@@ -257,7 +258,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         **({"knockouts": bool(knockouts)} if knockouts is not None else {}),
         **({"iterative": float(iterative)} if iterative is not None else {}),
         "branches": BRANCHES, "childWidth": CHILD_WIDTH,
-        "decided": 0.0 if grow is not None else float(DECIDED),
+        "decided": 0.0 if grow is not None else float(DECIDED if decided is None else decided),
         "batch": max(1, int(BATCH if batch is None else batch)),
         **_q_server(reg),
     }
