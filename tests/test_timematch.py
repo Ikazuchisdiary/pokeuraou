@@ -579,3 +579,20 @@ def test_a_list_of_servers_gives_worker_k_the_kth() -> None:
     assert [_worker_args(spec, k)[1] for k in range(4)] == ["a:1", "b:2", "a:1", "b:2"]
     one = ("served", "a:1", "value", False, "q.pt", "q")
     assert _worker_args(one, 3) == one
+
+
+def test_a_condition_names_the_decided_stop() -> None:
+    """``decided=T`` is the deepening's decided-root threshold (0 turns the stop off); left out,
+    the condition reads `engine_deepen.DECIDED` (None) and its echo says nothing of it."""
+    off = parse_condition("off:seconds=4,clock=count,decided=0")
+    assert off.decided == 0.0 and "decided below 0" in off.describe()
+    assert parse_condition("on:seconds=4,clock=count").decided is None
+    assert "decided" not in parse_condition("on:seconds=4,clock=count").describe()
+    with pytest.raises(ValueError, match="decided"):
+        parse_condition("bad:seconds=4,decided=0.3")
+    from pokeuraou.regulation import load_regulation
+
+    on = parse_condition("on:seconds=4,clock=count")
+    match = Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None, leaf_name="x",
+                  rank_fill="q-nocover", bench_drop="none", tested=off, other=on, seed=0, max_turns=1)
+    assert match.agent(off).decided == 0.0 and match.agent(on).decided is None

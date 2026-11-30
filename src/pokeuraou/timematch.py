@@ -105,6 +105,9 @@ class Condition:
     knockouts: bool | None = None
     #: IKA-477: the iterative reading (``iterative=0.01``), or None: off.
     iterative: float | None = None
+    #: The deepening's decided-root threshold (``decided=0`` turns the stop off), or None:
+    #: `engine_deepen.DECIDED`.
+    decided: float | None = None
 
     @property
     def price_cores(self) -> int:
@@ -131,6 +134,7 @@ class Condition:
             + (f", {self.batch} cell(s) a step" if self.batch is not None else "")
             + (f", depth discount {self.discount:g}" if self.discount is not None else "")
             + (f", iterative reading {self.iterative:g}" if self.iterative is not None else "")
+            + (f", decided below {self.decided:g}" if self.decided is not None else "")
             + (f", replace {'on' if self.replace else 'off'}" if self.replace is not None else "")
             + (f", knock-outs {'on' if self.knockouts else 'off'}" if self.knockouts is not None else "")
         )
@@ -145,7 +149,8 @@ class Condition:
 #: The keys a condition is written with, and what each one parses.
 CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "width_only",
                   "width", "selection",
-                  "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative")
+                  "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
+                  "decided")
 
 
 def _oracle(spec: str) -> int | None:
@@ -210,6 +215,10 @@ def parse_condition(spec: str) -> Condition:
             if int(value) < 1:
                 raise ValueError(f"batch is a count of cells, 1 or more, not {value!r}")
             got[key] = int(value)
+        elif key == "decided":
+            if not 0.0 <= float(value) < 0.25:
+                raise ValueError(f"decided is a d(1 - d) threshold, 0 or more and under 0.25, not {value!r}")
+            got[key] = float(value)
         elif key == "iterative":
             if not 0.0 < float(value) < 1.0:
                 raise ValueError(f"iterative is a level's share, between 0 and 1, not {value!r}")
@@ -583,6 +592,7 @@ class Match:
             ponder=False, ponder_seconds=humanplay.PLAY_PONDER_SECONDS,
             batch=condition.batch, discount=condition.discount,
             replace=condition.replace, knockouts=condition.knockouts, iterative=condition.iterative,
+            decided=condition.decided,
         )
 
 

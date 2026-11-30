@@ -81,11 +81,11 @@ Value モデルが対戦評価で本番採用されたあと、世代ごとに�
 ### 対戦評価と SPRT ゲート
 - **起動コマンド例:**
   ```bash
-  # Value モデルの採用ゲート: SPRT(0, 10)
+  # Value モデルの採用ゲート: SPRT(0, 10)（シャドウ実績蓄積のため --aivat を併記）
   uv run python tools/match_queue.py \
     --out data/matches/gate-mc8 --pool regmc-matchupweb --games 4000 \
     --value <新.pt> <新-s1.pt> --baseline data/models/value-mc7.pt data/models/value-mc7-s1.pt \
-    --hide-bench --gate value -- --rank-leaf --baseline-rank-leaf --limit 12
+    --hide-bench --gate value --aivat -- --rank-leaf --baseline-rank-leaf --limit 12
 
   # 中断後の再開（sprt.json 登録条件と worker-config を検証し未完了分のみ実行）
   uv run python tools/match_queue.py ... --resume
@@ -101,7 +101,11 @@ Value モデルが対戦評価で本番採用されたあと、世代ごとに�
   - **`--aivat`（シャドウ計測）:** 現行の 3 値 SPRT で停止判定を行いつつ、`NormalSprt`（Welford 母分散、burn-in 30 ペア）の LLR・分散比・ペア単位クラスター z 検定を `sprt.json` に並行記録する。検証・較正は `tools/sprt_replay.py --aivat` を使う。
   - **`--sprt-aivat`（AIVAT 停止駆動・オプトイン）:** `NormalSprt` により早期停止する。
   - **実装方式の違い:** `time_match.py` は正確な確率列挙（`ChanceConfig.exact()`）と探索ルート行列を使い、`match_queue.py` は Rust プロセス内で独立乱数による MC 確率項（既定 $K = 8$、`--aivat-samples` で変更可）＋行動項を計算する（実測オーバーヘッド約 3.5%、分散比約 0.40 ≒ 有効サンプル数約 2.5 倍）。
-- **昇格ゲートの安全ガード:** `tools/promote.py` は `aivat.drive == "aivat"` の実行を明示的に拒否する（`--aivat` のシャドウ実行は可）。まずは実運用で 5 件以上のシャドウ実績（バイアス z 値と α/β 較正）を蓄積してから本番ゲート昇格可否を判断する。なお、実時間 `time_match.py` で `--other-value` を併用すると参照モデルの評価負荷が片側サーバに偏るため、実時間比較ではカウント時計を推奨する。
+- **段階的な導入手順（必須運用）:**
+  1. **シャドウ蓄積フェーズ（現在）:** 今後の `match_queue.py`・`time_match.py` 実行には原則 `--aivat` を付与し、3 値 SPRT での判定と同時に AIVAT の記録を最低 5 件以上蓄積する。各実行後に `sprt.json` のペア単位 z 値（`zC`, `zA0`, `zA1`）が偏っていないことと、`uv run python tools/sprt_replay.py --aivat <dir>` の較正 α/β が 4〜6% 帯に収まることを確認する。
+  2. **開発実験での解禁:** 上記 5 件以上で問題がなければ、開発中の反復実験で `--sprt-aivat`（AIVAT による早期停止）を利用する。
+  3. **本番昇格ゲートの安全ガード:** `tools/promote.py` は `aivat.drive == "aivat"` の実行を明示的に拒否する（`--aivat` のシャドウ実行は可）。本番昇格ゲートへの切替は、十分な実績確認のうえ明示的な承認を得てから行う。
+- なお、実時間 `time_match.py` で `--other-value` を併用すると参照モデルの評価負荷が片側サーバに偏るため、実時間比較ではカウント時計を推奨する。
 
 ### 本番モデルへの昇格（`tools/promote.py`）
 SPRT ゲート（`H1`）を通過したモデルを `data/models/` と `configs/shipped.json` へ安全に昇格する：

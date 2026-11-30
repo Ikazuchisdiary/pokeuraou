@@ -18,6 +18,8 @@
 //!   "outside": [A0, A1] | null,      // the swap oracle's candidates (`sall`: every legal action)
 //!   "levels": L, "discount": d | null, "branches": 3, "childWidth": 8, "batch": K,
 //!   "replace": bool,                // IKA-476: a branch owing a replacement read after it (default true)
+//!   "decided": t,                   // stop on a decided root: every equilibrium cell's d(1 - d) < t
+//!                                   // (default `DECIDED`, 1e-6; 0: off); the snapshot's `decided`
 //!   "qServer": S, "properties": bool, "megaFromSlots": bool }
 //! { "kind": "deepenRun", "id": n, "ms": t?, "cells": c?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool?,                   // false: the lines of the last walk (default true)
@@ -70,6 +72,11 @@
 //! actions are asked against the other side's support; the one that gains most joins the root
 //! (its line filled in every completion) and a weightless action of the same side, with no
 //! refined cell, leaves.
+//!
+//! **A decided root**: when the oracle has added nothing and every cell the root's equilibrium
+//! plays has d(1 - d) below `decided`, the read ends there (`exhausted`, and `decided` in the
+//! snapshot): those cells' priority is about 0, and the read would spend its budget off the
+//! equilibrium.
 
 use crate::legal::{Act, SideAct};
 use crate::lp::{self, f64s, f64s_text};
@@ -93,6 +100,10 @@ const EPS: f64 = 1e-9;
 const SUPPORT: f64 = 1e-9;
 /// Children's Q menus per server request.
 const Q_CHUNK: usize = 16;
+/// The default of `deepenStart`'s `decided`: a root whose equilibrium plays only cells with
+/// d(1 - d) below it is read no further (the game is decided there; every such cell's
+/// priority is about 0, and the read spent its budget on cells off the equilibrium).
+const DECIDED: f64 = 1e-6;
 
 /// An equilibrium as the tree reads it: the value, the row strategy, each completion's reply,
 /// and the regrets the priority divides by.
@@ -437,6 +448,10 @@ struct Read {
     /// IKA-477: the notes `resumed` and `replaced` met (the resumed turns' unmodelled effects,
     /// the replacement phases' notes), handed to the cell's notes by `prepare`.
     side_notes: Vec<String>,
+    /// The threshold of `decided` (`deepenStart`'s `decided`, default `DECIDED`; 0: off), and
+    /// whether the read stopped on a decided root (`decided` in the snapshot).
+    decided_below: f64,
+    decided: bool,
 }
 
 thread_local! {
@@ -1833,10 +1848,12 @@ impl Read {
         out["replaced"] = json!(self.replaced_count);
         out["resumed"] = json!(self.resumed_count);
         out["iterLevels"] = json!(self.iterative.map(|_| self.iter_levels));
+        out["decided"] = json!(self.decided);
         out
     }
 
-    /// Steps until the budget, the slice or the tree runs out: why it stopped.
+    /// Steps until the budget, the slice or the tree runs out, or the root is decided: why it
+    /// stopped.
     fn run(
         &mut self,
         reg: &Reg,
@@ -1872,6 +1889,15 @@ impl Read {
                 if widened {
                     continue;
                 }
+            }
+            // A decided root (after the oracle has had its say): no cell the equilibrium plays
+            // can move, so the read ends here, as an exhausted one does. Not a step.
+            if self.root_decided() {
+                self.steps -= 1;
+                STEPS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                self.decided = true;
+                self.exhausted = true;
+                break "decided";
             }
             let clock = Instant::now();
             let picked = self.best_scored(&Pending::default());
@@ -1924,6 +1950,35 @@ impl Read {
         };
         self.elapsed += started.elapsed();
         Ok(why)
+    }
+
+    /// Whether the root is decided: every cell its equilibrium plays (a row and, in a
+    /// completion of positive weight, a column above `SUPPORT`) has d(1 - d) below
+    /// `decided_below`, d being side 0's value of the cell.
+    fn root_decided(&self) -> bool {
+        let root = &self.root;
+        let n = root.n();
+        if self.decided_below <= 0.0 || root.eq.x.len() != root.m() || root.eq.ys.len() != root.prices.len() {
+            return false;
+        }
+        let rows: Vec<usize> = (0..root.m()).filter(|&i| root.eq.x[i] > SUPPORT).collect();
+        if rows.is_empty() {
+            return false;
+        }
+        for (k, p) in root.prices.iter().enumerate() {
+            if root.w[k] <= 0.0 {
+                continue;
+            }
+            for j in (0..n).filter(|&j| root.eq.ys[k][j] > SUPPORT) {
+                for &i in &rows {
+                    let won = if root.side == 0 { p[i * n + j] } else { -p[i * n + j] };
+                    if won * (1.0 - won) >= self.decided_below {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// The cells this step picks: `batch`, at most the slice's `cap` (the caller's reading of
@@ -2119,6 +2174,8 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
         iter_ref: None,
         last_blocked: 0.0,
         side_notes: Vec::new(),
+        decided_below: value["decided"].as_f64().filter(|d| d.is_finite() && *d >= 0.0).unwrap_or(DECIDED),
+        decided: false,
     };
     let (own, other) = (read.root.own.clone(), read.root.other.clone());
     read.root.prices = read.root_fill(reg, encoder, &own, &other)?;

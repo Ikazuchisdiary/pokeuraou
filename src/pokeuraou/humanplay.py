@@ -1203,6 +1203,8 @@ class Agent:
     knockouts: bool | None = None
     #: IKA-477: the deepening's iterative reading (a level's share; None: off).
     iterative: float | None = None
+    #: The deepening's decided-root threshold (None: `engine_deepen.DECIDED`; 0: off).
+    decided: float | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1338,6 +1340,7 @@ def solve_move(
     knockouts: bool | None = None,
     iterative: float | None = None,
     include_payoff: bool = False,
+    decided: float | None = None,
 ) -> SolvedMove:
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
@@ -1366,7 +1369,7 @@ def solve_move(
             reg, pos, me, list(ours), list(theirs), items, leaf, budget=budget, cells=cells,
             cost=cost, levels=levels, discount=discount, outside=outside, progress=progress,
             hidden=not exact, grow=grow, batch=batch, replace=replace, knockouts=knockouts,
-            iterative=iterative,
+            iterative=iterative, decided=decided,
         )
         ev_loss: list[float] | None = None
         foe_ev_loss: list[float] | None = None
@@ -1892,6 +1895,7 @@ class HumanGame:
                 cells=cells, cost=cost, levels=agent.max_levels,
                 outside=outside, progress=progress, batch=agent.batch, discount=agent.discount,
                 replace=agent.replace, knockouts=agent.knockouts, iterative=agent.iterative,
+                decided=agent.decided,
             )
         except EquilibriumError:
             return None
@@ -2460,6 +2464,7 @@ def play(
         **({"replace": agent.replace} if agent.replace is not None else {}),
         **({"knockouts": agent.knockouts} if agent.knockouts is not None else {}),
         **({"iterative": agent.iterative} if agent.iterative is not None else {}),
+        **({"decided": agent.decided} if agent.decided is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,
