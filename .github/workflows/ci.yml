@@ -280,7 +280,7 @@ jobs:
         if: always()
         run: >
           uv run python tools/ci_skip_audit.py --junit reports/pytest.xml
-          --absent standings=9 --absent torch=28 --absent cuda=0
+          --absent standings=9 --absent torch=30 --absent cuda=0
 
       # `learn` runs only the files that name torch (IKA-465). This is what makes that
       # enough: every test that skipped here for torch has to be in one of them.
@@ -365,7 +365,7 @@ jobs:
         if: always()
         run: >
           uv run --no-sync python tools/ci_skip_audit.py --junit reports/pytest-learn.xml
-          --absent standings=0 --absent cuda=31
+          --absent standings=0 --absent cuda=36
 
       - uses: actions/upload-artifact@v4
         if: always()

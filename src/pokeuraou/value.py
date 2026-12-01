@@ -1369,6 +1369,91 @@ class EpochReport:
     val_loss: float
     val_auc: float
     seconds: float
+    #: Of `seconds`, the training steps alone (the rest is the validation pass).
+    train_seconds: float = 0.0
+    #: Steps of this epoch run as a replay of the captured CUDA graph (`value_graph`); 0
+    #: in the eager loop.
+    graph_replays: int = 0
+
+
+def _batch_loss(
+    net: ValueNet,
+    batch: dict[str, Tensor],
+    fitted: Tensor,
+    weight: Tensor | None,
+    aux_wanted: Tensor | None,
+    heads_wanted: dict[str, Tensor],
+    aux_weight: float,
+    head_weights: dict[str, float],
+) -> Tensor:
+    """One batch's training loss: the cross entropy against `fitted` (weighted by `weight`
+    when given), plus `aux_weight` x the auxiliary MSE and each head's weighted `aux_loss`.
+
+    The eager loop and the captured CUDA graph (`value_graph`) both call this, so the two
+    compute the same thing in the same order.
+    """
+    if aux_wanted is None and weight is None and not head_weights:
+        return nn.functional.binary_cross_entropy_with_logits(net(batch), fitted)
+    heads: dict[str, Tensor] = {}
+    if head_weights:
+        logit, aux, heads = net.forward_heads(batch)
+    elif aux_wanted is None:
+        logit = net(batch)
+    else:
+        logit, aux = net.forward_aux(batch)
+    each = nn.functional.binary_cross_entropy_with_logits(logit, fitted, reduction="none")
+    weighted = None if weight is None else (each * weight).sum() / weight.sum().clamp(min=1e-6)
+    loss = each.mean() if weighted is None else weighted
+    if aux_wanted is not None:
+        loss = loss + aux_weight * ((aux - aux_wanted) ** 2).mean()
+    for name, output in heads.items():
+        loss = loss + head_weights[name] * aux_loss(name, output, heads_wanted[name])
+    return loss
+
+
+def _graph_runner(
+    net: ValueNet,
+    dataset: Dataset,
+    config: ValueConfig,
+    device: torch.device,
+    after_step: Any,
+    fitted: np.ndarray,
+    row_weight: np.ndarray | None,
+    aux_target: np.ndarray | None,
+    aux_targets: dict[str, np.ndarray] | None,
+) -> Any:
+    """`train`'s optimiser, schedule and step as a `value_graph.GraphRunner`."""
+    from . import value_graph
+
+    head_weights = dict(parse_aux_targets(config.aux_targets))
+    extras = {"fitted": fitted}
+    if row_weight is not None:
+        extras["weight"] = np.asarray(row_weight, dtype=np.float32)
+    if aux_target is not None:
+        extras["aux"] = aux_target
+    for name in head_weights:
+        assert aux_targets is not None
+        extras["head:" + name] = aux_targets[name]
+
+    def loss_of(batch: dict[str, Tensor], rows: dict[str, Tensor]) -> Tensor:
+        return _batch_loss(
+            net,
+            batch,
+            rows["fitted"],
+            rows.get("weight"),
+            rows.get("aux"),
+            {name: rows["head:" + name] for name in head_weights},
+            config.aux_weight,
+            head_weights,
+        )
+
+    return value_graph.GraphRunner(
+        net,
+        value_graph.FlatLayout(dataset, config.batch_size, extras),
+        loss_of,
+        after_step,
+        device=device,
+    )
 
 
 def train(
@@ -1387,6 +1472,7 @@ def train(
     aux_target: np.ndarray | None = None,
     row_weight: np.ndarray | None = None,
     aux_targets: dict[str, np.ndarray] | None = None,
+    cuda_graph: bool = True,
 ) -> tuple[list[EpochReport], dict[str, Tensor]]:
     """Fits the network and returns the epoch history and the best weights.
 
@@ -1417,10 +1503,17 @@ def train(
         (`aux_target_arrays`), needed exactly when it is not empty: the loss adds each
         head's weight x `aux_loss` (IKA-428).
 
+    :param cuda_graph: on a CUDA device, run the steps as one captured CUDA graph fed by
+        threads that gather each batch into a pinned buffer (`value_graph`): the same
+        batches, order and hyperparameters, several times faster. Used whenever
+        `value_graph.eligible` allows; False keeps the eager loop (``--no-cuda-graph``).
+
     ``epochs=0`` trains nothing and returns the weights the net came in with -- the null
     control of a warm start (`tools/train_value.py --init-from`, IKA-194).
     """
     import time
+
+    from .value_graph import eligible
 
     if (config.aux_weight > 0) != (aux_target is not None):
         raise ValueError("aux_weight > 0 and aux_target go together")
@@ -1450,21 +1543,66 @@ def train(
     outcome = torch.from_numpy(dataset.outcome.astype(np.float32))
     fitted = outcome if target is None else torch.from_numpy(target.astype(np.float32))
 
+    steps = max(1, len(train_idx) // config.batch_size)
+    averaging = config.keep == "last" and (snapshots is not None or config.average != "none")
+    ema = _Averages(net, config) if averaging else None
     optimiser = torch.optim.AdamW(
         net.parameters(), lr=config.lr, weight_decay=config.weight_decay
     )
-    steps = max(1, len(train_idx) // config.batch_size)
     schedule = torch.optim.lr_scheduler.OneCycleLR(
         optimiser,
         max_lr=config.lr,
         total_steps=config.epochs * steps,
         pct_start=config.pct_start,
     )
-    averaging = config.keep == "last" and (snapshots is not None or config.average != "none")
-    ema = _Averages(net, config) if averaging else None
-    loss_fn = nn.BCEWithLogitsLoss()
+
+    def after_backward() -> None:
+        optimiser.step()
+        schedule.step()
+        if ema is not None:
+            ema.step(net)
+
+    graph = None
+    if cuda_graph and eligible(
+        device, swap_slots=swap_slots, rows=len(train_idx), batch_size=config.batch_size
+    ) is None:
+        graph = _graph_runner(
+            net, dataset, config, device, after_backward, fitted.numpy(), row_weight,
+            aux_target, aux_targets,
+        )
     rng = np.random.default_rng(config.seed)
     swap_rng = np.random.default_rng([config.seed, 412]) if swap_slots is not None else None
+
+    def eager_epoch(order: np.ndarray) -> tuple[float, int]:
+        total = 0.0
+        seen = 0
+        for start in range(0, len(order) - config.batch_size + 1, config.batch_size):
+            batch_idx = order[start : start + config.batch_size]
+            batch = dataset.tensors(batch_idx, device)
+            if swap_slots is not None:
+                batch = swap_batch(batch, swap_slots.draw(swap_rng, batch_idx), swap_slots)
+            heads_wanted = {
+                name: torch.from_numpy(aux_targets[name][batch_idx]).to(device)
+                for name in head_weights
+                if aux_targets is not None
+            }
+            loss = _batch_loss(
+                net,
+                batch,
+                fitted[batch_idx].to(device),
+                None if row_weight is None else torch.from_numpy(row_weight[batch_idx]).to(device),
+                None if aux_target is None else torch.from_numpy(aux_target[batch_idx]).to(device),
+                heads_wanted,
+                config.aux_weight,
+                head_weights,
+            )
+            optimiser.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            after_backward()
+            total += loss.item() * len(batch_idx)
+            seen += len(batch_idx)
+        return total, seen
 
     history: list[EpochReport] = []
     best = {k: v.detach().clone() for k, v in net.state_dict().items()}
@@ -1476,48 +1614,9 @@ def train(
         net.train()
         order = train_idx.copy()
         rng.shuffle(order)
-        total = 0.0
-        seen = 0
-        for start in range(0, len(order) - config.batch_size + 1, config.batch_size):
-            batch_idx = order[start : start + config.batch_size]
-            batch = dataset.tensors(batch_idx, device)
-            if swap_slots is not None:
-                batch = swap_batch(batch, swap_slots.draw(swap_rng, batch_idx), swap_slots)
-            heads: dict[str, Tensor] = {}
-            if aux_target is None and row_weight is None and not head_weights:
-                logit = net(batch)
-                loss = loss_fn(logit, fitted[batch_idx].to(device))
-            else:
-                if head_weights:
-                    logit, aux, heads = net.forward_heads(batch)
-                elif aux_target is None:
-                    logit = net(batch)
-                else:
-                    logit, aux = net.forward_aux(batch)
-                each = nn.functional.binary_cross_entropy_with_logits(
-                    logit, fitted[batch_idx].to(device), reduction="none"
-                )
-                if row_weight is None:
-                    loss = each.mean()
-                else:
-                    weight = torch.from_numpy(row_weight[batch_idx]).to(device)
-                    loss = (each * weight).sum() / weight.sum().clamp(min=1e-6)
-                if aux_target is not None:
-                    wanted = torch.from_numpy(aux_target[batch_idx]).to(device)
-                    loss = loss + config.aux_weight * ((aux - wanted) ** 2).mean()
-                for name, output in heads.items():
-                    assert aux_targets is not None
-                    wanted = torch.from_numpy(aux_targets[name][batch_idx]).to(device)
-                    loss = loss + head_weights[name] * aux_loss(name, output, wanted)
-            optimiser.zero_grad(set_to_none=True)
-            loss.backward()
-            nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-            optimiser.step()
-            schedule.step()
-            if ema is not None:
-                ema.step(net)
-            total += loss.item() * len(batch_idx)
-            seen += len(batch_idx)
+        replays = 0 if graph is None else graph.replays
+        total, seen = eager_epoch(order) if graph is None else graph.epoch(order)
+        stepped = time.perf_counter()
 
         val_logit = predict(net, dataset, val_idx, device=device)
         val_loss = float(
@@ -1532,6 +1631,8 @@ def train(
             val_loss=val_loss,
             val_auc=val_auc,
             seconds=time.perf_counter() - started,
+            train_seconds=stepped - started,
+            graph_replays=0 if graph is None else graph.replays - replays,
         )
         history.append(report)
         if log is not None:
@@ -1557,6 +1658,8 @@ def train(
         if snapshots is not None:
             snapshots.update(chosen)
         best = chosen["last" if config.average == "none" else config.average]
+    if graph is not None:
+        graph.close()
     return history, best
 
 

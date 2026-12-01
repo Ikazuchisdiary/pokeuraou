@@ -219,8 +219,34 @@ class PackedFloat:
         the bytes over (IKA-426)."""
         import torch
 
+        parts = {BIN: torch.from_numpy(np.ascontiguousarray(self.parts[BIN][index])).to(device)}
+        for form in (U8, U16):
+            if len(self.cols[form]):
+                codes = np.ascontiguousarray(self.parts[form][index])
+                if form == U16:
+                    codes = codes.astype(np.int32)
+                parts[form] = torch.from_numpy(codes).to(device)
+        if len(self.cols[F32]):
+            parts[F32] = torch.from_numpy(np.ascontiguousarray(self.parts[F32][index])).to(device)
+        return self.widen(parts, device)
+
+    def forms(self) -> list[int]:
+        """The forms whose part a batch needs: BIN always (it gives the leading shape when
+        no column is binary), the others only when they hold a column."""
+        return [BIN] + [form for form in (U8, U16, F32) if len(self.cols[form])]
+
+    def widen(self, parts: dict[int, Any], device: Any) -> Any:
+        """The dense float32 rows from a batch's packed parts, already on `device`.
+
+        `parts` holds the rows of each part named by `forms`, as `self.parts` holds them,
+        except that U8/U16 codes may be any integer tensor type holding the same values.
+        Shared by `tensor` and the flat batches of `value_graph`, so both widen the same
+        bits the same way.
+        """
+        import torch
+
         tables = self._device_tables(device)
-        bits = torch.from_numpy(np.ascontiguousarray(self.parts[BIN][index])).to(device)
+        bits = parts[BIN]
         lead = tuple(bits.shape[:-1])
         out = torch.empty((*lead, self.shape[-1]), dtype=torch.float32, device=device)
         nb = len(self.cols[BIN])
@@ -229,15 +255,10 @@ class PackedFloat:
             out[..., tables[BIN]] = unpacked.reshape(*lead, -1)[..., :nb].to(torch.float32)
         for form in (U8, U16):
             if len(self.cols[form]):
-                codes = np.ascontiguousarray(self.parts[form][index])
-                if form == U16:
-                    codes = codes.astype(np.int32)
-                at = torch.from_numpy(codes).to(device).long() + tables[("offset", form)]
+                at = parts[form].long() + tables[("offset", form)]
                 out[..., tables[form]] = tables[("table", form)][at]
         if len(self.cols[F32]):
-            out[..., tables[F32]] = torch.from_numpy(
-                np.ascontiguousarray(self.parts[F32][index])
-            ).to(device)
+            out[..., tables[F32]] = parts[F32]
         return out
 
     def _device_tables(self, device: Any) -> dict[Any, Any]:

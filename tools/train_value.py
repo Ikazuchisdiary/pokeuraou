@@ -40,6 +40,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from pokeuraou import value_graph
 from pokeuraou.encode import ENCODING_REVISION, Encoder
 from pokeuraou.regulation import load_regulation
 from pokeuraou.slotswap import SwapSlots, position_reader_rows
@@ -175,6 +176,7 @@ def learning_curve(
             log=None,
             train_index=use,
             val_index=val_idx,
+            cuda_graph=not args.no_cuda_graph,
         )
         net.load_state_dict(best)
         p = 1.0 / (1.0 + np.exp(-predict(net, dataset, val_idx, device=device)))
@@ -468,6 +470,14 @@ def main() -> None:
         "reads its position (Imposter) are never exchanged. Validation is never exchanged.",
     )
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument(
+        "--no-cuda-graph",
+        action="store_true",
+        help="run each training step eagerly instead of as a replay of one captured CUDA "
+        "graph fed by threads gathering each batch into a pinned buffer (value_graph). "
+        "The graph is the default on a CUDA device: the same batches, order and "
+        "hyperparameters, several times faster. For comparison and debugging.",
+    )
     ap.add_argument("--no-save", action="store_true")
     ap.add_argument(
         "--unpacked",
@@ -690,7 +700,8 @@ def main() -> None:
         print(
             f"  epoch {report.epoch:>3}  train {report.train_loss:.4f}  "
             f"val {report.val_loss:.4f}  val AUC {report.val_auc:.4f}  "
-            f"{report.seconds:.1f}s"
+            f"{report.seconds:.1f}s (steps {report.train_seconds:.1f}s)",
+            flush=True,
         )
 
     if init_meta:
@@ -707,6 +718,14 @@ def main() -> None:
     print(
         f"\ntraining: {config.epochs} epochs OneCycle to lr {config.lr:g} "
         f"(warm-up {config.pct_start:g}), keep {config.keep}, average {config.average}"
+    )
+    why_eager = "--no-cuda-graph" if args.no_cuda_graph else value_graph.eligible(
+        device, swap_slots=swap, rows=len(train_idx), batch_size=config.batch_size
+    )
+    print(
+        "steps: one captured CUDA graph per batch"
+        if why_eager is None
+        else f"steps: eager ({why_eager})"
     )
     extra: dict = {}
     if config.aux_weight > 0:
@@ -752,6 +771,7 @@ def main() -> None:
         # as every run before IKA-318 did.
         **({"train_index": train_idx, "val_index": val_idx} if dropped_moves else {}),
         **({"swap_slots": swap} if swap is not None else {}),
+        cuda_graph=not args.no_cuda_graph,
     )
     net.load_state_dict(best)
 
