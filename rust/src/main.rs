@@ -42,6 +42,7 @@ mod fixedpoint;
 mod held;
 mod hiddenbench;
 mod id;
+mod infer_bench;
 mod infer_gpu;
 mod infer_server;
 mod inert;
@@ -147,6 +148,8 @@ fn main() {
         Some("fill-bench") => resolvebench::main(&args[2..]),
         Some("residual-features") => residual::main(&args[2..]),
         Some("inference-server") => infer_server::main(&args[2..]),
+        // The inference server's graphs timed on the card, by GEMM mode (`infer_bench.rs`).
+        Some("infer-bench") => infer_bench::main(&args[2..]),
         // IKA-458 stage 3.7: the generation worker.
         Some("selfplay-worker") => worker::main(&args[2..]),
         // The board's worker (`tools/match_queue.py --pool`).

@@ -589,3 +589,63 @@ def test_the_hp_share_arm_is_the_python_hp_share(reg, encoder, hp_served):
 def test_the_hp_share_arm_is_named_by_ping_and_describe(hp_served):
     assert _ask(hp_served.address, {"op": "ping"})["models"] == ["hp-share"]
     assert _ask(hp_served.address, {"op": "describe"})["arms"] == {"hp-share": ["hp-share"]}
+
+
+def test_f16_products_stay_near_fp32_and_are_not_fp32(reg, encoder, base_encoded, tmp_path):
+    """POKEURAOU_GEMM_ARMS gives one arm f16 products (cublasGemmEx, float32 buffers) and leaves
+    the other on fp32; POKEURAOU_GEMM_Q does the same for the Q arms. The f16 answers are close
+    to torch's and are not the fp32 answers bit for bit (the mode reached the products)."""
+    from pokeuraou import qrank
+    from pokeuraou.rustnet import write_q
+
+    net = _net(encoder, CONFIGS["bind"], seed=11)
+    value = _write(net, encoder, tmp_path / "v.rnet", "v.pt")
+    q_net = _q_net(encoder, reg, seed=5)
+    write_q(q_net, encoder, tmp_path / "q.rnet", source="q-test.pt", sha256="abc")
+    server = RustServer(
+        {"exact": [value], "half": [value]}, tmp_path, q_arms={"q": tmp_path / "q.rnet"},
+        env={"POKEURAOU_GEMM_ARMS": "half:f16", "POKEURAOU_GEMM_Q": "f16"},
+    )
+    try:
+        encoded = _fuzz(base_encoded, net, encoder, rows=600, seed=3)
+        exact = _remote(server.address, "exact", encoder, encoded)
+        half = _remote(server.address, "half", encoder, encoded)
+        asks = _asks(reg, encoder, 4)
+        with contextlib.closing(qrank.RemoteQ(server.address, "q", encoder)) as remote:
+            q_half = remote.matrices(reg, [(pos, pools) for pos, pools, _ in asks])
+    finally:
+        server.close()
+    device = torch.device("cuda")
+    want = BatchedValue(net.to(device), encoder, device=device).from_encoded(encoded)
+    net.cpu()
+    assert np.abs(exact - want).max() < 5e-6
+    gap = np.abs(half - exact)
+    print(f"value: f16 against fp32 max {gap.max():.3e}, mean {gap.mean():.3e}")
+    assert 0 < gap.max() < 5e-3, gap.max()
+    q_gap = max(
+        float(np.abs(got - _torch_q(q_net, arrays)).max())
+        for got, (_, _, arrays) in zip(q_half, asks, strict=True)
+    )
+    print(f"Q: f16 against torch max {q_gap:.3e}")
+    # fp32 Q answers torch to within 5e-6 (test_a_q_arm_answers_the_matrix_torch_answers): a gap
+    # above twice that shows the mode reached the Q products.
+    assert 1e-5 < q_gap < 5e-3, q_gap
+    log = (tmp_path / "server.log").read_text(encoding="utf-8")
+    assert "arm half: v.pt; products F16" in log and "arm exact: v.pt\n" in log
+
+
+@pytest.mark.parametrize(
+    ("env", "named"),
+    [
+        ({"POKEURAOU_GEMM": "half"}, "POKEURAOU_GEMM"),
+        ({"POKEURAOU_GEMM": "skip"}, "POKEURAOU_GEMM"),
+        ({"POKEURAOU_GEMM_Q": "fp8"}, "POKEURAOU_GEMM_Q"),
+        ({"POKEURAOU_GEMM_ARMS": "value=f16"}, "POKEURAOU_GEMM_ARMS"),
+        ({"POKEURAOU_GEMM_ARMS": "other:f16"}, "POKEURAOU_GEMM_ARMS"),
+    ],
+)
+def test_an_unknown_gemm_setting_stops_the_server(encoder, tmp_path, env, named):
+    value = _write(_net(encoder, CONFIGS["bind"], seed=11), encoder, tmp_path / "v.rnet", "v.pt")
+    with pytest.raises(AssertionError, match="did not start"):
+        RustServer({"value": [value]}, tmp_path, env=env)
+    assert named in (tmp_path / "server.log").read_text(encoding="utf-8")

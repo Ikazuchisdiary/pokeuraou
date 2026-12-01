@@ -12,7 +12,7 @@
 //! into the slot's pinned memory, replays a CUDA Graph and sleeps until the card is done.
 
 use crate::encode::Encoder;
-use crate::infer_gpu::{self, Geometry, Gpu, Net, QItem, QMode, QNet, QSlot, Slot, MAX_ROWS, Q_ARRAYS};
+use crate::infer_gpu::{self, GemmMode, GemmModes, Geometry, Gpu, Net, QItem, QMode, QNet, QSlot, Slot, MAX_ROWS, Q_ARRAYS};
 use crate::reg::Reg;
 use crate::rnet;
 use crate::shm::Shared;
@@ -31,6 +31,8 @@ struct Arm {
     name: String,
     files: Vec<String>,
     nets: Vec<Net>,
+    /// The precision of its matrix products (`GemmModes`).
+    gemm: GemmMode,
 }
 
 #[derive(Default)]
@@ -472,7 +474,7 @@ fn stages(server: &Server, req: &Value, attached: &mut HashMap<String, Shared>) 
     let mut slot = server.take_slot();
     let result = (|| {
         fill(&mut slot, shared, &items, 0, rows)?;
-        slot.stages(&server.gpu, &arm.nets, rows)
+        slot.stages(&server.gpu, &arm.nets, rows, arm.gemm)
     })();
     server.give_slot(slot);
     let mut listed = Vec::new();
@@ -760,6 +762,18 @@ pub fn main(args: &[String]) {
         (v.cublas % 10000) / 100,
         v.cublas % 100
     );
+    // The precision of the matrix products (`GemmModes`: POKEURAOU_GEMM, POKEURAOU_GEMM_Q and
+    // POKEURAOU_GEMM_ARMS; fp32 unless set).
+    let gemm = GemmModes::from_env().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    });
+    for (name, _) in &gemm.arms {
+        if !arm_specs.iter().any(|(a, _)| a == name) {
+            eprintln!("POKEURAOU_GEMM_ARMS names {name:?}, which is not a value arm of this server");
+            std::process::exit(2)
+        }
+    }
     let stream = gpu.ctx.new_stream().expect("a stream");
     let mut arms = Vec::new();
     let mut widest = (0usize, 0usize, 0usize);
@@ -775,7 +789,7 @@ pub fn main(args: &[String]) {
             nets.push(net);
         }
         let sources = nets.iter().map(|n| n.source.clone()).collect();
-        arms.push(Arm { name: name.clone(), files: sources, nets });
+        arms.push(Arm { name: name.clone(), files: sources, nets, gemm: gemm.of_arm(name) });
     }
     stream.synchronize().expect("weights uploaded");
     let mut pool = Vec::new();
@@ -786,7 +800,7 @@ pub fn main(args: &[String]) {
             std::process::exit(1);
         });
         for arm in &arms {
-            slot.capture_arm(&gpu, &arm.nets).unwrap_or_else(|e| {
+            slot.capture_arm(&gpu, &arm.nets, arm.gemm).unwrap_or_else(|e| {
                 eprintln!("capture: {e}");
                 std::process::exit(1);
             });
@@ -807,7 +821,7 @@ pub fn main(args: &[String]) {
     let mut q_pool = Vec::new();
     if let Some(first) = q_arms.first() {
         for _ in 0..slots {
-            q_pool.push(QSlot::new(&gpu, geom, &first.net).unwrap_or_else(|e| {
+            q_pool.push(QSlot::new(&gpu, geom, &first.net, gemm.q).unwrap_or_else(|e| {
                 eprintln!("Q slot: {e}");
                 std::process::exit(1);
             }));
@@ -846,17 +860,24 @@ pub fn main(args: &[String]) {
     let _ = std::io::stdout().flush();
     for arm in &server.arms {
         eprintln!(
-            "  arm {}: {}{}",
+            "  arm {}: {}{}{}",
             arm.name,
             arm.files.join(", "),
-            if arm.nets.len() > 1 { " (ensemble, logits averaged)" } else { "" }
+            if arm.nets.len() > 1 { " (ensemble, logits averaged)" } else { "" },
+            if arm.gemm == GemmMode::Fp32 { String::new() } else { format!("; products {:?}", arm.gemm) }
         );
     }
     for name in &server.hp_arms {
         eprintln!("  arm {name}: hp-share (read off the encoding, no net)");
     }
     for arm in &server.q_arms {
-        eprintln!("  Q arm {}: {} (sha256 {})", arm.name, arm.file, &arm.net.sha256.chars().take(12).collect::<String>());
+        eprintln!(
+            "  Q arm {}: {} (sha256 {}){}",
+            arm.name,
+            arm.file,
+            &arm.net.sha256.chars().take(12).collect::<String>(),
+            if gemm.q == GemmMode::Fp32 { String::new() } else { format!("; products {:?}", gemm.q) }
+        );
     }
     eprintln!(
         "  {} slots x {} graphs a net-set, ready in {:.1} s; Q requests {}",

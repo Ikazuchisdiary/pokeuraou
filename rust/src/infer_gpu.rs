@@ -296,6 +296,8 @@ impl Drop for Pinned {
 pub struct Slot {
     stream: Arc<CudaStream>,
     blas: CudaBlas,
+    /// The mode of the arm being run or captured (each arm's graphs hold their own products).
+    gemm: std::cell::Cell<GemmMode>,
     event: CudaEvent,
     geom: Geometry,
     row_bytes: [usize; 8],
@@ -328,11 +330,107 @@ fn ptr<T>(slice: &CudaSlice<T>, stream: &Arc<CudaStream>) -> u64 {
     slice.device_ptr(stream).0
 }
 
+/// How the matrix products are computed (`GemmModes`). The buffers stay float32 in every
+/// mode; the reduced modes let cuBLAS round the inputs to the named type for the tensor cores and
+/// add up in float32 (`cublasGemmEx` with a `*_FAST_*` compute type). `Skip` launches no product
+/// at all: a bound on what any faster product could save, for `infer-bench` only.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GemmMode {
+    Fp32,
+    Tf32,
+    F16,
+    Bf16,
+    Skip,
+}
+
+impl GemmMode {
+    pub fn parse(s: &str) -> Result<GemmMode, String> {
+        match s {
+            "fp32" => Ok(GemmMode::Fp32),
+            "tf32" => Ok(GemmMode::Tf32),
+            "f16" => Ok(GemmMode::F16),
+            "bf16" => Ok(GemmMode::Bf16),
+            "skip" => Ok(GemmMode::Skip),
+            other => Err(format!("{other:?} is not a mode: fp32, tf32, f16, bf16 or skip")),
+        }
+    }
+}
+
+/// The modes of a server's matrix products, from the environment (fp32 where unset):
+/// `POKEURAOU_GEMM` for the value arms, `POKEURAOU_GEMM_Q` for the Q arms, and
+/// `POKEURAOU_GEMM_ARMS` (`NAME:MODE,...`) for named value arms, which a match uses to give one
+/// seat's leaf another mode than the other's. `skip` is refused here: it is `infer-bench`'s alone.
+#[derive(Clone, Debug)]
+pub struct GemmModes {
+    pub value: GemmMode,
+    pub q: GemmMode,
+    pub arms: Vec<(String, GemmMode)>,
+}
+
+impl GemmModes {
+    pub fn from_env() -> Result<GemmModes, String> {
+        let one = |name: &str, s: &str| match GemmMode::parse(s) {
+            Ok(GemmMode::Skip) | Err(_) => Err(format!("{name} has {s:?}; a mode is fp32, tf32, f16 or bf16")),
+            Ok(m) => Ok(m),
+        };
+        let read = |name: &str| std::env::var(name).map_or(Ok(GemmMode::Fp32), |s| one(name, &s));
+        let mut arms = Vec::new();
+        if let Ok(list) = std::env::var("POKEURAOU_GEMM_ARMS") {
+            for part in list.split(',').filter(|p| !p.is_empty()) {
+                let (arm, mode) = part
+                    .split_once(':')
+                    .ok_or(format!("POKEURAOU_GEMM_ARMS is {list:?}; it takes NAME:MODE,..."))?;
+                arms.push((arm.to_string(), one("POKEURAOU_GEMM_ARMS", mode)?));
+            }
+        }
+        Ok(GemmModes { value: read("POKEURAOU_GEMM")?, q: read("POKEURAOU_GEMM_Q")?, arms })
+    }
+
+    /// The mode of the value arm `name`.
+    pub fn of_arm(&self, name: &str) -> GemmMode {
+        self.arms.iter().find(|(a, _)| a == name).map_or(self.value, |(_, m)| *m)
+    }
+}
+
 /// y (rows, n) = x (rows, k) . w (n, k)^T + beta * y, all row-major: the transposed product in
 /// cuBLAS's column-major terms.
 #[allow(clippy::too_many_arguments)]
-fn sgemm_nt(blas: &CudaBlas, w: u64, x: u64, y: u64, n: usize, k: usize, rows: usize, beta: f32) -> Result<(), String> {
+fn sgemm_nt(blas: &CudaBlas, mode: GemmMode, w: u64, x: u64, y: u64, n: usize, k: usize, rows: usize, beta: f32) -> Result<(), String> {
     let one = 1.0f32;
+    let compute = match mode {
+        GemmMode::Fp32 => None,
+        GemmMode::Skip => return Ok(()),
+        GemmMode::Tf32 => Some(bsys::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32),
+        GemmMode::F16 => Some(bsys::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_16F),
+        GemmMode::Bf16 => Some(bsys::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_16BF),
+    };
+    if let Some(compute) = compute {
+        let f32t = bsys::cudaDataType::CUDA_R_32F;
+        return unsafe {
+            bres::gemm_ex(
+                *blas.handle(),
+                bsys::cublasOperation_t::CUBLAS_OP_T,
+                bsys::cublasOperation_t::CUBLAS_OP_N,
+                n as i32,
+                rows as i32,
+                k as i32,
+                &one as *const f32 as *const _,
+                w as *const _,
+                f32t,
+                k as i32,
+                x as *const _,
+                f32t,
+                k as i32,
+                &beta as *const f32 as *const _,
+                y as *mut _,
+                f32t,
+                n as i32,
+                compute,
+                bsys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        }
+        .map_err(|e| e.to_string());
+    }
     unsafe {
         bres::sgemm(
             *blas.handle(),
@@ -402,6 +500,7 @@ impl Slot {
             debug_names: Vec::new(),
             stream,
             blas,
+            gemm: std::cell::Cell::new(GemmMode::Fp32),
             geom,
             row_bytes,
             dev_in,
@@ -416,7 +515,7 @@ impl Slot {
     }
 
     fn gemm(&self, w: u64, x: u64, y: u64, n: usize, k: usize, rows: usize) -> Result<(), String> {
-        sgemm_nt(&self.blas, w, x, y, n, k, rows, 0.0)
+        sgemm_nt(&self.blas, self.gemm.get(), w, x, y, n, k, rows, 0.0)
     }
 
     fn bln(&self, k: &Kernels, x: u64, rows: usize, n: usize, b: u64, g: u64, be: u64) -> Result<(), String> {
@@ -533,8 +632,10 @@ impl Slot {
             .map_err(|e| e.to_string())
     }
 
-    /// Warm every net up eagerly once, then capture one graph per bucket for this arm.
-    pub fn capture_arm(&mut self, gpu: &Gpu, nets: &[Net]) -> Result<(), String> {
+    /// Warm every net up eagerly once, then capture one graph per bucket for this arm, its
+    /// products in `gemm`.
+    pub fn capture_arm(&mut self, gpu: &Gpu, nets: &[Net], gemm: GemmMode) -> Result<(), String> {
+        self.gemm.set(gemm);
         let k = &gpu.kernels;
         self.run_arm(k, nets, MAX_ROWS, |_, _, _, _| {})?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
@@ -583,7 +684,14 @@ impl Slot {
 
     /// Runs the arm eagerly on the rows in `input` and returns every stage's values (for the
     /// tests of each kernel against torch): (name, row width, values).
-    pub fn stages(&mut self, gpu: &Gpu, nets: &[Net], rows: usize) -> Result<Vec<(&'static str, usize, Vec<f32>)>, String> {
+    pub fn stages(
+        &mut self,
+        gpu: &Gpu,
+        nets: &[Net],
+        rows: usize,
+        gemm: GemmMode,
+    ) -> Result<Vec<(&'static str, usize, Vec<f32>)>, String> {
+        self.gemm.set(gemm);
         self.copy_in(rows)?;
         let mut seen: Vec<(&'static str, u64, usize, usize)> = Vec::new();
         // Only the first net's stages: the ensemble's members are checked one at a time.
@@ -688,6 +796,11 @@ impl QNet {
     pub fn widths(&self) -> (usize, usize, usize) {
         Slot::widths_of(&self.net)
     }
+
+    /// The port's feature columns of an action.
+    pub fn feats(&self) -> usize {
+        self.q.feats
+    }
 }
 
 /// Where one item's arrays are in the staged block, and its matrix in the output.
@@ -701,6 +814,7 @@ pub struct QItem {
 pub struct QSlot {
     stream: Arc<CudaStream>,
     blas: CudaBlas,
+    gemm: GemmMode,
     event: CudaEvent,
     geom: Geometry,
     stage_dev: CudaSlice<u8>,
@@ -791,7 +905,7 @@ fn shape_fault() -> bool {
 /// Where an item's twelve arrays lie in `fixed_dev`: the position's eight one after another at
 /// 64-byte boundaries (as `stage_q` lays them), then each side's actions and features with room
 /// for Q_POOL rows.
-fn q_fixed(geom: Geometry, feats: usize) -> ([usize; 12], usize) {
+pub(crate) fn q_fixed(geom: Geometry, feats: usize) -> ([usize; 12], usize) {
     let row = geom.row_bytes();
     let acts = crate::legal::SLOTS * crate::legal::ACTION_FIELDS * 4;
     let mut out = [0usize; 12];
@@ -809,7 +923,7 @@ fn q_fixed(geom: Geometry, feats: usize) -> ([usize; 12], usize) {
 }
 
 impl QSlot {
-    pub fn new(gpu: &Gpu, geom: Geometry, q: &QNet) -> Result<QSlot, String> {
+    pub fn new(gpu: &Gpu, geom: Geometry, q: &QNet, gemm: GemmMode) -> Result<QSlot, String> {
         let e = |e: cudarc::driver::DriverError| e.to_string();
         let stream = gpu.ctx.new_stream().map_err(e)?;
         let blas = CudaBlas::new(stream.clone()).map_err(|e| e.to_string())?;
@@ -859,6 +973,7 @@ impl QSlot {
             _workspace: workspace,
             stream,
             blas,
+            gemm,
             geom,
         })
     }
@@ -875,7 +990,7 @@ impl QSlot {
     }
 
     fn lin(&self, w: u64, x: u64, y: u64, n: usize, k: usize, rows: usize, beta: f32) -> Result<(), String> {
-        sgemm_nt(&self.blas, w, x, y, n, k, rows, beta)
+        sgemm_nt(&self.blas, self.gemm, w, x, y, n, k, rows, beta)
     }
 
     fn bln(&self, k: &Kernels, x: u64, rows: usize, n: usize, b: u64, g: u64, be: u64) -> Result<(), String> {
@@ -1237,6 +1352,16 @@ mod tests {
             }
         }
         assert_eq!(bucket_rows(BUCKETS - 1), MAX_ROWS);
+    }
+
+    #[test]
+    fn gemm_modes_parse_and_a_named_arm_overrides_the_default() {
+        assert_eq!(GemmMode::parse("f16"), Ok(GemmMode::F16));
+        assert_eq!(GemmMode::parse("bf16"), Ok(GemmMode::Bf16));
+        assert!(GemmMode::parse("half").is_err());
+        let modes = GemmModes { value: GemmMode::Fp32, q: GemmMode::Fp32, arms: vec![("value".into(), GemmMode::F16)] };
+        assert_eq!(modes.of_arm("value"), GemmMode::F16);
+        assert_eq!(modes.of_arm("baseline"), GemmMode::Fp32);
     }
 
     #[test]
