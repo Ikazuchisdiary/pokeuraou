@@ -99,11 +99,13 @@ Value モデルが対戦評価で本番採用されたあと、世代ごとに�
 ### プロセス内 AIVAT による分散削減（`--aivat` / `--sprt-aivat`）
 - `tools/time_match.py` および `tools/match_queue.py` の両方で、行動項＋確率項の運補正（AIVAT）による分散削減に対応している。
   - **`--aivat`（シャドウ計測）:** 現行の 3 値 SPRT で停止判定を行いつつ、`NormalSprt`（Welford 母分散、burn-in 30 ペア）の LLR・分散比・ペア単位クラスター z 検定を `sprt.json` に並行記録する。検証・較正は `tools/sprt_replay.py --aivat` を使う。
-  - **`--sprt-aivat`（AIVAT 停止駆動・オプトイン）:** `NormalSprt` により早期停止する。
+  - **`--sprt-aivat`（AIVAT 停止駆動・オプトイン）:** `NormalSprt` により早期停止する。開発実験で使えるのは `time_match.py` だけである（下の手順 2）。
   - **実装方式の違い:** `time_match.py` は正確な確率列挙（`ChanceConfig.exact()`）と探索ルート行列を使い、`match_queue.py` は Rust プロセス内で独立乱数による MC 確率項（既定 $K = 8$、`--aivat-samples` で変更可）＋行動項を計算する（実測オーバーヘッド約 3.5%、分散比約 0.40 ≒ 有効サンプル数約 2.5 倍）。
 - **段階的な導入手順（必須運用）:**
-  1. **シャドウ蓄積フェーズ（現在）:** 今後の `match_queue.py`・`time_match.py` 実行には原則 `--aivat` を付与し、3 値 SPRT での判定と同時に AIVAT の記録を最低 5 件以上蓄積する。各実行後に `sprt.json` のペア単位 z 値（`zC`, `zA0`, `zA1`）が偏っていないことと、`uv run python tools/sprt_replay.py --aivat <dir>` の較正 α/β が 4〜6% 帯に収まることを確認する。
-  2. **開発実験での解禁:** 上記 5 件以上で問題がなければ、開発中の反復実験で `--sprt-aivat`（AIVAT による早期停止）を利用する。
+  1. **シャドウ蓄積フェーズ（`match_queue.py` は現在この段階）:** `match_queue.py`・`time_match.py` の実行には原則 `--aivat` を付与し、3 値 SPRT での判定と同時に AIVAT の記録を最低 5 件以上蓄積する。各実行後に `sprt.json` のペア単位 z 値（`zC`, `zA0`, `zA1`）が偏っていないことと、`uv run python tools/sprt_replay.py --aivat <dir>` の較正 α/β が 4〜6% 帯に収まることを確認する。
+  2. **開発実験での解禁（`time_match.py` は 2026-12-01 に解禁）:** 上記で問題がなければ、開発中の反復実験で `--sprt-aivat`（AIVAT による早期停止）を利用する。
+     - `time_match.py`: 実戦ログ 4 件（board-h2h5-w4、board-h2h5-16v4、board-h5-w4、tm-f16。`match_queue.py` の 1 件と合わせて 5 件）で、分散比は 0.16〜0.23、較正 α/β は 3.9〜6.3%、z 値で |z| > 2 は 16 個中 1 個（tm-f16 の C 再開 −2.45）だった。
+     - `match_queue.py`: 実戦ログは 1 件だけである。両腕がほぼ同じ（行列積の f16 と fp32）だったため補正後の分散がつぶれ、正規 SPRT が burn-in 直後の 30 組で LLR −431 となり、較正 α/β も 0% だった。この壊れ方に対策を入れるまで解禁しない。
   3. **本番昇格ゲートの安全ガード:** `tools/promote.py` は `aivat.drive == "aivat"` の実行を明示的に拒否する（`--aivat` のシャドウ実行は可）。本番昇格ゲートへの切替は、十分な実績確認のうえ明示的な承認を得てから行う。
 - なお、実時間 `time_match.py` で `--other-value` を併用すると参照モデルの評価負荷が片側サーバに偏るため、実時間比較ではカウント時計を推奨する。
 
