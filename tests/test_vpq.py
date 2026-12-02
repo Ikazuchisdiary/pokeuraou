@@ -340,6 +340,114 @@ def test_train_vpq_with_a_frozen_trunk_leaves_the_trunk_alone(reg, encoder, tmp_
         assert torch.equal(net.trunk.state_dict()[name], tensor), name
 
 
+def _small_run(tool, shards, data, out: Path, *extra: str) -> dict:
+    return tool.main(
+        [
+            "--shards",
+            str(shards),
+            "--data",
+            str(data),
+            "--out",
+            str(out),
+            "--epochs",
+            "4",
+            "--batch",
+            "8",
+            "--policy-batch",
+            "4",
+            "--lr",
+            "3e-3",
+            "--holdout",
+            "0.25",
+            "--device",
+            "cpu",
+            "--seed",
+            "2",
+            "--targets-cache",
+            str(out.parent / "targets.npz"),
+            *extra,
+        ]
+    )
+
+
+@pytest.mark.parametrize("average", ["ema", "swa"])
+def test_train_vpq_writes_the_averaged_weights(reg, encoder, requests, tmp_path, average):
+    tool = _tool()
+    shards = _shard(reg, encoder, tmp_path / "shards")
+    data = _dataset(reg, encoder, tmp_path / "data.npz")
+    plain = _small_run(tool, shards, data, tmp_path / "last.pt")
+    extra = ["--ema-decay", "0.5"] if average == "ema" else ["--swa-from", "0.5"]
+    got = _small_run(tool, shards, data, tmp_path / "avg.pt", "--average", average, *extra)
+    assert plain["averaged"] is None and "averaged" not in vpq.load_vpq(tmp_path / "last.pt").meta
+    # The same schedule: the epochs' scores agree, and only the weights written differ.
+    for a, b in zip(plain["history"], got["history"], strict=True):
+        assert abs(a["policyCE"] - b["policyCE"]) < 1e-6 and abs(a["valueLoss"] - b["valueLoss"]) < 1e-6
+    averaged = got["averaged"]
+    assert averaged["kind"] == average
+    for key in ("policyCE", "top8", "valueLoss", "valueAuc"):
+        assert key in averaged, (key, averaged)
+    assert np.isfinite(averaged["policyCE"]) and np.isfinite(averaged["valueLoss"])
+    if average == "swa":
+        assert averaged["swaFrom"] == 2 and averaged["swaEpochs"] == 3
+    else:
+        assert averaged["emaDecay"] == 0.5
+    net = vpq.load_vpq(tmp_path / "avg.pt")
+    assert net.meta["averaged"] == averaged
+    assert net.meta["args"]["average"] == average
+    last = vpq.load_vpq(tmp_path / "last.pt")
+    # The averaged weights are not the last epoch's, and the move table is not averaged.
+    own, theirs = net.state_dict(), last.state_dict()
+    moved = [k for k in own if k != "move_props" and not torch.equal(own[k], theirs[k])]
+    assert any(k.startswith("trunk.") for k in moved), moved
+    assert any(k.startswith("policy_head.") for k in moved), moved
+    assert torch.equal(own["move_props"], theirs["move_props"])
+    for v, l0, l1 in vpq.vp_outputs(net, list(requests), "cpu"):
+        assert np.isfinite(v) and np.isfinite(l0).all() and np.isfinite(l1).all()
+
+
+@pytest.mark.parametrize(
+    "extra", [("--average", "swa", "--swa-from", "1"), ("--average", "ema", "--ema-decay", "0")]
+)
+def test_a_degenerate_average_is_the_last_epochs_weights(reg, encoder, tmp_path, extra):
+    """The SWA of the last epoch alone, and an EMA that forgets at once (it moves after the last
+    optimiser step too), are both the plain run's last weights, bit for bit."""
+    tool = _tool()
+    shards = _shard(reg, encoder, tmp_path / "shards")
+    data = _dataset(reg, encoder, tmp_path / "data.npz")
+    _small_run(tool, shards, data, tmp_path / "last.pt")
+    got = _small_run(tool, shards, data, tmp_path / "avg.pt", *extra)
+    assert got["averaged"].get("swaEpochs", 1) == 1
+    own = vpq.load_vpq(tmp_path / "avg.pt").state_dict()
+    theirs = vpq.load_vpq(tmp_path / "last.pt").state_dict()
+    for k in own:
+        assert torch.equal(own[k], theirs[k]), k
+
+
+def test_train_vpq_takes_a_dropout(reg, encoder, tmp_path):
+    tool = _tool()
+    shards = _shard(reg, encoder, tmp_path / "shards", views=6)
+    data = _dataset(reg, encoder, tmp_path / "data.npz")
+    _small_run(tool, shards, data, tmp_path / "d.pt", "--epochs", "1", "--dropout", "0.15")
+    net = vpq.load_vpq(tmp_path / "d.pt")
+    assert net.value_config.dropout == 0.15 and net.trunk.config.dropout == 0.15
+    rates = [m.p for m in net.trunk.head if isinstance(m, torch.nn.Dropout)]
+    assert rates and all(r == 0.15 for r in rates)
+    # Without the flag a fresh trunk keeps ValueConfig's own.
+    _small_run(tool, shards, data, tmp_path / "plain.pt", "--epochs", "1")
+    assert vpq.load_vpq(tmp_path / "plain.pt").value_config.dropout == ValueConfig().dropout != 0.15
+
+
+@pytest.mark.parametrize("average", ["ema", "swa"])
+def test_an_average_needs_keep_last(tmp_path, average, capsys):
+    tool = _tool()
+    with pytest.raises(SystemExit):
+        tool.parse(
+            ["--shards", str(tmp_path), "--out", str(tmp_path / "x.pt")]
+            + ["--average", average, "--keep", "best"]
+        )
+    assert "--keep last" in capsys.readouterr().err
+
+
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs need a card")
 
 

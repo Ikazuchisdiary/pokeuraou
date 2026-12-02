@@ -22,6 +22,12 @@ each batch into a pinned buffer, one copy, one graph replay) and the policy batc
 replays; `--no-cuda-graph` runs every step eager. Each step is the value loss's backward, then
 the policy's, one clipping of every gradient and one optimiser step, in both loops.
 
+`--average ema|swa` (with `--keep last`) writes averaged weights in place of the last epoch's, by
+`value.train`'s rules: an EMA of the parameters after every optimiser step (`--ema-decay`), or the
+mean of the end-of-epoch parameters from epoch ``ceil(swa_from * epochs)`` (`--swa-from`). Both
+loops update the EMA in the same place, after the optimiser and the schedule, outside any graph.
+The averaged net's held-out scores go to ``meta["averaged"]``; the last epoch's stay in the history.
+
     python tools/train_vpq.py --shards <dir>/shards --data data/selfplay-mc-encoded.npz \\
         --init-value data/models/value-mc7.pt --out data/models/vpq-mc1.pt --epochs 30
 """
@@ -29,6 +35,7 @@ the policy's, one clipping of every gradient and one optimiser step, in both loo
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
@@ -193,6 +200,71 @@ def by_size(views: Any, index: np.ndarray, size: int, rng: np.random.Generator) 
     return out
 
 
+class WeightAverage:
+    """The EMA or the SWA of a VPQ's parameters (trunk, value head and policy branch), by
+    `value._Averages`' rules: EMA after every optimiser step, SWA as the running mean of the
+    end-of-epoch weights from epoch ``ceil(swa_from * epochs)`` (counted from 1). Float32, on the
+    net's device. Only floating-point parameters are averaged; buffers (the move table) and any
+    other state are taken from the live net when `state` builds the averaged state dict, so no
+    constant or integer tensor goes through an average. The nets hold LayerNorm, not BatchNorm:
+    there are no running statistics to recompute after averaging."""
+
+    def __init__(self, net: Any, kind: str, decay: float, swa_from: float, epochs: int) -> None:  # noqa: ANN401
+        import torch
+
+        if kind not in ("ema", "swa"):
+            raise ValueError(f"average {kind!r}")
+        self.kind = kind
+        self.decay = decay
+        self.swa_start = max(1, math.ceil(swa_from * epochs))
+        named = dict(net.named_parameters())
+        self.names = [k for k, p in named.items() if torch.is_floating_point(p)]
+        self.params = [named[k] for k in self.names]
+        self.ema = [p.detach().clone().float() for p in self.params] if kind == "ema" else None
+        self.swa: list | None = None
+        self.swa_n = 0
+
+    def step(self) -> None:
+        """After an optimiser step: the EMA moves toward the parameters (nothing for SWA)."""
+        import torch
+
+        if self.ema is None:
+            return
+        with torch.no_grad():
+            torch._foreach_mul_(self.ema, self.decay)  # noqa: SLF001
+            torch._foreach_add_(self.ema, [p.float() for p in self.params], alpha=1.0 - self.decay)  # noqa: SLF001
+
+    def epoch_end(self, epoch: int) -> None:
+        """After epoch `epoch` (from 1): the SWA takes in the weights from `swa_start` on."""
+        import torch
+
+        if self.kind != "swa" or epoch < self.swa_start:
+            return
+        with torch.no_grad():
+            if self.swa is None:
+                self.swa = [p.detach().clone().float() for p in self.params]
+            else:
+                n = self.swa_n
+                torch._foreach_mul_(self.swa, n / (n + 1))  # noqa: SLF001
+                torch._foreach_add_(self.swa, [p.float() for p in self.params], alpha=1.0 / (n + 1))  # noqa: SLF001
+        self.swa_n += 1
+
+    def state(self, net: Any) -> dict[str, Any]:  # noqa: ANN401
+        """`net`'s state dict with the averaged parameters in place of its own."""
+        averaged = self.ema if self.kind == "ema" else self.swa
+        if averaged is None:
+            raise RuntimeError(f"no epoch reached the SWA's start ({self.swa_start})")
+        out = {k: v.detach().clone() for k, v in net.state_dict().items()}
+        for name, tensor in zip(self.names, averaged, strict=True):
+            out[name] = tensor.to(out[name].dtype).clone()
+        return out
+
+    def describe(self) -> dict[str, Any]:
+        if self.kind == "ema":
+            return {"kind": "ema", "emaDecay": self.decay}
+        return {"kind": "swa", "swaFrom": self.swa_start, "swaEpochs": self.swa_n}
+
+
 # --------------------------------------------------------------------------------------
 
 
@@ -254,7 +326,37 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         "without --data), stopping after --patience epochs without one",
     )
     ap.add_argument("--patience", type=int, default=4)
-    return ap.parse_args(argv)
+    ap.add_argument(
+        "--average",
+        choices=("none", "ema", "swa"),
+        default="none",
+        help="write averaged weights (with --keep last): ema = a moving average after every "
+        "optimiser step, swa = the mean of the end-of-epoch weights from --swa-from on",
+    )
+    ap.add_argument("--ema-decay", type=float, default=0.999)
+    ap.add_argument(
+        "--swa-from",
+        type=float,
+        default=0.5,
+        help="the SWA averages the epochs from ceil(swa_from * epochs) (counted from 1)",
+    )
+    ap.add_argument(
+        "--dropout",
+        type=float,
+        default=None,
+        help="the value head's dropout (ValueConfig.dropout); otherwise the trunk's own "
+        "(a warm start's, or 0.4 fresh)",
+    )
+    args = ap.parse_args(argv)
+    if args.average != "none" and args.keep != "last":
+        ap.error("an average is of the weights the schedule ends on: --average needs --keep last")
+    if not 0.0 <= args.ema_decay < 1.0:
+        ap.error(f"--ema-decay {args.ema_decay}: in [0, 1)")
+    if not 0.0 < args.swa_from <= 1.0:
+        ap.error(f"--swa-from {args.swa_from}: in (0, 1]")
+    if args.dropout is not None and not 0.0 <= args.dropout < 1.0:
+        ap.error(f"--dropout {args.dropout}: in [0, 1)")
+    return args
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
@@ -299,6 +401,15 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
             value_config=ValueConfig(state_inputs=True, bind_inputs=True),
             seed=args.seed,
         )
+    if args.dropout is not None:
+        # The trunk's record and its head's Dropout modules (built from the record) alike; a
+        # trunk regrown below for the aux heads is built from the same record.
+        net.value_config.dropout = args.dropout
+        if net.trunk.config is not net.value_config:
+            net.trunk.config.dropout = args.dropout
+        for module in net.trunk.head:
+            if isinstance(module, torch.nn.Dropout):
+                module.p = args.dropout
     if args.aux_weight > 0 or args.aux_targets:
         # The trunk's training heads: built fresh beside its weights (a saved net drops them).
         from pokeuraou.value import build
@@ -356,6 +467,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     # The epoch's policy batches, the next one's place, the step's number in the epoch, and the
     # policy's summed loss (on the card, read once an epoch).
     state: dict[str, Any] = {"batches": [], "at": 0, "step": 0, "sum": None, "n": 0}
+    average = (
+        None
+        if args.average == "none"
+        else WeightAverage(net, args.average, args.ema_decay, args.swa_from, args.epochs)
+    )
 
     def policy_step() -> None:
         """One policy batch: its weighted loss's gradients added to those the step holds."""
@@ -372,6 +488,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         optimiser.step()
         schedule.step()
+        if average is not None:
+            average.step()
 
     def value_loss(index: np.ndarray) -> Any:  # noqa: ANN401
         batch = dataset.tensors(index, device)
@@ -447,6 +565,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
             }
         )
         history.append(report)
+        if average is not None:
+            average.epoch_end(epoch + 1)
         log(
             f"epoch {epoch + 1}/{args.epochs}: train value {report['trainValue']:.4f} policy "
             f"{report['trainPolicy']:.4f} ({state['n']} policy steps) | held policy CE "
@@ -475,6 +595,20 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     if best is not None:
         net.load_state_dict(best)
         log(f"kept the best epoch's weights (held-out {best_score:.5f})")
+    averaged: dict[str, Any] | None = None
+    if average is not None:
+        net.load_state_dict(average.state(net))
+        averaged = average.describe() | evaluate(net, views, targets, p_val, dataset, v_val, args, device)
+        log(
+            f"averaged ({averaged['kind']}) weights: held policy CE {averaged['policyCE']:.4f} "
+            f"top8 {averaged['top8']:.3f}"
+            + (
+                f" value logloss {averaged['valueLoss']:.4f} AUC {averaged['valueAuc']:.4f}"
+                if "valueLoss" in averaged
+                else ""
+            )
+            + (f" (last epoch: policy CE {history[-1]['policyCE']:.4f})" if history else "")
+        )
     net = net.cpu()
     if args.aux_weight > 0 or args.aux_targets:
         net.value_config.aux_weight, net.value_config.aux_targets = 0.0, ""
@@ -482,9 +616,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         "history": history,
     }
+    if averaged is not None:
+        meta["averaged"] = averaged
     vpq.save_vpq(args.out, net, encoder, meta=meta)
     log(f"wrote {args.out}")
-    return {"history": history, "out": str(args.out)}
+    return {"history": history, "averaged": averaged, "out": str(args.out)}
 
 
 def _graph_runner(  # noqa: PLR0913
