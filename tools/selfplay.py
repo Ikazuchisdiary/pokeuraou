@@ -12,6 +12,10 @@ the deepening, depth 2, the bench drop, the recorded rankings).
 
     uv run python tools/selfplay.py --pool regmc-matchupweb --inference HOST:PORT --q-arm q \\
         --rank-leaf --rust-config worker-config.json
+
+`--sm` (Milestone 2B-1) writes M-SM self-play's config instead: each move an M-SM read per side,
+its menus and priors by the server's VPQ arm (`--vp-arm`), no Q and no rank fill, the budget
+KataGo's playout cap (`rustworker.add_sm_flags`).
 """
 
 from __future__ import annotations
@@ -139,6 +143,18 @@ def build_leaf(args: argparse.Namespace, reg: Regulation) -> tuple[Any, str]:
     return evaluate, leaf_label
 
 
+def connect_vp(args: argparse.Namespace, reg: Regulation) -> Any:  # noqa: ANN401
+    """M-SM self-play's VPQ arm on the server (`vpq.RemoteVP`), echoed."""
+    from pokeuraou import vpq
+    from pokeuraou.encode import Encoder
+
+    vp = vpq.RemoteVP(args.inference, args.vp_arm, Encoder(reg))
+    print(f"  VPQ: the {args.vp_arm} arm on {args.inference} = {vp.describe()} "
+          f"(M-SM self-play, full {args.sm_full_sims} / fast {args.sm_fast_sims} simulations, "
+          f"p_full {args.sm_p_full})", file=sys.stderr)
+    return vp
+
+
 def write_config(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
     """The Rust worker's config for these flags, written once."""
     from pokeuraou.pool import load_pool
@@ -150,7 +166,9 @@ def write_config(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
     if refused:
         ap.error(f"the Rust worker does not play {', '.join(refused)}")
     evaluate, leaf_label = build_leaf(args, reg)
-    q_record = _install_q(args, reg, ap)
+    sm = rustworker.sm_on(args)
+    q_record = {} if sm else _install_q(args, reg, ap)
+    vp = connect_vp(args, reg) if sm else None
     pairs = pool_pairs(pool, args.pairs_with, args.pairs_no_mirror, ap.error)
     print(pool.summary(), file=sys.stderr)
     if pairs is not None:
@@ -160,13 +178,13 @@ def write_config(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
         f"pool vs pool / {reg.meta.format_id} / search {args.limit}x{args.limit} / "
         f"leaf {leaf_label} / selection solved "
         f"(eps={args.explore_epsilon}, T={args.explore_temperature}) / bench hidden / "
-        f"leaf ranking, fill {args.rank_fill}",
+        + ("M-SM, menus and priors by the VPQ arm" if sm else f"leaf ranking, fill {args.rank_fill}"),
         file=sys.stderr,
     )
     out = args.out or selfplay_dir() / f"pool-{pool.id}-seed{args.seed}.jsonl"
     store = args.selection_store or out.parent / "selection-solved"
     rustworker.write_config(
-        rustworker.build_config(args, pool, evaluate, leaf_label, q_record, pairs, store),
+        rustworker.build_config(args, pool, evaluate, leaf_label, q_record, pairs, store, vp=vp),
         args.rust_config,
     )
     print(f"  rust worker config -> {args.rust_config}", file=sys.stderr)
@@ -195,6 +213,13 @@ def main() -> None:
         help="which named arm on the server to score with",
     )
     qrank.add_q_flags(ap)
+    rustworker.add_sm_flags(ap)
+    ap.add_argument(
+        "--vp-arm",
+        default=rustworker.SM_VP_ARM,
+        help="with --sm: the VPQ arm on the server whose policy ranks and expands M-SM's menus "
+        f"(default {rustworker.SM_VP_ARM})",
+    )
     add_bench_flags(ap)
     ap.add_argument(
         "--out",

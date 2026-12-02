@@ -70,6 +70,8 @@ def refused(record: dict[str, Any]) -> str | None:
         return f"depth {record['depth']} の解き直しは未対応"
     if record.get("knockouts"):
         return "knockouts の解き直しは未対応"
+    if record.get("sm") is not None:
+        return "M-SM 自己対戦（sm）の局の解き直しは未対応"
     for key in ("rankView", "rankFill"):
         got = record.get(key)
         if got is not None and len(set(got)) != 1:

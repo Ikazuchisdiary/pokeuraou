@@ -108,6 +108,7 @@ use std::time::Instant;
 #[path = "smmcts.rs"]
 mod sm;
 pub use sm::{sm_run, sm_start};
+pub(crate) use sm::sm_decide;
 
 /// `deepen.GAP_FLOOR`.
 const GAP_FLOOR: f64 = 1e-3;
@@ -2934,6 +2935,23 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
 
 /// `deepenStart`, or with `with_sm` `smStart` (M-SM below the same root).
 fn start_with(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value, with_sm: bool) -> Result<Value, Value> {
+    let mut read = make_read(reg, encoder, value, with_sm)?;
+    let id = NEXT.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    });
+    let mut answer = if with_sm { sm::first_snapshot(&mut read) } else { read.snapshot(true) };
+    answer["id"] = json!(id);
+    READS.with(|reads| reads.borrow_mut().insert(id, read));
+    STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(answer)
+}
+
+/// A read as `deepenStart` (or with `with_sm` `smStart`) begins it: the root filled and solved,
+/// its position kept under `root_id` (`held::drop_kept` lets it go). Not held in `READS`: the
+/// caller holds it (`start_with`, or Milestone 2B-1's self-play read, `sm::sm_decide`).
+fn make_read(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value, with_sm: bool) -> Result<Read, Value> {
     let fault = |e: String| json!({ "fault": e });
     let node = value;
     if node["netScoresEnds"].as_bool().unwrap_or(false) {
@@ -3129,16 +3147,7 @@ fn start_with(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value, with_s
     }
     read.elapsed = started.elapsed();
     read.root_id = root_kept.take();
-    let id = NEXT.with(|next| {
-        let id = next.get();
-        next.set(id + 1);
-        id
-    });
-    let mut answer = if with_sm { sm::first_snapshot(&mut read) } else { read.snapshot(true) };
-    answer["id"] = json!(id);
-    READS.with(|reads| reads.borrow_mut().insert(id, read));
-    STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(answer)
+    Ok(read)
 }
 
 /// `deepenStart`.

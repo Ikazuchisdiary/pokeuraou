@@ -56,7 +56,11 @@ def config_command(
     args: argparse.Namespace, inference: str, out_dir: Path, extra: list[str]
 ) -> list[str]:
     """`tools/selfplay.py`'s command line for this run's flags (it writes the workers' config).
-    `--out` places the default selection store, `selection-solved/` beside the games."""
+    `--out` places the default selection store, `selection-solved/` beside the games. Without
+    `--value` the leaf is the VPQ arm's value head (`--vp-model`)."""
+    from pokeuraou import rustworker
+
+    leaf_arm = "value" if args.value else rustworker.SM_VP_ARM
     return [
         sys.executable, str(ROOT / "tools" / "selfplay.py"),
         "--seed", str(args.seed),
@@ -64,8 +68,10 @@ def config_command(
         "--pool", args.pool,
         *bench_argv(args.hide_bench),
         "--out", str(out_dir / "games-worker0.jsonl"),
-        "--inference", inference, "--inference-arm", "value",
+        "--inference", inference, "--inference-arm", leaf_arm,
         *(["--q-arm", "q"] if args.q_model else []),
+        *(["--vp-arm", rustworker.SM_VP_ARM] if args.vp_model else []),
+        *rustworker.sm_argv(args),
         *extra,
     ]
 
@@ -87,6 +93,16 @@ def main() -> None:
                     "when the workers rank by the default Q -- with --rank-leaf after -- and "
                     "no --rank-fill, q-nocover is what M-C generation plays (IKA-338) -- and "
                     "a stop if that file is not there")
+    ap.add_argument(
+        "--vp-model",
+        default=None,
+        help="a VPQ net (`vpq.save_vpq`, Milestone 2A-1): the servers load it as the VPQ arm "
+        "`vpq` (its policy and its value head). With --sm it ranks and expands M-SM's menus; "
+        "without --value its value head is the leaf too.",
+    )
+    from pokeuraou.rustworker import add_sm_flags
+
+    add_sm_flags(ap)
     ap.add_argument("--device", default="cuda", choices=("cpu", "cuda"))
     # 24, swept on the board against 48 with the same model on both sides: -1.3 [-3.7,
     # +1.1] at 2.03x the speed, while 16 is -5.6 and 12 is -7.5. Only 24 sits inside the
@@ -204,9 +220,12 @@ def main() -> None:
     )
     args = ap.parse_args()
     require_bench(args)
-    if not args.served or not args.value:
+    if not args.served or not (args.value or args.vp_model):
         # IKA-458 stage 3.7: the Rust worker scores its leaves on the inference servers only.
-        ap.error("the workers play the leaf of the inference servers: pass --served and --value")
+        ap.error("the workers play the leaf of the inference servers: pass --served and --value "
+                 "(or --vp-model, whose value head is then the leaf)")
+    if args.sm and not args.vp_model:
+        ap.error("--sm ranks and expands M-SM's menus by a VPQ arm: pass --vp-model")
     if args.workers is None:
         # Swept on the board, width 16 against 48, startup discarded, one machine, back to
         # back:
@@ -233,7 +252,7 @@ def main() -> None:
     )
 
     extra = args.rest[1:] if args.rest and args.rest[0] == "--" else args.rest
-    if args.q_model is None:
+    if args.q_model is None and not args.sm:
         from pokeuraou import qrank
 
         # IKA-338: M-C generation ranks its leaf-ranked menus by the default Q unless the
@@ -282,14 +301,17 @@ def main() -> None:
                 errors = (server_log / f"inference{index}.log").open("w", encoding="utf-8")
                 if args.device != "cuda":
                     raise SystemExit("the inference server is the Rust one and needs CUDA (IKA-460)")
-                # IKA-461: the value arm and the Q arm both in the Rust server.
+                # IKA-461: the value arm and the Q arm both in the Rust server (and the VPQ arm,
+                # Milestone 2B-1).
                 from pokeuraou.rustnet import server_command
+                from pokeuraou.rustworker import SM_VP_ARM
 
                 command = server_command(
                     pool_regulation,
-                    {"value": [args.value]},
+                    {"value": [args.value]} if args.value else {},
                     {"q": args.q_model} if args.q_model else {},
                     out_dir,
+                    vpq_arms={SM_VP_ARM: [args.vp_model]} if args.vp_model else None,
                 )
                 process = subprocess.Popen(  # noqa: S603
                     command, env=env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=errors, text=True,
@@ -332,10 +354,12 @@ def main() -> None:
         runmanifest.write_manifest(out_dir, runmanifest.build_manifest(
             "generation", sys.argv,
             pool=args.pool, seed=args.seed, games=args.games,
-            value_models=[args.value],
+            value_models=[args.value] if args.value else [],
             q_models={"q": str(args.q_model)} if args.q_model else None,
             extra={"firstGame": args.first_game, "limit": args.limit,
-                   "workers": args.workers, "servers": args.servers, "rest": list(extra)},
+                   "workers": args.workers, "servers": args.servers, "rest": list(extra),
+                   **({"vpModel": str(args.vp_model)} if args.vp_model else {}),
+                   **({"sm": rustworker.sm_argv(args)} if args.sm else {})},
         ))
 
         def build(worker: int, address: str) -> list[str]:
@@ -356,8 +380,10 @@ def main() -> None:
             f"generation: {args.workers} workers sharing {args.games} games "
             f"({numbers.start}..{numbers.stop - 1}) -> {out_dir}\n"
             f"  run seed {args.seed}, search {args.limit}, "
-            f"leaf {args.value or 'hp-share'} on {args.device}, "
+            f"leaf {args.value or args.vp_model} on {args.device}, "
             f"{'Q ' + Path(args.q_model).name + ', ' if args.q_model else ''}"
+            f"{'VPQ ' + Path(args.vp_model).name + ', ' if args.vp_model else ''}"
+            f"{'M-SM self-play (' + ' '.join(rustworker.sm_argv(args)[1:]) + '), ' if args.sm else ''}"
             "bench hidden"
             f"\n  worker failures: stop after "
             f"{'none (never)' if max_failures is None else max_failures} "

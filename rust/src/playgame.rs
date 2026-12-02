@@ -74,6 +74,9 @@ impl KeyedRng {
     const MOVE_CHANCE: u64 = 3;
     const PHASE_POLICY: u64 = 4;
     const PHASE_CHANCE: u64 = 5;
+    /// Milestone 2B-1: M-SM self-play's playout-cap draw of a turn and its reads' tree seeds.
+    const SM_PCAP: u64 = 6;
+    const SM_SEED: u64 = 7;
 
     fn from_json(value: &Value) -> Result<Option<KeyedRng>, String> {
         match value.get("keyed").filter(|k| !k.is_null()) {
@@ -109,6 +112,116 @@ impl KeyedRng {
             chance: self.stream(&[Self::PHASE_CHANCE, turn, k]),
         }
     }
+
+    /// Milestone 2B-1: turn `turn`'s playout-cap draw, uniform on [0, 1) (`[S, G, 6, t]`): the
+    /// turn is a full search when it falls below `pFull`. Its own stream, so no other draw moves.
+    pub(crate) fn pcap_draw(&self, turn: u64) -> f64 {
+        self.stream(&[Self::SM_PCAP, turn]).next_double()
+    }
+
+    /// Milestone 2B-1: the seed of side `side`'s M-SM tree at turn `turn` (`[S, G, 7, t, s]`).
+    pub(crate) fn sm_seed(&self, turn: u64, side: u64) -> u64 {
+        self.stream(&[Self::SM_SEED, turn, side]).next_u64()
+    }
+}
+
+/// Milestone 2B-1: M-SM self-play (`node.sm`): each move node is an M-SM read per side
+/// (`deepen::sm_decide`), the side's root equilibrium the strategy it plays, its budget the
+/// playout cap's (KataGo's playout cap randomization): a turn is a full search (`fullSims`
+/// simulations) with probability `pFull`, else a fast one (`fastSims`), drawn once a turn for
+/// both sides from the keyed stream `[S, G, 6, t]`. A full search's turn records each side's
+/// root menu, strategy, losses and value (`policyTarget`) when `recordPolicy` is on.
+///
+/// ```text
+/// "sm": { "enabled": true, "fullSims": 512, "fastSims": 64, "pFull": 0.25, "recordPolicy": true,
+///         "key": { "seed": S, "game": G },        // the streams' key (a board's `keyed` wins)
+///         ...smStart's `sm` keys: "prior": "vp", "vpServer", "vpProperties", "vpTemp", "batch",
+///            "infoSet", "isAlign", "anchorQ", ... }
+/// ```
+///
+/// The root's menus are the node's own two (`menus_core` by the Q, or by the vp prior's logits,
+/// `qmenus::vp_menus`), read over the other side's completions as `belief_solve` reads them.
+/// Where neither side has a bench left unseen (both completions the node itself) one read of
+/// side 0 answers both sides (`shared`). A turn where each side has one action is not searched:
+/// the depth-1 node answers it, and it is a fast turn.
+pub(crate) struct SmPlay {
+    full_sims: u64,
+    fast_sims: u64,
+    p_full: f64,
+    record_policy: bool,
+    key: KeyedRng,
+    /// The vp prior's server and whether its arrays carry the port's features (None: the Q's).
+    vp: Option<(crate::served::Server, bool)>,
+    /// `smStart`'s `sm` (every key not the playout cap's), the tree's seed set per read.
+    settings: Value,
+}
+
+impl SmPlay {
+    /// The node's `sm`, or None where it is absent, null or `enabled: false`.
+    fn of(node: &Value, keyed: Option<KeyedRng>) -> Result<Option<SmPlay>, String> {
+        let Some(sm) = node.get("sm").filter(|s| !s.is_null()) else { return Ok(None) };
+        if !sm.is_object() {
+            return Err("sm is an object".into());
+        }
+        if sm.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return Ok(None);
+        }
+        let count = |key: &str, default: u64| -> Result<u64, String> {
+            match sm.get(key).filter(|v| !v.is_null()) {
+                None => Ok(default),
+                Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("sm's {key} is a positive count")),
+            }
+        };
+        let p_full = match sm.get("pFull").filter(|v| !v.is_null()) {
+            None => 0.25,
+            Some(v) => v.as_f64().filter(|p| (0.0..=1.0).contains(p)).ok_or("sm's pFull is in [0, 1]")?,
+        };
+        let key = match (keyed, sm.get("key").filter(|k| !k.is_null())) {
+            (Some(k), _) => k,
+            (None, Some(k)) => KeyedRng {
+                seed: k["seed"].as_u64().ok_or("sm's key without a seed")?,
+                game: k["game"].as_u64().ok_or("sm's key without a game")?,
+            },
+            (None, None) => return Err("sm without a key (its playout cap's streams)".into()),
+        };
+        let vp = match sm.get("prior").and_then(Value::as_str) {
+            Some("vp") => Some((
+                crate::served::Server::from_json(sm.get("vpServer").unwrap_or(&Value::Null))
+                    .map_err(|e| format!("sm's vp prior needs a vpServer: {e}"))?,
+                sm.get("vpProperties").and_then(Value::as_bool).unwrap_or(true),
+            )),
+            _ => None,
+        };
+        let mut settings = sm.clone();
+        if let Some(map) = settings.as_object_mut() {
+            for k in ["enabled", "fullSims", "fastSims", "pFull", "recordPolicy", "key"] {
+                map.remove(k);
+            }
+        }
+        Ok(Some(SmPlay {
+            full_sims: count("fullSims", 512)?,
+            fast_sims: count("fastSims", 64)?,
+            p_full,
+            record_policy: sm.get("recordPolicy").and_then(Value::as_bool).unwrap_or(true),
+            key,
+            vp,
+            settings,
+        }))
+    }
+
+    /// Whether turn `turn` is a full search.
+    fn full(&self, turn: u64) -> bool {
+        self.key.pcap_draw(turn) < self.p_full
+    }
+}
+
+/// What an M-SM decision adds to its step (`Decided::sm`).
+struct SmDone {
+    full: bool,
+    /// `policyTarget` (a full turn with `recordPolicy`).
+    target: Option<Value>,
+    /// The event's `sm`: the reads' counts.
+    stats: Value,
 }
 
 /// A position's turn as a stream's key (a turn is never negative).
@@ -293,12 +406,26 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
     let hidden = context.hidden.as_ref().ok_or_else(|| fault("playGame without a hidden bench".into()))?;
     // IKA-458 stage 3.7 (boards): `nodes` is each side's own node -- its leaf, its Q, its executable
     // -- where the two arms of a board differ; `node` is the one both sides share.
-    let bases: [Value; 2] = match value.get("nodes").and_then(Value::as_array) {
+    let mut bases: [Value; 2] = match value.get("nodes").and_then(Value::as_array) {
         Some(list) if list.len() == 2 => [list[0].clone(), list[1].clone()],
         Some(_) => return Err(fault("playGame: `nodes` is not two nodes".into())),
         None => [value["node"].clone(), value["node"].clone()],
     };
+    // Milestone 2B-1: M-SM self-play's settings, read off the node and kept out of its requests
+    // (a node without `sm` is the node it was).
+    let sm = SmPlay::of(&bases[0], keyed).map_err(fault)?;
+    if bases[0].get("sm") != bases[1].get("sm") {
+        return Err(fault("playGame: the two nodes' sm differ".into()));
+    }
+    for base in bases.iter_mut() {
+        if let Some(map) = base.as_object_mut() {
+            map.remove("sm");
+        }
+    }
     let joint = bases[0] == bases[1] && bases[0].get("binary").is_none_or(Value::is_null);
+    if sm.is_some() && !joint {
+        return Err(fault("playGame: M-SM self-play plays one node for both sides".into()));
+    }
     let sides = [SideNode::of(&bases[0])?, SideNode::of(&bases[1])?];
     let args = MenusArgs::from_json(&bases[0])?;
     let exact = Budget::from_json(&value["exactBudget"]);
@@ -327,7 +454,11 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
             break;
         }
         crate::held::forget_kept();
-        let deciding = if joint { Deciding::Joint(&args, &bases[0]) } else { Deciding::Sides(&sides) };
+        let deciding = match &sm {
+            Some(sm) => Deciding::Sm(&args, &bases[0], sm),
+            None if joint => Deciding::Joint(&args, &bases[0]),
+            None => Deciding::Sides(&sides),
+        };
         let draws = match keyed {
             None => StepDraws::One(&mut rng),
             Some(k) => {
@@ -522,10 +653,11 @@ fn one_step(
         }
     }
     let started = Instant::now();
-    let Decided { kept, own_strategy, own_value, foe_strategy, foe_value, mut answer, foe_answer, notes, used, side_seconds, q_shape } =
+    let Decided { kept, own_strategy, own_value, foe_strategy, foe_value, mut answer, foe_answer, notes, used, side_seconds, q_shape, sm } =
         match deciding {
             Deciding::Joint(args, base) => decide_joint(reg, encoder, args, base, pos, [lists[0], lists[1]], aivat.is_some())?,
             Deciding::Sides(sides) => decide_sides(reg, encoder, sides, pos, [lists[0], lists[1]], aivat.is_some())?,
+            Deciding::Sm(args, base, play) => decide_sm(reg, encoder, args, base, play, pos, [lists[0], lists[1]])?,
         };
     let seconds = started.elapsed().as_secs_f64();
     lap(2, &mut lapped);
@@ -623,6 +755,13 @@ fn one_step(
     if rank_views.iter().any(|v| !v.is_null()) {
         decision["rankViews"] = Value::Array(rank_views);
     }
+    // Milestone 2B-1: only under M-SM self-play, so a record without it is written as before.
+    if let Some(done) = &sm {
+        decision["fullSearch"] = json!(done.full);
+        if let Some(target) = &done.target {
+            decision["policyTarget"] = target.clone();
+        }
+    }
     let hidden = json!([hidden_slots(lists[0]), hidden_slots(lists[1])]);
     let mut event = json!({
         "kind": "move",
@@ -643,6 +782,9 @@ fn one_step(
     }
     if let Some(chain) = &advanced.chain {
         event["chain"] = chain.to_json();
+    }
+    if let Some(done) = sm {
+        event["sm"] = done.stats;
     }
     if let (StepDraws::One(rng), Some(moved)) = (draws, one) {
         *rng = moved;
@@ -766,6 +908,8 @@ impl SideNode {
 enum Deciding<'a> {
     Joint(&'a MenusArgs, &'a Value),
     Sides(&'a [SideNode; 2]),
+    /// Milestone 2B-1: one node for both sides, each side an M-SM read.
+    Sm(&'a MenusArgs, &'a Value, &'a SmPlay),
 }
 
 /// A move node's menus, both strategies and values, and what the caller records of the node.
@@ -783,6 +927,8 @@ struct Decided {
     /// With AIVAT: each side's node's two menus (the rows and columns of its matrices) and the
     /// sides whose completions were its jobs. None without AIVAT.
     q_shape: Option<[([Vec<String>; 2], [bool; 2]); 2]>,
+    /// Milestone 2B-1: what an M-SM decision adds (None off M-SM self-play).
+    sm: Option<SmDone>,
 }
 
 fn checked(answer: &Value, mega_from_slots: bool) -> Result<(), Handoff> {
@@ -835,6 +981,7 @@ fn decide_joint(
         used: node.used,
         side_seconds: [0.0, 0.0],
         q_shape,
+        sm: None,
     })
 }
 
@@ -941,6 +1088,137 @@ fn decide_sides(
         used,
         side_seconds,
         q_shape: q_shape.try_into().ok(),
+        sm: None,
+    })
+}
+
+/// A menu as `deepenStart` reads one (`Act` codes).
+fn codes_of(list: &[legal::SideAct]) -> Value {
+    Value::Array(list.iter().map(|a| Value::Array(a.iter().map(legal::Act::to_json).collect())).collect())
+}
+
+/// One side's `policyTarget` entry: its root menu (choice texts), strategy, losses and value.
+fn target_of(menu: &[legal::SideAct], strategy: &[f64], regret: &[f64], value: f64) -> Value {
+    json!({ "choices": choices(menu), "strategy": strategy, "regret": regret, "value": value })
+}
+
+/// Milestone 2B-1: `play_game`'s node under M-SM self-play (`SmPlay`). The node's two menus are
+/// built as the depth-1 node builds them (by the vp prior's logits where it is the prior), then
+/// each side reads its own Bayesian root over the other side's completions with M-SM for the
+/// turn's playout cap (`deepen::sm_decide`, in this process); where both completions are the
+/// node itself one read of side 0 answers both (side 1's strategy its reply, its value the
+/// game's turned over). The strategies played are the roots' equilibria. A turn where each side
+/// has one action is the depth-1 node's (no read, a fast turn).
+#[allow(clippy::too_many_arguments)]
+fn decide_sm(
+    reg: &Reg,
+    encoder: &Encoder,
+    args: &MenusArgs,
+    base: &Value,
+    play: &SmPlay,
+    pos: &Position,
+    lists: [&Vec<Item>; 2],
+) -> Result<Decided, Handoff> {
+    let node = node_of(base, pos, lists);
+    let views = [&node.views[0], &node.views[1]];
+    let got = match &play.vp {
+        Some((server, properties)) => {
+            crate::qmenus::vp_menus(reg, encoder, args.rules, *properties, server, pos, views, node.same, args.widths)
+        }
+        None => menus_core(reg, encoder, args, pos, views, node.same),
+    }
+    .map_err(|failed| Handoff::of(format!("menus: {failed}")))?;
+    let kept = got.1.clone();
+    if kept[0].is_empty() || kept[1].is_empty() {
+        return Err(Handoff::of("a menu is empty"));
+    }
+    let turn = turn_key(pos);
+    if kept[0].len() == 1 && kept[1].len() == 1 {
+        // Nothing to choose: the depth-1 node's values, no read.
+        let answer = move_node_over(reg, encoder, got, node.asked);
+        checked(&answer, args.rules.mega_from_slots)?;
+        let (own_strategy, own_value) = solved_side(&answer, 0).map_err(Handoff::of)?;
+        let (foe_strategy, foe_value) = solved_side(&answer, 1).map_err(Handoff::of)?;
+        let notes = answer["unmodelled"].clone();
+        return Ok(Decided {
+            kept,
+            own_strategy,
+            own_value,
+            foe_strategy,
+            foe_value,
+            answer,
+            foe_answer: None,
+            notes,
+            used: node.used,
+            side_seconds: [0.0, 0.0],
+            q_shape: None,
+            sm: Some(SmDone { full: false, target: None, stats: json!({ "full": false, "trivial": true }) }),
+        });
+    }
+    let full = play.full(turn);
+    let sims = if full { play.full_sims } else { play.fast_sims };
+    let readers: &[usize] = if node.same { &[0] } else { &[0, 1] };
+    let mut roots = Vec::with_capacity(readers.len());
+    let mut notes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let started = Instant::now();
+    for &s in readers {
+        let mut start = node.asked.clone();
+        start["kind"] = json!("smStart");
+        start["side"] = json!(s);
+        start["menus"] = json!([codes_of(&kept[0]), codes_of(&kept[1])]);
+        start["weights"] = json!(lists[1 - s].iter().map(|i| i.weight).collect::<Vec<_>>());
+        start["outside"] = Value::Null;
+        let mut settings = play.settings.clone();
+        settings["seed"] = json!(play.key.sm_seed(turn, s as u64));
+        start["sm"] = settings;
+        let root = crate::deepen::sm_decide(reg, encoder, &start, sims).map_err(|failed| Handoff::of(format!("sm: {failed}")))?;
+        let same_menu = |a: &[legal::SideAct], b: &[legal::SideAct]| choices(a) == choices(b);
+        if !same_menu(&root.own, &kept[s]) || !same_menu(&root.other, &kept[1 - s]) {
+            return Err(Handoff::of("sm: the read's root menus are not the node's"));
+        }
+        notes.extend(root.notes.iter().cloned());
+        roots.push(root);
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    let own = &roots[0];
+    let shared = roots.len() == 1;
+    let own_strategy = own.x.clone();
+    let own_value = own.value;
+    let (foe_strategy, foe_value, foe_target) = if shared {
+        // One open read: side 1 plays its reply; its value is side 0's turned over (side 1's
+        // price is side 0's win probability negated), its losses the read's column losses.
+        (own.ys[0].clone(), -own.value, target_of(&kept[1], &own.ys[0], &own.col_regret[0], 1.0 - own.value))
+    } else {
+        let foe = &roots[1];
+        (foe.x.clone(), foe.value, target_of(&kept[1], &foe.x, &foe.row_regret, foe.own_value()))
+    };
+    let target = (full && play.record_policy).then(|| {
+        json!({
+            "side0": target_of(&kept[0], &own.x, &own.row_regret, own.own_value()),
+            "side1": foe_target,
+            "shared": shared,
+        })
+    });
+    let stats = json!({
+        "full": full,
+        "shared": shared,
+        "simsAsked": sims,
+        "seconds": seconds,
+        "reads": roots.iter().map(|r| r.stats.clone()).collect::<Vec<_>>(),
+    });
+    Ok(Decided {
+        kept,
+        own_strategy,
+        own_value,
+        foe_strategy,
+        foe_value,
+        answer: json!({}),
+        foe_answer: None,
+        notes: json!(notes),
+        used: node.used,
+        side_seconds: [0.0, 0.0],
+        q_shape: None,
+        sm: Some(SmDone { full, target, stats }),
     })
 }
 
@@ -989,6 +1267,77 @@ mod tests {
         // The control: another game's streams are other streams.
         let other = KeyedRng { seed: 77, game: 13 };
         assert_ne!(first(&other.move_draws(5).chance), first(&keyed.move_draws(5).chance));
+    }
+
+    /// Milestone 2B-1: the playout cap's draw of a turn is its own stream: the same key and turn
+    /// draw the same, every turn's draw and tree seeds are other numbers than the move and
+    /// phase streams', and the full turns' share is `pFull` (2,000 turns at 0.25: 4.5 standard
+    /// deviations is 0.0436). The control: another game draws another sequence.
+    #[test]
+    fn the_playout_cap_draws_its_own_stream_at_p_full() {
+        let keyed = KeyedRng { seed: 4581, game: 7 };
+        let play = |key: KeyedRng| SmPlay::of(&json!({ "sm": { "pFull": 0.25, "key": { "seed": key.seed, "game": key.game } } }), None).unwrap().unwrap();
+        let sm = play(keyed);
+        let first = |rng: &Pcg64| rng.clone().next_double();
+        let mut others = Vec::new();
+        for turn in 0..40 {
+            assert_eq!(keyed.pcap_draw(turn), keyed.pcap_draw(turn));
+            assert_eq!(keyed.sm_seed(turn, 0), keyed.sm_seed(turn, 0));
+            assert_ne!(keyed.sm_seed(turn, 0), keyed.sm_seed(turn, 1));
+            let moved = keyed.move_draws(turn);
+            others.extend([first(&moved.policy[0]), first(&moved.policy[1]), first(&moved.chance)]);
+            let phase = keyed.phase_draws(turn, 0);
+            others.extend([first(&phase.policy[0]), first(&phase.chance)]);
+        }
+        for turn in 0..40 {
+            assert!(!others.contains(&keyed.pcap_draw(turn)), "the playout cap reused a stream");
+        }
+        let fulls: Vec<bool> = (0..2000).map(|t| sm.full(t)).collect();
+        let share = fulls.iter().filter(|f| **f).count() as f64 / fulls.len() as f64;
+        assert!((share - 0.25).abs() < 0.0436, "{share}");
+        assert_eq!(fulls, (0..2000).map(|t| play(keyed).full(t)).collect::<Vec<_>>());
+        let other = play(KeyedRng { seed: 4581, game: 8 });
+        assert_ne!(fulls, (0..2000).map(|t| other.full(t)).collect::<Vec<_>>());
+        // pFull 0 and 1 are never and always.
+        let never = SmPlay::of(&json!({ "sm": { "pFull": 0.0, "key": { "seed": 1, "game": 2 } } }), None).unwrap().unwrap();
+        let always = SmPlay::of(&json!({ "sm": { "pFull": 1.0, "key": { "seed": 1, "game": 2 } } }), None).unwrap().unwrap();
+        assert!((0..200).all(|t| !never.full(t) && always.full(t)));
+    }
+
+    /// Milestone 2B-1: `sm` is read only where it is given and enabled; its playout cap's keys
+    /// stay out of `smStart`'s settings; a board's `keyed` is the key; a bad value is refused.
+    #[test]
+    fn sm_is_read_only_when_given_and_enabled() {
+        assert!(SmPlay::of(&json!({}), None).unwrap().is_none());
+        assert!(SmPlay::of(&json!({ "sm": null }), None).unwrap().is_none());
+        assert!(SmPlay::of(&json!({ "sm": { "enabled": false } }), None).unwrap().is_none());
+        let sm = SmPlay::of(
+            &json!({ "sm": { "enabled": true, "fullSims": 8, "fastSims": 4, "pFull": 0.5, "recordPolicy": false,
+                             "key": { "seed": 3, "game": 9 }, "batch": 4, "infoSet": true, "vpTemp": 0.5 } }),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((sm.full_sims, sm.fast_sims, sm.p_full, sm.record_policy), (8, 4, 0.5, false));
+        assert_eq!(sm.key, KeyedRng { seed: 3, game: 9 });
+        assert_eq!(sm.settings, json!({ "batch": 4, "infoSet": true, "vpTemp": 0.5 }));
+        assert!(sm.vp.is_none());
+        let defaults = SmPlay::of(&json!({ "sm": { "key": { "seed": 3, "game": 9 } } }), None).unwrap().unwrap();
+        assert_eq!((defaults.full_sims, defaults.fast_sims, defaults.p_full, defaults.record_policy), (512, 64, 0.25, true));
+        let board = KeyedRng { seed: 11, game: 12 };
+        assert_eq!(SmPlay::of(&json!({ "sm": { "key": { "seed": 3, "game": 9 } } }), Some(board)).unwrap().unwrap().key, board);
+        assert!(SmPlay::of(&json!({ "sm": {} }), None).is_err(), "no key");
+        assert!(SmPlay::of(&json!({ "sm": { "pFull": 1.5, "key": { "seed": 3, "game": 9 } } }), None).is_err());
+        assert!(SmPlay::of(&json!({ "sm": { "fullSims": 0, "key": { "seed": 3, "game": 9 } } }), None).is_err());
+        assert!(SmPlay::of(&json!({ "sm": { "prior": "vp", "key": { "seed": 3, "game": 9 } } }), None).is_err(), "vp without its server");
+        let vp = SmPlay::of(
+            &json!({ "sm": { "prior": "vp", "key": { "seed": 3, "game": 9 },
+                             "vpServer": { "address": "h:1", "model": "vpq", "shm": "b", "bytes": 64 } } }),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(vp.vp.as_ref().is_some_and(|(server, properties)| server.model == "vpq" && *properties));
     }
 
     #[test]

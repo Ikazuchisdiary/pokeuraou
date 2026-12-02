@@ -467,6 +467,53 @@ pub(crate) fn vp_finish_with(prep: &RankPrep, out: &VpOut, width: usize, forced:
     }
 }
 
+/// Milestone 2B-1: `menus_core` by a VPQ arm's policy logits (M-SM self-play's root menus, no
+/// Q). Side `s` ranks its own legal pool on its view `views[s]` (its own side is the node's; only
+/// the other side's unseen bench is a completion there) by the logits, highest first, ties by
+/// choice text (`top`), and keeps `widths[s]`. Two views that are one (`same`) are one request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vp_menus(
+    reg: &Reg,
+    encoder: &Encoder,
+    rules: EncodeRules,
+    properties: bool,
+    server: &Server,
+    pos: &Position,
+    views: [&Position; 2],
+    same: bool,
+    widths: [usize; 2],
+) -> Result<(Value, [Vec<SideAct>; 2]), Value> {
+    let fault = |e: String| json!({ "fault": e });
+    for p in std::iter::once(pos).chain(views.iter().copied()) {
+        if &*p.format != reg.format_id.as_str() {
+            return Err(fault(format!("position is {} but the regulation is {}", p.format, reg.format_id)));
+        }
+    }
+    let asked: Vec<&Position> = if same { vec![views[0]] } else { vec![views[0], views[1]] };
+    let mut preps = Vec::with_capacity(asked.len());
+    for view in &asked {
+        preps.push(rank_prep(reg, encoder, rules, view, properties).map_err(|e| json!({ "invalid": e }))?);
+    }
+    let mut stats = Stats::default();
+    let outs = vp_ask(server, &preps, 64, crate::infer_gpu::VP_ACTS, &mut stats)?;
+    let mut kept: [Vec<SideAct>; 2] = [Vec::new(), Vec::new()];
+    for s in 0..2 {
+        let r = if same { 0 } else { s };
+        let Some(out) = outs[r].as_ref() else {
+            return Err(fault("a side has no legal action".into()));
+        };
+        let pool = &preps[r].pools[s];
+        kept[s] = top(pool, &out.logits[s], widths[s]).into_iter().map(|i| pool[i].clone()).collect();
+    }
+    MENUS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok((json!({
+        "kind": "rootMenus",
+        "prior": "vp",
+        "requests": asked.len(),
+        "served": { "requests": stats.requests, "waitUs": stats.wait_ns as f64 / 1e3, "copyUs": stats.copy_ns as f64 / 1e3 },
+    }), kept))
+}
+
 /// `Ranked` of each of `positions` (None where a side has no legal action), with `menus_of`'
 /// pools, arrays, requests and ranking, and what the server was asked.
 #[allow(clippy::too_many_arguments)]

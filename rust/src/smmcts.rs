@@ -1320,7 +1320,12 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
     let (params, q_width, tau, q_first, oracle_every) = params_of(&settings).map_err(fault)?;
     let vp = vp_of(&settings).map_err(fault)?;
     let leaf_server = crate::served::Server::from_json(&read.child_base["server"]).map_err(fault)?;
-    let q_server = crate::served::Server::from_json(&read.q_server).map_err(fault)?;
+    // The vp prior asks no Q (Milestone 2B-1's self-play has none): without a `qServer` the
+    // field holds the vp arm's server, which only the Q prior would ask.
+    let q_server = match (&vp, read.q_server.is_null()) {
+        (Some(_), true) => crate::served::Server::from_json(settings.get("vpServer").unwrap_or(&Value::Null)).map_err(fault)?,
+        _ => crate::served::Server::from_json(&read.q_server).map_err(fault)?,
+    };
     let (m, n, kn) = (read.root.m(), read.root.n(), read.root.comps.len());
     let exp = Expansion {
         menu: Menu::Root,
@@ -1404,6 +1409,116 @@ pub fn sm_run(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Val
     read.sm = Some(sm);
     READS.with(|reads| reads.borrow_mut().insert(id, read));
     answer
+}
+
+/// Milestone 2B-1: an M-SM read's root as self-play takes it (`playgame.rs`), read in this
+/// process with no request in between (`sm_decide`). All of it is in the reading side's own
+/// orientation: the rows are its menu (`own`), the prices side 0's win probability for side 0
+/// and side 1's own win probability less 1 for side 1 (`Read::root_own`), and `value` the root
+/// game's in those prices.
+pub(crate) struct SmRoot {
+    pub(crate) side: usize,
+    pub(crate) own: Vec<SideAct>,
+    pub(crate) other: Vec<SideAct>,
+    pub(crate) x: Vec<f64>,
+    pub(crate) ys: Vec<Vec<f64>>,
+    pub(crate) value: f64,
+    /// Each own action's loss against the root's equilibrium (`root_regrets`), and each
+    /// completion's column losses.
+    pub(crate) row_regret: Vec<f64>,
+    pub(crate) col_regret: Vec<Vec<f64>>,
+    /// The read's counts (`sims`, `batches`, why it stopped, ...).
+    pub(crate) stats: Value,
+    pub(crate) notes: Vec<String>,
+}
+
+impl SmRoot {
+    /// The reading side's own win probability at the root.
+    pub(crate) fn own_value(&self) -> f64 {
+        if self.side == 0 {
+            self.value
+        } else {
+            1.0 + self.value
+        }
+    }
+}
+
+/// The losses of a Bayesian root's equilibrium (`x`, `ys`, `value`) on its prices (`prices[k]`
+/// an m x n matrix row-major in the reading side's orientation, completion k at weight `w[k]`):
+/// the row player's `max(value - sum_k w_k (P_k y_k)_i, 0)`, and each completion's column player's
+/// `max((x P_k)_j - x P_k y_k, 0)` (it minimises; with one completion `x P y` is the value). Both
+/// are 0 on the support of an exact equilibrium and an action's expected loss off it. The prices'
+/// orientation is the reading side's whichever side reads, so side 1's losses come out in its own
+/// win probability (its prices are that less 1, a constant).
+pub(crate) fn root_regrets(
+    prices: &[Vec<f64>],
+    m: usize,
+    n: usize,
+    w: &[f64],
+    x: &[f64],
+    ys: &[Vec<f64>],
+    value: f64,
+) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let mut row_ev = vec![0.0f64; m];
+    for (k, p) in prices.iter().enumerate() {
+        for (i, r) in row_ev.iter_mut().enumerate() {
+            *r += w[k] * (0..n).map(|j| p[i * n + j] * ys[k][j]).sum::<f64>();
+        }
+    }
+    let row = row_ev.iter().map(|r| (value - r).max(0.0)).collect();
+    let col = prices
+        .iter()
+        .zip(ys)
+        .map(|(p, y)| {
+            let ev: Vec<f64> = (0..n).map(|j| (0..m).map(|i| x[i] * p[i * n + j]).sum()).collect();
+            let played: f64 = ev.iter().zip(y).map(|(e, q)| e * q).sum();
+            ev.iter().map(|e| (e - played).max(0.0)).collect()
+        })
+        .collect();
+    (row, col)
+}
+
+/// Milestone 2B-1: `smStart`'s read on `start` (its request) run for `sims` simulations and
+/// ended in this process, nothing held after it: the root's equilibrium and its losses. The
+/// simulations are counted as `smRun`'s `sims` counts them (a batch begun below the budget runs
+/// to its end); a decided or exhausted root stops sooner.
+pub(crate) fn sm_decide(reg: &Reg, encoder: &crate::encode::Encoder, start: &Value, sims: u64) -> Result<SmRoot, Value> {
+    let mut read = make_read(reg, encoder, start, true)?;
+    let mut sm = read.sm.take().ok_or_else(|| json!({ "fault": "an M-SM read without its tree" }))?;
+    let got = read.sm_run(reg, encoder, &mut sm, (None, Some(sims), None, None));
+    crate::held::drop_kept(&[read.root_id]);
+    let stopped = got?;
+    let root = &read.root;
+    let (m, n) = (root.m(), root.n());
+    if root.eq.x.len() != m || root.eq.ys.len() != root.prices.len() {
+        return Err(json!({ "fault": "the M-SM root has no equilibrium" }));
+    }
+    let (row_regret, col_regret) = root_regrets(&root.prices, m, n, &root.w, &root.eq.x, &root.eq.ys, root.eq.value);
+    let c = &sm.tree.counts;
+    let stats = json!({
+        "side": root.side,
+        "sims": c.sims,
+        "batches": c.batches,
+        "stopped": stopped,
+        "types": root.prices.len(),
+        "nodes": sm.tree.nodes.len(),
+        "maxDepth": c.max_depth,
+        "leafEvals": c.leaf_evals,
+        "expansions": c.expansions,
+        "isOn": sm.tree.is_on,
+    });
+    Ok(SmRoot {
+        side: root.side,
+        own: root.own.clone(),
+        other: root.other.clone(),
+        x: root.eq.x.clone(),
+        ys: root.eq.ys.clone(),
+        value: root.eq.value,
+        row_regret,
+        col_regret,
+        stats,
+        notes: read.notes.iter().cloned().collect(),
+    })
 }
 
 /// The first snapshot of a read `smStart` began.
@@ -1520,6 +1635,113 @@ mod tests {
         let options = crate::replacephase::options_of(&two, 0, &crate::resolve::commands::replacements_needed(&two)[0]);
         let texts: Vec<String> = options.iter().map(|o| replace_text(o)).collect();
         assert!(texts.iter().any(|t| t.contains(" c;")) && texts.iter().any(|t| t.contains(" d;")), "{texts:?}");
+    }
+
+    /// `root_regrets`' row losses written out once more, term by term: `max(v - sum_k w_k M_k y_k, 0)`.
+    fn row_loss_by_hand(prices: &[Vec<f64>], m: usize, n: usize, w: &[f64], ys: &[Vec<f64>], value: f64) -> Vec<f64> {
+        (0..m)
+            .map(|i| {
+                let mut ev = 0.0;
+                for k in 0..prices.len() {
+                    for j in 0..n {
+                        ev += w[k] * prices[k][i * n + j] * ys[k][j];
+                    }
+                }
+                (value - ev).max(0.0)
+            })
+            .collect()
+    }
+
+    /// A 4 x 3 game of side 0's win probabilities: a cyclic 3 x 3 core (one fully mixed
+    /// equilibrium) and a dominated fourth row.
+    fn cyclic() -> Vec<f64> {
+        vec![0.5, 0.3, 0.8, 0.75, 0.5, 0.2, 0.25, 0.7, 0.5, 0.3, 0.3, 0.3]
+    }
+
+    /// Milestone 2B-1: with one completion the reading side's losses are `max(v - M y, 0)` and
+    /// the other side's `max(x M - v, 0)`, to 1e-9; both 0 on the support and the dominated row's
+    /// positive. Read from side 1 (its prices side 0's negated, transposed: `Read::root_fill`),
+    /// the game's value is side 0's negated and side 1's own losses are the column losses side
+    /// 0's read gave.
+    #[test]
+    fn root_regrets_of_one_completion_from_either_side() {
+        let (m, n) = (4, 3);
+        let a = cyclic();
+        let eq = solve_bayes(&[a.clone()], m, n, &[1.0]).expect("solved");
+        let (row, col) = root_regrets(&[a.clone()], m, n, &[1.0], &eq.x, &eq.ys, eq.value);
+        let by_hand = row_loss_by_hand(&[a.clone()], m, n, &[1.0], &eq.ys, eq.value);
+        for i in 0..m {
+            assert!((row[i] - by_hand[i]).abs() < 1e-9, "{row:?} {by_hand:?}");
+        }
+        for j in 0..n {
+            let xm: f64 = (0..m).map(|i| eq.x[i] * a[i * n + j]).sum();
+            assert!((col[0][j] - (xm - eq.value).max(0.0)).abs() < 1e-9, "{col:?}");
+        }
+        assert!(row.iter().chain(&col[0]).all(|r| *r >= 0.0));
+        for i in 0..m {
+            if eq.x[i] > 1e-6 {
+                assert!(row[i] < 1e-7, "a support row's loss {row:?} {:?}", eq.x);
+            }
+        }
+        assert!(eq.x[3] < 1e-9 && row[3] > 0.05, "the dominated row: {row:?} {:?}", eq.x);
+        // Side 1 reads the same game: its rows are side 0's columns.
+        let flipped: Vec<f64> = (0..n).flat_map(|j| (0..m).map(move |i| (i, j))).map(|(i, j)| -a[i * n + j]).collect();
+        let eq1 = solve_bayes(&[flipped.clone()], n, m, &[1.0]).expect("solved");
+        assert!((eq1.value + eq.value).abs() < 1e-7, "{} {}", eq1.value, eq.value);
+        let (row1, col1) = root_regrets(&[flipped.clone()], n, m, &[1.0], &eq1.x, &eq1.ys, eq1.value);
+        let by_hand1 = row_loss_by_hand(&[flipped], n, m, &[1.0], &eq1.ys, eq1.value);
+        for j in 0..n {
+            assert!((row1[j] - by_hand1[j]).abs() < 1e-9);
+            assert!((row1[j] - col[0][j]).abs() < 1e-7, "side 1's own {row1:?} against side 0's columns {col:?}");
+        }
+        for i in 0..m {
+            assert!((col1[0][i] - row[i]).abs() < 1e-7, "{col1:?} {row:?}");
+        }
+    }
+
+    /// Milestone 2B-1: a Bayesian root of two completions: the reading side's losses are
+    /// `max(v - sum_k w_k M_k y_k, 0)` to 1e-9, 0 on its support, and each completion's column
+    /// losses 0 on that completion's support. Side 1's prices are its own win probability less 1:
+    /// its losses are those of its own win probabilities, the value shifted by the same 1.
+    #[test]
+    fn root_regrets_of_a_bayesian_root_from_either_side() {
+        let (m, n) = (3, 2);
+        let w = [0.3, 0.7];
+        let prices = vec![vec![0.9, 0.2, 0.4, 0.6, 0.1, 0.45], vec![0.3, 0.7, 0.65, 0.35, 0.5, 0.52]];
+        let eq = solve_bayes(&prices, m, n, &w).expect("solved");
+        let (row, col) = root_regrets(&prices, m, n, &w, &eq.x, &eq.ys, eq.value);
+        let by_hand = row_loss_by_hand(&prices, m, n, &w, &eq.ys, eq.value);
+        for i in 0..m {
+            assert!((row[i] - by_hand[i]).abs() < 1e-9);
+            if eq.x[i] > 1e-6 {
+                assert!(row[i] < 1e-7, "{row:?} {:?}", eq.x);
+            }
+        }
+        for (k, c) in col.iter().enumerate() {
+            for j in 0..n {
+                assert!(c[j] >= 0.0);
+                if eq.ys[k][j] > 1e-6 {
+                    assert!(c[j] < 1e-7, "completion {k}: {c:?} {:?}", eq.ys[k]);
+                }
+            }
+        }
+        // Side 1 reading: own win probabilities `u`, prices `u - 1`.
+        let own: Vec<Vec<f64>> = prices.iter().map(|p| p.iter().map(|v| 1.0 - v).collect()).collect();
+        let shifted: Vec<Vec<f64>> = own.iter().map(|p| p.iter().map(|v| v - 1.0).collect()).collect();
+        let eq1 = solve_bayes(&shifted, m, n, &w).expect("solved");
+        let (row1, col1) = root_regrets(&shifted, m, n, &w, &eq1.x, &eq1.ys, eq1.value);
+        let (row_own, col_own) = root_regrets(&own, m, n, &w, &eq1.x, &eq1.ys, eq1.value + 1.0);
+        let by_hand1 = row_loss_by_hand(&shifted, m, n, &w, &eq1.ys, eq1.value);
+        for i in 0..m {
+            assert!((row1[i] - by_hand1[i]).abs() < 1e-9);
+            assert!((row1[i] - row_own[i]).abs() < 1e-12, "{row1:?} {row_own:?}");
+        }
+        for k in 0..2 {
+            for j in 0..n {
+                assert!((col1[k][j] - col_own[k][j]).abs() < 1e-12);
+            }
+        }
+        assert!(eq1.value < 0.0 && eq1.value > -1.0, "side 1's prices are its win probability less 1");
     }
 
     /// Milestone 1A's key: the `Debug` text hashed as it is written (for the timing below).

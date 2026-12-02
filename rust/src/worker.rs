@@ -134,6 +134,14 @@ struct Stats {
     moves: u64,
     replacements: u64,
     selfswitches: u64,
+    /// Milestone 2B-1: M-SM self-play's move nodes, its full-search turns, the turns one read
+    /// answered for both sides, the turns with nothing to choose, its reads and their simulations.
+    sm_moves: u64,
+    sm_full: u64,
+    sm_shared: u64,
+    sm_trivial: u64,
+    sm_reads: u64,
+    sm_sims: u64,
     #[cfg(feature = "phase-report")]
     phases: [f64; 6],
 }
@@ -208,18 +216,41 @@ fn run(args: &[String]) -> Result<(), String> {
     let pid = std::process::id();
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let value_bytes = config["value"]["bytes"].as_u64().ok_or("the config has no value.bytes")? as usize;
-    let q_bytes = config["q"]["bytes"].as_u64().ok_or("the config has no q.bytes")? as usize;
+    // Milestone 2B-1: M-SM self-play by the vp prior has no Q (`q` null, no `node.qServer`).
+    let sm_on = config["node"].get("sm").is_some_and(|s| !s.is_null());
+    let q_bytes = match config.get("q").filter(|q| !q.is_null()) {
+        Some(q) => Some(q["bytes"].as_u64().ok_or("the config has no q.bytes")? as usize),
+        None if sm_on => None,
+        None => return Err("the config has no q".into()),
+    };
     let value_block = Shared::create(&format!("pokeuraou_w{pid}_{stamp:x}_v"), value_bytes)
         .ok_or("could not create the leaf's shared block")?;
-    let q_block = Shared::create(&format!("pokeuraou_w{pid}_{stamp:x}_q"), q_bytes)
-        .ok_or("could not create the Q's shared block")?;
+    let q_block = match q_bytes {
+        Some(bytes) => Some(
+            Shared::create(&format!("pokeuraou_w{pid}_{stamp:x}_q"), bytes).ok_or("could not create the Q's shared block")?,
+        ),
+        None => None,
+    };
     let mut context = config["context"].clone();
     for server in context["servers"].as_array_mut().ok_or("the config's context has no servers")? {
         set_shm(server, &address, &value_block);
     }
     let mut node = config["node"].clone();
     set_shm(&mut node["server"], &address, &value_block);
-    set_shm(&mut node["qServer"], &address, &q_block);
+    if let Some(block) = &q_block {
+        set_shm(&mut node["qServer"], &address, block);
+    }
+    // The vp prior's block, this process's own (`vpq.RemoteVP._block`).
+    let vp_block = match node.get("sm").and_then(|s| s.get("vpServer")).filter(|v| !v.is_null()) {
+        Some(vp) => {
+            let bytes = vp["bytes"].as_u64().ok_or("the config's sm.vpServer has no bytes")? as usize;
+            Some(Shared::create(&format!("pokeuraou_w{pid}_{stamp:x}_p"), bytes).ok_or("could not create the vp arm's shared block")?)
+        }
+        None => None,
+    };
+    if let Some(block) = &vp_block {
+        set_shm(&mut node["sm"]["vpServer"], &address, block);
+    }
     let leaf_server = Server::from_json(&node["server"])?;
 
     // The pool, defined once (`poolDefine`) and kept in the shapes the record and the store write.
@@ -398,7 +429,7 @@ fn play_one(
     let began = Instant::now();
     let mut context = context.clone();
     context["hidden"] = json!({ "game": number, "seen": [[], []], "leads": leads });
-    let play = json!({
+    let mut play = json!({
         "kind": "playGame",
         "position": answer["position"],
         "rng": answer["rng"],
@@ -407,6 +438,11 @@ fn play_one(
         "exactBudget": config["exactBudget"],
         "steps": max_turns * 2,
     });
+    if play["node"].get("sm").is_some_and(|s| !s.is_null()) {
+        // Milestone 2B-1: the playout cap's streams are the game's own (its number in the run,
+        // as the game's seed is), so a game is the same whichever worker plays it.
+        play["node"]["sm"]["key"] = json!({ "seed": seed, "game": seeded });
+    }
     let played = crate::playgame::play_game(reg, encoder, &play);
     stats.play_seconds += began.elapsed().as_secs_f64();
     if let Some(fault) = played.get("fault") {
@@ -446,6 +482,16 @@ fn play_one(
             stats.phases[5] += event["seconds"].as_f64().unwrap_or(0.0) * 1e6;
         }
         take_notes(&event["nodeNotes"], &mut notes);
+        if let Some(sm) = event.get("sm") {
+            stats.sm_moves += 1;
+            stats.sm_full += u64::from(sm["full"].as_bool() == Some(true));
+            stats.sm_shared += u64::from(sm["shared"].as_bool() == Some(true));
+            stats.sm_trivial += u64::from(sm["trivial"].as_bool() == Some(true));
+            for read in sm["reads"].as_array().into_iter().flatten() {
+                stats.sm_reads += 1;
+                stats.sm_sims += read["sims"].as_u64().unwrap_or(0);
+            }
+        }
         let spent = event["seconds"].as_f64().unwrap_or(0.0);
         seconds[0] += spent / 2.0;
         seconds[1] += spent / 2.0;
@@ -701,6 +747,18 @@ fn report(stats: &Stats, elapsed: f64, out_path: &str, store: &str) {
         crate::resolve::fill_cache::HITS.load(relaxed),
         crate::resolve::fill_cache::STORES.load(relaxed),
     );
+    if stats.sm_moves > 0 {
+        println!(
+            "  sm: {} move nodes, {} full searches ({:.1}%), {} shared, {} with nothing to choose, {} reads, {:.1} simulations a read",
+            stats.sm_moves,
+            stats.sm_full,
+            stats.sm_full as f64 / stats.sm_moves as f64 * 100.0,
+            stats.sm_shared,
+            stats.sm_trivial,
+            stats.sm_reads,
+            stats.sm_sims as f64 / stats.sm_reads.max(1) as f64,
+        );
+    }
     let solves = stats.solves.max(1) as f64;
     println!(
         "  selection: {} solves ({} reused, {} read from {store}), {:.1}s = {:.2}s a solve, {} positions, worst antisymmetry {:.2e}",

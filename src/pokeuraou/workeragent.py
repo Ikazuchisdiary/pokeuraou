@@ -38,9 +38,11 @@ ROOT = repo_root()
 #: server's role between the two inference addresses of a board): not part of the agent.
 PER_RUN = ("address", "shm", "role")
 #: The node keys the Rust workers set or change after reading a config (`worker.rs` sets the
-#: servers' addresses and blocks; `match_worker.rs` sets the servers, the widths and an arm's
-#: other executable). `rust_node_writes` looks for others in the sources, as a marker only.
-RUST_NODE_FILLS = frozenset({"server", "qServer", "widths", "binary", "regulation"})
+#: servers' addresses and blocks, and under M-SM self-play (Milestone 2B-1) its VPQ server's
+#: address and block, `sm.vpServer`, and each game's `sm.key`; `match_worker.rs` sets the servers,
+#: the widths and an arm's other executable). `rust_node_writes` looks for others in the sources,
+#: as a marker only.
+RUST_NODE_FILLS = frozenset({"server", "qServer", "widths", "binary", "regulation", "sm"})
 #: The keys compared nowhere, each with why. Everything else of both configs is compared.
 ALLOWED_DIFFERENT = {
     # Generation explores the selection (0.25 by default); a board plays the equilibrium: its

@@ -15,6 +15,11 @@ Only the shape generation plays goes this way (the leaf and the Q on an inferenc
 solved selection with its store, the leaf ranking by a `q-nocover` fill, no deepening, depth 1,
 every completion believed); `unsupported` and `board_unsupported` say what else the remaining
 flags ask for, and the tool stops.
+
+`--sm` (Milestone 2B-1, `add_sm_flags`) is generation's other shape: each move an M-SM read per
+side in the worker (`playgame.rs`' `decide_sm`), the menus and the priors by a VPQ arm of the
+server, no Q, the budget KataGo's playout cap, and a full search's turn recording each side's
+root strategy, losses and value (`policyTarget`). Without it the config is the one before it.
 """
 
 from __future__ import annotations
@@ -33,6 +38,115 @@ from .selfplay import DEFAULT_EQ_SELECT
 SUBCOMMAND = "selfplay-worker"
 
 
+#: Milestone 2B-1: M-SM self-play's defaults (`playgame.rs`' `SmPlay`): simulations of a full and
+#: of a fast search, a turn's chance of a full one (KataGo's playout cap randomization), the
+#: descents of a batch, the vp prior's softmax temperature and the information sets' alignment.
+SM_FULL_SIMS = 512
+SM_FAST_SIMS = 64
+SM_P_FULL = 0.25
+SM_BATCH = 64
+SM_VP_TEMP = 0.5
+SM_IS_ALIGN = 4
+#: The VPQ arm the servers load `--vp-model` as.
+SM_VP_ARM = "vpq"
+
+
+def sm_on(args: Any) -> bool:  # noqa: ANN401 - tools/selfplay.py's namespace
+    """Whether the flags ask for M-SM self-play (``--sm``)."""
+    return bool(getattr(args, "sm", False))
+
+
+def add_sm_flags(ap: Any) -> None:  # noqa: ANN401 - an argparse.ArgumentParser
+    """M-SM self-play's flags (Milestone 2B-1), the same in `tools/selfplay.py` and
+    `tools/generate_queue.py` (which hands them on, `sm_argv`)."""
+    import argparse
+
+    ap.add_argument(
+        "--sm", action="store_true",
+        help="M-SM self-play (Milestone 2B-1): each move an M-SM read per side, its menus and "
+        "priors by the VPQ arm, its budget KataGo's playout cap (a full search with probability "
+        "--sm-p-full, else a fast one); a full search's turn records each side's root strategy, "
+        "losses and value (policyTarget). Without it generation is the depth-1 node, unchanged.",
+    )
+    ap.add_argument("--sm-full-sims", type=int, default=SM_FULL_SIMS,
+                    help=f"simulations of a full search (default {SM_FULL_SIMS})")
+    ap.add_argument("--sm-fast-sims", type=int, default=SM_FAST_SIMS,
+                    help=f"simulations of a fast search (default {SM_FAST_SIMS})")
+    ap.add_argument("--sm-p-full", type=float, default=SM_P_FULL,
+                    help=f"a turn's chance of a full search (default {SM_P_FULL})")
+    ap.add_argument("--sm-batch", type=int, default=SM_BATCH,
+                    help=f"M-SM's descents per batch (default {SM_BATCH})")
+    ap.add_argument("--sm-vp-temp", type=float, default=SM_VP_TEMP,
+                    help=f"the vp prior's softmax temperature (default {SM_VP_TEMP})")
+    ap.add_argument("--sm-is", choices=("on", "off"), default="off",
+                    help="M-SM's information sets below a hidden root (default off)")
+    ap.add_argument("--sm-is-align", type=int, default=SM_IS_ALIGN,
+                    help=f"the information sets' isAlign (default {SM_IS_ALIGN})")
+    ap.add_argument("--sm-record-policy", action=argparse.BooleanOptionalAction, default=True,
+                    help="record a full search's policyTarget (default on)")
+
+
+def sm_argv(args: Any) -> list[str]:  # noqa: ANN401
+    """`add_sm_flags`' flags as a command line (empty without ``--sm``)."""
+    if not sm_on(args):
+        return []
+    return [
+        "--sm", "--sm-full-sims", str(args.sm_full_sims), "--sm-fast-sims", str(args.sm_fast_sims),
+        "--sm-p-full", str(args.sm_p_full), "--sm-batch", str(args.sm_batch),
+        "--sm-vp-temp", str(args.sm_vp_temp), "--sm-is", str(args.sm_is),
+        "--sm-is-align", str(args.sm_is_align),
+        "--sm-record-policy" if args.sm_record_policy else "--no-sm-record-policy",
+    ]
+
+
+def sm_node_settings(args: Any, vp: Any) -> dict[str, Any]:  # noqa: ANN401
+    """`playGame`'s ``node.sm`` for the flags: the playout cap's keys, `smStart`'s ``sm``
+    (`engine_deepen.sm_settings`, the vp prior) and the VPQ arm's server without the keys of the
+    run (`worker.rs` sets its address and block, and each game's ``key``)."""
+    from .engine_deepen import sm_settings
+
+    full, fast = int(args.sm_full_sims), int(args.sm_fast_sims)
+    p_full = float(args.sm_p_full)
+    if not 1 <= fast <= full:
+        raise SystemExit(f"--sm-fast-sims {fast} and --sm-full-sims {full}: want 1 <= fast <= full")
+    if not 0.0 <= p_full <= 1.0:
+        raise SystemExit(f"--sm-p-full {p_full} is not in [0, 1]")
+    if args.sm_is not in ("on", "off"):
+        raise SystemExit(f"--sm-is is on or off, not {args.sm_is!r}")
+    out: dict[str, Any] = {
+        "enabled": True, "fullSims": full, "fastSims": fast, "pFull": p_full,
+        "recordPolicy": bool(args.sm_record_policy),
+    }
+    out.update(sm_settings(batch=int(args.sm_batch), prior="vp", vp_temp=float(args.sm_vp_temp),
+                           info_set=args.sm_is == "on", isAlign=int(args.sm_is_align)))
+    out["vpServer"] = {"model": vp.model, "bytes": int(vp.buffer_bytes)}
+    out["vpProperties"] = bool(vp.properties)
+    return out
+
+
+def sm_record(settings: dict[str, Any], vp: Any) -> dict[str, Any]:  # noqa: ANN401
+    """What every record of an M-SM run says of its search: the settings without the server,
+    and the VPQ arm's files."""
+    out = {k: v for k, v in settings.items() if k not in ("vpServer", "enabled")}
+    out["vpModel"] = [Path(f).stem for f in vp.describe()]
+    return out
+
+
+def sm_agent_node(vp: Any, limit: int, leaf: Any, settings: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
+    """`agent_node` for M-SM self-play: the root menus ranked by the VPQ arm (no Q server), the
+    same budget and leaf, and ``sm``."""
+    from .encode import rules_of
+
+    menus = {
+        "widths": [int(limit), int(limit)],
+        "properties": bool(vp.properties),
+        "megaFromSlots": bool(vp.encoder.rules.mega_from_slots),
+    }
+    node = static_node(menus, leaf, leaf.encoder, rules_of(leaf), ChanceConfig.matrix())
+    node["sm"] = settings
+    return node
+
+
 def unsupported(args: Any) -> list[str]:  # noqa: ANN401 - tools/selfplay.py's namespace
     """What the flags ask for that the Rust worker does not play, as the flags' words."""
     from .qrank import is_q
@@ -41,6 +155,9 @@ def unsupported(args: Any) -> list[str]:  # noqa: ANN401 - tools/selfplay.py's n
     out = []
     if args.inference is None:
         out.append("a leaf not on an inference server (--inference)")
+    if sm_on(args):
+        # M-SM self-play ranks its menus by the VPQ arm: no rank fill, no Q.
+        return out
     if not args.rank_leaf:
         out.append("the damage ranking (no --rank-leaf)")
     elif not is_q(args.rank_fill) or rank_fill_covers(args.rank_fill):
@@ -49,7 +166,8 @@ def unsupported(args: Any) -> list[str]:  # noqa: ANN401 - tools/selfplay.py's n
 
 
 def _record_template(
-    leaf_label: str, rank_fill: str, limit: int, q_record: dict[str, Any]
+    leaf_label: str, rank_fill: str, limit: int, q_record: dict[str, Any],
+    extra: dict[str, Any] | None = None,
 ) -> list[list[Any]]:
     """The record's keys in `GameRecord.to_json`'s order, with the values no game changes.
 
@@ -81,6 +199,8 @@ def _record_template(
     payload = record.to_json(objective=leaf_label, search_limit=limit)
     payload["pool"] = {}
     payload.update(q_record)
+    # Milestone 2B-1: M-SM self-play's settings (`sm`), only in its records.
+    payload.update(extra or {})
     payload["gameIndex"] = 0
     return [[key, value] for key, value in payload.items()]
 
@@ -166,9 +286,12 @@ def build_config(  # noqa: PLR0913 - the run's settings
     q_record: dict[str, Any],
     pairs: list[tuple[int, int]] | None,
     store: Path,
+    vp: Any = None,  # noqa: ANN401 - vpq.RemoteVP, M-SM self-play's (``--sm``)
 ) -> dict[str, Any]:
     """The worker's config for these flags (`unsupported` empty), with the leaf and the Q this
-    process connected to; their blocks' names are the worker's own (`worker.rs` writes them)."""
+    process connected to; their blocks' names are the worker's own (`worker.rs` writes them).
+    With ``--sm`` (Milestone 2B-1) the node is M-SM self-play's (`sm_agent_node`): its menus and
+    priors by the VPQ arm ``vp``, no Q (``q`` null)."""
     from . import qrank
     from .beliefnode import _stack_leaf
     from .encode import rules_of
@@ -178,10 +301,15 @@ def build_config(  # noqa: PLR0913 - the run's settings
     from .selfplay import _HiddenBench, _self_switch_request, _set_json
 
     reg = pool.reg
-    model = qrank.installed(qrank.q_name(args.rank_fill))
     rules = rules_of(evaluate)
     leaf = _stack_leaf(getattr(evaluate, "__self__", evaluate), rules)
-    if leaf is None or type(model) is not qrank.RemoteQ:
+    sm = sm_on(args)
+    model = None if sm else qrank.installed(qrank.q_name(args.rank_fill))
+    if sm and (leaf is None or vp is None):
+        raise SystemExit(
+            "M-SM self-play plays the leaf and the VPQ arm of an inference server (--inference, --vp-arm)"
+        )
+    if not sm and (leaf is None or type(model) is not qrank.RemoteQ):
         raise SystemExit(
             "the Rust worker plays the leaf and the Q of an inference server (--inference, --q-arm)"
         )
@@ -189,7 +317,14 @@ def build_config(  # noqa: PLR0913 - the run's settings
     if ready is None:
         raise SystemExit("the Rust worker needs the leaf of an inference server")
     context = ready[0]
-    node = agent_node(model, args.limit, leaf)
+    if sm:
+        settings = sm_node_settings(args, vp)
+        node = sm_agent_node(vp, args.limit, leaf, settings)
+        template = _record_template(leaf_label, "vp", args.limit, q_record,
+                                    {"sm": sm_record(settings, vp)})
+    else:
+        node = agent_node(model, args.limit, leaf)
+        template = _record_template(leaf_label, args.rank_fill, args.limit, q_record)
 
     def sheet(s: Any) -> dict[str, Any]:  # noqa: ANN401
         return {"species": s.species, "ability": s.ability, "item": s.item, "nature": s.nature,
@@ -222,11 +357,11 @@ def build_config(  # noqa: PLR0913 - the run's settings
         },
         "pairs": None if pairs is None else [[a, b] for a, b in pairs],
         "value": {"model": leaf.model, "bytes": int(BUFFER_BYTES)},
-        "q": {"model": model.model, "bytes": int(Q_BUFFER_BYTES)},
+        "q": None if model is None else {"model": model.model, "bytes": int(Q_BUFFER_BYTES)},
         "context": context,
         "node": node,
         "exactBudget": exact_budget(),
-        "record": _record_template(leaf_label, args.rank_fill, args.limit, q_record),
+        "record": template,
     }
 
 
