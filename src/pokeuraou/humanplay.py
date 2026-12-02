@@ -1271,6 +1271,9 @@ class Agent:
     #: The vp prior's softmax temperature over the policy logits (None: the port's 1; Milestone
     #: 2A-2). Read only with ``sm_prior="vp"``.
     sm_vp_temp: float | None = None
+    #: M-SM's information sets below a hidden root (None: `engine_deepen.SM_INFO_SET`, off;
+    #: Milestone 3-A).
+    sm_info_set: bool | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1969,7 +1972,8 @@ class HumanGame:
                 decided=agent.decided, child_oracle=agent.child_oracle,
                 child_cache=agent.child_cache, search=agent.search,
                 sm={"batch": agent.sm_batch, "k0": agent.sm_k0, "anchor": agent.sm_anchor,
-                    "prior": agent.sm_prior, "vp_temp": agent.sm_vp_temp},
+                    "prior": agent.sm_prior, "vp_temp": agent.sm_vp_temp,
+                    "info_set": agent.sm_info_set},
             )
         except EquilibriumError:
             return None
@@ -2548,6 +2552,7 @@ def play(
         **({"smAnchor": agent.sm_anchor} if agent.sm_anchor is not None else {}),
         **({"smPrior": agent.sm_prior} if agent.sm_prior is not None else {}),
         **({"smVpTemp": agent.sm_vp_temp} if agent.sm_vp_temp is not None else {}),
+        **({"smInfoSet": agent.sm_info_set} if agent.sm_info_set is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

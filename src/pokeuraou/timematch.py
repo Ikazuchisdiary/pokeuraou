@@ -131,6 +131,9 @@ class Condition:
     #: The vp prior's softmax temperature (``vp_temp=T``, T > 0; Milestone 2A-2), or None: the
     #: port's 1.
     vp_temp: float | None = None
+    #: M-SM's information sets below a hidden root (``sm_is=on|off``, Milestone 3-A), or None:
+    #: `engine_deepen.SM_INFO_SET` (off).
+    sm_info_set: bool | None = None
 
     @property
     def price_cores(self) -> int:
@@ -169,6 +172,8 @@ class Condition:
             + (f", M-SM anchor {'on' if self.sm_anchor else 'off'}" if self.sm_anchor is not None else "")
             + (f", M-SM prior {self.sm_prior}" if self.sm_prior is not None else "")
             + (f", vp temperature {self.vp_temp:g}" if self.vp_temp is not None else "")
+            + (f", M-SM information sets {'on' if self.sm_info_set else 'off'}"
+               if self.sm_info_set is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -183,7 +188,7 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "width", "selection",
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
-                  "sm_prior", "vp_temp")
+                  "sm_prior", "vp_temp", "sm_is")
 
 
 def _oracle(spec: str) -> int | None:
@@ -260,6 +265,8 @@ def parse_condition(spec: str) -> Condition:
             got["child_cache"] = _flag(value)
         elif key == "sm_anchor":
             got[key] = _flag(value)
+        elif key == "sm_is":
+            got["sm_info_set"] = _flag(value)
         elif key == "sm_prior":
             if value not in engine_deepen.SM_PRIORS:
                 raise ValueError(f"sm_prior is one of {engine_deepen.SM_PRIORS}, not {value!r}")
@@ -653,6 +660,7 @@ class Match:
             child_cache=condition.child_cache, search=condition.search,
             sm_batch=condition.sm_batch, sm_k0=condition.sm_k0, sm_anchor=condition.sm_anchor,
             sm_prior=condition.sm_prior, sm_vp_temp=condition.vp_temp,
+            sm_info_set=condition.sm_info_set,
         )
 
 

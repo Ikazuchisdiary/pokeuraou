@@ -1143,6 +1143,94 @@ impl Position {
         }
         std::hash::Hasher::finish(&h)
     }
+
+    /// The public state's hash (Milestone 3-A, IS-MCTS): `structural_hash` with side `side`'s
+    /// Pokemon at the party indices `masked` marks (the unseen bench) written as a marker
+    /// alone, and that side's `mega_capable_slots` left out (it names the bench's items, and is
+    /// the sheet's for every Pokemon seen). Two positions that differ only in what is masked
+    /// hash alike; `public_same` settles a collision.
+    pub fn public_hash(&self, side: usize, masked: &[bool]) -> u64 {
+        let mut h = Words::default();
+        hash_str(&mut h, &self.format);
+        for (i, s) in self.sides.iter().enumerate() {
+            if i == side {
+                hash_side_masked(&mut h, s, masked);
+            } else {
+                hash_side(&mut h, s);
+            }
+        }
+        hash_i64(&mut h, self.turn);
+        let f = &self.field;
+        hash_opt_id(&mut h, f.weather);
+        hash_opt_i64(&mut h, f.weather_duration);
+        hash_opt_id(&mut h, f.terrain);
+        hash_opt_i64(&mut h, f.terrain_duration);
+        hash_effects(&mut h, &f.pseudo_weather);
+        hash_str(&mut h, &self.request_state);
+        std::hash::Hasher::write_u64(&mut h, self.ended as u64);
+        match self.winner.as_deref() {
+            None => std::hash::Hasher::write_u64(&mut h, 0),
+            Some(w) => hash_str(&mut h, w),
+        }
+        std::hash::Hasher::finish(&h)
+    }
+
+    /// Whether two positions are one public state (`public_hash`'s equality): everything equal
+    /// but side `side`'s masked Pokemon (masked at the same indices in both) and its
+    /// `mega_capable_slots`.
+    pub fn public_same(&self, masked: &[bool], other: &Position, other_masked: &[bool], side: usize) -> bool {
+        if self.format != other.format
+            || self.turn != other.turn
+            || self.field != other.field
+            || self.request_state != other.request_state
+            || self.ended != other.ended
+            || self.winner != other.winner
+            || self.sides[1 - side] != other.sides[1 - side]
+        {
+            return false;
+        }
+        let (a, b) = (&self.sides[side], &other.sides[side]);
+        if a.id != b.id
+            || a.name != b.name
+            || a.active != b.active
+            || a.side_conditions != b.side_conditions
+            || a.slot_conditions != b.slot_conditions
+            || a.mega_used != b.mega_used
+            || a.pokemon.len() != b.pokemon.len()
+        {
+            return false;
+        }
+        let at = |m: &[bool], i: usize| m.get(i).copied().unwrap_or(false);
+        a.pokemon.iter().zip(b.pokemon.iter()).enumerate().all(|(i, (p, q))| {
+            let (mp, mq) = (at(masked, i), at(other_masked, i));
+            mp == mq && (mp || p == q)
+        })
+    }
+}
+
+/// `hash_side` with the Pokemon `masked` marks written as a marker and `mega_capable_slots` left
+/// out (`Position::public_hash`).
+fn hash_side_masked(h: &mut Words, s: &Side, masked: &[bool]) {
+    hash_str(h, &s.id);
+    hash_str(h, &s.name);
+    std::hash::Hasher::write_u64(h, s.active.len() as u64);
+    for a in s.active.iter() {
+        std::hash::Hasher::write_u64(h, a.map_or(u64::MAX, |i| i as u64));
+    }
+    std::hash::Hasher::write_u64(h, s.pokemon.len() as u64);
+    for (i, p) in s.pokemon.iter().enumerate() {
+        if masked.get(i).copied().unwrap_or(false) {
+            std::hash::Hasher::write_u64(h, 0x6d61_736b_6564_u64);
+        } else {
+            hash_pokemon(h, p);
+        }
+    }
+    hash_effects(h, &s.side_conditions);
+    std::hash::Hasher::write_u64(h, s.slot_conditions.len() as u64);
+    for g in s.slot_conditions.iter() {
+        hash_effects(h, g);
+    }
+    std::hash::Hasher::write_u64(h, s.mega_used as u64);
 }
 
 #[cfg(test)]
@@ -1272,6 +1360,43 @@ mod structural_tests {
             assert_ne!(got, h, "{name}: the hash did not move");
             assert!(seen.insert(got), "{name}: two edits hash alike");
         }
+    }
+
+    /// Milestone 3-A: two completions that differ only in an unseen bench Pokemon are one public
+    /// state while it is masked, and two once it is revealed (unmasked): a revealed species
+    /// separates the types. The positive control: the structural hash tells them apart.
+    #[test]
+    fn a_masked_bench_is_one_public_state_until_revealed() {
+        let a = sample();
+        let mut b = a.clone();
+        {
+            let m = mon_mut(&mut b, 1, 2);
+            m.species = Id::new("d");
+            m.base_species = Id::new("d");
+            m.item = Some(Id::new("leftovers"));
+            m.hp = 140;
+        }
+        b.sides[1].mega_capable_slots = Shared::new(vec![1, 2]);
+        assert_ne!(a.structural_hash(), b.structural_hash());
+        let masked = [false, false, true];
+        assert_eq!(a.public_hash(1, &masked), b.public_hash(1, &masked));
+        assert!(a.public_same(&masked, &b, &masked, 1));
+        // Revealed in both (unmasked): two states.
+        let open = [false, false, false];
+        assert_ne!(a.public_hash(1, &open), b.public_hash(1, &open));
+        assert!(!a.public_same(&open, &b, &open, 1));
+        // Masked on one side only: two states.
+        assert!(!a.public_same(&masked, &b, &open, 1));
+        // The mask is side 1's: the same edit on side 0 is public.
+        let mut c = a.clone();
+        mon_mut(&mut c, 0, 2).hp = 1;
+        assert!(!a.public_same(&masked, &c, &masked, 1));
+        assert_ne!(a.public_hash(1, &masked), c.public_hash(1, &masked));
+        // A public edit on side 1 (a seen Pokemon) moves it too.
+        let mut d = a.clone();
+        mon_mut(&mut d, 1, 0).hp = 1;
+        assert!(!a.public_same(&masked, &d, &masked, 1));
+        assert_ne!(a.public_hash(1, &masked), d.public_hash(1, &masked));
     }
 
     /// A position read back from its wire format hashes as it did.

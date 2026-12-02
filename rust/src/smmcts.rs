@@ -24,7 +24,8 @@
 //!           "attempts": 4, "avgPower": 2,
 //!           "qWidth": 48, "qFirst": true, "anchorQ": true, "oracleEvery": 4, "maxDepth": 64,
 //!           "maxNodes": 400000, "backup": "nash" | "sample", "decidedNode": 1e-6,
-//!           "prior": "q" | "vp", "vpServer": S?, "vpProperties": bool?, "vpTemp": 1 } }
+//!           "prior": "q" | "vp", "vpServer": S?, "vpProperties": bool?, "vpTemp": 1,
+//!           "infoSet": false } }
 //! { "kind": "smRun", "id": n, "ms": t?, "cells": c?, "sims": s?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool? }
 //! { "kind": "smEnd", "id": n }
@@ -36,6 +37,15 @@
 //! and `expanded` the cells resolved, `fills` the leaf requests, `steps` the batches, `depth`
 //! one more than the deepest descent; and `sm`: the simulations, evaluations, expansions,
 //! nodes, the depths reached, and `phaseUs` by M-SM's phases.
+//!
+//! **Information sets** (Milestone 3-A, `"infoSet": true`; off by default): below a root of
+//! K > 1 completions the nodes whose positions are one public state share the reading side's
+//! strategy (`smnode.rs`). The public state masks the other side's unseen bench: a completion's
+//! hidden Pokemon are those of the other side's party indices where the completions differ
+//! (`Hidden`), and one is unseen on a path until it shows itself there (`hiddenbench::
+//! shows_itself`: on the field, fainted, hurt, statused, boosted, ...; seen once, seen for the
+//! rest of the path: the node's mark). The reading side's actions are matched across members by
+//! their choice text. With one completion the read is the one without it, to the bit.
 //!
 //! **Threads** (Milestone 1C): with the port's cell pool (`par::Pool`, `--threads` /
 //! `POKEURAOU_PORT_THREADS`) a batch's turns, its expansions' legal pools, arrays and Q games,
@@ -112,6 +122,147 @@ pub(super) struct Sm {
     resolved_turns: u64,
     /// The vp prior's settings (None: the Q's).
     vp: Option<VpPrior>,
+    /// Information sets: each completion's hidden Pokemon (None: off, or one completion), and
+    /// the reveals met (`Env::reveal` calls that found a hidden Pokemon shown).
+    hidden: Option<Hidden>,
+    reveals: u64,
+}
+
+/// Information sets: the other side (the completions' side) and each completion's hidden
+/// Pokemon, by base species, in the party order of the indices where the completions differ.
+pub(super) struct Hidden {
+    opp: usize,
+    species: Vec<Vec<crate::id::Id>>,
+}
+
+impl Hidden {
+    /// The completions' hidden Pokemon (None where there is one completion).
+    fn of(comps: &[Position], side: usize) -> Option<Hidden> {
+        if comps.len() < 2 {
+            return None;
+        }
+        let opp = 1 - side;
+        let first = &comps[0].sides[opp].pokemon;
+        let at: Vec<usize> = (0..first.len())
+            .filter(|&i| comps.iter().any(|c| c.sides[opp].pokemon.get(i).is_none_or(|m| **m != *first[i])))
+            .take(64)
+            .collect();
+        let species = comps
+            .iter()
+            .map(|c| at.iter().filter_map(|&i| c.sides[opp].pokemon.get(i).map(|m| m.base_species)).collect())
+            .collect();
+        Some(Hidden { opp, species })
+    }
+
+    /// The marks' bits completion k has (one per hidden Pokemon).
+    fn full(&self, k: usize) -> u64 {
+        let n = self.species[k].len();
+        if n >= 64 {
+            !0
+        } else {
+            (1u64 << n) - 1
+        }
+    }
+
+    /// The sets' audit (the snapshot's `is*` beside `smnode::IsStats`): the sets one of whose
+    /// members has seen a hidden Pokemon on its path and their members, the others' members,
+    /// the sets of depth 1 and their members, and the sets whose members do not all show the
+    /// other side's same Pokemon (by party index and species, `shows_itself`), which a public
+    /// state never allows: a hidden Pokemon on the field kept masked would.
+    fn audit(&self, tree: &Tree<Position, Menu>) -> Audit {
+        let shown = |s: &Position| -> Vec<(usize, crate::id::Id)> {
+            s.sides[self.opp]
+                .pokemon
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| crate::hiddenbench::shows_itself(m))
+                .map(|(i, m)| (i, m.base_species))
+                .collect()
+        };
+        let mut out = Audit::default();
+        for set in &tree.sets {
+            let nodes: Vec<&smnode::Node<Position, Menu>> = set.members.iter().map(|m| &tree.nodes[*m as usize]).collect();
+            let n = nodes.len() as u64;
+            if nodes.iter().any(|n| n.mark & self.full(n.ty as usize) != self.full(n.ty as usize)) {
+                out.revealed_sets += 1;
+                out.revealed_members += n;
+            } else {
+                out.hidden_sets += 1;
+                out.hidden_members += n;
+            }
+            if nodes[0].depth == 1 {
+                out.depth1_sets += 1;
+                out.depth1_members += n;
+            }
+            let first = shown(&nodes[0].state);
+            if nodes.iter().skip(1).any(|n| shown(&n.state) != first) {
+                out.false_merges += 1;
+            }
+        }
+        // The root's cells (i, j) two types or more resolved, and those where two of them share
+        // a child's set (an action that reveals nothing reaches one public state).
+        let root = tree.root();
+        let (m, n, kn) = (root.width[0], root.width[1], root.w.len());
+        for i in 0..m {
+            for j in 0..n {
+                let sets: Vec<Vec<u32>> = (0..kn)
+                    .filter_map(|k| {
+                        let c = root.cell(k, i, j);
+                        (c.chance > 0 && c.chance != u32::MAX).then(|| {
+                            tree.chances[(c.chance - 1) as usize]
+                                .kids
+                                .iter()
+                                .filter_map(|(_, kid, _)| match kid {
+                                    smnode::Kid::Node(id) => Some(tree.nodes[*id as usize].set),
+                                    smnode::Kid::Done(_) => None,
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect();
+                if sets.len() >= 2 {
+                    out.root_pairs += 1;
+                    let shared = sets.iter().enumerate().any(|(a, sa)| sets[a + 1..].iter().any(|sb| sa.iter().any(|x| sb.contains(x))));
+                    out.root_pairs_shared += u64::from(shared);
+                }
+            }
+        }
+        out
+    }
+
+    /// Party index i's Pokemon is completion k's hidden one still unseen under `mark`.
+    fn masked(&self, k: usize, mark: u64, s: &Position) -> Vec<bool> {
+        let list = &self.species[k];
+        s.sides[self.opp]
+            .pokemon
+            .iter()
+            .map(|m| list.iter().enumerate().any(|(i, sp)| mark & (1u64 << i) != 0 && m.base_species == *sp))
+            .collect()
+    }
+}
+
+/// `Hidden::audit`'s counts.
+#[derive(Default)]
+struct Audit {
+    revealed_sets: u64,
+    revealed_members: u64,
+    hidden_sets: u64,
+    hidden_members: u64,
+    depth1_sets: u64,
+    depth1_members: u64,
+    false_merges: u64,
+    root_pairs: u64,
+    root_pairs_shared: u64,
+}
+
+/// FNV-1a of a choice's text (`Env::action_keys`).
+fn text_key(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 /// The first-play values `first[k][i][j]` this many actions per side keep at most.
@@ -182,6 +333,8 @@ struct Real<'a, 'r> {
     resolved: &'a mut u64,
     pool: Option<&'static crate::par::Pool>,
     vp: Option<&'a VpPrior>,
+    hidden: Option<&'a Hidden>,
+    reveals: &'a mut u64,
 }
 
 impl Real<'_, '_> {
@@ -282,6 +435,49 @@ impl Env for Real<'_, '_> {
 
     fn same(&self, a: &Position, b: &Position) -> bool {
         a == b
+    }
+
+    fn reveal(&mut self, k: usize, parent: u64, s: &Position) -> u64 {
+        let Some(h) = self.hidden else { return parent };
+        let list = &h.species[k];
+        let was = parent & h.full(k);
+        let mut mark = was;
+        for (i, sp) in list.iter().enumerate() {
+            if mark & (1u64 << i) == 0 {
+                continue;
+            }
+            if s.sides[h.opp].pokemon.iter().any(|m| m.base_species == *sp && crate::hiddenbench::shows_itself(m)) {
+                mark &= !(1u64 << i);
+            }
+        }
+        if mark != was {
+            *self.reveals += 1;
+        }
+        mark
+    }
+
+    fn public_key(&mut self, k: usize, mark: u64, s: &Position) -> u64 {
+        match self.hidden {
+            None => position_key(s),
+            Some(h) => s.public_hash(h.opp, &h.masked(k, mark, s)),
+        }
+    }
+
+    fn public_same(&self, a: (&Position, usize, u64), b: (&Position, usize, u64)) -> bool {
+        match self.hidden {
+            None => a.0 == b.0,
+            Some(h) => a.0.public_same(&h.masked(a.1, a.2, a.0), b.0, &h.masked(b.1, b.2, b.0), h.opp),
+        }
+    }
+
+    fn action_keys(&self, menu: &Menu, side: usize, n: usize) -> Vec<u64> {
+        match menu {
+            Menu::Root => (0..n as u64).collect(),
+            Menu::Child { rows, cols } => {
+                let list = if side == 0 { rows } else { cols };
+                list.iter().take(n).map(|a| text_key(&choice(a))).collect()
+            }
+        }
     }
 
     fn leaves(&mut self, states: &[&Position]) -> Result<Vec<f64>, smnode::Fault> {
@@ -590,6 +786,10 @@ fn params_of(value: &Value) -> Result<(Params, usize, f64, bool, u64), String> {
             None => d.anchor,
             Some(v) => v.as_bool().ok_or("sm's anchorQ is not a flag")?,
         },
+        info_set: match value.get("infoSet").filter(|v| !v.is_null()) {
+            None => d.info_set,
+            Some(v) => v.as_bool().ok_or("sm's infoSet is not a flag")?,
+        },
     };
     if !(0.0..=1.0).contains(&params.gamma_max) || params.gamma_floor < 0.0 || params.gamma_floor > params.gamma_max {
         return Err("sm wants 0 <= gammaFloor <= gammaMax <= 1".into());
@@ -701,6 +901,8 @@ impl Read {
                     resolved: &mut sm.resolved_turns,
                     pool: sm.pool,
                     vp: sm.vp.as_ref(),
+                    hidden: sm.hidden.as_ref(),
+                    reveals: &mut sm.reveals,
                 };
                 sm.tree.batch(&mut env)?
             };
@@ -786,6 +988,27 @@ impl Read {
             "rootValue": root.avg_value(),
             "rootX": root.avg_x(),
         });
+        let is = t.is_stats();
+        let sm_out = &mut out["sm"];
+        sm_out["infoSet"] = json!(t.params.info_set);
+        sm_out["isOn"] = json!(t.is_on);
+        sm_out["isSets"] = json!(is.sets);
+        sm_out["isMembers"] = json!(is.members);
+        sm_out["isSharedNodes"] = json!(is.shared);
+        sm_out["isMultiTypeVisits"] = json!(is.shared_visits);
+        sm_out["isSharedExpanded"] = json!(is.shared_expanded);
+        sm_out["isAvgTypesPerNode"] = json!(if is.sets > 0 { is.members as f64 / is.sets as f64 } else { 0.0 });
+        sm_out["isReveals"] = json!(sm.reveals);
+        let a = sm.hidden.as_ref().filter(|_| t.is_on).map(|h| h.audit(t)).unwrap_or_default();
+        let per = |m: u64, n: u64| if n > 0 { m as f64 / n as f64 } else { 0.0 };
+        sm_out["isRevealedSets"] = json!(a.revealed_sets);
+        sm_out["isRevealedTypesPerNode"] = json!(per(a.revealed_members, a.revealed_sets));
+        sm_out["isHiddenTypesPerNode"] = json!(per(a.hidden_members, a.hidden_sets));
+        sm_out["isDepth1Sets"] = json!(a.depth1_sets);
+        sm_out["isDepth1TypesPerNode"] = json!(per(a.depth1_members, a.depth1_sets));
+        sm_out["isFalseMerges"] = json!(a.false_merges);
+        sm_out["isRootCellsMultiType"] = json!(a.root_pairs);
+        sm_out["isRootCellsShared"] = json!(a.root_pairs_shared);
         out
     }
 }
@@ -832,6 +1055,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
     };
     debug_assert_eq!(exp.first.len(), kn * m * n);
     let state = read.root.comps[0].clone();
+    let hidden = if params.info_set { Hidden::of(&read.root.comps, read.root.side) } else { None };
     let tree = Tree::new(params, state, 0, f64::NAN, exp, read.root.w.clone(), read.root.side == 1);
     read.sm = Some(Box::new(Sm {
         tree,
@@ -846,6 +1070,8 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         idle_run: 0,
         resolved_turns: 0,
         vp,
+        hidden,
+        reveals: 0,
     }));
     Ok(())
 }

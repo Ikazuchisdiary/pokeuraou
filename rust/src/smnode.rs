@@ -37,6 +37,21 @@
 //! **Anchoring** (Milestone 1C, `Params::anchor`): an expansion's first-play values (the Q's)
 //! are shifted by the node's leaf value less their own game's value (`Expansion::value`),
 //! clamped to [0, 1]: the Q's matrix keeps its shape and takes the value net's level.
+//!
+//! **Information sets** (Milestone 3-A, `Params::info_set`, a root of K > 1 types): below the
+//! root each node is still one type's position (the root type a descent picked travels down
+//! with it), but the nodes whose positions are one public state (`Env::public_key`: the
+//! reading side's state, the field and the other side's seen Pokemon, its unseen bench masked)
+//! form an information set, and the reading side (`flip`: side 1) plays one strategy in all of
+//! them. The set keeps that side's RM+ (`InfoSet`): its regret on each action is the posterior
+//! mixture `sum_k p(k | h) M_k y_k` of its members' matrices against each type's own strategy,
+//! `p(k | h)` the member's reach (the root's weight times the other side's average strategy and
+//! the chance weight along each edge into it, floored at `REACH_FLOOR`). The other side keeps
+//! one RM+ per member (per type), on its own menu. A member's value, the one its parent cells
+//! read, is the shared strategy against its own type's: `x_bar' M_k y_bar_k`. The members'
+//! menus of the reading side are put in the first expanded member's order (`Env::action_keys`;
+//! an action a member's menu lacks is a refused cell). With K = 1 or `info_set` off no set is
+//! made and the tree is the one without it, to the bit.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -91,6 +106,9 @@ pub struct Params {
     /// Shift an expansion's first-play values by its leaf less their game's value
     /// (`Expansion::value`), clamped to [0, 1].
     pub anchor: bool,
+    /// Information sets below a root of K > 1 types (Milestone 3-A; off: every node below the
+    /// root is one type's position read with full information, PIMC).
+    pub info_set: bool,
 }
 
 impl Default for Params {
@@ -113,9 +131,15 @@ impl Default for Params {
             max_depth: 64,
             max_nodes: 400_000,
             anchor: true,
+            info_set: false,
         }
     }
 }
+
+/// The least probability an edge's other-side action counts for in a member's reach
+/// (information sets): a type whose average strategy never plays the action is still weighed,
+/// far below the others, and a set no type reaches with weight reads its members alike.
+pub const REACH_FLOOR: f64 = 1e-6;
 
 /// A turn's branch: a finished game's value (side 0's) or a state to read on.
 pub enum Next<S> {
@@ -191,6 +215,26 @@ pub trait Env {
     ) -> Result<Vec<Turn<Self::State, Self::Pending>>, Fault>;
     /// The batch's pending turns, in order, finished together.
     fn finish(&mut self, pending: Vec<Self::Pending>) -> Result<Vec<Branches<Self::State>>, Fault>;
+
+    /// Information sets: the mark of a state type `k` reached from a parent marked `parent`
+    /// (the root's is `!0`): which of type k's hidden parts are still unseen. A part seen once
+    /// on the path stays seen.
+    fn reveal(&mut self, _k: usize, parent: u64, _s: &Self::State) -> u64 {
+        parent
+    }
+    /// Information sets: the public state's key of a state of type `k` marked `mark`.
+    fn public_key(&mut self, _k: usize, _mark: u64, s: &Self::State) -> u64 {
+        self.key(s)
+    }
+    /// Information sets: whether two (state, type, mark) are one public state.
+    fn public_same(&self, a: (&Self::State, usize, u64), b: (&Self::State, usize, u64)) -> bool {
+        self.same(a.0, b.0)
+    }
+    /// Information sets: a key per action of side `side`'s first `n` in `menu` (equal keys: one
+    /// action of the reading side in two members' menus).
+    fn action_keys(&self, _menu: &Self::Menu, _side: usize, n: usize) -> Vec<u64> {
+        (0..n as u64).collect()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +245,9 @@ pub enum Kid {
 
 pub struct Chance {
     pub kids: Vec<(f64, Kid, u32)>,
+    /// The cell it is: (node, k, a, b) (information sets read an edge's reach from it; node
+    /// `NONE`: a root cell `Tree::remap_root` dropped).
+    pub from: (u32, u32, u32, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -240,6 +287,9 @@ pub struct Exp<M> {
     pub decided: bool,
     /// Whether the node's width may grow (not the root's: its menus are the read's).
     widens: bool,
+    /// An information set's member: the reading side's action `i` (the set's order) is its
+    /// menu's `own_map[i]` (`NONE`: not in its menu, a refused cell). None: not a member.
+    own_map: Option<Vec<u32>>,
 }
 
 impl<M> Exp<M> {
@@ -259,9 +309,37 @@ impl<M> Exp<M> {
     fn first_value(&self, k: usize, a: usize, b: usize, leaf: f64) -> f64 {
         let [f0, f1] = self.first_dims;
         if a < f0 && b < f1 {
-            self.first[(k * f0 + a) * f1 + b] as f64
+            let f = self.first[(k * f0 + a) * f1 + b];
+            // A member's action its own menu lacks (`own_map`) has no first-play value.
+            if f.is_nan() && self.own_map.is_some() {
+                leaf
+            } else {
+                f as f64
+            }
         } else {
             leaf
+        }
+    }
+
+    /// Whether cell (a, b) is an action a member's menu lacks (`own_map`; side `own` reads).
+    fn unmapped(&self, own: usize, a: usize, b: usize) -> bool {
+        match &self.own_map {
+            None => false,
+            Some(map) => map.get(if own == 0 { a } else { b }).is_none_or(|i| *i == NONE),
+        }
+    }
+
+    /// The menus' indices of cell (a, b): a member's reading side through `own_map`.
+    pub fn menu_index(&self, own: usize, a: usize, b: usize) -> (usize, usize) {
+        match &self.own_map {
+            None => (a, b),
+            Some(map) => {
+                if own == 0 {
+                    (map[a] as usize, b)
+                } else {
+                    (a, map[b] as usize)
+                }
+            }
         }
     }
 
@@ -357,8 +435,13 @@ impl<M> Exp<M> {
         }
     }
 
-    /// Grow the widths to `want` (each at most `n`), the new cells at their first-play values.
+    /// Grow the widths to `want` (each at most `n`), the new cells at their first-play values
+    /// (a member's unmapped actions' refused; `own`: the reading side, information sets).
     fn widen_to(&mut self, want: [usize; 2], leaf: f64) {
+        self.widen_own(want, leaf, 0);
+    }
+
+    fn widen_own(&mut self, want: [usize; 2], leaf: f64, own: usize) {
         let want = [want[0].min(self.n[0]).max(self.width[0]), want[1].min(self.n[1]).max(self.width[1])];
         if want == self.width {
             return;
@@ -372,7 +455,8 @@ impl<M> Exp<M> {
                         cells.push(self.cells[(k * o0 + a) * o1 + b]);
                     } else {
                         let v = self.first_value(k, a, b, leaf);
-                        cells.push(Cell { v, n: 0, chance: 0, refused: false, sum: 0.0 });
+                        let refused = self.unmapped(own, a, b);
+                        cells.push(Cell { v, n: 0, chance: 0, refused, sum: 0.0 });
                     }
                 }
             }
@@ -429,6 +513,61 @@ pub struct Node<S, M> {
     queued: bool,
     /// The value its parents read (the leaf's before `n_min` visits of an expanded node).
     pub value: f64,
+    /// Information sets: the root type the node's position is one of, its mark
+    /// (`Env::reveal`), its set (`NONE`: none) and its index among the set's members.
+    pub ty: u32,
+    pub mark: u64,
+    pub set: u32,
+    pub member: u32,
+}
+
+/// An information set's state (Milestone 3-A): its members (nodes, one per type that reached
+/// it), their reaches, and the reading side's shared menu order and RM+.
+pub struct InfoSet {
+    pub members: Vec<u32>,
+    /// Each member's reach (`p(k | h)` up to a factor), the sum of its in-edges' flows, each
+    /// edge a (chance, branch) of a parent's cell (`Tree::refresh_reach`).
+    pub reach: Vec<f64>,
+    inflow: Vec<Vec<((u32, u32), f64)>>,
+    /// The reading side's actions in the set's order (`Env::action_keys` of the first member
+    /// expanded; empty until then), their prior, and the width in play.
+    keys: Vec<u64>,
+    prior: Vec<f64>,
+    pub width: usize,
+    act: Vec<u32>,
+    r: Vec<f64>,
+    s: Vec<f64>,
+    pub x: Vec<f64>,
+    t: f64,
+    sel: u64,
+    /// Backups through the members.
+    pub visits: u64,
+}
+
+impl InfoSet {
+    /// The shared average strategy (the current one before any).
+    #[cfg(test)]
+    pub fn avg_x(&self) -> Vec<f64> {
+        normalised(&self.s).unwrap_or_else(|| self.x.clone())
+    }
+
+    /// The members' posterior `p(k | h)` (their reaches normalised; alike where none is
+    /// positive).
+    pub fn posterior(&self) -> Vec<f64> {
+        normalised(&self.reach).unwrap_or_else(|| vec![1.0 / self.reach.len().max(1) as f64; self.reach.len()])
+    }
+}
+
+/// The information sets' counts (the snapshot's `is*`).
+#[derive(Clone, Default, Debug)]
+pub struct IsStats {
+    pub sets: u64,
+    pub members: u64,
+    /// Sets of two members or more each visited (a leaf evaluated at least), the members'
+    /// visits in them, and sets of two members or more expanded.
+    pub shared: u64,
+    pub shared_visits: u64,
+    pub shared_expanded: u64,
 }
 
 /// Where a descent stopped.
@@ -552,6 +691,13 @@ pub struct Tree<S, M> {
     rng: Rng,
     pub counts: Counts,
     pub clock: Clock,
+    /// Information sets (Milestone 3-A): on where `Params::info_set` and the root has K > 1
+    /// types; the reading side (the root's rows: side 1 where `flip`); the sets and their
+    /// table by public key.
+    pub is_on: bool,
+    pub own_side: usize,
+    pub sets: Vec<InfoSet>,
+    set_table: HashMap<u64, Vec<u32>>,
 }
 
 pub const ROOT: u32 = 0;
@@ -566,6 +712,7 @@ impl<S, M> Tree<S, M> {
     pub fn new(params: Params, state: S, key: u64, leaf: f64, exp: Expansion<M>, w: Vec<f64>, flip: bool) -> Tree<S, M> {
         let rng = Rng::new(params.seed);
         let leaf = if leaf.is_nan() { 0.5 } else { leaf };
+        let is_on = params.info_set && w.len() > 1;
         let mut tree = Tree {
             params,
             nodes: Vec::new(),
@@ -574,6 +721,10 @@ impl<S, M> Tree<S, M> {
             rng,
             counts: Counts::default(),
             clock: Clock::default(),
+            is_on,
+            own_side: flip as usize,
+            sets: Vec::new(),
+            set_table: HashMap::new(),
         };
         tree.nodes.push(Node {
             state,
@@ -586,13 +737,34 @@ impl<S, M> Tree<S, M> {
             dead: false,
             queued: false,
             value: leaf,
+            ty: 0,
+            mark: !0,
+            set: NONE,
+            member: NONE,
         });
         let width = exp.n;
         tree.install(ROOT, exp, w, flip, width, false);
         tree
     }
 
-    fn install(&mut self, at: u32, mut exp: Expansion<M>, w: Vec<f64>, flip: bool, width: [usize; 2], widens: bool) {
+    fn install(&mut self, at: u32, exp: Expansion<M>, w: Vec<f64>, flip: bool, width: [usize; 2], widens: bool) {
+        self.install_with(at, exp, w, flip, width, widens, None);
+    }
+
+    /// `install`; a member's (`own_map`: information sets) with its unmapped cells refused and
+    /// no RM+ of its own (its set's runs).
+    #[allow(clippy::too_many_arguments)]
+    fn install_with(
+        &mut self,
+        at: u32,
+        mut exp: Expansion<M>,
+        w: Vec<f64>,
+        flip: bool,
+        width: [usize; 2],
+        widens: bool,
+        own_map: Option<Vec<u32>>,
+    ) {
+        let own = self.own_side;
         let node = &mut self.nodes[at as usize];
         let leaf = if node.leaf.is_nan() { 0.5 } else { node.leaf };
         let leaf_own = if flip { 1.0 - leaf } else { leaf };
@@ -635,20 +807,88 @@ impl<S, M> Tree<S, M> {
             t: 0.0,
             decided: false,
             widens,
+            own_map,
         };
+        let member = e.own_map.is_some();
         let mut cells = Vec::with_capacity(kn * width[0] * width[1]);
         for k in 0..kn {
             for a in 0..width[0] {
                 for b in 0..width[1] {
-                    cells.push(Cell { v: e.first_value(k, a, b, leaf_own), n: 0, chance: 0, refused: false, sum: 0.0 });
+                    let refused = e.unmapped(own, a, b);
+                    let v = if refused { leaf_own } else { e.first_value(k, a, b, leaf_own) };
+                    cells.push(Cell { v, n: 0, chance: 0, refused, sum: 0.0 });
                 }
             }
         }
         e.cells = cells;
-        let iters = self.params.rm_iters.max(1);
-        e.rm_plus(iters, self.params.avg_power);
+        if !member {
+            let iters = self.params.rm_iters.max(1);
+            e.rm_plus(iters, self.params.avg_power);
+        }
         node.exp = Some(Box::new(e));
-        self.refresh_value(at);
+        if !member {
+            self.refresh_value(at);
+        }
+    }
+
+    /// Information sets: member `at`'s expansion, its reading side put in its set's order (the
+    /// first member expanded gives the order and the prior), installed at the set's width, and
+    /// the set's RM+ run with it.
+    fn install_member<E: Env<State = S, Menu = M>>(&mut self, env: &E, at: u32, mut exp: Expansion<M>) {
+        let own = self.own_side;
+        let opp = 1 - own;
+        let sid = self.nodes[at as usize].set as usize;
+        let keys = env.action_keys(&exp.menu, own, exp.n[own]);
+        let k0 = self.params.k0;
+        let map: Vec<u32> = {
+            let set = &mut self.sets[sid];
+            if set.keys.is_empty() {
+                let n = exp.n[own];
+                set.keys = keys;
+                set.prior = exp.prior[own].clone();
+                set.width = k0.min(n).max(1);
+                let w = set.width;
+                set.act = vec![0; w];
+                set.r = vec![0.0; w];
+                set.s = vec![0.0; w];
+                set.x = vec![1.0 / w as f64; w];
+                (0..n as u32).collect()
+            } else {
+                let mine: HashMap<u64, usize> = keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+                set.keys.iter().map(|k| mine.get(k).map_or(NONE, |i| *i as u32)).collect()
+            }
+        };
+        let set = &self.sets[sid];
+        let n_own = set.keys.len();
+        // The reading side in the set's order: its prior the set's, its first-play values moved
+        // to the set's indices (NaN where the member's menu lacks the action).
+        let [f0, f1] = exp.first_dims;
+        if f0 > 0 && f1 > 0 {
+            let dims = if own == 0 { [n_own, f1] } else { [f0, n_own] };
+            let mut first = vec![f32::NAN; dims[0] * dims[1]];
+            for i in 0..n_own {
+                let src = map[i];
+                if src == NONE || src as usize >= exp.first_dims[own] {
+                    continue;
+                }
+                let src = src as usize;
+                for j in 0..exp.first_dims[opp] {
+                    let (to, from) = if own == 0 { (i * dims[1] + j, src * f1 + j) } else { (j * dims[1] + i, j * f1 + src) };
+                    first[to] = exp.first[from];
+                }
+            }
+            exp.first = first;
+            exp.first_dims = dims;
+        }
+        exp.n[own] = n_own;
+        exp.prior[own] = set.prior.clone();
+        let mut width = [k0.min(exp.n[0]), k0.min(exp.n[1])];
+        width[own] = set.width.min(n_own);
+        self.install_with(at, exp, vec![1.0], false, width, true, Some(map));
+        self.is_update(sid as u32, self.params.rm_iters.max(1));
+        for m in self.sets[sid].members.clone() {
+            self.refresh_value(m);
+        }
     }
 
     /// The root's menus changed (the swap oracle, a widening): the new cell (k, i, j) is old
@@ -661,12 +901,26 @@ impl<S, M> Tree<S, M> {
         let node = &mut self.nodes[ROOT as usize];
         let e = node.exp.as_mut().expect("an expanded root");
         let (m, n, kn) = (rows_from.len(), cols_from.len(), e.kn());
+        // A dropped cell's chance hangs nowhere (its edges carry no reach); a kept one's is
+        // placed again below.
+        for c in &e.cells {
+            if c.chance > 0 && c.chance != PENDING {
+                self.chances[(c.chance - 1) as usize].from.0 = NONE;
+            }
+        }
         let mut cells = Vec::with_capacity(kn * m * n);
         for k in 0..kn {
             for (i, ri) in rows_from.iter().enumerate() {
                 for (j, cj) in cols_from.iter().enumerate() {
                     match (ri, cj) {
-                        (Some(a), Some(b)) => cells.push(*e.cell(k, *a, *b)),
+                        (Some(a), Some(b)) => {
+                            let c = *e.cell(k, *a, *b);
+                            // A kept cell's chance hangs at its new place.
+                            if c.chance > 0 && c.chance != PENDING {
+                                self.chances[(c.chance - 1) as usize].from = (ROOT, k as u32, i as u32, j as u32);
+                            }
+                            cells.push(c)
+                        }
                         _ => cells.push(Cell { v: first[(k * m + i) * n + j] as f64, n: 0, chance: 0, refused: false, sum: 0.0 }),
                     }
                 }
@@ -716,6 +970,223 @@ impl<S, M> Tree<S, M> {
         };
     }
 
+    /// Information sets: `iters` RM+ iterations of set `sid`. The reading side's regret on
+    /// action i is `sum_k p(k | h) (M_k y_k)_i` over the expanded members (its own orientation:
+    /// `1 - v` where it is side 1), each member's other side regrets against the shared current
+    /// strategy, and the averages weigh iteration t by t^avg_power. Every expanded member's
+    /// reading side is first widened to the set's width; its strategies are the set's after.
+    fn is_update(&mut self, sid: u32, iters: usize) {
+        let own = self.own_side;
+        let power = self.params.avg_power;
+        self.refresh_reach(sid);
+        let sid = sid as usize;
+        let width = self.sets[sid].width;
+        let post = self.sets[sid].posterior();
+        let mut members: Vec<(u32, f64)> = Vec::new();
+        for (i, &m) in self.sets[sid].members.iter().enumerate() {
+            let node = &mut self.nodes[m as usize];
+            let leaf = if node.leaf.is_nan() { 0.5 } else { node.leaf };
+            let Some(e) = node.exp.as_mut() else { continue };
+            if e.width[own] < width {
+                let mut want = e.width;
+                want[own] = width;
+                e.widen_own(want, leaf, own);
+            }
+            members.push((m, post[i]));
+        }
+        if members.is_empty() {
+            return;
+        }
+        let set = &mut self.sets[sid];
+        let (mut x, mut r, mut s) = (std::mem::take(&mut set.x), std::mem::take(&mut set.r), std::mem::take(&mut set.s));
+        let mut t = set.t;
+        let mut u = vec![0.0; width];
+        for _ in 0..iters {
+            t += 1.0;
+            u.iter_mut().for_each(|v| *v = 0.0);
+            for &(m, p) in &members {
+                let e = self.nodes[m as usize].exp.as_ref().expect("expanded");
+                let (w0, w1) = (e.width[0], e.width[1]);
+                if own == 0 {
+                    for (a, ua) in u.iter_mut().enumerate() {
+                        let base = a * w1;
+                        let mut acc = 0.0;
+                        for b in 0..w1 {
+                            acc += e.cells[base + b].v * e.y[0][b];
+                        }
+                        *ua += p * acc;
+                    }
+                } else {
+                    for (b, ub) in u.iter_mut().enumerate() {
+                        let mut acc = 0.0;
+                        for a in 0..w0 {
+                            acc += e.x[a] * e.cells[a * w1 + b].v;
+                        }
+                        *ub += p * (1.0 - acc);
+                    }
+                }
+            }
+            let v: f64 = u.iter().zip(&x).map(|(u, x)| u * x).sum();
+            for (r, u) in r.iter_mut().zip(&u) {
+                *r = (*r + u - v).max(0.0);
+            }
+            x = normalised(&r).unwrap_or_else(|| vec![1.0 / width as f64; width]);
+            let tw = if power == 1.0 { t } else if power == 2.0 { t * t } else { t.powf(power) };
+            for (s, x) in s.iter_mut().zip(&x) {
+                *s += tw * x;
+            }
+            for &(m, _) in &members {
+                let e = self.nodes[m as usize].exp.as_mut().expect("expanded");
+                let (w0, w1) = (e.width[0], e.width[1]);
+                if own == 0 {
+                    // The other side is the columns, minimising side 0's value.
+                    let mut col = vec![0.0; w1];
+                    for (a, xa) in x.iter().enumerate() {
+                        if *xa == 0.0 {
+                            continue;
+                        }
+                        let base = a * w1;
+                        for (b, c) in col.iter_mut().enumerate() {
+                            *c += xa * e.cells[base + b].v;
+                        }
+                    }
+                    let vk: f64 = col.iter().zip(&e.y[0]).map(|(c, y)| c * y).sum();
+                    for (r, c) in e.r1[0].iter_mut().zip(&col) {
+                        *r = (*r + vk - c).max(0.0);
+                    }
+                    e.y[0] = normalised(&e.r1[0]).unwrap_or_else(|| vec![1.0 / w1 as f64; w1]);
+                    for (s, y) in e.s1[0].iter_mut().zip(&e.y[0]) {
+                        *s += tw * y;
+                    }
+                } else {
+                    // The other side is the rows, maximising side 0's value.
+                    let mut row = vec![0.0; w0];
+                    for (a, ra) in row.iter_mut().enumerate() {
+                        let base = a * w1;
+                        let mut acc = 0.0;
+                        for (b, xb) in x.iter().enumerate() {
+                            acc += e.cells[base + b].v * xb;
+                        }
+                        *ra = acc;
+                    }
+                    let va: f64 = row.iter().zip(&e.x).map(|(r, x)| r * x).sum();
+                    for (r, u) in e.r0.iter_mut().zip(&row) {
+                        *r = (*r + u - va).max(0.0);
+                    }
+                    e.x = normalised(&e.r0).unwrap_or_else(|| vec![1.0 / w0 as f64; w0]);
+                    for (s, x) in e.s0.iter_mut().zip(&e.x) {
+                        *s += tw * x;
+                    }
+                }
+            }
+        }
+        // The members' reading side plays the set's strategies.
+        for &(m, _) in &members {
+            let e = self.nodes[m as usize].exp.as_mut().expect("expanded");
+            if own == 0 {
+                e.x.clone_from(&x);
+                e.s0.clone_from(&s);
+            } else {
+                e.y[0].clone_from(&x);
+                e.s1[0].clone_from(&s);
+            }
+        }
+        let set = &mut self.sets[sid];
+        set.x = x;
+        set.r = r;
+        set.s = s;
+        set.t = t;
+    }
+
+    /// Information sets: grow set `sid`'s width to `want` (at most its actions).
+    fn is_widen(&mut self, sid: u32, want: usize) {
+        let set = &mut self.sets[sid as usize];
+        let want = want.min(set.keys.len()).max(set.width);
+        if want == set.width {
+            return;
+        }
+        set.width = want;
+        set.act.resize(want, 0);
+        set.r.resize(want, 0.0);
+        set.s.resize(want, 0.0);
+        set.x.resize(want, 0.0);
+        if set.x.iter().sum::<f64>() <= 0.0 {
+            set.x = vec![1.0 / want as f64; want];
+        }
+    }
+
+    /// Information sets: the reach an edge from node `at`'s cell (k, a, b) carries for its type,
+    /// before the branch's weight: the parent's (the root's weight w_k; a member's reach) times
+    /// the other side's average probability of its action there (floored, `REACH_FLOOR`).
+    fn reach_in(&self, at: u32, k: usize, a: usize, b: usize) -> f64 {
+        let node = &self.nodes[at as usize];
+        let e = node.exp.as_ref().expect("expanded");
+        let prob = |sum: &[f64], cur: &[f64], i: usize| -> f64 {
+            let total: f64 = sum.iter().sum();
+            let p = if total > 0.0 && total.is_finite() { sum.get(i).map_or(0.0, |v| v / total) } else { cur.get(i).copied().unwrap_or(0.0) };
+            p.max(REACH_FLOOR)
+        };
+        if at == ROOT {
+            e.w[k] * prob(&e.s1[k], &e.y[k], b)
+        } else {
+            let reach = if node.set == NONE { 1.0 } else { self.sets[node.set as usize].reach[node.member as usize] };
+            let p = if self.own_side == 0 { prob(&e.s1[0], &e.y[0], b) } else { prob(&e.s0, &e.x, a) };
+            reach * p
+        }
+    }
+
+    /// Information sets: every member of set `sid`'s in-edges read again at today's strategies
+    /// (an edge a type rarely takes would otherwise keep the flow of its last pass).
+    fn refresh_reach(&mut self, sid: u32) {
+        let sid = sid as usize;
+        for i in 0..self.sets[sid].members.len() {
+            let mut total = 0.0;
+            for j in 0..self.sets[sid].inflow[i].len() {
+                let (chance, branch) = self.sets[sid].inflow[i][j].0;
+                let c = &self.chances[chance as usize];
+                let (at, k, a, b) = c.from;
+                let flow = if at == NONE { 0.0 } else { self.reach_in(at, k as usize, a as usize, b as usize) * c.kids[branch as usize].0 };
+                self.sets[sid].inflow[i][j].1 = flow;
+                total += flow;
+            }
+            self.sets[sid].reach[i] = total;
+        }
+    }
+
+    /// Information sets: member `c`'s in-edge `edge` (chance, branch) carries `flow`; its reach
+    /// is their sum.
+    fn set_inflow(&mut self, c: u32, edge: (u32, u32), flow: f64) {
+        let node = &self.nodes[c as usize];
+        if node.set == NONE {
+            return;
+        }
+        let set = &mut self.sets[node.set as usize];
+        let list = &mut set.inflow[node.member as usize];
+        match list.iter_mut().find(|(e, _)| *e == edge) {
+            Some(entry) => entry.1 = flow,
+            None => list.push((edge, flow)),
+        }
+        set.reach[node.member as usize] = list.iter().map(|(_, f)| f).sum();
+    }
+
+    /// The information sets' counts.
+    pub fn is_stats(&self) -> IsStats {
+        let mut out = IsStats { sets: self.sets.len() as u64, ..IsStats::default() };
+        for set in &self.sets {
+            out.members += set.members.len() as u64;
+            let visited = set.members.iter().filter(|m| self.nodes[**m as usize].visits > 0).count();
+            let expanded = set.members.iter().filter(|m| self.nodes[**m as usize].exp.is_some()).count();
+            if visited >= 2 {
+                out.shared += 1;
+                out.shared_visits += set.members.iter().map(|m| self.nodes[*m as usize].visits).sum::<u64>();
+            }
+            if expanded >= 2 {
+                out.shared_expanded += 1;
+            }
+        }
+        out
+    }
+
     fn kid_value(&self, kid: Kid) -> f64 {
         match kid {
             Kid::Done(v) => v,
@@ -725,17 +1196,71 @@ impl<S, M> Tree<S, M> {
 
     /// The node `state` stands for: the one the table holds, or a new one (its leaf to be
     /// evaluated).
-    fn intern<E: Env<State = S, Menu = M>>(&mut self, env: &mut E, state: S, depth: usize) -> (u32, bool) {
-        let key = env.key(&state);
+    ///
+    /// Information sets: the node is also its type `ty`'s and its mark's (`Env::reveal` of the
+    /// parent's `parent_mark`), and a new one joins the set of its public state (or makes one).
+    fn intern<E: Env<State = S, Menu = M>>(
+        &mut self,
+        env: &mut E,
+        state: S,
+        depth: usize,
+        ty: usize,
+        parent_mark: u64,
+    ) -> (u32, bool) {
+        let mark = if self.is_on { env.reveal(ty, parent_mark, &state) } else { !0 };
+        let mut key = env.key(&state);
+        if self.is_on {
+            key ^= mark.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17);
+        }
         if let Some(list) = self.table.get(&key) {
             for &id in list {
-                if env.same(&self.nodes[id as usize].state, &state) {
+                let node = &self.nodes[id as usize];
+                if (!self.is_on || node.mark == mark) && env.same(&node.state, &state) {
                     self.counts.tt_hits += 1;
                     return (id, false);
                 }
             }
         }
         let id = self.nodes.len() as u32;
+        let (mut set, mut member) = (NONE, NONE);
+        if self.is_on {
+            let public = env.public_key(ty, mark, &state);
+            let found = self.set_table.get(&public).and_then(|list| {
+                list.iter().copied().find(|&sid| {
+                    let rep = &self.nodes[self.sets[sid as usize].members[0] as usize];
+                    env.public_same((&rep.state, rep.ty as usize, rep.mark), (&state, ty, mark))
+                })
+            });
+            let sid = match found {
+                Some(sid) => sid,
+                None => {
+                    let sid = self.sets.len() as u32;
+                    self.sets.push(InfoSet {
+                        members: Vec::new(),
+                        reach: Vec::new(),
+                        inflow: Vec::new(),
+                        keys: Vec::new(),
+                        prior: Vec::new(),
+                        width: 0,
+                        act: Vec::new(),
+                        r: Vec::new(),
+                        s: Vec::new(),
+                        x: Vec::new(),
+                        t: 0.0,
+                        sel: 0,
+                        visits: 0,
+                    });
+                    self.set_table.entry(public).or_default().push(sid);
+                    sid
+                }
+            };
+            let s = &mut self.sets[sid as usize];
+            member = s.members.len() as u32;
+            s.members.push(id);
+            s.reach.push(0.0);
+            s.inflow.push(Vec::new());
+            set = sid;
+        }
         self.nodes.push(Node {
             state,
             key,
@@ -747,6 +1272,10 @@ impl<S, M> Tree<S, M> {
             dead: false,
             queued: false,
             value: f64::NAN,
+            ty: ty as u32,
+            mark,
+            set,
+            member,
         });
         self.table.entry(key).or_default().push(id);
         (id, true)
@@ -838,8 +1367,25 @@ impl<S, M> Tree<S, M> {
                 best
             };
             e.types[k] += 1;
-            let a = Self::sample(&mut self.rng, &e.x, &e.prior[0], &e.act[0], big_n, gamma);
-            let b = Self::sample(&mut self.rng, &e.y[k], &e.prior[1], &e.act[1], big_n, gamma);
+            let (a, b) = if node.set == NONE {
+                let a = Self::sample(&mut self.rng, &e.x, &e.prior[0], &e.act[0], big_n, gamma);
+                let b = Self::sample(&mut self.rng, &e.y[k], &e.prior[1], &e.act[1], big_n, gamma);
+                (a, b)
+            } else {
+                // A member: the reading side samples its set's strategy (the set's counts and
+                // prior), the other side its type's own.
+                let set = &mut self.sets[node.set as usize];
+                set.sel += 1;
+                let set_n = set.sel as f64;
+                let g = (p.gamma_c / set_n.sqrt()).clamp(p.gamma_floor, p.gamma_max);
+                let mine = Self::sample(&mut self.rng, &set.x, &set.prior, &set.act, set_n, g);
+                set.act[mine] += 1;
+                if self.own_side == 0 {
+                    (mine, Self::sample(&mut self.rng, &e.y[0], &e.prior[1], &e.act[1], big_n, gamma))
+                } else {
+                    (Self::sample(&mut self.rng, &e.x, &e.prior[0], &e.act[0], big_n, gamma), mine)
+                }
+            };
             e.act[0][a] += 1;
             e.act[1][b] += 1;
             let idx = e.at(k, a, b);
@@ -880,9 +1426,17 @@ impl<S, M> Tree<S, M> {
             chance.kids[best].2 += 1;
             step.branch = best as u32;
             steps.push(step);
-            match chance.kids[best].1 {
+            let (bw, kid) = (chance.kids[best].0, chance.kids[best].1);
+            match kid {
                 Kid::Done(_) => break End::Still,
-                Kid::Node(c) => at = c,
+                Kid::Node(c) => {
+                    if self.is_on {
+                        // The edge's reach at today's strategies.
+                        let flow = self.reach_in(at, k, a, b) * bw;
+                        self.set_inflow(c, (cell.chance - 1, best as u32), flow);
+                    }
+                    at = c
+                }
             }
         };
         Ok(Path { steps, end })
@@ -896,6 +1450,7 @@ impl<S, M> Tree<S, M> {
         at: u32,
         idx: usize,
         depth: usize,
+        cell: (usize, usize, usize),
         branches: Branches<S>,
         leaf_q: &mut Vec<u32>,
     ) -> bool {
@@ -906,12 +1461,27 @@ impl<S, M> Tree<S, M> {
             self.counts.refused_cells += 1;
             return false;
         };
+        // Information sets: the children are the cell's type's (the root's cell's own k), on
+        // from its mark.
+        let (ty, parent_mark) = {
+            let node = &self.nodes[at as usize];
+            if at == ROOT {
+                (cell.0, !0)
+            } else {
+                (node.ty as usize, node.mark)
+            }
+        };
+        let reach = if self.is_on { self.reach_in(at, cell.0, cell.1, cell.2) } else { 0.0 };
         let mut kids = Vec::with_capacity(branches.len());
         for (w, next) in branches {
             match next {
                 Next::Done(v) => kids.push((w, Kid::Done(v), 0)),
                 Next::State(s) => {
-                    let (id, fresh) = self.intern(env, s, depth + 1);
+                    let (id, fresh) = self.intern(env, s, depth + 1, ty, parent_mark);
+                    if self.is_on {
+                        let edge = (self.chances.len() as u32, kids.len() as u32);
+                        self.set_inflow(id, edge, reach * w);
+                    }
                     let child = &mut self.nodes[id as usize];
                     if (fresh || child.leaf.is_nan()) && !child.queued {
                         child.queued = true;
@@ -921,7 +1491,7 @@ impl<S, M> Tree<S, M> {
                 }
             }
         }
-        self.chances.push(Chance { kids });
+        self.chances.push(Chance { kids, from: (at, cell.0 as u32, cell.1 as u32, cell.2 as u32) });
         let e = self.nodes[at as usize].exp.as_mut().expect("expanded");
         e.cells[idx].chance = self.chances.len() as u32;
         self.counts.cells_made += 1;
@@ -952,7 +1522,7 @@ impl<S, M> Tree<S, M> {
             paths.push(path);
         }
         self.clock.select += started.elapsed().as_secs_f64() * 1e6 - (self.clock.turns - turns_before);
-        let mut pend: Vec<(u32, usize, usize, E::Pending)> = Vec::new();
+        let mut pend: Vec<(u32, usize, usize, (usize, usize, usize), E::Pending)> = Vec::new();
         if !asks.is_empty() {
             let clock = std::time::Instant::now();
             let got = {
@@ -961,6 +1531,8 @@ impl<S, M> Tree<S, M> {
                     .map(|&(at, _, depth, k, a, b)| {
                         let node = &self.nodes[at as usize];
                         let e = node.exp.as_ref().expect("expanded");
+                        // A member's reading side: its own menu's index (`own_map`).
+                        let (a, b) = e.menu_index(self.own_side, a, b);
                         TurnAsk { state: &node.state, menu: &e.menu, depth, k, a, b }
                     })
                     .collect();
@@ -969,28 +1541,29 @@ impl<S, M> Tree<S, M> {
             if got.len() != asks.len() {
                 return Err(serde_json::json!({ "fault": "the turns were answered another count" }));
             }
-            for (&(at, idx, depth, _, _, _), turn) in asks.iter().zip(got) {
+            for (&(at, idx, depth, k, a, b), turn) in asks.iter().zip(got) {
                 match turn {
                     Turn::Ready(branches) => {
-                        if !self.make_cell(env, at, idx, depth, branches, &mut leaf_q) {
+                        if !self.make_cell(env, at, idx, depth, (k, a, b), branches, &mut leaf_q) {
                             self.counts.still += 1;
                         }
                     }
-                    Turn::Pending(token) => pend.push((at, idx, depth, token)),
+                    Turn::Pending(token) => pend.push((at, idx, depth, (k, a, b), token)),
                 }
             }
             self.clock.turns += clock.elapsed().as_secs_f64() * 1e6;
         }
         if !pend.is_empty() {
             let clock = std::time::Instant::now();
-            let (places, tokens): (Vec<(u32, usize, usize)>, Vec<E::Pending>) =
-                pend.into_iter().map(|(at, idx, depth, token)| ((at, idx, depth), token)).unzip();
+            type Place = (u32, usize, usize, (usize, usize, usize));
+            let (places, tokens): (Vec<Place>, Vec<E::Pending>) =
+                pend.into_iter().map(|(at, idx, depth, cell, token)| ((at, idx, depth, cell), token)).unzip();
             let done = env.finish(tokens)?;
             if done.len() != places.len() {
                 return Err(serde_json::json!({ "fault": "the pending turns were answered another count" }));
             }
-            for ((at, idx, depth), branches) in places.into_iter().zip(done) {
-                self.make_cell(env, at, idx, depth, branches, &mut leaf_q);
+            for ((at, idx, depth, cell), branches) in places.into_iter().zip(done) {
+                self.make_cell(env, at, idx, depth, cell, branches, &mut leaf_q);
             }
             self.clock.turns += clock.elapsed().as_secs_f64() * 1e6;
         }
@@ -1026,6 +1599,7 @@ impl<S, M> Tree<S, M> {
                 self.nodes[id as usize].queued = false;
                 match exp {
                     None => self.nodes[id as usize].dead = true,
+                    Some(exp) if self.nodes[id as usize].set != NONE => self.install_member(&*env, id, exp),
                     Some(exp) => {
                         let width = [k0.min(exp.n[0]), k0.min(exp.n[1])];
                         self.install(id, exp, vec![1.0], false, width, true);
@@ -1116,14 +1690,34 @@ impl<S, M> Tree<S, M> {
                     }
                 }
             }
-            e.rm_plus(iters, power);
-            if e.widens {
-                let big_n = node.visits as f64;
-                let grow = self.params.k0 + (self.params.widen_c * big_n.powf(self.params.widen_alpha)).floor() as usize;
+            if e.own_map.is_some() {
+                // A member: its other side widens with its own visits, the reading side with its
+                // set's, and the set's RM+ runs over every member.
+                let own = self.own_side;
+                let grow_of = |n: u64| self.params.k0 + (self.params.widen_c * (n as f64).powf(self.params.widen_alpha)).floor() as usize;
+                let mut want = e.width;
+                want[1 - own] = grow_of(node.visits).max(want[1 - own]);
                 let l = if leaf.is_nan() { 0.5 } else { leaf };
-                e.widen_to([grow, grow], l);
+                e.widen_own(want, l, own);
+                let sid = node.set;
+                let set = &mut self.sets[sid as usize];
+                set.visits += 1;
+                let grow = grow_of(set.visits);
+                self.is_widen(sid, grow);
+                self.is_update(sid, iters);
+                for m in self.sets[sid as usize].members.clone() {
+                    self.refresh_value(m);
+                }
+            } else {
+                e.rm_plus(iters, power);
+                if e.widens {
+                    let big_n = node.visits as f64;
+                    let grow = self.params.k0 + (self.params.widen_c * big_n.powf(self.params.widen_alpha)).floor() as usize;
+                    let l = if leaf.is_nan() { 0.5 } else { leaf };
+                    e.widen_to([grow, grow], l);
+                }
+                self.refresh_value(at);
             }
-            self.refresh_value(at);
             if backup == Backup::Nash {
                 sample = self.nodes[at as usize].value;
             }
@@ -1834,5 +2428,331 @@ ys {ys:?}");
         // The root and its four children, however many cells lead to each.
         assert_eq!(t.nodes.len(), 5);
         assert!(t.counts.tt_hits > 0);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Information sets (Milestone 3-A)
+    // -----------------------------------------------------------------------------------------
+
+    /// A one-sided hidden-type game: a state is (public node, type). Node `s` of type `k` has
+    /// `dims[k]` actions per side and cells `[k][a * n + b]` (the turn's (a, b): the root's rows
+    /// the reading side's, below it side 0's), each a list of (weight, next node or None, a
+    /// finished game's value, side 0's). Below the root, type 1 lists the reading side's actions
+    /// in the reverse order (its menu index i is action `n - 1 - i`): the sets must match them by
+    /// key, not by index.
+    struct IsNode {
+        dims: Vec<[usize; 2]>,
+        cells: Vec<Vec<Vec<(f64, Option<usize>, f64)>>>,
+        leaf: f64,
+    }
+
+    struct IsEnv<'a> {
+        nodes: &'a [IsNode],
+        own: usize,
+    }
+
+    impl IsEnv<'_> {
+        /// Menu index `i` of the reading side at node `s` of type `k`: its action.
+        fn action(&self, s: usize, k: usize, i: usize) -> usize {
+            let n = self.nodes[s].dims[k][self.own];
+            if s != 0 && k == 1 {
+                n - 1 - i
+            } else {
+                i
+            }
+        }
+    }
+
+    impl Env for IsEnv<'_> {
+        type State = (usize, usize);
+        /// The node and the type the menu was made for.
+        type Menu = (usize, usize);
+        type Pending = ();
+        fn key(&mut self, s: &(usize, usize)) -> u64 {
+            (s.0 * 1024 + s.1) as u64
+        }
+        fn same(&self, a: &(usize, usize), b: &(usize, usize)) -> bool {
+            a == b
+        }
+        fn leaves(&mut self, states: &[&(usize, usize)]) -> Result<Vec<f64>, Fault> {
+            Ok(states.iter().map(|s| self.nodes[s.0].leaf).collect())
+        }
+        fn expand(&mut self, states: &[&(usize, usize)]) -> Result<Vec<Option<Expansion<(usize, usize)>>>, Fault> {
+            Ok(states
+                .iter()
+                .map(|s| {
+                    let [m, n] = self.nodes[s.0].dims[s.1];
+                    Some(Expansion { menu: **s, n: [m, n], prior: [uniform(m), uniform(n)], first_dims: [0, 0], first: Vec::new(), value: None })
+                })
+                .collect())
+        }
+        fn turns(&mut self, asks: &[TurnAsk<'_, (usize, usize), (usize, usize)>]) -> Result<Vec<Turn<(usize, usize), ()>>, Fault> {
+            Ok(asks
+                .iter()
+                .map(|q| {
+                    let s = q.state.0;
+                    let k = if s == 0 { q.k } else { q.state.1 };
+                    let (mut a, mut b) = (q.a, q.b);
+                    if s != 0 {
+                        if self.own == 0 {
+                            a = self.action(s, k, a);
+                        } else {
+                            b = self.action(s, k, b);
+                        }
+                    }
+                    let n = self.nodes[s].dims[k][1];
+                    Turn::Ready(Some(
+                        self.nodes[s].cells[k][a * n + b]
+                            .iter()
+                            .map(|(w, to, v)| (*w, match to { Some(t) => Next::State((*t, k)), None => Next::Done(*v) }))
+                            .collect(),
+                    ))
+                })
+                .collect())
+        }
+        fn finish(&mut self, pending: Vec<()>) -> Result<Vec<Branches<(usize, usize)>>, Fault> {
+            assert!(pending.is_empty());
+            Ok(Vec::new())
+        }
+        fn public_key(&mut self, _k: usize, _mark: u64, s: &(usize, usize)) -> u64 {
+            s.0 as u64
+        }
+        fn public_same(&self, a: (&(usize, usize), usize, u64), b: (&(usize, usize), usize, u64)) -> bool {
+            a.0 .0 == b.0 .0
+        }
+        fn action_keys(&self, menu: &(usize, usize), side: usize, n: usize) -> Vec<u64> {
+            if side == self.own {
+                (0..n).map(|i| self.action(menu.0, menu.1, i) as u64).collect()
+            } else {
+                (0..n as u64).collect()
+            }
+        }
+    }
+
+    fn is_run(nodes: &[IsNode], params: Params, sims: usize, w: Vec<f64>, flip: bool) -> Tree<(usize, usize), (usize, usize)> {
+        let mut env = IsEnv { nodes, own: flip as usize };
+        let [m, n] = nodes[0].dims[0];
+        let exp = Expansion { menu: (0, 0), n: [m, n], prior: [uniform(m), uniform(n)], first_dims: [0, 0], first: Vec::new(), value: None };
+        let mut tree = Tree::new(params.clone(), (0usize, 0usize), u64::MAX, nodes[0].leaf, exp, w, flip);
+        for _ in 0..sims.div_ceil(params.batch.max(1)) {
+            tree.batch(&mut env).unwrap();
+        }
+        tree
+    }
+
+    /// A finished game worth `v` to the reading side, side 0's.
+    fn done(v: f64, flip: bool) -> Vec<(f64, Option<usize>, f64)> {
+        vec![(1.0, None, if flip { 1.0 - v } else { v })]
+    }
+
+    /// A node below the root whose reading side picks among `pay[k]` (its value to the reading
+    /// side of each of its actions, type k) and whose other side has `opp[k]` actions alike.
+    fn guess_node(pay: &[Vec<f64>], opp: &[usize], flip: bool) -> IsNode {
+        let mut dims = Vec::new();
+        let mut cells = Vec::new();
+        for (k, row) in pay.iter().enumerate() {
+            let (g, o) = (row.len(), opp[k]);
+            let d = if flip { [o, g] } else { [g, o] };
+            let mut c = vec![Vec::new(); g * o];
+            for (i, v) in row.iter().enumerate() {
+                for j in 0..o {
+                    let (a, b) = if flip { (j, i) } else { (i, j) };
+                    c[a * d[1] + b] = done(*v, flip);
+                }
+            }
+            dims.push(d);
+            cells.push(c);
+        }
+        IsNode { dims, cells, leaf: 0.5 }
+    }
+
+    /// Safe or gamble: the root's reading side takes Safe (worth `SAFE` whatever the type) or
+    /// Gamble, then must guess the other side's type, hidden from it (1 right, 0 wrong). The
+    /// Bayesian game is worth SAFE (Gamble is worth a half); a read that sees the type at ply 2
+    /// (PIMC) reads Gamble as 1. Type 1's other side has two (alike) actions at ply 2 and its
+    /// reading side's menu in reverse order.
+    const SAFE: f64 = 0.55;
+
+    fn safe_or_gamble(flip: bool) -> Vec<IsNode> {
+        let root_cells = |_k: usize| vec![done(SAFE, flip), vec![(1.0, Some(1), 0.0)]];
+        let root = IsNode { dims: vec![[2, 1]; 2], cells: vec![root_cells(0), root_cells(1)], leaf: 0.5 };
+        let guess = guess_node(&[vec![1.0, 0.0], vec![0.0, 1.0]], &[1, 2], flip);
+        vec![root, guess]
+    }
+
+    fn is_params(info_set: bool) -> Params {
+        Params { info_set, ..Params::default() }
+    }
+
+    /// Test A: with information sets the read converges to the Bayesian game's value (Safe,
+    /// 0.55) and plays Safe, on either seat; both types share the ply-2 node, the other side's
+    /// two menus side by side. Test B (the positive control): the same game read without them
+    /// (PIMC) peeks at the type at ply 2, reads Gamble as 1 and plays it.
+    #[test]
+    fn information_sets_read_safe_or_gamble_and_pimc_is_fooled() {
+        for flip in [false, true] {
+            let game = safe_or_gamble(flip);
+            let is = is_run(&game, is_params(true), 6000, vec![0.5, 0.5], flip);
+            let v = is.root().avg_value();
+            let x = is.root().avg_x();
+            let st = is.is_stats();
+            eprintln!("safe/gamble flip={flip}: IS value {v:.5} (exact {SAFE}), Safe {:.4}, sets {} members {} shared {}", x[0], st.sets, st.members, st.shared);
+            assert!(is.is_on);
+            assert!((v - SAFE).abs() < 0.01, "flip={flip}: {v}");
+            assert!(x[0] > 0.95, "flip={flip}: {x:?}");
+            assert_eq!((st.sets, st.members, st.shared, st.shared_expanded), (1, 2, 1, 1), "{st:?}");
+            // The set's posterior is the prior's half and half.
+            let post = is.sets[0].posterior();
+            assert!((post[0] - 0.5).abs() < 1e-9, "{post:?}");
+            let pimc = is_run(&game, is_params(false), 6000, vec![0.5, 0.5], flip);
+            let vp = pimc.root().avg_value();
+            let xp = pimc.root().avg_x();
+            eprintln!("safe/gamble flip={flip}: PIMC value {vp:.5}, Gamble {:.4}", xp[1]);
+            assert!(!pimc.is_on && pimc.sets.is_empty());
+            assert!((vp - SAFE).abs() > 0.30, "flip={flip}: the control was not fooled: {vp}");
+            assert!(xp[1] > 0.95, "flip={flip}: {xp:?}");
+        }
+    }
+
+    /// The signaling game's ply-2 payoffs to the reading side: `PAY[k][o][g]`, type k, the other
+    /// side's root action o (L, R), the reading side's guess g.
+    const PAY: [[[f64; 2]; 2]; 2] = [[[0.9, 0.3], [1.0, 0.4]], [[0.2, 0.7], [0.1, 0.6]]];
+
+    /// A signaling game: at the root the other side (it knows its type) plays L or R; at ply 2 the
+    /// reading side sees which and guesses. Type 1 always plays R; type 0 mixes (1/6 on R in
+    /// equilibrium), so after R the posterior on type 0 is 5/11, not the prior's half.
+    fn signaling(flip: bool) -> Vec<IsNode> {
+        let root_cells = |_k: usize| vec![vec![(1.0, Some(1), 0.0)], vec![(1.0, Some(2), 0.0)]];
+        let root = IsNode { dims: vec![[1, 2]; 2], cells: vec![root_cells(0), root_cells(1)], leaf: 0.5 };
+        let after = |o: usize| guess_node(&[PAY[0][o].to_vec(), PAY[1][o].to_vec()], &[1, 1], flip);
+        vec![root, after(0), after(1)]
+    }
+
+    /// The signaling game's value by its normal form (`lp::solve_bayesian`): the reading side's
+    /// pure strategies are a guess after L and one after R; type k's are L and R.
+    fn signaling_lp() -> f64 {
+        let mats: Vec<(Vec<f64>, usize, usize)> = (0..2)
+            .map(|k| {
+                let mut p = Vec::new();
+                for gl in 0..2 {
+                    for gr in 0..2 {
+                        p.push(PAY[k][0][gl]);
+                        p.push(PAY[k][1][gr]);
+                    }
+                }
+                (p, 4, 2)
+            })
+            .collect();
+        crate::lp::solve_bayesian(&mats, &[0.5, 0.5], 1e-9).unwrap().value()
+    }
+
+    /// The posterior moves with the other side's play: after R it is 5/11 on type 0 (type 1 always
+    /// plays R, type 0 one time in six), and the read matches the normal form's value (0.5417)
+    /// within 0.01 on either seat. The control: PIMC reads 0.75.
+    #[test]
+    fn information_sets_follow_a_signaling_games_posterior() {
+        let exact = signaling_lp();
+        assert!((exact - (0.5 * 0.9 + 0.5 * (0.1 * 5.0 / 6.0 + 0.6 / 6.0))).abs() < 1e-6, "{exact}");
+        for flip in [false, true] {
+            let game = signaling(flip);
+            let is = is_run(&game, is_params(true), 40_000, vec![0.5, 0.5], flip);
+            let v = is.root().avg_value();
+            // The set after R: the node (2, k)'s.
+            let after_r = is.nodes.iter().find(|n| n.state.0 == 2).map(|n| n.set).unwrap();
+            let set = &is.sets[after_r as usize];
+            let post: Vec<f64> = {
+                let p = set.posterior();
+                // In type order (the members joined in the order the descents met them).
+                let mut by_type = vec![0.0; 2];
+                for (i, m) in set.members.iter().enumerate() {
+                    by_type[is.nodes[*m as usize].ty as usize] = p[i];
+                }
+                by_type
+            };
+            let g0 = set.avg_x();
+            eprintln!(
+                "signaling flip={flip}: IS value {v:.5} (exact {exact:.5}), p(type 0 | R) {:.4} (5/11 = {:.4}), guess after R {g0:?}",
+                post[0],
+                5.0 / 11.0
+            );
+            assert!((v - exact).abs() < 0.01, "flip={flip}: {v} {exact}");
+            assert!((post[0] - 5.0 / 11.0).abs() < 0.03, "flip={flip}: {post:?}");
+            let pimc = is_run(&game, is_params(false), 40_000, vec![0.5, 0.5], flip);
+            let vp = pimc.root().avg_value();
+            eprintln!("signaling flip={flip}: PIMC value {vp:.5}");
+            assert!((vp - 0.75).abs() < 0.01 && (vp - exact).abs() > 0.15, "flip={flip}: {vp}");
+        }
+    }
+
+    /// The root's menus change under a read (`remap_root`: the swap oracle): a kept cell's
+    /// chance hangs at its new place, so its children's reach is read from the right action, and
+    /// a dropped cell's carries none. The read goes on after both.
+    #[test]
+    fn a_remapped_root_keeps_its_childrens_reach() {
+        let game = signaling(false);
+        let mut env = IsEnv { nodes: &game, own: 0 };
+        let [m, n] = game[0].dims[0];
+        let exp = Expansion { menu: (0, 0), n: [m, n], prior: [uniform(m), uniform(n)], first_dims: [0, 0], first: Vec::new(), value: None };
+        let mut tree = Tree::new(is_params(true), (0usize, 0usize), u64::MAX, 0.5, exp, vec![0.5, 0.5], false);
+        for _ in 0..200 {
+            tree.batch(&mut env).unwrap();
+        }
+        let set_of = |t: &Tree<(usize, usize), (usize, usize)>, s: usize| t.nodes.iter().find(|n| n.state.0 == s).map(|n| n.set).unwrap();
+        let (after_l, after_r) = (set_of(&tree, 1), set_of(&tree, 2));
+        let reach = |t: &mut Tree<(usize, usize), (usize, usize)>, sid: u32| {
+            t.refresh_reach(sid);
+            let set = &t.sets[sid as usize];
+            let mut by_type = vec![0.0; 2];
+            for (i, m) in set.members.iter().enumerate() {
+                by_type[t.nodes[*m as usize].ty as usize] = set.reach[i];
+            }
+            by_type
+        };
+        // Each type's reach of the set after column `col`: its weight times its (floored) average
+        // probability of the column (the branch's weight is 1).
+        let expect = |t: &Tree<(usize, usize), (usize, usize)>, col: usize| -> Vec<f64> {
+            (0..2).map(|k| t.root().w[k] * t.root().avg_y(k)[col].max(REACH_FLOOR)).collect()
+        };
+        assert_eq!(reach(&mut tree, after_l), expect(&tree, 0));
+        assert_eq!(reach(&mut tree, after_r), expect(&tree, 1));
+        // Swap the columns (L and R): the cells and their chances move with them, so L's set is
+        // now read from column 1. The control: column 0's probability is another number.
+        tree.remap_root(&[Some(0)], &[Some(1), Some(0)], vec![0.5; 4]);
+        for _ in 0..20 {
+            tree.batch(&mut env).unwrap();
+        }
+        assert_eq!(reach(&mut tree, after_l), expect(&tree, 1));
+        assert_eq!(reach(&mut tree, after_r), expect(&tree, 0));
+        assert_ne!(expect(&tree, 0), expect(&tree, 1));
+        // Drop L (column 1 now; R, column 0, kept): the set after L is reached by nothing.
+        tree.remap_root(&[Some(0)], &[Some(0)], vec![0.5; 2]);
+        assert_eq!(reach(&mut tree, after_l), vec![0.0, 0.0]);
+        assert_eq!(reach(&mut tree, after_r), expect(&tree, 0));
+        for _ in 0..50 {
+            tree.batch(&mut env).unwrap();
+        }
+        assert!(tree.root().avg_value().is_finite());
+    }
+
+    /// With one type (an open position) the information-set read is the read without it, to the
+    /// bit: no set is made.
+    #[test]
+    fn one_type_reads_the_same_tree_with_information_sets_on() {
+        let (game, _) = depth2();
+        for flip in [false, true] {
+            let g = if flip { transposed(&game) } else { game.clone() };
+            let off = run_with(&g, is_params(false), 5000, vec![1.0], flip);
+            let on = run_with(&g, is_params(true), 5000, vec![1.0], flip);
+            assert!(!on.is_on && on.sets.is_empty());
+            let bits = |t: &Tree<usize, ()>| -> Vec<u64> {
+                let e = t.root();
+                let mut out: Vec<u64> = e.avg_x().iter().chain(e.avg_y(0).iter()).map(|v| v.to_bits()).collect();
+                out.push(e.avg_value().to_bits());
+                out.extend(t.nodes.iter().map(|n| n.value.to_bits()));
+                out
+            };
+            assert_eq!(bits(&off), bits(&on), "flip={flip}");
+            assert_eq!((off.counts.sims, off.counts.cells_made, off.nodes.len()), (on.counts.sims, on.counts.cells_made, on.nodes.len()));
+        }
     }
 }

@@ -159,14 +159,21 @@ SM_ANCHOR = True
 #: LP; `vpq.install` names the arm).
 SM_PRIORS = ("q", "vp")
 SM_PRIOR = "q"
+#: M-SM's information sets below a hidden root (Milestone 3-A, `rust/src/smnode.rs`): the nodes
+#: below the root that are one public state (the other side's unseen bench masked) share the
+#: reading side's strategy, with a posterior over the completions. Off by default (each node
+#: below the root is one completion's, read with full information); an open root reads the same
+#: tree either way.
+SM_INFO_SET = False
 
 
 def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | None = None,
                 prior: str | None = None, vp_temp: float | None = None,
-                **more: Any) -> dict[str, Any]:  # noqa: ANN401
+                info_set: bool | None = None, **more: Any) -> dict[str, Any]:  # noqa: ANN401
     """`smStart`'s ``sm`` settings: the batch, k0 and the anchoring (None: `SM_BATCH`, `SM_K0`,
     `SM_ANCHOR`), the prior (None: `SM_PRIOR`; written only when it is not ``q``), the vp
-    prior's softmax temperature ``vp_temp`` (``vpTemp``; None: the port's 1) and any of
+    prior's softmax temperature ``vp_temp`` (``vpTemp``; None: the port's 1), the information
+    sets ``info_set`` (``infoSet``; None: `SM_INFO_SET`; written only when on) and any of
     `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
     out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
                            "k0": int(SM_K0 if k0 is None else k0),
@@ -180,6 +187,8 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
         if not (np.isfinite(vp_temp) and vp_temp > 0.0):
             raise ValueError(f"M-SM's vp_temp is a positive number, not {vp_temp!r}")
         out["vpTemp"] = float(vp_temp)
+    if SM_INFO_SET if info_set is None else info_set:
+        out["infoSet"] = True
     out.update({k: v for k, v in more.items() if v is not None})
     return out
 
@@ -587,5 +596,5 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 
 
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
-           "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_K0", "Answer", "ChildOracle", "ChildOracleSetting",
-           "child_oracle_label", "child_settings", "deepen_move", "sm_settings"]
+           "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "Answer", "ChildOracle",
+           "ChildOracleSetting", "child_oracle_label", "child_settings", "deepen_move", "sm_settings"]

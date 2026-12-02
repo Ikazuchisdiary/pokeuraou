@@ -117,7 +117,7 @@ pub(crate) fn insert_game(id: u64, game: Game) {
 }
 
 /// `hidden._shows_itself`: whether the position alone says this Pokemon has been out.
-fn shows_itself(mon: &Pokemon) -> bool {
+pub(crate) fn shows_itself(mon: &Pokemon) -> bool {
     mon.active_index.is_some()
         || mon.fainted
         || mon.hp != mon.maxhp

@@ -450,3 +450,148 @@ def test_the_vp_prior_needs_a_server_and_takes_only_q_or_vp(pool, vp_served) -> 
     pos = _positions(pool, 1, seed=59)[0]
     with pytest.raises(engine_lp.EngineFault, match="vpTemp"):
         _sm_read(pool, pos, 0, vp_served, 200, sm={"prior": "vp", "vpTemp": -1.0})
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 3-A: information sets below a hidden root (``info_set``)
+# ---------------------------------------------------------------------------------------------
+
+#: What an information-set read's snapshot adds, compared to the bit like `SM_KEYS`.
+IS_KEYS = ("isSets", "isMembers", "isSharedNodes", "isMultiTypeVisits", "isSharedExpanded", "isReveals",
+           "isRevealedSets", "isFalseMerges")
+
+
+def _hidden_of(pool, pos, side: int, k: int | None = None) -> dict:  # noqa: ANN001, F811
+    """Side ``side``'s bench hidden (its first ``k`` completions, uneven weights renormalised),
+    the other side open."""
+    import dataclasses
+
+    from pokeuraou.hidden import completions
+
+    comps = completions(pool.reg, pos, side, list(pool.teams[side].sets))[:k]
+    raw = np.arange(1, len(comps) + 1, dtype=np.float64)
+    raw /= raw.sum()
+    comps = [dataclasses.replace(c, weight=float(w)) for c, w in zip(comps, raw, strict=True)]
+    return {side: comps, 1 - side: humanplay.open_spreads(pos)[1 - side]}
+
+
+def _is_cases(pool) -> list:  # noqa: ANN001, F811
+    """Hidden reads of either seat (the other side's bench hidden), at K = 3 and K = 6."""
+    pos = _positions(pool, 2, seed=67)
+    return [(pos[0], 0, 3), (pos[0], 0, None), (pos[1], 1, 3), (pos[1], 1, None)]
+
+
+def test_information_sets_share_nodes_below_a_hidden_root(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """On hidden benches (K = 3 and 6, either seat, the Q and the vp priors) the read with
+    information sets is on (``isOn``), puts the completions' nodes of one public state in one set
+    (``isSharedNodes`` > 0, more than one member a set on average), meets reveals (a hidden
+    Pokemon sent in) and no set holds members that show different Pokemon (``isFalseMerges``).
+    The positive control: the same read with them off makes no set, and reads another tree."""
+    for prior, leaf in (("q", vp_served), ("vp", vp_served)):
+        for pos, me, k in _is_cases(pool):
+            spreads = _hidden_of(pool, pos, 1 - me, k)
+            kn = len(spreads[1 - me])
+            assert kn == (k or 6), kn
+            sm = {"prior": prior} if prior == "vp" else {}
+            _on, on = _sm_read(pool, pos, me, leaf, 1500, exact=False, spreads=spreads,
+                               sm={**sm, "info_set": True})
+            _off, off = _sm_read(pool, pos, me, leaf, 1500, exact=False, spreads=spreads, sm=sm)
+            s = on["sm"]
+            assert s["infoSet"] is True and s["isOn"] is True, s
+            assert s["isSharedNodes"] > 0 and s["isAvgTypesPerNode"] > 1.0, s
+            assert s["isMembers"] == s["nodes"] - 1, s
+            assert s["isFalseMerges"] == 0, s
+            assert off["sm"]["infoSet"] is False and off["sm"]["isSets"] == 0
+            assert _same(on, off), "the information sets changed nothing"
+
+
+def test_information_sets_separate_a_revealed_pokemon(pool, served) -> None:  # noqa: ANN001, F811
+    """A hidden Pokemon sent in shows its species: the completions that put another one there are
+    another public state. On every read some sets hold a member that has seen a hidden Pokemon
+    (``isRevealedSets``), none holds two members showing different ones (``isFalseMerges``), and
+    a set after a reveal holds fewer completions than one before any (the reveal names the
+    species, and only the completions that put it there stay together). The root's cells two
+    completions resolved mostly reach a shared set (an action that reveals nothing is one public
+    state for them)."""
+    for pos, me, k in _is_cases(pool):
+        spreads = _hidden_of(pool, pos, 1 - me, k)
+        _got, snap = _sm_read(pool, pos, me, served, 3000, exact=False, spreads=spreads,
+                              sm={"info_set": True})
+        s = snap["sm"]
+        assert s["isFalseMerges"] == 0, s
+        assert s["isReveals"] > 0 and s["isRevealedSets"] > 0, s
+        assert s["isRevealedTypesPerNode"] < s["isHiddenTypesPerNode"], s
+        assert s["isRootCellsShared"] >= 0.6 * s["isRootCellsMultiType"] > 0, s
+
+
+def test_information_sets_on_an_open_root_read_the_same_tree(pool, served) -> None:  # noqa: ANN001, F811
+    """K = 1 (an open position): ``info_set`` on reads the tree it reads off, to the bit, on either
+    seat (no set is made)."""
+    for pos in _positions(pool, 2, seed=71):
+        for me in (0, 1):
+            got_off, off = _sm_read(pool, pos, me, served, 800)
+            got_on, on = _sm_read(pool, pos, me, served, 800, sm={"info_set": True})
+            assert on["sm"]["infoSet"] is True and on["sm"]["isOn"] is False and on["sm"]["isSets"] == 0
+            assert _same(off, on) == {}, _same(off, on)
+            assert got_off.strategy.tolist() == got_on.strategy.tolist() and got_off.value == got_on.value
+
+
+def test_information_sets_read_the_same_tree_on_one_thread_and_on_four(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """With ``info_set`` on, four threads read the same tree as one, to the bit, on hidden
+    benches of either seat with the Q and the vp priors; and the port holds as many positions
+    after the reads as before."""
+    from pokeuraou import engine as engine_mod
+    from pokeuraou import engine_client
+
+    def counts() -> dict:
+        return engine_mod.ask(pool.reg, lambda node: node._exchange({"kind": "deepenCounts"}))  # noqa: SLF001
+
+    cases = [(pos, me, _hidden_of(pool, pos, 1 - me, k)) for pos, me, k in _is_cases(pool)]
+    before = engine_client.port_threads()
+    reads: dict[int, list] = {}
+    held = None
+    try:
+        for threads in (1, 4):
+            engine_client.set_port_threads(threads)
+            reads[threads] = []
+            for prior, leaf in (("q", vp_served), ("vp", vp_served)):
+                for pos, me, spreads in cases:
+                    sm = {"batch": 48, "info_set": True, **({"prior": "vp"} if prior == "vp" else {})}
+                    got, snap = _sm_read(pool, pos, me, leaf, 1200, exact=False, spreads=spreads, sm=sm)
+                    reads[threads].append((got.strategy.tolist(), got.value, snap))
+                    if held is None:
+                        held = int(counts()["heldPositions"])
+    finally:
+        engine_client.set_port_threads(before)
+    for (s1, v1, one), (s4, v4, four) in zip(reads[1], reads[4], strict=True):
+        assert _same(one, four) == {}, _same(one, four)
+        assert {k: one["sm"][k] for k in IS_KEYS} == {k: four["sm"][k] for k in IS_KEYS}
+        assert s1 == s4 and v1 == v4
+        assert one["sm"]["isSharedNodes"] > 0
+        assert one["sm"]["threads"] == 1 and four["sm"]["threads"] == 4
+    after = counts()
+    assert int(after["held"]) == 0 and int(after["heldPositions"]) == held, (after, held)
+
+
+def test_a_condition_names_its_information_sets() -> None:
+    """``sm_is=on|off`` reaches the agent and `smStart`'s ``sm.infoSet`` (Milestone 3-A); written
+    only when on."""
+    from pokeuraou import timematch
+
+    plain = timematch.parse_condition("a:seconds=1,search=sm")
+    assert plain.sm_info_set is None and "information sets" not in plain.describe()
+    on = timematch.parse_condition("b:seconds=1,search=sm,sm_is=on")
+    off = timematch.parse_condition("c:seconds=1,search=sm,sm_is=off")
+    assert on.sm_info_set is True and "M-SM information sets on" in on.describe()
+    assert off.sm_info_set is False and "M-SM information sets off" in off.describe()
+    with pytest.raises(ValueError, match="switch"):
+        timematch.parse_condition("d:seconds=1,sm_is=maybe")
+    assert "infoSet" not in engine_deepen.sm_settings()
+    assert "infoSet" not in engine_deepen.sm_settings(info_set=False)
+    assert engine_deepen.sm_settings(info_set=True)["infoSet"] is True
+    from pokeuraou.regulation import load_regulation
+
+    match = timematch.Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None,
+                            leaf_name="x", rank_fill="q-nocover", bench_drop="none", tested=on,
+                            other=plain, seed=0, max_turns=1)
+    assert match.agent(on).sm_info_set is True and match.agent(plain).sm_info_set is None
