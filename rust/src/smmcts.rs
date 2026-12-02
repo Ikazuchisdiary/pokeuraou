@@ -25,7 +25,7 @@
 //!           "qWidth": 48, "qFirst": true, "anchorQ": true, "oracleEvery": 4, "maxDepth": 64,
 //!           "maxNodes": 400000, "backup": "nash" | "sample", "decidedNode": 1e-6,
 //!           "prior": "q" | "vp", "vpServer": S?, "vpProperties": bool?, "vpTemp": 1,
-//!           "infoSet": false } }
+//!           "infoSet": false, "isAlign": 4 } }
 //! { "kind": "smRun", "id": n, "ms": t?, "cells": c?, "sims": s?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool? }
 //! { "kind": "smEnd", "id": n }
@@ -47,6 +47,17 @@
 //! rest of the path: the node's mark). The reading side's actions are matched across members by
 //! their choice text. With one completion the read is the one without it, to the bit.
 //!
+//! Milestone 3-B: the public state reads no party index of the other side (`Position::
+//! public_hash`: its field by position, its seen bench a multiset, its unseen bench a count), so
+//! the completions that hold a Pokemon at another index, or swapped one to another index on a
+//! switch, stay one state. A post-faint replacement the reading side chooses among two options
+//! or more (`reader_replaces`) is a node of the tree (`Menu::Replace`: each side's options, its
+//! leaf and first-play values the scored phases), so the reading side's choice is one strategy
+//! over the set and none of its probability enters the types' reach; the other replacements
+//! stay folded into the turn (`Env::finish`). A set's later members are expanded with its first
+//! member's reading-side menu (`Env::expand_in`: the Q's or the vp's ranking of the other side
+//! only). A self-switch's mid-turn choice (`Read::resumed`) is still each type's own.
+//!
 //! **Threads** (Milestone 1C): with the port's cell pool (`par::Pool`, `--threads` /
 //! `POKEURAOU_PORT_THREADS`) a batch's turns, its expansions' legal pools, arrays and Q games,
 //! and its leaves' encodings are made on the pool's threads, each item from its own copy of its
@@ -56,10 +67,43 @@
 use super::*;
 use crate::smnode::{self, Branches, Env, Expansion, Next, Params, Tree, Turn, TurnAsk};
 
-/// A node's menus: the root's are the read's own (`Read::root`), a child's its two ranked lists.
+/// A node's menus: the root's are the read's own (`Read::root`), a child's its two ranked lists,
+/// a replacement node's (information sets, Milestone 3-B) each side's replacement options.
 pub(super) enum Menu {
     Root,
     Child { rows: Vec<SideAct>, cols: Vec<SideAct> },
+    Replace { rows: Vec<Vec<SlotAction>>, cols: Vec<Vec<SlotAction>> },
+}
+
+/// A replacement option's text for the information sets' keys: each slot's switch by species
+/// (no party index), pass or move.
+fn replace_text(option: &[SlotAction]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for a in option {
+        let _ = match a {
+            SlotAction::Switch { slot, species, .. } => write!(out, "s{slot} {};", species.as_str()),
+            SlotAction::Pass { slot } => write!(out, "p{slot};"),
+            SlotAction::Move { slot, move_id, target, mega } => write!(out, "m{slot} {} {target:?} {mega};", move_id.as_str()),
+        };
+    }
+    out
+}
+
+/// Information sets (Milestone 3-B): whether `pos` owes a replacement the reading side `own`
+/// chooses among two options or more. Such a position is a node of the tree (`Menu::Replace`),
+/// its reading side's choice one strategy over the set's types and none of its probability in
+/// their reach; the replacements no reading-side choice is made in stay folded into the cell's
+/// branches (`Env::finish`: the other side's choice is its type's own).
+pub(super) fn reader_replaces(pos: &Position, own: usize) -> bool {
+    if pos.ended {
+        return false;
+    }
+    let needed = crate::resolve::commands::replacements_needed(pos);
+    if !needed.iter().flatten().any(|o| *o) {
+        return false;
+    }
+    crate::replacephase::options_of(pos, own, &needed[own]).len() >= 2
 }
 
 /// The phases outside the tree's own (`smnode::Clock`), in microseconds.
@@ -126,6 +170,8 @@ pub(super) struct Sm {
     /// the reveals met (`Env::reveal` calls that found a hidden Pokemon shown).
     hidden: Option<Hidden>,
     reveals: u64,
+    /// Information sets: the replacement nodes expanded (`Menu::Replace`).
+    replace_nodes: u64,
 }
 
 /// Information sets: the other side (the completions' side) and each completion's hidden
@@ -170,14 +216,19 @@ impl Hidden {
     /// other side's same Pokemon (by party index and species, `shows_itself`), which a public
     /// state never allows: a hidden Pokemon on the field kept masked would.
     fn audit(&self, tree: &Tree<Position, Menu>) -> Audit {
+        // The shown Pokemon by field position (the bench's `usize::MAX`) and species, sorted: no
+        // party index (a switch moves one to another index in one completion than another).
         let shown = |s: &Position| -> Vec<(usize, crate::id::Id)> {
-            s.sides[self.opp]
+            let side = &s.sides[self.opp];
+            let mut out: Vec<(usize, crate::id::Id)> = side
                 .pokemon
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| crate::hiddenbench::shows_itself(m))
-                .map(|(i, m)| (i, m.base_species))
-                .collect()
+                .map(|(i, m)| (side.active.iter().position(|a| *a == Some(i)).unwrap_or(usize::MAX), m.base_species))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
+            out
         };
         let mut out = Audit::default();
         for set in &tree.sets {
@@ -228,6 +279,21 @@ impl Hidden {
             }
         }
         out
+    }
+
+    /// The mark of a position `s` of completion k reached under `parent`: each of its hidden
+    /// Pokemon (by species, wherever its party index) still unseen unless `s` shows it.
+    fn reveal(&self, k: usize, parent: u64, s: &Position) -> u64 {
+        let mut mark = parent & self.full(k);
+        for (i, sp) in self.species[k].iter().enumerate() {
+            if mark & (1u64 << i) == 0 {
+                continue;
+            }
+            if s.sides[self.opp].pokemon.iter().any(|m| m.base_species == *sp && crate::hiddenbench::shows_itself(m)) {
+                mark &= !(1u64 << i);
+            }
+        }
+        mark
     }
 
     /// Party index i's Pokemon is completion k's hidden one still unseen under `mark`.
@@ -335,12 +401,20 @@ struct Real<'a, 'r> {
     vp: Option<&'a VpPrior>,
     hidden: Option<&'a Hidden>,
     reveals: &'a mut u64,
+    replace_nodes: &'a mut u64,
 }
 
 impl Real<'_, '_> {
     /// `Env::expand` by the vp prior: the pools and arrays (on the pool's threads), one
     /// `vp_batch` request per `VP_CHUNK` positions, each pool ranked by its logits.
-    fn expand_vp(&mut self, states: &[&Position], vp: &VpPrior) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
+    fn expand_vp(
+        &mut self,
+        states: &[&Position],
+        vp: &VpPrior,
+        forced: &[Option<Vec<String>>],
+    ) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
+        let own = self.hidden.map_or(0, |h| 1 - h.opp);
+        let given = |i: usize| forced.get(i).and_then(|f| f.as_deref()).map(|t| (own, t));
         let clock = Instant::now();
         let (reg, rules, properties, width) = (self.reg, self.read.rules, vp.properties, self.q_width);
         let pool = self.pool.filter(|_| states.len() > 1);
@@ -366,11 +440,11 @@ impl Real<'_, '_> {
         crate::qmenus::MENUS.fetch_add(states.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let clock = Instant::now();
         let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool {
-            None => preps.iter().zip(&outs).map(|(p, o)| o.as_ref().map(|o| crate::qmenus::vp_finish(p, o, width))).collect(),
+            None => (0..preps.len()).map(|i| outs[i].as_ref().map(|o| crate::qmenus::vp_finish_with(&preps[i], o, width, given(i)))).collect(),
             Some(pool) => pool.map_with(
                 preps.len(),
                 || (),
-                |_, i| outs[i].as_ref().map(|o| crate::qmenus::vp_finish(&preps[i], o, width)),
+                |_, i| outs[i].as_ref().map(|o| crate::qmenus::vp_finish_with(&preps[i], o, width, given(i))),
             ),
         };
         self.phases.q_rank += clock.elapsed().as_secs_f64() * 1e6;
@@ -386,8 +460,178 @@ impl Real<'_, '_> {
                 let r = r?;
                 let [rows, cols] = r.menus;
                 let n = [rows.len(), cols.len()];
+                if n[0] == 0 || n[1] == 0 {
+                    return None;
+                }
                 let prior = [softmax(&r.scores[0], vp.temp), softmax(&r.scores[1], vp.temp)];
                 Some(Expansion { menu: Menu::Child { rows, cols }, n, prior, first_dims: [0, 0], first: Vec::new(), value: None })
+            })
+            .collect())
+    }
+
+    /// Information sets: `pos` is a replacement node of the tree (`reader_replaces`; the read
+    /// reads on after replacements).
+    fn replace_node(&self, pos: &Position) -> bool {
+        self.read.replace && self.hidden.is_some_and(|h| reader_replaces(pos, 1 - h.opp))
+    }
+
+    /// Replacement nodes' jobs and matrices (side 0's), all scored in one request; None where
+    /// the port refused one (a fault stops the read).
+    fn score_replace(&mut self, states: &[&Position]) -> Result<Vec<Option<(ReplaceJob, Vec<f64>)>>, smnode::Fault> {
+        let mut jobs: Vec<Option<ReplaceJob>> = Vec::with_capacity(states.len());
+        for s in states {
+            match self.read.replace_job(self.reg, self.encoder, s) {
+                Ok(job) => jobs.push(Some(job)),
+                Err(Replacing::Refused(_)) => jobs.push(None),
+                Err(Replacing::Fault(fault)) => return Err(fault),
+            }
+        }
+        let refs: Vec<&crate::replacenode::EncodedJob> = jobs.iter().flatten().map(|j| &j.job).collect();
+        let values = if refs.is_empty() {
+            Vec::new()
+        } else {
+            let mut stats = crate::served::Stats::default();
+            let values = crate::replacenode::score_jobs(self.leaf_server, &self.encoder.widths, &refs, &mut stats)?;
+            let wait = stats.wait_ns as f64 / 1e3;
+            self.phases.replace_wait += wait;
+            self.read.wait_us += wait;
+            self.read.leaf_requests += stats.requests;
+            values
+        };
+        drop(refs);
+        let mut values = values.into_iter();
+        let mut out = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let Some(job) = job else {
+                out.push(None);
+                continue;
+            };
+            let v = values.next().ok_or_else(|| json!({ "fault": "a replacement node was not scored" }))?;
+            let (m, n) = (job.options[0].len(), job.options[1].len());
+            let mut ended = 0u64;
+            match crate::replacenode::job_matrix(&job.job, v, false, &mut ended, m, n) {
+                Ok((cells, _)) => {
+                    self.read.spent += (m * n) as u64;
+                    out.push(Some((job, cells)));
+                }
+                Err(_) => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Env::leaves` of positions that are not replacement nodes.
+    fn leaves_plain(&mut self, states: &[&Position]) -> Result<Vec<f64>, smnode::Fault> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clock = Instant::now();
+        let rules = self.read.child_rules;
+        // The rows are the server's in the order asked, however they are cut into blocks.
+        let (encoded, rows): (Vec<crate::encode::Encoded>, Vec<usize>) = match self.pool.filter(|_| states.len() >= LEAF_PAR_MIN) {
+            None => (vec![self.encoder.encode_positions_with(states, rules)], vec![states.len()]),
+            Some(pool) => {
+                let parts = pool.threads().min(states.len());
+                let size = states.len().div_ceil(parts);
+                let cuts: Vec<(usize, usize)> =
+                    (0..states.len()).step_by(size).map(|start| (start, (start + size).min(states.len()))).collect();
+                let reg = self.reg;
+                let lent = Lent(states);
+                let blocks = pool.map_with(
+                    cuts.len(),
+                    || ThreadEncoder::of(reg),
+                    |own, c| {
+                        let (start, stop) = cuts[c];
+                        let copies: Vec<Position> = lent.get()[start..stop].iter().map(|p| p.detached()).collect();
+                        let refs: Vec<&Position> = copies.iter().collect();
+                        own.get().encode_positions_with(&refs, rules)
+                    },
+                );
+                (blocks, cuts.iter().map(|(a, b)| b - a).collect())
+            }
+        };
+        self.phases.encode += clock.elapsed().as_secs_f64() * 1e6;
+        let mut stats = crate::served::Stats::default();
+        let blocks: Vec<&crate::encode::Encoded> = encoded.iter().collect();
+        let batch = crate::served::begin(self.leaf_server, &self.encoder.widths, &blocks, &rows, &mut stats)
+            .map_err(crate::beliefnode::server_failed)?;
+        let values = crate::served::finish(self.leaf_server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
+        let wait = stats.wait_ns as f64 / 1e3;
+        self.phases.leaf_wait += wait;
+        self.read.wait_us += wait;
+        self.read.leaf_requests += stats.requests;
+        self.read.fills += 1;
+        self.read.spent += states.len() as u64;
+        Ok(values)
+    }
+
+    /// `Env::expand` by the Q's matrices, the reading side's menu given where `forced` names
+    /// one (its choice texts; information sets).
+    fn expand_q(&mut self, states: &[&Position], forced: &[Option<Vec<String>>]) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
+        if let Some(vp) = self.vp {
+            return self.expand_vp(states, vp, forced);
+        }
+        let own = self.hidden.map_or(0, |h| 1 - h.opp);
+        let given = |i: usize| forced.get(i).and_then(|f| f.as_deref()).map(|t| (own, t));
+        let clock = Instant::now();
+        let (reg, rules, properties, width) = (self.reg, self.read.rules, self.read.properties, self.q_width);
+        let pool = self.pool.filter(|_| states.len() > 1);
+        let preps: Vec<Result<crate::qmenus::RankPrep, String>> = match pool {
+            None => states.iter().map(|s| crate::qmenus::rank_prep(reg, self.encoder, rules, s, properties)).collect(),
+            Some(pool) => {
+                let lent = Lent(states);
+                pool.map_with(
+                    states.len(),
+                    || ThreadEncoder::of(reg),
+                    |own, i| {
+                        let copy = lent.get()[i].detached();
+                        crate::qmenus::rank_prep(reg, own.get(), rules, &copy, properties)
+                    },
+                )
+            }
+        };
+        let preps: Vec<crate::qmenus::RankPrep> =
+            preps.into_iter().collect::<Result<_, _>>().map_err(|e| json!({ "invalid": e }))?;
+        self.phases.q_prep += clock.elapsed().as_secs_f64() * 1e6;
+        let mut stats = crate::served::Stats::default();
+        let matrices = crate::qmenus::rank_ask(self.q_server, &preps, Q_CHUNK, &mut stats)?;
+        crate::qmenus::MENUS.fetch_add(states.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let clock = Instant::now();
+        let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool {
+            None => (0..preps.len())
+                .map(|i| matrices[i].as_ref().map(|q| crate::qmenus::rank_finish_with(&preps[i], q, width, EPS, given(i))))
+                .collect(),
+            Some(pool) => pool.map_with(
+                preps.len(),
+                || (),
+                |_, i| matrices[i].as_ref().map(|q| crate::qmenus::rank_finish_with(&preps[i], q, width, EPS, given(i))),
+            ),
+        };
+        self.phases.q_rank += clock.elapsed().as_secs_f64() * 1e6;
+        let wait = stats.wait_ns as f64 / 1e3;
+        self.phases.q_wait += wait;
+        self.read.wait_us += wait;
+        self.read.q_requests += stats.requests;
+        self.read.child_passes += 1;
+        self.read.child_ranked += states.len() as u64;
+        Ok(ranked
+            .into_iter()
+            .map(|r| {
+                let r = r?;
+                let [rows, cols] = r.menus;
+                let n = [rows.len(), cols.len()];
+                if n[0] == 0 || n[1] == 0 {
+                    return None;
+                }
+                let prior = [softmax(&r.scores[0], self.tau), softmax(&r.scores[1], self.tau)];
+                let (first_dims, first, value) = if self.q_first {
+                    let dims = [n[0].min(FIRST_CAP), n[1].min(FIRST_CAP)];
+                    let first = (0..dims[0]).flat_map(|i| (0..dims[1]).map(move |j| (i, j))).map(|(i, j)| r.q[i * n[1] + j] as f32).collect();
+                    (dims, first, r.value)
+                } else {
+                    ([0, 0], Vec::new(), None)
+                };
+                Some(Expansion { menu: Menu::Child { rows, cols }, n, prior, first_dims, first, value })
             })
             .collect())
     }
@@ -439,18 +683,8 @@ impl Env for Real<'_, '_> {
 
     fn reveal(&mut self, k: usize, parent: u64, s: &Position) -> u64 {
         let Some(h) = self.hidden else { return parent };
-        let list = &h.species[k];
-        let was = parent & h.full(k);
-        let mut mark = was;
-        for (i, sp) in list.iter().enumerate() {
-            if mark & (1u64 << i) == 0 {
-                continue;
-            }
-            if s.sides[h.opp].pokemon.iter().any(|m| m.base_species == *sp && crate::hiddenbench::shows_itself(m)) {
-                mark &= !(1u64 << i);
-            }
-        }
-        if mark != was {
+        let mark = h.reveal(k, parent, s);
+        if mark != parent & h.full(k) {
             *self.reveals += 1;
         }
         mark
@@ -477,110 +711,85 @@ impl Env for Real<'_, '_> {
                 let list = if side == 0 { rows } else { cols };
                 list.iter().take(n).map(|a| text_key(&choice(a))).collect()
             }
+            Menu::Replace { rows, cols } => {
+                let list = if side == 0 { rows } else { cols };
+                list.iter().take(n).map(|o| text_key(&replace_text(o))).collect()
+            }
         }
     }
 
     fn leaves(&mut self, states: &[&Position]) -> Result<Vec<f64>, smnode::Fault> {
-        let clock = Instant::now();
-        let rules = self.read.child_rules;
-        // The rows are the server's in the order asked, however they are cut into blocks.
-        let (encoded, rows): (Vec<crate::encode::Encoded>, Vec<usize>) = match self.pool.filter(|_| states.len() >= LEAF_PAR_MIN) {
-            None => (vec![self.encoder.encode_positions_with(states, rules)], vec![states.len()]),
-            Some(pool) => {
-                let parts = pool.threads().min(states.len());
-                let size = states.len().div_ceil(parts);
-                let cuts: Vec<(usize, usize)> =
-                    (0..states.len()).step_by(size).map(|start| (start, (start + size).min(states.len()))).collect();
-                let reg = self.reg;
-                let lent = Lent(states);
-                let blocks = pool.map_with(
-                    cuts.len(),
-                    || ThreadEncoder::of(reg),
-                    |own, c| {
-                        let (start, stop) = cuts[c];
-                        let copies: Vec<Position> = lent.get()[start..stop].iter().map(|p| p.detached()).collect();
-                        let refs: Vec<&Position> = copies.iter().collect();
-                        own.get().encode_positions_with(&refs, rules)
-                    },
-                );
-                (blocks, cuts.iter().map(|(a, b)| b - a).collect())
+        let owing: Vec<bool> = states.iter().map(|s| self.replace_node(s)).collect();
+        if !owing.iter().any(|o| *o) {
+            return self.leaves_plain(states);
+        }
+        // Information sets: a replacement node's leaf is its game's value on the scored phases
+        // (one request); one the port refused is read by the server as any other.
+        let nodes: Vec<&Position> = states.iter().zip(&owing).filter(|(_, o)| **o).map(|(s, _)| *s).collect();
+        let scored = self.score_replace(&nodes)?;
+        let mut solved: Vec<Option<f64>> = Vec::with_capacity(scored.len());
+        for got in &scored {
+            solved.push(got.as_ref().and_then(|(job, cells)| solve_zero(cells, job.options[0].len(), job.options[1].len()).map(|eq| eq.value)));
+        }
+        let mut solved = solved.into_iter();
+        let mut values: Vec<Option<f64>> = owing.iter().map(|o| if *o { solved.next().flatten() } else { None }).collect();
+        let plain: Vec<&Position> = states.iter().zip(&values).filter(|(_, v)| v.is_none()).map(|(s, _)| *s).collect();
+        let mut read = self.leaves_plain(&plain)?.into_iter();
+        for v in values.iter_mut() {
+            if v.is_none() {
+                *v = read.next();
             }
-        };
-        self.phases.encode += clock.elapsed().as_secs_f64() * 1e6;
-        let mut stats = crate::served::Stats::default();
-        let blocks: Vec<&crate::encode::Encoded> = encoded.iter().collect();
-        let batch = crate::served::begin(self.leaf_server, &self.encoder.widths, &blocks, &rows, &mut stats)
-            .map_err(crate::beliefnode::server_failed)?;
-        let values = crate::served::finish(self.leaf_server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
-        let wait = stats.wait_ns as f64 / 1e3;
-        self.phases.leaf_wait += wait;
-        self.read.wait_us += wait;
-        self.read.leaf_requests += stats.requests;
-        self.read.fills += 1;
-        self.read.spent += states.len() as u64;
-        Ok(values)
+        }
+        values.into_iter().map(|v| v.ok_or_else(|| json!({ "fault": "a leaf was not read" }))).collect()
     }
 
     fn expand(&mut self, states: &[&Position]) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
-        if let Some(vp) = self.vp {
-            return self.expand_vp(states, vp);
-        }
-        let clock = Instant::now();
-        let (reg, rules, properties, width) = (self.reg, self.read.rules, self.read.properties, self.q_width);
-        let pool = self.pool.filter(|_| states.len() > 1);
-        let preps: Vec<Result<crate::qmenus::RankPrep, String>> = match pool {
-            None => states.iter().map(|s| crate::qmenus::rank_prep(reg, self.encoder, rules, s, properties)).collect(),
-            Some(pool) => {
-                let lent = Lent(states);
-                pool.map_with(
-                    states.len(),
-                    || ThreadEncoder::of(reg),
-                    |own, i| {
-                        let copy = lent.get()[i].detached();
-                        crate::qmenus::rank_prep(reg, own.get(), rules, &copy, properties)
-                    },
-                )
+        self.expand_q(states, &[])
+    }
+
+    fn expand_in(&mut self, states: &[&Position], own: &[Option<&Menu>]) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
+        let Some(h) = self.hidden else { return self.expand(states) };
+        let side = 1 - h.opp;
+        let owing: Vec<bool> = states.iter().map(|s| self.replace_node(s)).collect();
+        let (mut plain, mut forced): (Vec<&Position>, Vec<Option<Vec<String>>>) = (Vec::new(), Vec::new());
+        let mut nodes: Vec<&Position> = Vec::new();
+        for (i, s) in states.iter().enumerate() {
+            if owing[i] {
+                nodes.push(*s);
+                continue;
             }
-        };
-        let preps: Vec<crate::qmenus::RankPrep> =
-            preps.into_iter().collect::<Result<_, _>>().map_err(|e| json!({ "invalid": e }))?;
-        self.phases.q_prep += clock.elapsed().as_secs_f64() * 1e6;
-        let mut stats = crate::served::Stats::default();
-        let matrices = crate::qmenus::rank_ask(self.q_server, &preps, Q_CHUNK, &mut stats)?;
-        crate::qmenus::MENUS.fetch_add(states.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let clock = Instant::now();
-        let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool {
-            None => preps.iter().zip(&matrices).map(|(p, q)| q.as_ref().map(|q| crate::qmenus::rank_finish(p, q, width, EPS))).collect(),
-            Some(pool) => pool.map_with(
-                preps.len(),
-                || (),
-                |_, i| matrices[i].as_ref().map(|q| crate::qmenus::rank_finish(&preps[i], q, width, EPS)),
-            ),
-        };
-        self.phases.q_rank += clock.elapsed().as_secs_f64() * 1e6;
-        let wait = stats.wait_ns as f64 / 1e3;
-        self.phases.q_wait += wait;
-        self.read.wait_us += wait;
-        self.read.q_requests += stats.requests;
-        self.read.child_passes += 1;
-        self.read.child_ranked += states.len() as u64;
-        Ok(ranked
-            .into_iter()
-            .map(|r| {
-                let r = r?;
-                let [rows, cols] = r.menus;
+            plain.push(*s);
+            // A set's first expanded member's reading side, by choice text.
+            forced.push(match own.get(i).copied().flatten() {
+                Some(Menu::Child { rows, cols }) => Some((if side == 0 { rows } else { cols }).iter().map(choice).collect()),
+                _ => None,
+            });
+        }
+        let mut ranked = if plain.is_empty() { Vec::new() } else { self.expand_q(&plain, &forced)? }.into_iter();
+        let mut replaced = if nodes.is_empty() { Vec::new() } else { self.score_replace(&nodes)? }.into_iter();
+        let mut out = Vec::with_capacity(states.len());
+        for o in owing {
+            if !o {
+                out.push(ranked.next().flatten());
+                continue;
+            }
+            // A replacement node: each side's options, uniform priors, the scored phases its
+            // first-play values (nothing to anchor: its leaf is their game's value).
+            out.push(replaced.next().flatten().map(|(job, cells)| {
+                let ReplaceJob { options: [rows, cols], .. } = job;
                 let n = [rows.len(), cols.len()];
-                let prior = [softmax(&r.scores[0], self.tau), softmax(&r.scores[1], self.tau)];
-                let (first_dims, first, value) = if self.q_first {
-                    let dims = [n[0].min(FIRST_CAP), n[1].min(FIRST_CAP)];
-                    let first = (0..dims[0]).flat_map(|i| (0..dims[1]).map(move |j| (i, j))).map(|(i, j)| r.q[i * n[1] + j] as f32).collect();
-                    (dims, first, r.value)
-                } else {
-                    ([0, 0], Vec::new(), None)
-                };
-                Some(Expansion { menu: Menu::Child { rows, cols }, n, prior, first_dims, first, value })
-            })
-            .collect())
+                *self.replace_nodes += 1;
+                Expansion {
+                    menu: Menu::Replace { rows, cols },
+                    n,
+                    prior: [vec![1.0 / n[0] as f64; n[0]], vec![1.0 / n[1] as f64; n[1]]],
+                    first_dims: n,
+                    first: cells.iter().map(|v| *v as f32).collect(),
+                    value: None,
+                }
+            }));
+        }
+        Ok(out)
     }
 
     fn turns(&mut self, asks: &[TurnAsk<'_, Position, Menu>]) -> Result<Vec<Turn<Position, Box<Held>>>, smnode::Fault> {
@@ -590,20 +799,22 @@ impl Env for Real<'_, '_> {
             .iter()
             .map(|q| match q.menu {
                 Menu::Root => Target::Root((q.k, q.a, q.b)),
-                Menu::Child { .. } => Target::Node(0, (q.a, q.b)),
+                Menu::Child { .. } | Menu::Replace { .. } => Target::Node(0, (q.a, q.b)),
             })
             .collect();
         let results: Vec<Result<crate::resolve::TurnResult<'_>, String>> = {
             let read = &*self.read;
-            // Each cell's position (a root cell's is its completion's) and its two actions.
+            // Each cell's position (a root cell's is its completion's) and its two actions; a
+            // replacement node's cells are read below.
             let places: Vec<(&Position, [Vec<SlotAction>; 2])> = asks
                 .iter()
-                .map(|q| match q.menu {
+                .filter_map(|q| match q.menu {
                     Menu::Root => {
                         let pair = read.root.pair(q.a, q.b);
-                        (&read.root.comps[q.k], [slot_actions(&pair[0]), slot_actions(&pair[1])])
+                        Some((&read.root.comps[q.k], [slot_actions(&pair[0]), slot_actions(&pair[1])]))
                     }
-                    Menu::Child { rows, cols } => (q.state, [slot_actions(&rows[q.a]), slot_actions(&cols[q.b])]),
+                    Menu::Child { rows, cols } => Some((q.state, [slot_actions(&rows[q.a]), slot_actions(&cols[q.b])])),
+                    Menu::Replace { .. } => None,
                 })
                 .collect();
             match self.pool.filter(|_| places.len() > 1) {
@@ -621,9 +832,10 @@ impl Env for Real<'_, '_> {
         };
         self.phases.resolve += clock.elapsed().as_secs_f64() * 1e6;
         let mut out = Vec::with_capacity(asks.len());
-        for ((q, target), result) in asks.iter().zip(targets).zip(results) {
+        let mut results = results.into_iter();
+        for (q, target) in asks.iter().zip(targets) {
             let depth = q.depth;
-            let prep = Prep {
+            let mut prep = Prep {
                 target,
                 level: depth,
                 branches: None,
@@ -635,13 +847,34 @@ impl Env for Real<'_, '_> {
                 resumed: 0,
                 fault: None,
             };
-            let (clock, waited) = (Instant::now(), self.read.wait_us);
-            let (prep, cut) = self.read.turn_cut_after(self.reg, self.encoder, result, prep);
-            self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
-            self.phases.resume_wait += self.read.wait_us - waited;
-            if let Some(fault) = prep.fault {
-                return Err(fault);
-            }
+            let cut = match q.menu {
+                Menu::Replace { rows, cols } => {
+                    // A replacement node's cell: the pair's phase, each draw at its weight.
+                    let got = self.read.phase_branches(self.reg, q.state, [rows[q.a].clone(), cols[q.b].clone()]);
+                    prep.notes.append(&mut self.read.side_notes);
+                    prep.replaced += 1;
+                    match got {
+                        Ok(list) if !list.is_empty() => Some(list),
+                        Ok(_) => None,
+                        Err(why) => {
+                            prep.notes.push(format!("a deepened cell's replacement was refused: {why}"));
+                            None
+                        }
+                    }
+                }
+                Menu::Root | Menu::Child { .. } => {
+                    let result = results.next().ok_or_else(|| json!({ "fault": "a turn was not resolved" }))?;
+                    let (clock, waited) = (Instant::now(), self.read.wait_us);
+                    let (done, cut) = self.read.turn_cut_after(self.reg, self.encoder, result, prep);
+                    prep = done;
+                    self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
+                    self.phases.resume_wait += self.read.wait_us - waited;
+                    if let Some(fault) = prep.fault.take() {
+                        return Err(fault);
+                    }
+                    cut
+                }
+            };
             let Some(mut branches) = cut else {
                 out.push(Turn::Ready(self.close(prep, depth)?));
                 continue;
@@ -650,7 +883,9 @@ impl Env for Real<'_, '_> {
                 out.push(Turn::Ready(self.close(Read::turn_close(prep, branches), depth)?));
                 continue;
             }
-            if branches.iter().any(|(_, b)| !b.ended && owes(b)) {
+            // A branch whose replacement the reading side chooses (information sets) is a node of
+            // the tree; the others' replacements are folded in (`finish`).
+            if branches.iter().any(|(_, b)| !b.ended && owes(b) && !self.replace_node(b)) {
                 out.push(Turn::Pending(Box::new(Held { prep, branches, depth })));
                 continue;
             }
@@ -687,7 +922,7 @@ impl Env for Real<'_, '_> {
                 if failed[c].is_some() {
                     continue;
                 }
-                if b.ended || d >= 3 || !owes(&b) {
+                if b.ended || d >= 3 || !owes(&b) || self.replace_node(&b) {
                     outs[c].push((p, b));
                     continue;
                 }
@@ -790,6 +1025,7 @@ fn params_of(value: &Value) -> Result<(Params, usize, f64, bool, u64), String> {
             None => d.info_set,
             Some(v) => v.as_bool().ok_or("sm's infoSet is not a flag")?,
         },
+        is_align: count("isAlign", d.is_align)?.max(1),
     };
     if !(0.0..=1.0).contains(&params.gamma_max) || params.gamma_floor < 0.0 || params.gamma_floor > params.gamma_max {
         return Err("sm wants 0 <= gammaFloor <= gammaMax <= 1".into());
@@ -903,6 +1139,7 @@ impl Read {
                     vp: sm.vp.as_ref(),
                     hidden: sm.hidden.as_ref(),
                     reveals: &mut sm.reveals,
+                    replace_nodes: &mut sm.replace_nodes,
                 };
                 sm.tree.batch(&mut env)?
             };
@@ -997,6 +1234,13 @@ impl Read {
         sm_out["isSharedNodes"] = json!(is.shared);
         sm_out["isMultiTypeVisits"] = json!(is.shared_visits);
         sm_out["isSharedExpanded"] = json!(is.shared_expanded);
+        sm_out["isAlign"] = json!(t.params.is_align);
+        sm_out["isMinorityVisits"] = json!(is.minority_visits);
+        let share = |m: u64, n: u64| if n > 0 { m as f64 / n as f64 } else { 0.0 };
+        sm_out["isDepth1MinorityShare"] = json!(share(is.depth1_minority, is.depth1_visits));
+        sm_out["isDepth2MinorityShare"] = json!(share(is.depth2_minority, is.depth2_visits));
+        sm_out["isUnmappedCells"] = json!(c.is_unmapped);
+        sm_out["isReplaceNodes"] = json!(sm.replace_nodes);
         sm_out["isAvgTypesPerNode"] = json!(if is.sets > 0 { is.members as f64 / is.sets as f64 } else { 0.0 });
         sm_out["isReveals"] = json!(sm.reveals);
         let a = sm.hidden.as_ref().filter(|_| t.is_on).map(|h| h.audit(t)).unwrap_or_default();
@@ -1072,6 +1316,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         vp,
         hidden,
         reveals: 0,
+        replace_nodes: 0,
     }));
     Ok(())
 }
@@ -1138,6 +1383,110 @@ pub(super) fn first_snapshot(read: &mut Read) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Pokemon of party index `slot` (on the field at `active`), at full HP and nothing on
+    /// it: a bench Pokemon shows nothing of itself.
+    fn mon(slot: usize, species: &str, active: Option<usize>) -> Value {
+        json!({
+            "slot": slot, "species": species, "types": ["water"], "ability": "intimidate",
+            "item": "sitrusberry", "nature": "Adamant", "hp": 150, "maxhp": 150, "level": 50,
+            "moves": [{ "id": "protect", "pp": 16, "maxpp": 16 }], "status": null, "activeIndex": active,
+        })
+    }
+
+    /// A position of side 0's party `ours` and side 1's `theirs` (field positions 0 and 1 hold
+    /// party indices 0 and 1).
+    fn two_sides(ours: Vec<Value>, theirs: Vec<Value>) -> Position {
+        let side = |id: &str, pokemon: Vec<Value>| {
+            json!({ "id": id, "active": [0, 1], "pokemon": pokemon, "sideConditions": [],
+                    "slotConditions": [[], []], "megaUsed": false, "megaCapableSlots": [] })
+        };
+        Position::from_json(&json!({ "format": "f", "turn": 3, "sides": [side("p1", ours), side("p2", theirs)], "field": {} }))
+    }
+
+    fn mon_mut(p: &mut Position, side: usize, i: usize) -> &mut crate::position::Pokemon {
+        std::rc::Rc::make_mut(&mut p.sides[side].pokemon[i])
+    }
+
+    /// `do_switch`'s party swap: party index `from` to field position 0.
+    fn switch_in(p: &mut Position, side: usize, from: usize) {
+        p.sides[side].pokemon.swap(0, from);
+        let came = mon_mut(p, side, 0);
+        came.slot = 0;
+        came.active_index = Some(0);
+        let left = mon_mut(p, side, from);
+        left.slot = from;
+        left.active_index = None;
+    }
+
+    /// Milestone 3-B: two completions that hold the shared hidden Pokemon `k` at party index 2
+    /// and 3 (and another hidden one beside it) are one public state through `Hidden`'s marks
+    /// and masks: at first, after `k` switches in (its mark cleared in both, the Pokemon it
+    /// replaced benched at another index in each), and after a field Pokemon faints. The
+    /// controls: their structural keys differ, and a public difference still parts them.
+    #[test]
+    fn a_hidden_pokemon_at_another_party_index_is_one_public_state() {
+        let ours = || vec![mon(0, "a", Some(0)), mon(1, "b", Some(1)), mon(2, "c", None)];
+        let theirs = |bench: [&str; 2]| vec![mon(0, "x", Some(0)), mon(1, "y", Some(1)), mon(2, bench[0], None), mon(3, bench[1], None)];
+        let (mut a, mut b) = (two_sides(ours(), theirs(["k", "u"])), two_sides(ours(), theirs(["v", "k"])));
+        let h = Hidden::of(&[a.clone(), b.clone()], 0).expect("two completions");
+        assert_eq!(h.species[0].iter().map(|s| s.as_str()).collect::<Vec<_>>(), ["k", "u"]);
+        assert_eq!(h.species[1].iter().map(|s| s.as_str()).collect::<Vec<_>>(), ["v", "k"]);
+        let one = |a: &Position, ma: u64, b: &Position, mb: u64| {
+            let (xa, xb) = (h.masked(0, ma, a), h.masked(1, mb, b));
+            a.public_hash(1, &xa) == b.public_hash(1, &xb) && a.public_same(&xa, b, &xb, 1)
+        };
+        let (ma, mb) = (h.reveal(0, !0, &a), h.reveal(1, !0, &b));
+        assert_eq!((ma, mb), (0b11, 0b11));
+        assert_ne!(a.structural_hash(), b.structural_hash());
+        assert!(one(&a, ma, &b, mb));
+        switch_in(&mut a, 1, 2);
+        switch_in(&mut b, 1, 3);
+        let (ma, mb) = (h.reveal(0, ma, &a), h.reveal(1, mb, &b));
+        // `k` is seen in both (its bit cleared wherever it sits in the list); `u` and `v` are not.
+        assert_eq!((ma, mb), (0b10, 0b01));
+        assert!(one(&a, ma, &b, mb));
+        for p in [&mut a, &mut b] {
+            let y = mon_mut(p, 1, 1);
+            y.hp = 0;
+            y.fainted = true;
+        }
+        let (ma, mb) = (h.reveal(0, ma, &a), h.reveal(1, mb, &b));
+        assert!(one(&a, ma, &b, mb));
+        // The controls: the benched `x` (index 2 in one, 3 in the other) hurt in one is public.
+        let mut c = b.clone();
+        mon_mut(&mut c, 1, 3).hp -= 1;
+        assert!(!one(&a, ma, &c, mb));
+        assert_ne!(a.structural_hash(), b.structural_hash());
+    }
+
+    /// Milestone 3-B: a post-faint replacement is a node of the tree (`reader_replaces`) when the
+    /// reading side chooses among two options or more, and folded into the turn otherwise: one
+    /// benched Pokemon left, nothing to replace, only the other side replacing, a finished game.
+    #[test]
+    fn a_replacement_is_a_node_when_the_reading_side_chooses() {
+        let fainted = |mut p: Position, side: usize| {
+            let m = mon_mut(&mut p, side, 0);
+            m.hp = 0;
+            m.fainted = true;
+            p
+        };
+        let full = || vec![mon(0, "a", Some(0)), mon(1, "b", Some(1)), mon(2, "c", None), mon(3, "d", None)];
+        let short = || vec![mon(0, "a", Some(0)), mon(1, "b", Some(1)), mon(2, "c", None)];
+        let two = fainted(two_sides(full(), full()), 0);
+        assert!(reader_replaces(&two, 0), "two benched Pokemon: a choice");
+        assert!(!reader_replaces(&two, 1), "the other side owes nothing: its one option is to pass");
+        assert!(!reader_replaces(&fainted(two_sides(short(), full()), 0), 0), "one benched Pokemon: no choice");
+        assert!(!reader_replaces(&two_sides(full(), full()), 0), "nothing to replace");
+        assert!(!reader_replaces(&fainted(two_sides(full(), full()), 1), 0), "only the other side replaces");
+        let mut ended = two.clone();
+        ended.ended = true;
+        assert!(!reader_replaces(&ended, 0));
+        // The keys of a replacement option name the species, not the party index.
+        let options = crate::replacephase::options_of(&two, 0, &crate::resolve::commands::replacements_needed(&two)[0]);
+        let texts: Vec<String> = options.iter().map(|o| replace_text(o)).collect();
+        assert!(texts.iter().any(|t| t.contains(" c;")) && texts.iter().any(|t| t.contains(" d;")), "{texts:?}");
+    }
 
     /// Milestone 1A's key: the `Debug` text hashed as it is written (for the timing below).
     struct DebugHash(u64);

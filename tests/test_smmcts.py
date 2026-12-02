@@ -458,7 +458,7 @@ def test_the_vp_prior_needs_a_server_and_takes_only_q_or_vp(pool, vp_served) -> 
 
 #: What an information-set read's snapshot adds, compared to the bit like `SM_KEYS`.
 IS_KEYS = ("isSets", "isMembers", "isSharedNodes", "isMultiTypeVisits", "isSharedExpanded", "isReveals",
-           "isRevealedSets", "isFalseMerges")
+           "isRevealedSets", "isFalseMerges", "isMinorityVisits", "isUnmappedCells", "isReplaceNodes")
 
 
 def _hidden_of(pool, pos, side: int, k: int | None = None) -> dict:  # noqa: ANN001, F811

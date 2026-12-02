@@ -359,11 +359,37 @@ pub(crate) fn rank_ask(server: &Server, preps: &[RankPrep], chunk: usize, stats:
 /// A prep's `Ranked` on its Q matrix `q`: the game solved, each side's first `width` by
 /// score. Pure arithmetic: another thread may make it.
 pub(crate) fn rank_finish(prep: &RankPrep, q: &[f64], width: usize, eps: f64) -> Ranked {
+    rank_finish_with(prep, q, width, eps, None)
+}
+
+/// The pool's indices of the actions of choice texts `texts`, in that order (each pool action
+/// stands for one text at most; a text the pool lacks is left out).
+fn given(pool: &[SideAct], texts: &[String]) -> Vec<usize> {
+    let own: Vec<String> = pool.iter().map(crate::legal::choice).collect();
+    let mut used = vec![false; pool.len()];
+    texts
+        .iter()
+        .filter_map(|t| {
+            let i = (0..pool.len()).find(|&i| !used[i] && own[i] == *t)?;
+            used[i] = true;
+            Some(i)
+        })
+        .collect()
+}
+
+/// `rank_finish`, or with side `forced.0`'s menu given (M-SM's information sets, Milestone
+/// 3-B): that side's actions are those of choice texts `forced.1`, in that order, the other
+/// side's its first `width` by score.
+pub(crate) fn rank_finish_with(prep: &RankPrep, q: &[f64], width: usize, eps: f64, forced: Option<(usize, &[String])>) -> Ranked {
     let pools = &prep.pools;
     let (m, n) = (pools[0].len(), pools[1].len());
     let (both, value) = scores_valued(q, m, n, eps);
-    let rows = top(&pools[0], &both[0], width);
-    let cols = top(&pools[1], &both[1], width);
+    let pick = |side: usize| match forced {
+        Some((own, texts)) if own == side => given(&pools[side], texts),
+        _ => top(&pools[side], &both[side], width),
+    };
+    let rows = pick(0);
+    let cols = pick(1);
     let sub: Vec<f64> = rows.iter().flat_map(|&i| cols.iter().map(move |&j| q[i * n + j])).collect();
     Ranked {
         menus: [rows.iter().map(|&i| pools[0][i].clone()).collect(), cols.iter().map(|&j| pools[1][j].clone()).collect()],
@@ -423,11 +449,16 @@ pub(crate) fn vp_ask(
 
 /// A prep's `Ranked` by the VPQ's logits: each side's first `width` actions, highest logit first
 /// (ties by choice text, as `top`), their logits as the scores; no matrix and no game (`q` empty,
-/// `value` None). Pure arithmetic: another thread may make it.
-pub(crate) fn vp_finish(prep: &RankPrep, out: &VpOut, width: usize) -> Ranked {
+/// `value` None). Pure arithmetic: another thread may make it. With `forced`, side `forced.0`'s
+/// menu is given (`rank_finish_with`).
+pub(crate) fn vp_finish_with(prep: &RankPrep, out: &VpOut, width: usize, forced: Option<(usize, &[String])>) -> Ranked {
     let pools = &prep.pools;
-    let rows = top(&pools[0], &out.logits[0], width);
-    let cols = top(&pools[1], &out.logits[1], width);
+    let pick = |side: usize| match forced {
+        Some((own, texts)) if own == side => given(&pools[side], texts),
+        _ => top(&pools[side], &out.logits[side], width),
+    };
+    let rows = pick(0);
+    let cols = pick(1);
     Ranked {
         menus: [rows.iter().map(|&i| pools[0][i].clone()).collect(), cols.iter().map(|&j| pools[1][j].clone()).collect()],
         scores: [rows.iter().map(|&i| out.logits[0][i]).collect(), cols.iter().map(|&j| out.logits[1][j]).collect()],

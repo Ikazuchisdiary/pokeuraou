@@ -1021,6 +1021,11 @@ fn hash_stats(h: &mut Words, s: Option<[i64; 6]>) {
 
 fn hash_pokemon(h: &mut Words, p: &Pokemon) {
     std::hash::Hasher::write_u64(h, p.slot as u64);
+    hash_pokemon_unslotted(h, p);
+}
+
+/// `hash_pokemon` without its party index (`p.slot`): the public key's (Milestone 3-B).
+fn hash_pokemon_unslotted(h: &mut Words, p: &Pokemon) {
     hash_id(h, p.species);
     hash_id(h, p.base_species);
     std::hash::Hasher::write_u64(h, p.types.as_slice().len() as u64);
@@ -1144,11 +1149,14 @@ impl Position {
         std::hash::Hasher::finish(&h)
     }
 
-    /// The public state's hash (Milestone 3-A, IS-MCTS): `structural_hash` with side `side`'s
-    /// Pokemon at the party indices `masked` marks (the unseen bench) written as a marker
-    /// alone, and that side's `mega_capable_slots` left out (it names the bench's items, and is
-    /// the sheet's for every Pokemon seen). Two positions that differ only in what is masked
-    /// hash alike; `public_same` settles a collision.
+    /// The public state's hash (Milestone 3-A, IS-MCTS; index-free since 3-B): `structural_hash`
+    /// with side `side`'s party read without its party indices. Its active Pokemon are hashed by
+    /// field position, each without its `slot`; its bench as a sorted multiset of the unmasked
+    /// ones (each without its `slot`) and the count of the masked ones (`masked`: the unseen
+    /// bench, by party index), nothing else of them; and its `mega_capable_slots` left out (it
+    /// names the bench's items by party index). Two completions that hold the unseen bench at
+    /// other indices, or swapped a seen Pokemon into another index on a switch, hash alike;
+    /// `public_same` settles a collision.
     pub fn public_hash(&self, side: usize, masked: &[bool]) -> u64 {
         let mut h = Words::default();
         hash_str(&mut h, &self.format);
@@ -1176,8 +1184,9 @@ impl Position {
     }
 
     /// Whether two positions are one public state (`public_hash`'s equality): everything equal
-    /// but side `side`'s masked Pokemon (masked at the same indices in both) and its
-    /// `mega_capable_slots`.
+    /// but side `side`'s party, which is equal where its field positions hold equal Pokemon
+    /// (party indices aside) or are masked in both, its unmasked bench is one multiset (party
+    /// indices aside), and it masks as many bench Pokemon; its `mega_capable_slots` aside.
     pub fn public_same(&self, masked: &[bool], other: &Position, other_masked: &[bool], side: usize) -> bool {
         if self.format != other.format
             || self.turn != other.turn
@@ -1201,30 +1210,109 @@ impl Position {
             return false;
         }
         let at = |m: &[bool], i: usize| m.get(i).copied().unwrap_or(false);
-        a.pokemon.iter().zip(b.pokemon.iter()).enumerate().all(|(i, (p, q))| {
-            let (mp, mq) = (at(masked, i), at(other_masked, i));
-            mp == mq && (mp || p == q)
+        // The field, position by position.
+        for (pa, pb) in a.active.iter().zip(b.active.iter()) {
+            match (pa, pb) {
+                (None, None) => {}
+                (Some(i), Some(j)) => {
+                    let (mi, mj) = (at(masked, *i), at(other_masked, *j));
+                    if mi != mj {
+                        return false;
+                    }
+                    let (p, q) = (a.pokemon.get(*i), b.pokemon.get(*j));
+                    if !mi && !matches!((p, q), (Some(p), Some(q)) if same_unslotted(p, q)) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        // The bench: as many masked, and the unmasked ones one multiset.
+        let (ba, ma) = bench_of(a, masked);
+        let (bb, mb) = bench_of(b, other_masked);
+        if ma != mb || ba.len() != bb.len() {
+            return false;
+        }
+        let mut used = vec![false; bb.len()];
+        ba.iter().all(|p| match (0..bb.len()).find(|&j| !used[j] && same_unslotted(p, bb[j])) {
+            Some(j) => {
+                used[j] = true;
+                true
+            }
+            None => false,
         })
     }
 }
 
-/// `hash_side` with the Pokemon `masked` marks written as a marker and `mega_capable_slots` left
-/// out (`Position::public_hash`).
+/// Two Pokemon equal but for their party index (`Pokemon::slot`).
+fn same_unslotted(p: &Pokemon, q: &Pokemon) -> bool {
+    if p.slot == q.slot {
+        return p == q;
+    }
+    if p.species != q.species || p.hp != q.hp || p.fainted != q.fainted {
+        return false;
+    }
+    let mut c = p.clone();
+    c.slot = q.slot;
+    c == *q
+}
+
+/// A side's bench (the party indices no field position holds): its unmasked Pokemon and the
+/// count of its masked ones.
+fn bench_of<'a>(s: &'a Side, masked: &[bool]) -> (Vec<&'a Pokemon>, usize) {
+    let on_field = |i: usize| s.active.iter().any(|a| *a == Some(i));
+    let mut open = Vec::new();
+    let mut hidden = 0usize;
+    for (i, p) in s.pokemon.iter().enumerate() {
+        if on_field(i) {
+            continue;
+        }
+        if masked.get(i).copied().unwrap_or(false) {
+            hidden += 1;
+        } else {
+            open.push(&**p);
+        }
+    }
+    (open, hidden)
+}
+
+/// `hash_side` read without party indices (`Position::public_hash`): the field by position
+/// (a masked one a marker), the unmasked bench a sorted multiset of hashes, the masked bench its
+/// count; `mega_capable_slots` left out.
 fn hash_side_masked(h: &mut Words, s: &Side, masked: &[bool]) {
+    const MASKED: u64 = 0x6d61_736b_6564_u64;
     hash_str(h, &s.id);
     hash_str(h, &s.name);
     std::hash::Hasher::write_u64(h, s.active.len() as u64);
     for a in s.active.iter() {
-        std::hash::Hasher::write_u64(h, a.map_or(u64::MAX, |i| i as u64));
-    }
-    std::hash::Hasher::write_u64(h, s.pokemon.len() as u64);
-    for (i, p) in s.pokemon.iter().enumerate() {
-        if masked.get(i).copied().unwrap_or(false) {
-            std::hash::Hasher::write_u64(h, 0x6d61_736b_6564_u64);
-        } else {
-            hash_pokemon(h, p);
+        match a {
+            None => std::hash::Hasher::write_u64(h, u64::MAX),
+            Some(i) if masked.get(*i).copied().unwrap_or(false) => std::hash::Hasher::write_u64(h, MASKED),
+            Some(i) => match s.pokemon.get(*i) {
+                None => std::hash::Hasher::write_u64(h, u64::MAX - 2),
+                Some(p) => {
+                    std::hash::Hasher::write_u64(h, 1);
+                    hash_pokemon_unslotted(h, p);
+                }
+            },
         }
     }
+    std::hash::Hasher::write_u64(h, s.pokemon.len() as u64);
+    let (open, hidden) = bench_of(s, masked);
+    let mut each: Vec<u64> = open
+        .iter()
+        .map(|p| {
+            let mut one = Words::default();
+            hash_pokemon_unslotted(&mut one, p);
+            std::hash::Hasher::finish(&one)
+        })
+        .collect();
+    each.sort_unstable();
+    std::hash::Hasher::write_u64(h, each.len() as u64);
+    for v in each {
+        std::hash::Hasher::write_u64(h, v);
+    }
+    std::hash::Hasher::write_u64(h, MASKED ^ hidden as u64);
     hash_effects(h, &s.side_conditions);
     std::hash::Hasher::write_u64(h, s.slot_conditions.len() as u64);
     for g in s.slot_conditions.iter() {
@@ -1397,6 +1485,67 @@ mod structural_tests {
         mon_mut(&mut d, 1, 0).hp = 1;
         assert!(!a.public_same(&masked, &d, &masked, 1));
         assert_ne!(a.public_hash(1, &masked), d.public_hash(1, &masked));
+    }
+
+    /// Milestone 3-B: the public key reads no party index. Two completions hold the shared
+    /// Pokemon `k` at party index 2 and 3 and another unseen Pokemon (`u`, `v`) beside it: one
+    /// public state while both are masked, after `k` switches in (the leaving `x` lands at index
+    /// 2 in one and 3 in the other, seen in both), and after a field Pokemon faints. The
+    /// controls: the structural hash tells them apart, and a public difference (the benched
+    /// `x`'s HP) still does.
+    #[test]
+    fn the_public_key_reads_no_party_index() {
+        let build = |bench: [&str; 2]| {
+            let s0 = json!({
+                "id": "p1", "active": [0, 1],
+                "pokemon": [mon(0, "a", Some(0)), mon(1, "b", Some(1)), mon(2, "c", None)],
+                "sideConditions": [], "slotConditions": [[], []], "megaUsed": false, "megaCapableSlots": [],
+            });
+            let s1 = json!({
+                "id": "p2", "active": [0, 1],
+                "pokemon": [mon(0, "x", Some(0)), mon(1, "y", Some(1)), mon(2, bench[0], None), mon(3, bench[1], None)],
+                "sideConditions": [], "slotConditions": [[], []], "megaUsed": false, "megaCapableSlots": [2, 3],
+            });
+            Position::from_json(&json!({ "format": "f", "turn": 3, "sides": [s0, s1], "field": {} }))
+        };
+        let (mut a, mut b) = (build(["k", "u"]), build(["v", "k"]));
+        let hidden = [false, false, true, true];
+        assert_ne!(a.structural_hash(), b.structural_hash());
+        assert_eq!(a.public_hash(1, &hidden), b.public_hash(1, &hidden));
+        assert!(a.public_same(&hidden, &b, &hidden, 1));
+        // `do_switch`'s swap: `k` in at field position 0, `x` to `k`'s party index.
+        let switch = |p: &mut Position, from: usize| {
+            p.sides[1].pokemon.swap(0, from);
+            let came = mon_mut(p, 1, 0);
+            came.slot = 0;
+            came.active_index = Some(0);
+            let left = mon_mut(p, 1, from);
+            left.slot = from;
+            left.active_index = None;
+        };
+        switch(&mut a, 2);
+        switch(&mut b, 3);
+        // `k` is seen; the other unseen one (`u` at 3, `v` at 2) is still masked.
+        let (ma, mb) = ([false, false, false, true], [false, false, true, false]);
+        assert_ne!(a.structural_hash(), b.structural_hash());
+        assert_eq!(a.public_hash(1, &ma), b.public_hash(1, &mb));
+        assert!(a.public_same(&ma, &b, &mb, 1) && b.public_same(&mb, &a, &ma, 1));
+        // A field Pokemon faints in both.
+        for p in [&mut a, &mut b] {
+            let y = mon_mut(p, 1, 1);
+            y.hp = 0;
+            y.fainted = true;
+        }
+        assert_eq!(a.public_hash(1, &ma), b.public_hash(1, &mb));
+        assert!(a.public_same(&ma, &b, &mb, 1));
+        // The controls: the benched `x` hurt in one is public; an unmasked unseen one is too.
+        let mut c = b.clone();
+        mon_mut(&mut c, 1, 3).hp -= 1;
+        assert_ne!(a.public_hash(1, &ma), c.public_hash(1, &mb));
+        assert!(!a.public_same(&ma, &c, &mb, 1));
+        let open = [false; 4];
+        assert_ne!(a.public_hash(1, &open), b.public_hash(1, &open));
+        assert!(!a.public_same(&open, &b, &open, 1));
     }
 
     /// A position read back from its wire format hashes as it did.

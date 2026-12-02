@@ -1671,41 +1671,8 @@ impl Read {
                     continue;
                 }
                 let chosen = [options[0][a].clone(), options[1][b].clone()];
-                // IKA-477: every draw the phase opens, at its weight (`commands::lead_branches`'
-                // breadth-first replay), not its likeliest alone.
-                let mut pending: std::collections::VecDeque<(Vec<usize>, f64)> = std::collections::VecDeque::new();
-                pending.push_back((Vec::new(), 1.0));
-                while let Some((presets, weight)) = pending.pop_front() {
-                    let mut at = 0usize;
-                    let mut opened: Option<Vec<f64>> = None;
-                    let (after, notes) = crate::resolve::commands::replacement_phase_drawn(reg, pos, chosen.clone(), |weights| {
-                        if at < presets.len() {
-                            at += 1;
-                            return Ok(presets[at - 1]);
-                        }
-                        if opened.is_none() {
-                            opened = Some(weights.to_vec());
-                        }
-                        Ok(0)
-                    })
-                    .map_err(refused)?;
-                    self.side_notes.extend(notes);
-                    match opened {
-                        None => out.push((w * weight, after)),
-                        Some(weights) => {
-                            let total: f64 = weights.iter().sum();
-                            if total <= 0.0 || presets.len() >= 8 {
-                                return Err(refused("a replacement phase's draw has no weight".into()));
-                            }
-                            for (i, x) in weights.iter().enumerate() {
-                                if *x > 0.0 {
-                                    let mut next = presets.clone();
-                                    next.push(i);
-                                    pending.push_back((next, weight * x / total));
-                                }
-                            }
-                        }
-                    }
+                for (weight, after) in self.phase_branches(reg, pos, chosen).map_err(refused)? {
+                    out.push((w * weight, after));
                 }
             }
         }
@@ -1713,6 +1680,53 @@ impl Read {
             return Err(refused("the replacement node's game has no support".into()));
         }
         Ok((out, (m * n) as u64))
+    }
+
+    /// One pair of replacements (`chosen`, each side's) played on `pos`: the positions its phase
+    /// ends in, at their weights. IKA-477: every draw the phase opens, at its weight
+    /// (`commands::lead_branches`' breadth-first replay), not its likeliest alone. The port
+    /// refusing the phase, or a draw of no weight, is an error.
+    fn phase_branches(
+        &mut self,
+        reg: &Reg,
+        pos: &Position,
+        chosen: [Vec<SlotAction>; 2],
+    ) -> Result<Vec<(f64, Position)>, String> {
+        let mut out = Vec::new();
+        let mut pending: std::collections::VecDeque<(Vec<usize>, f64)> = std::collections::VecDeque::new();
+        pending.push_back((Vec::new(), 1.0));
+        while let Some((presets, weight)) = pending.pop_front() {
+            let mut at = 0usize;
+            let mut opened: Option<Vec<f64>> = None;
+            let (after, notes) = crate::resolve::commands::replacement_phase_drawn(reg, pos, chosen.clone(), |weights| {
+                if at < presets.len() {
+                    at += 1;
+                    return Ok(presets[at - 1]);
+                }
+                if opened.is_none() {
+                    opened = Some(weights.to_vec());
+                }
+                Ok(0)
+            })?;
+            self.side_notes.extend(notes);
+            match opened {
+                None => out.push((weight, after)),
+                Some(weights) => {
+                    let total: f64 = weights.iter().sum();
+                    if total <= 0.0 || presets.len() >= 8 {
+                        return Err("a replacement phase's draw has no weight".into());
+                    }
+                    for (i, x) in weights.iter().enumerate() {
+                        if *x > 0.0 {
+                            let mut next = presets.clone();
+                            next.push(i);
+                            pending.push_back((next, weight * x / total));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// IKA-477: a root cell's subtree for inspection (`deepenRun`'s `dump`, a debugging aid): the
