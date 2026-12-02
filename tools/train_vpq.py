@@ -17,6 +17,11 @@ split. A step takes one value batch and, every `--policy-every` steps, one polic
 `--policy-weight`; without `--data` an epoch is a pass over the policy batches. `--freeze-trunk`
 trains the policy branch alone (the trunk and its value head as they came: a quick probe).
 
+On a CUDA device the value batches run as `value_graph`'s captured step (worker threads gather
+each batch into a pinned buffer, one copy, one graph replay) and the policy batches eager between
+replays; `--no-cuda-graph` runs every step eager. Each step is the value loss's backward, then
+the policy's, one clipping of every gradient and one optimiser step, in both loops.
+
     python tools/train_vpq.py --shards <dir>/shards --data data/selfplay-mc-encoded.npz \\
         --init-value data/models/value-mc7.pt --out data/models/vpq-mc1.pt --epochs 30
 """
@@ -233,6 +238,22 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--limit", type=int, default=None, help="views read from the shards at most")
     ap.add_argument("--targets-cache", type=Path, default=None, help="the LP targets, kept between runs")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument(
+        "--cuda-graph",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="the value batches as one captured CUDA graph (`value_graph`), the policy steps "
+        "eager between replays; --no-cuda-graph: every step eager",
+    )
+    ap.add_argument("--pct-start", type=float, default=0.1, help="OneCycle's warm-up share")
+    ap.add_argument(
+        "--keep",
+        choices=("best", "last"),
+        default="last",
+        help="best: the epoch of the lowest held-out value log loss (the policy's cross entropy "
+        "without --data), stopping after --patience epochs without one",
+    )
+    ap.add_argument("--patience", type=int, default=4)
     return ap.parse_args(argv)
 
 
@@ -328,9 +349,29 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     steps = value_steps if value_steps else policy_per_epoch
     optimiser = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     schedule = torch.optim.lr_scheduler.OneCycleLR(
-        optimiser, max_lr=args.lr, total_steps=args.epochs * steps + 10, pct_start=0.1
+        optimiser, max_lr=args.lr, total_steps=args.epochs * steps + 10, pct_start=args.pct_start
     )
     history = []
+    every = max(1, args.policy_every)
+    # The epoch's policy batches, the next one's place, the step's number in the epoch, and the
+    # policy's summed loss (on the card, read once an epoch).
+    state: dict[str, Any] = {"batches": [], "at": 0, "step": 0, "sum": None, "n": 0}
+
+    def policy_step() -> None:
+        """One policy batch: its weighted loss's gradients added to those the step holds."""
+        pb = policy_batch(
+            views, targets, state["batches"][state["at"] % len(state["batches"])], args.properties, device
+        )
+        state["at"] += 1
+        lp, _l0, _l1 = policy_loss(net, pb, args.lam, args.beta)
+        (args.policy_weight * lp).backward()
+        state["sum"] = state["sum"] + lp.detach()
+        state["n"] += 1
+
+    def finish_step() -> None:
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        optimiser.step()
+        schedule.step()
 
     def value_loss(index: np.ndarray) -> Any:  # noqa: ANN401
         batch = dataset.tensors(index, device)
@@ -339,55 +380,101 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         h = {name: torch.from_numpy(heads[name][index]).to(device) for name in head_weights}
         return _batch_loss(net.trunk, batch, f, None, a, h, args.aux_weight, head_weights)
 
+    def eager_epoch(v_order: np.ndarray) -> tuple[float, int]:
+        total = torch.zeros((), dtype=torch.float64, device=device)
+        seen = 0
+        for step in range(steps):
+            optimiser.zero_grad(set_to_none=True)
+            if value_steps:
+                lv = value_loss(v_order[step * args.batch : (step + 1) * args.batch])
+                lv.backward()
+                total += lv.detach().double() * args.batch
+                seen += args.batch
+            if not value_steps or step % every == 0:
+                policy_step()
+            finish_step()
+        return float(total), seen
+
+    graph = None
+    if dataset is not None and value_steps and args.cuda_graph:
+        from pokeuraou import value_graph
+
+        why = value_graph.eligible(device, swap_slots=None, rows=len(v_train), batch_size=args.batch)
+        if why is None:
+            graph = _graph_runner(
+                net,
+                dataset,
+                args,
+                device,
+                fitted,
+                aux,
+                heads,
+                head_weights,
+                policy_step,
+                finish_step,
+                params,
+                state,
+                every,
+            )
+        else:
+            log(f"eager steps: {why}")
+
+    best: dict[str, Any] | None = None
+    best_score = float("inf")
+    stale = 0
     for epoch in range(args.epochs):
         net.train()
         if args.freeze_trunk:
             net.trunk.eval()
         started = time.perf_counter()
-        p_batches = by_size(views, p_train, args.policy_batch, rng)
+        state["batches"] = by_size(views, p_train, args.policy_batch, rng)
+        state["at"] = state["step"] = state["n"] = 0
+        state["sum"] = torch.zeros((), device=device)
         v_order = rng.permutation(v_train) if value_steps else v_train
-        sums = {"value": 0.0, "policy": 0.0, "vn": 0, "pn": 0}
-        p_at = 0
-        for step in range(steps):
-            loss = 0.0
-            if value_steps:
-                lv = value_loss(v_order[step * args.batch : (step + 1) * args.batch])
-                loss = loss + lv
-                sums["value"] += float(lv.detach())
-                sums["vn"] += 1
-            if not value_steps or step % max(1, args.policy_every) == 0:
-                pb = policy_batch(views, targets, p_batches[p_at % len(p_batches)], args.properties, device)
-                p_at += 1
-                lp, _l0, _l1 = policy_loss(net, pb, args.lam, args.beta)
-                loss = loss + args.policy_weight * lp
-                sums["policy"] += float(lp.detach())
-                sums["pn"] += 1
-            optimiser.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
-            optimiser.step()
-            schedule.step()
+        replays = 0 if graph is None else graph.replays
+        total, seen = eager_epoch(v_order) if graph is None else graph.epoch(v_order)
+        stepped = time.perf_counter()
         report = evaluate(net, views, targets, p_val, dataset, v_val, args, device)
         report.update(
             {
                 "epoch": epoch + 1,
                 "seconds": time.perf_counter() - started,
-                "trainValue": sums["value"] / max(1, sums["vn"]),
-                "trainPolicy": sums["policy"] / max(1, sums["pn"]),
+                "trainSeconds": stepped - started,
+                "graphReplays": 0 if graph is None else graph.replays - replays,
+                "trainValue": total / max(1, seen),
+                "trainPolicy": float(state["sum"]) / max(1, state["n"]),
+                "policySteps": state["n"],
             }
         )
         history.append(report)
         log(
             f"epoch {epoch + 1}/{args.epochs}: train value {report['trainValue']:.4f} policy "
-            f"{report['trainPolicy']:.4f} | held policy CE {report['policyCE']:.4f} top8 "
-            f"{report['top8']:.3f}"
+            f"{report['trainPolicy']:.4f} ({state['n']} policy steps) | held policy CE "
+            f"{report['policyCE']:.4f} top8 {report['top8']:.3f}"
             + (
                 f" value logloss {report['valueLoss']:.4f} AUC {report['valueAuc']:.4f}"
                 if "valueLoss" in report
                 else ""
             )
-            + f" ({report['seconds']:.0f} s)"
+            + f" ({report['trainSeconds']:.0f} s training, {report['seconds']:.0f} s"
+            + (f", {report['graphReplays']} graph replays)" if graph is not None else ")")
         )
+        if args.keep == "best":
+            # The held-out value's log loss, or without value rows the policy's cross entropy.
+            score = report.get("valueLoss", report["policyCE"])
+            if score < best_score - 1e-5:
+                best_score, stale = score, 0
+                best = {k: v.detach().clone() for k, v in net.state_dict().items()}
+            else:
+                stale += 1
+                if stale >= args.patience:
+                    log(f"no better held-out score for {stale} epochs: stopped")
+                    break
+    if graph is not None:
+        graph.close()
+    if best is not None:
+        net.load_state_dict(best)
+        log(f"kept the best epoch's weights (held-out {best_score:.5f})")
     net = net.cpu()
     if args.aux_weight > 0 or args.aux_targets:
         net.value_config.aux_weight, net.value_config.aux_targets = 0.0, ""
@@ -398,6 +485,87 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     vpq.save_vpq(args.out, net, encoder, meta=meta)
     log(f"wrote {args.out}")
     return {"history": history, "out": str(args.out)}
+
+
+def _graph_runner(  # noqa: PLR0913
+    net: Any,  # noqa: ANN401
+    dataset: Any,  # noqa: ANN401
+    args: argparse.Namespace,
+    device: Any,  # noqa: ANN401
+    fitted: np.ndarray,
+    aux: np.ndarray | None,
+    heads: dict[str, np.ndarray],
+    head_weights: dict[str, float],
+    policy_step: Any,  # noqa: ANN401
+    finish_step: Any,  # noqa: ANN401
+    params: list,
+    state: dict[str, Any],
+    every: int,
+) -> Any:  # noqa: ANN401
+    """The value batches as `value_graph`'s captured step (gather threads, one copy, one replay),
+    the policy step and the optimiser after each replay, outside the graph.
+
+    The graph holds the value loss's gradients, unclipped; a policy step's backward adds its
+    gradients to them in place, and then every gradient is clipped and the optimiser steps --
+    the eager loop's order (value backward, policy backward, clip, step). The parameters the
+    value loss never reaches (the policy branch) are set back to no gradient after each step,
+    as the eager loop's `zero_grad` leaves them, so AdamW skips them on a step without a policy
+    batch in both loops."""
+    import torch
+
+    from pokeuraou import value_graph
+    from pokeuraou.value import _batch_loss  # noqa: PLC2701
+
+    extras = {"fitted": fitted}
+    if aux is not None:
+        extras["aux"] = aux
+    for name in head_weights:
+        extras["head:" + name] = heads[name]
+
+    def loss_of(batch: dict[str, Any], rows: dict[str, Any]) -> Any:  # noqa: ANN401
+        return _batch_loss(
+            net.trunk,
+            batch,
+            rows["fitted"],
+            None,
+            rows.get("aux"),
+            {name: rows["head:" + name] for name in head_weights},
+            args.aux_weight,
+            head_weights,
+        )
+
+    loose: list | None = None
+    checked = {"in place": False}
+
+    def after_step() -> None:
+        nonlocal loose
+        if loose is None:
+            loose = [p for p in params if p.grad is None]
+        if state["step"] % every == 0:
+            held = None
+            if runner.graph is not None and not checked["in place"]:
+                held = [(p, p.grad.data_ptr()) for p in params if p.grad is not None]
+            policy_step()
+            if held is not None:
+                # The replay writes the gradients the graph owns; a policy backward that made new
+                # ones would leave the optimiser reading tensors the graph never writes again.
+                if any(p.grad.data_ptr() != ptr for p, ptr in held):
+                    raise RuntimeError("a policy backward replaced a gradient the graph owns")
+                checked["in place"] = True
+        finish_step()
+        for p in loose:
+            p.grad = None
+        state["step"] += 1
+
+    runner = value_graph.GraphRunner(
+        net,
+        value_graph.FlatLayout(dataset, args.batch, extras),
+        loss_of,
+        after_step,
+        device=torch.device(device),
+        clip=None,
+    )
+    return runner
 
 
 def evaluate(
@@ -434,11 +602,10 @@ def evaluate(
         out["policyCE"] = ce / max(1, n)
         out["top8"] = top8 / max(1, n)
         if dataset is not None and len(v_val):
-            preds = []
-            for lo in range(0, len(v_val), 4096):
-                batch = dataset.tensors(v_val[lo : lo + 4096], device)
-                preds.append(torch.sigmoid(net.forward_value(batch)).double().cpu().numpy())
-            p = np.clip(np.concatenate(preds), 1e-6, 1 - 1e-6)
+            from pokeuraou.value import predict
+
+            logits = predict(net.trunk, dataset, v_val, device=device, batch_size=8192)
+            p = np.clip(1.0 / (1.0 + np.exp(-logits.astype(np.float64))), 1e-6, 1 - 1e-6)
             y = dataset.outcome[v_val].astype(np.float64)
             out["valueLoss"] = float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
             out["valueAuc"] = float(auc(p, y)) if 0 < y.mean() < 1 else float("nan")

@@ -221,6 +221,42 @@ def test_a_condition_names_its_search() -> None:
     assert timematch.parse_condition("f:seconds=1").sm_anchor is None
 
 
+def test_a_condition_names_its_vp_temperature() -> None:
+    """``vp_temp=T`` reaches `smStart`'s ``sm.vpTemp`` through the agent (Milestone 2A-2)."""
+    from pokeuraou import timematch
+
+    plain = timematch.parse_condition("a:seconds=1,search=sm,sm_prior=vp")
+    assert plain.vp_temp is None and "vp temperature" not in plain.describe()
+    cooled = timematch.parse_condition("b:seconds=1,search=sm,sm_prior=vp,vp_temp=0.5")
+    assert cooled.vp_temp == 0.5 and "vp temperature 0.5" in cooled.describe()
+    for bad in ("0", "-1", "nan", "inf"):
+        with pytest.raises(ValueError, match="vp_temp"):
+            timematch.parse_condition(f"c:seconds=1,vp_temp={bad}")
+    assert "vpTemp" not in engine_deepen.sm_settings(prior="vp")
+    assert engine_deepen.sm_settings(prior="vp", vp_temp=0.5)["vpTemp"] == 0.5
+    assert "vpTemp" not in engine_deepen.sm_settings(vp_temp=None)
+    with pytest.raises(ValueError, match="vp_temp"):
+        engine_deepen.sm_settings(vp_temp=0.0)
+    from pokeuraou.regulation import load_regulation
+
+    match = timematch.Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None,
+                            leaf_name="x", rank_fill="q-nocover", bench_drop="none", tested=cooled,
+                            other=plain, seed=0, max_turns=1)
+    assert match.agent(cooled).sm_vp_temp == 0.5 and match.agent(plain).sm_vp_temp is None
+
+
+def test_the_vp_temperature_reaches_the_port_and_moves_the_tree(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """``vp_temp`` is the port's ``vpTemp`` (its echo), and a cooler softmax reads another tree
+    than the default 1 (the positive control: the knob is read, not only echoed)."""
+    pos = _positions(pool, 1, seed=61)[0]
+    _a, warm = _sm_read(pool, pos, 0, vp_served, 600, sm={"prior": "vp"})
+    _b, cool = _sm_read(pool, pos, 0, vp_served, 600, sm={"prior": "vp", "vp_temp": 0.25})
+    _c, again = _sm_read(pool, pos, 0, vp_served, 600, sm={"prior": "vp", "vp_temp": 0.25})
+    assert warm["sm"]["vpTemp"] == 1.0 and cool["sm"]["vpTemp"] == 0.25
+    assert _same(cool, again) == {}, "the same temperature reads the same tree"
+    assert _same(warm, cool) != {}, "the temperature changed nothing in the tree"
+
+
 def test_an_sm_read_on_the_wall_clock_stops_on_time(pool, served) -> None:  # noqa: ANN001, F811
     """On the wall clock (`humanplay.WallCost`) an M-SM read runs slices of wall time and stops
     near its budget."""

@@ -1268,6 +1268,9 @@ class Agent:
     #: M-SM's expansion prior, ``q`` or ``vp`` (None: `engine_deepen.SM_PRIOR`, ``q``; Milestone
     #: 2A-1). ``vp`` needs a served VPQ arm installed (`served_leaf`'s ``vpq_path``).
     sm_prior: str | None = None
+    #: The vp prior's softmax temperature over the policy logits (None: the port's 1; Milestone
+    #: 2A-2). Read only with ``sm_prior="vp"``.
+    sm_vp_temp: float | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1966,7 +1969,7 @@ class HumanGame:
                 decided=agent.decided, child_oracle=agent.child_oracle,
                 child_cache=agent.child_cache, search=agent.search,
                 sm={"batch": agent.sm_batch, "k0": agent.sm_k0, "anchor": agent.sm_anchor,
-                    "prior": agent.sm_prior},
+                    "prior": agent.sm_prior, "vp_temp": agent.sm_vp_temp},
             )
         except EquilibriumError:
             return None
@@ -2544,6 +2547,7 @@ def play(
         **({"smK0": agent.sm_k0} if agent.sm_k0 is not None else {}),
         **({"smAnchor": agent.sm_anchor} if agent.sm_anchor is not None else {}),
         **({"smPrior": agent.sm_prior} if agent.sm_prior is not None else {}),
+        **({"smVpTemp": agent.sm_vp_temp} if agent.sm_vp_temp is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

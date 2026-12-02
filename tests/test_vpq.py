@@ -5,7 +5,9 @@ weights: the mirrored position's V is one minus this one's, and its side-0 polic
 pool is this position's side-1 policy. Its value road is the trunk's own forward pass. A file
 reads back to the same answers; a warm start from a value net answers that net's leaf exactly.
 The tool trains end to end on a tiny dataset and a tiny shard, lowers its policy loss, and writes
-a file that loads.
+a file that loads. On a card its value batches as a captured CUDA graph (`value_graph`, the policy
+steps eager between replays) train as its eager loop does, epoch by epoch and in the final
+answers, within float32 rounding; a learning rate 1% off misses by more than that tolerance.
 """
 
 from __future__ import annotations
@@ -336,3 +338,85 @@ def test_train_vpq_with_a_frozen_trunk_leaves_the_trunk_alone(reg, encoder, tmp_
     net = vpq.load_vpq(out)
     for name, tensor in leaf.state_dict().items():
         assert torch.equal(net.trunk.state_dict()[name], tensor), name
+
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs need a card")
+
+
+def _graph_run(tool, shards, data, tmp_path, name: str, graph: bool, lr: str = "2e-3") -> tuple:
+    """(history, the net's (V, logits0, logits1) on a few positions) of one 3-epoch run on the card."""
+    out = tmp_path / f"{name}.pt"
+    got = tool.main(
+        [
+            "--shards",
+            str(shards),
+            "--data",
+            str(data),
+            "--out",
+            str(out),
+            "--epochs",
+            "3",
+            "--batch",
+            "16",
+            "--policy-batch",
+            "4",
+            "--policy-every",
+            "3",
+            "--lr",
+            lr,
+            "--holdout",
+            "0.25",
+            "--seed",
+            "7",
+            "--device",
+            "cuda",
+            "--aux-weight",
+            "5",
+            "--aux-targets",
+            "search:1,ahead2:5",
+            "--targets-cache",
+            str(tmp_path / "targets.npz"),
+            "--pct-start",
+            "0.2",
+            "--cuda-graph" if graph else "--no-cuda-graph",
+        ]
+    )
+    return got["history"], vpq.load_vpq(out, "cuda")
+
+
+@cuda
+def test_train_vpq_as_a_graph_trains_as_its_eager_loop(reg, encoder, requests, tmp_path):
+    from pokeuraou import value_graph
+    from pokeuraou.value import save_dataset
+
+    from .test_value_graph import GAMES, TURNS, mc_dataset
+
+    tool = _tool()
+    shards = _shard(reg, encoder, tmp_path / "shards")
+    data = tmp_path / "mc-encoded.npz"
+    save_dataset(data, mc_dataset(encoder), {"format_id": reg.meta.format_id})
+    train_rows = round(GAMES * 0.75) * TURNS
+    steps = train_rows // 16
+    assert train_rows % 16, "the last batch should be partial, and left out by both"
+    eager, eager_net = _graph_run(tool, shards, data, tmp_path, "eager", False)
+    graph, graph_net = _graph_run(tool, shards, data, tmp_path, "graph", True)
+    assert [h["graphReplays"] for h in eager] == [0, 0, 0]
+    assert sum(h["graphReplays"] for h in graph) == 3 * steps - value_graph.WARMUP_STEPS
+    # A policy step every third value step, the same in both.
+    assert [h["policySteps"] for h in graph] == [h["policySteps"] for h in eager] == [-(-steps // 3)] * 3
+    for a, b in zip(eager, graph, strict=True):
+        for key in ("trainValue", "trainPolicy", "valueLoss", "policyCE"):
+            assert abs(a[key] - b[key]) < 2e-4, (key, a, b)
+    asked = list(requests)
+    same = vpq.vp_outputs(eager_net, asked, "cuda"), vpq.vp_outputs(graph_net, asked, "cuda")
+    for (va, a0, a1), (vb, b0, b1) in zip(*same, strict=True):
+        assert abs(va - vb) < 2e-3 and np.abs(a0 - b0).max() < 2e-3 and np.abs(a1 - b1).max() < 2e-3
+
+    # The control: a learning rate 1% off is seen by the same tolerance.
+    off, off_net = _graph_run(tool, shards, data, tmp_path, "off", True, lr="2.02e-3")
+    gap = max(abs(a[k] - b[k]) for a, b in zip(eager, off, strict=True) for k in ("valueLoss", "policyCE"))
+    moved = max(
+        max(abs(va - vb), np.abs(a0 - b0).max(), np.abs(a1 - b1).max())
+        for (va, a0, a1), (vb, b0, b1) in zip(same[0], vpq.vp_outputs(off_net, asked, "cuda"), strict=True)
+    )
+    assert gap > 2e-4 or moved > 2e-3, (gap, moved)

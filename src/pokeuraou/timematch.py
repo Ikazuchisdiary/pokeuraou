@@ -128,6 +128,9 @@ class Condition:
     #: M-SM's expansion prior (``sm_prior=q|vp``, Milestone 2A-1), or None:
     #: `engine_deepen.SM_PRIOR` (q). ``vp`` reads the served VPQ arm (`time_match --vpq-model`).
     sm_prior: str | None = None
+    #: The vp prior's softmax temperature (``vp_temp=T``, T > 0; Milestone 2A-2), or None: the
+    #: port's 1.
+    vp_temp: float | None = None
 
     @property
     def price_cores(self) -> int:
@@ -165,6 +168,7 @@ class Condition:
             + (f", M-SM k0 {self.sm_k0}" if self.sm_k0 is not None else "")
             + (f", M-SM anchor {'on' if self.sm_anchor else 'off'}" if self.sm_anchor is not None else "")
             + (f", M-SM prior {self.sm_prior}" if self.sm_prior is not None else "")
+            + (f", vp temperature {self.vp_temp:g}" if self.vp_temp is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -179,7 +183,7 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "width", "selection",
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
-                  "sm_prior")
+                  "sm_prior", "vp_temp")
 
 
 def _oracle(spec: str) -> int | None:
@@ -260,6 +264,10 @@ def parse_condition(spec: str) -> Condition:
             if value not in engine_deepen.SM_PRIORS:
                 raise ValueError(f"sm_prior is one of {engine_deepen.SM_PRIORS}, not {value!r}")
             got[key] = value
+        elif key == "vp_temp":
+            if not float(value) > 0.0 or not np.isfinite(float(value)):
+                raise ValueError(f"vp_temp is a softmax temperature, above 0, not {value!r}")
+            got[key] = float(value)
         elif key == "search":
             if value not in engine_deepen.SEARCHES:
                 raise ValueError(f"search is one of {engine_deepen.SEARCHES}, not {value!r}")
@@ -644,7 +652,7 @@ class Match:
             decided=condition.decided, child_oracle=condition.child_oracle,
             child_cache=condition.child_cache, search=condition.search,
             sm_batch=condition.sm_batch, sm_k0=condition.sm_k0, sm_anchor=condition.sm_anchor,
-            sm_prior=condition.sm_prior,
+            sm_prior=condition.sm_prior, sm_vp_temp=condition.vp_temp,
         )
 
 

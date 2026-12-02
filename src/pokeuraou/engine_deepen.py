@@ -162,11 +162,12 @@ SM_PRIOR = "q"
 
 
 def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | None = None,
-                prior: str | None = None, **more: Any) -> dict[str, Any]:  # noqa: ANN401
+                prior: str | None = None, vp_temp: float | None = None,
+                **more: Any) -> dict[str, Any]:  # noqa: ANN401
     """`smStart`'s ``sm`` settings: the batch, k0 and the anchoring (None: `SM_BATCH`, `SM_K0`,
-    `SM_ANCHOR`), the prior (None: `SM_PRIOR`; written only when it is not ``q``) and any of
-    `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ``vpTemp``,
-    ...)."""
+    `SM_ANCHOR`), the prior (None: `SM_PRIOR`; written only when it is not ``q``), the vp
+    prior's softmax temperature ``vp_temp`` (``vpTemp``; None: the port's 1) and any of
+    `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
     out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
                            "k0": int(SM_K0 if k0 is None else k0),
                            "anchorQ": bool(SM_ANCHOR if anchor is None else anchor)}
@@ -175,6 +176,10 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
         raise ValueError(f"M-SM's prior is one of {SM_PRIORS}, not {chosen!r}")
     if chosen != "q":
         out["prior"] = chosen
+    if vp_temp is not None:
+        if not (np.isfinite(vp_temp) and vp_temp > 0.0):
+            raise ValueError(f"M-SM's vp_temp is a positive number, not {vp_temp!r}")
+        out["vpTemp"] = float(vp_temp)
     out.update({k: v for k, v in more.items() if v is not None})
     return out
 

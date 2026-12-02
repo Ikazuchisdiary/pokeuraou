@@ -175,6 +175,8 @@ class GraphRunner:
     `loss_of(batch, extras)` is the step's loss, the same function the eager loop calls.
     `after_step()` runs after each replay, outside the graph: the optimiser step, the
     schedule and the moving average, as the eager loop runs them after its backward.
+    ``clip`` is the gradients' norm the graph clips to; None leaves them unclipped, for an
+    `after_step` that adds gradients of its own before it clips (`tools/train_vpq.py`).
     """
 
     def __init__(
@@ -186,8 +188,10 @@ class GraphRunner:
         *,
         device: torch.device,
         workers: int = WORKERS,
+        clip: float | None = 1.0,
     ) -> None:
         self.net = net
+        self.clip = clip
         self.layout = layout
         self.loss_of = loss_of
         self.after_step = after_step
@@ -225,7 +229,8 @@ class GraphRunner:
         loss = self.loss_of(batch, extras)
         self.net.zero_grad(set_to_none=True)
         loss.backward()
-        nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+        if self.clip is not None:
+            nn.utils.clip_grad_norm_(self.net.parameters(), self.clip)
         self.loss_sum.add_(loss.detach().to(torch.float64) * self.layout.batch_size)
 
     def _run(self) -> None:
