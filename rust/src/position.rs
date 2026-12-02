@@ -1201,7 +1201,7 @@ impl Position {
         let (a, b) = (&self.sides[side], &other.sides[side]);
         if a.id != b.id
             || a.name != b.name
-            || a.active != b.active
+            || a.active.len() != b.active.len()
             || a.side_conditions != b.side_conditions
             || a.slot_conditions != b.slot_conditions
             || a.mega_used != b.mega_used

@@ -172,6 +172,9 @@ pub(super) struct Sm {
     reveals: u64,
     /// Information sets: the replacement nodes expanded (`Menu::Replace`).
     replace_nodes: u64,
+    /// Cached replacement node scores from `leaves()` for `expand_in()` so each replacement node
+    /// is scored and counted once.
+    replace_cache: std::collections::HashMap<u64, Vec<(Position, [Vec<Vec<SlotAction>>; 2], Vec<f32>)>>,
 }
 
 /// Information sets: the other side (the completions' side) and each completion's hidden
@@ -402,6 +405,7 @@ struct Real<'a, 'r> {
     hidden: Option<&'a Hidden>,
     reveals: &'a mut u64,
     replace_nodes: &'a mut u64,
+    replace_cache: &'a mut std::collections::HashMap<u64, Vec<(Position, [Vec<Vec<SlotAction>>; 2], Vec<f32>)>>,
 }
 
 impl Real<'_, '_> {
@@ -728,8 +732,17 @@ impl Env for Real<'_, '_> {
         let nodes: Vec<&Position> = states.iter().zip(&owing).filter(|(_, o)| **o).map(|(s, _)| *s).collect();
         let scored = self.score_replace(&nodes)?;
         let mut solved: Vec<Option<f64>> = Vec::with_capacity(scored.len());
-        for got in &scored {
-            solved.push(got.as_ref().and_then(|(job, cells)| solve_zero(cells, job.options[0].len(), job.options[1].len()).map(|eq| eq.value)));
+        for (pos, got) in nodes.iter().zip(scored) {
+            let val = got.and_then(|(job, cells)| {
+                let eq = solve_zero(&cells, job.options[0].len(), job.options[1].len())?;
+                let cells_f32: Vec<f32> = cells.iter().map(|v| *v as f32).collect();
+                self.replace_cache
+                    .entry(pos.structural_hash())
+                    .or_default()
+                    .push((pos.detached(), job.options, cells_f32));
+                Some(eq.value)
+            });
+            solved.push(val);
         }
         let mut solved = solved.into_iter();
         let mut values: Vec<Option<f64>> = owing.iter().map(|o| if *o { solved.next().flatten() } else { None }).collect();
@@ -752,10 +765,23 @@ impl Env for Real<'_, '_> {
         let side = 1 - h.opp;
         let owing: Vec<bool> = states.iter().map(|s| self.replace_node(s)).collect();
         let (mut plain, mut forced): (Vec<&Position>, Vec<Option<Vec<String>>>) = (Vec::new(), Vec::new());
-        let mut nodes: Vec<&Position> = Vec::new();
+        let mut replace_cached: Vec<Option<([Vec<Vec<SlotAction>>; 2], Vec<f32>)>> = Vec::new();
+        let mut miss_nodes: Vec<&Position> = Vec::new();
         for (i, s) in states.iter().enumerate() {
             if owing[i] {
-                nodes.push(*s);
+                let key = s.structural_hash();
+                let hit = self.replace_cache.get_mut(&key).and_then(|bucket| {
+                    let pos = bucket.iter().position(|(p, _, _)| p == *s)?;
+                    let (_, opts, cells) = bucket.swap_remove(pos);
+                    Some((opts, cells))
+                });
+                if self.replace_cache.get(&key).is_some_and(Vec::is_empty) {
+                    self.replace_cache.remove(&key);
+                }
+                if hit.is_none() {
+                    miss_nodes.push(*s);
+                }
+                replace_cached.push(hit);
                 continue;
             }
             plain.push(*s);
@@ -766,17 +792,23 @@ impl Env for Real<'_, '_> {
             });
         }
         let mut ranked = if plain.is_empty() { Vec::new() } else { self.expand_q(&plain, &forced)? }.into_iter();
-        let mut replaced = if nodes.is_empty() { Vec::new() } else { self.score_replace(&nodes)? }.into_iter();
+        let mut replaced_miss = if miss_nodes.is_empty() { Vec::new() } else { self.score_replace(&miss_nodes)? }.into_iter();
+        let mut replace_cached = replace_cached.into_iter();
         let mut out = Vec::with_capacity(states.len());
         for o in owing {
             if !o {
                 out.push(ranked.next().flatten());
                 continue;
             }
+            let scored = match replace_cached.next().flatten() {
+                Some(hit) => Some(hit),
+                None => replaced_miss.next().flatten().map(|(job, cells)| {
+                    (job.options, cells.iter().map(|v| *v as f32).collect())
+                }),
+            };
             // A replacement node: each side's options, uniform priors, the scored phases its
             // first-play values (nothing to anchor: its leaf is their game's value).
-            out.push(replaced.next().flatten().map(|(job, cells)| {
-                let ReplaceJob { options: [rows, cols], .. } = job;
+            out.push(scored.map(|([rows, cols], first)| {
                 let n = [rows.len(), cols.len()];
                 *self.replace_nodes += 1;
                 Expansion {
@@ -784,7 +816,7 @@ impl Env for Real<'_, '_> {
                     n,
                     prior: [vec![1.0 / n[0] as f64; n[0]], vec![1.0 / n[1] as f64; n[1]]],
                     first_dims: n,
-                    first: cells.iter().map(|v| *v as f32).collect(),
+                    first,
                     value: None,
                 }
             }));
@@ -1140,6 +1172,7 @@ impl Read {
                     hidden: sm.hidden.as_ref(),
                     reveals: &mut sm.reveals,
                     replace_nodes: &mut sm.replace_nodes,
+                    replace_cache: &mut sm.replace_cache,
                 };
                 sm.tree.batch(&mut env)?
             };
@@ -1317,6 +1350,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         hidden,
         reveals: 0,
         replace_nodes: 0,
+        replace_cache: std::collections::HashMap::new(),
     }));
     Ok(())
 }
