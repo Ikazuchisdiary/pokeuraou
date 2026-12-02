@@ -83,13 +83,24 @@ def finished_games(paths: list[Path]) -> Iterator[dict[str, Any]]:
                 yield record
 
 
-def menu_actions(reg: Any, pos: Position, side: int, choices: list[str], where: str) -> list[Any]:  # noqa: ANN401
-    """The legal actions `choices` names, in its order (the menu the search played)."""
-    legal = {a.to_choice(): a for a in side_actions(reg, pos, side)}
+def menu_actions(
+    reg: Any, pos: Position, side: int, choices: list[str], where: str, *, full_legal: bool = False
+) -> tuple[list[Any], int]:  # noqa: ANN401
+    """The legal actions `choices` names, in its order (the menu the search played), plus all
+    remaining legal actions when `full_legal` is set (as softmax negatives)."""
+    legal_list = side_actions(reg, pos, side)
+    legal = {a.to_choice(): a for a in legal_list}
     missing = [c for c in choices if c not in legal]
     if missing:
         raise SystemExit(f"{where}: side {side}'s menu names actions that are not legal: {missing}")
-    return [legal[c] for c in choices]
+    menu = [legal[c] for c in choices]
+    n_searched = len(menu)
+    if full_legal:
+        seen = set(choices)
+        for a in legal_list:
+            if a.to_choice() not in seen:
+                menu.append(a)
+    return menu, n_searched
 
 
 def encode(args: argparse.Namespace) -> dict[str, Any]:  # noqa: C901, PLR0915
@@ -138,11 +149,17 @@ def encode(args: argparse.Namespace) -> dict[str, Any]:  # noqa: C901, PLR0915
             menus = []
             for side in (0, 1):
                 one = target[f"side{side}"]
-                menu = menu_actions(reg, pos, side, list(one["choices"]), where)
+                menu, n_searched = menu_actions(
+                    reg, pos, side, list(one["choices"]), where, full_legal=bool(args.full_legal)
+                )
                 x = np.asarray(one["strategy"], dtype=np.float64)
                 r = np.asarray(one["regret"], dtype=np.float64)
-                if x.shape != (len(menu),) or r.shape != (len(menu),):
+                if x.shape != (n_searched,) or r.shape != (n_searched,):
                     raise SystemExit(f"{where}: side {side}'s strategy / regret do not match its menu")
+                extra = len(menu) - n_searched
+                if extra > 0:
+                    x = np.concatenate([x, np.zeros(extra, dtype=np.float64)])
+                    r = np.concatenate([r, np.full(extra, float(args.unsearched_regret), dtype=np.float64)])
                 menus.append(menu)
                 acts[side].append(encode_actions(encoder.vocab, pos, side, menu).astype(np.int16))
                 strategy[side].append(x)
@@ -204,6 +221,8 @@ def encode(args: argparse.Namespace) -> dict[str, Any]:  # noqa: C901, PLR0915
         "featuresRefused": refused,
         "unknown_volatiles": unknown,
         "limit": args.limit,
+        "fullLegal": bool(args.full_legal),
+        "unsearchedRegret": float(args.unsearched_regret) if args.full_legal else None,
     }
     arrays["meta_json"] = np.asarray(json.dumps(meta))
     buffer = io.BytesIO()
@@ -234,6 +253,19 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="each action's 34 port features (qfeatures), as a VPQ with properties reads them",
+    )
+    ap.add_argument(
+        "--full-legal",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="append unsearched legal actions as zero-strategy negatives so the policy head "
+        "learns to rank across the full legal pool, not only the truncated root menu",
+    )
+    ap.add_argument(
+        "--unsearched-regret",
+        type=float,
+        default=1.0,
+        help="regret assigned to appended unsearched legal actions under --full-legal (default 1.0)",
     )
     ap.add_argument("--limit", type=int, default=0, help="views at most (0: all)")
     args = ap.parse_args(argv)
