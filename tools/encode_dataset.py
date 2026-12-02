@@ -115,6 +115,25 @@ def _lacks_foe_values(cache: Path, directory: Path, sources: list[list[Any]]) ->
     return False
 
 
+def _lacks_full_search(cache: Path, directory: Path, sources: list[list[Any]]) -> bool:
+    """A shard without `full_search` over games that record `fullSearch` (M-SM self-play).
+
+    As `_lacks_foe_values`: a pool before M-SM has no column to write, so only a shard of
+    games that do record it is stale for it. The first line of each file is enough.
+    """
+    try:
+        with np.load(cache, allow_pickle=False) as data:
+            if "full_search" in data.files:
+                return False
+    except (ValueError, OSError):
+        return True
+    for name, _size in sources:
+        with (directory / name).open(encoding="utf-8") as handle:
+            if '"fullSearch"' in handle.readline():
+                return True
+    return False
+
+
 @dataclass
 class Games:
     """One directory's finished games, encoded, and the counts its meta is made of."""
@@ -258,6 +277,8 @@ def _read_rust(
             foe=arrays["foe"],
             foe_names=tuple("?" if raw is None else json.loads(raw) for raw in header["foeLabels"]),
             foe_search_value=arrays["foe_search_value"],
+            # Present only when a game of these files recorded `fullSearch`.
+            full_search=arrays.get("full_search", np.zeros(0, dtype=bool)),
         ),
         games=header["games"],
         search_limits=_meta_keys("searchLimit", meta["searchLimit"]),
@@ -287,6 +308,10 @@ def _read_python(
     #: decision carries none. Kept beside `proxies` so a target that mixes both seats'
     #: opinions can be tried without re-reading the JSON; nothing trains on it yet.
     foe_values: list[float] = []
+    #: M-SM's playout cap (``fullSearch``, Milestone 2B-1): True on a full search's move
+    #: decision, False elsewhere; kept only when some decision of these files records it.
+    full_searches: list[bool] = []
+    has_full_search = False
     #: The parameter-free hp-share of the position, which is what "is a learned value
     #: function worth having" is measured against.
     hp_shares: list[float] = []
@@ -363,6 +388,9 @@ def _read_python(
                     proxies.append(float(decision["searchValue"]))
                     foe_value = decision.get("foeSearchValue")
                     foe_values.append(float("nan") if foe_value is None else float(foe_value))
+                    if "fullSearch" in decision:
+                        has_full_search = True
+                    full_searches.append(bool(decision.get("fullSearch", False)))
                     hp_shares.append(float(HP_SHARE(position)))
                     kinds.append(0 if decision["kind"] == "move" else 1)
                     foes.append(foe_index[label])
@@ -400,6 +428,9 @@ def _read_python(
             foe=np.array(foes, dtype=np.int32),
             foe_names=tuple(foe_names),
             foe_search_value=np.array(foe_values, dtype=np.float32),
+            full_search=(
+                np.array(full_searches, dtype=bool) if has_full_search else np.zeros(0, dtype=bool)
+            ),
         ),
         games=game_id,
         search_limits=search_limits,
@@ -536,8 +567,10 @@ def encode_dir(
             have = json.loads(str(np.load(cache, allow_pickle=False)["meta_json"]))
         except (KeyError, ValueError, OSError):
             have = {}
-        if all(have.get(k) == v for k, v in want.items()) and not _lacks_foe_values(
-            cache, directory, sources
+        if (
+            all(have.get(k) == v for k, v in want.items())
+            and not _lacks_foe_values(cache, directory, sources)
+            and not _lacks_full_search(cache, directory, sources)
         ):
             if not load:
                 print(f"  {directory.name}: shard is current")
@@ -614,7 +647,10 @@ def encode_dir(
 
 
 #: The per-decision columns of a shard: small enough to hold whole for a join.
-_SMALL_ARRAYS = ("outcome", "game", "turn", "search_value", "hp_share", "kind", "foe", "foe_search_value")
+_SMALL_ARRAYS = (
+    "outcome", "game", "turn", "search_value", "hp_share", "kind", "foe", "foe_search_value",
+    "full_search",
+)
 
 
 @dataclass
@@ -635,7 +671,8 @@ def join_small(shards: list[Path]) -> Joined:
 
     ``game`` restarts at zero in each shard and is offset by the games before it; ``foe``
     indexes the shard's own ``foe_names`` and is remapped into one list in order of first
-    appearance; a shard without ``foe_search_value`` is NaN there when another has it.
+    appearance; a shard without ``foe_search_value`` is NaN there when another has it, and
+    one without ``full_search`` is False there when another has it.
     """
     columns: dict[str, list[np.ndarray]] = {k: [] for k in _SMALL_ARRAYS}
     names: list[str] = []
@@ -669,9 +706,12 @@ def join_small(shards: list[Path]) -> Joined:
         with np.load(shards[0], allow_pickle=False) as data:
             small = {k: data[k] for k in _SMALL_ARRAYS if k in data.files}
         small.setdefault("foe_search_value", np.zeros(0, dtype=np.float32))
+        small.setdefault("full_search", np.zeros(0, dtype=bool))
         return Joined(list(shards), small, tuple(names), dict(unknown))
     small = {
-        k: np.concatenate(columns[k]) for k in _SMALL_ARRAYS if k not in ("foe_search_value",)
+        k: np.concatenate(columns[k])
+        for k in _SMALL_ARRAYS
+        if k not in ("foe_search_value", "full_search")
     }
     small["game"] = small["game"].astype(np.int32)
     small["foe"] = small["foe"].astype(np.int32)
@@ -685,6 +725,17 @@ def join_small(shards: list[Path]) -> Joined:
         )
         if any(have)
         else np.zeros(0, dtype=np.float32)
+    )
+    has = [len(f) == len(o) for f, o in zip(columns["full_search"], columns["outcome"], strict=True)]
+    small["full_search"] = (
+        np.concatenate(
+            [
+                f.astype(bool) if ok else np.zeros(len(o), dtype=bool)
+                for f, o, ok in zip(columns["full_search"], columns["outcome"], has, strict=True)
+            ]
+        )
+        if any(has)
+        else np.zeros(0, dtype=bool)
     )
     return Joined(list(shards), small, tuple(names), dict(unknown))
 
@@ -722,7 +773,8 @@ def write_joined(out: Path, joined: Joined, meta: dict[str, Any]) -> None:
     entries: dict[str, Any] = {
         k: _Streamed(joined.shards, k, np.int64 if k in ids else None) for k in _ENCODED_ARRAYS
     }
-    entries.update(joined.small)
+    # `save_dataset` writes `full_search` only when the pool has it; so does the join.
+    entries.update({k: v for k, v in joined.small.items() if k != "full_search" or len(v)})
     entries["meta_json"] = np.asarray(
         json.dumps(
             {
@@ -767,6 +819,12 @@ def _summary(metas: list[dict[str, Any]], small: dict[str, np.ndarray], foe_name
                 f"{len(outcome):,}; searchValue - foeSearchValue mean {gap.mean():+.4f}, "
                 f"mean |gap| {np.abs(gap).mean():.4f}"
             )
+    full = small.get("full_search", np.zeros(0, dtype=bool))
+    if len(full) == len(outcome):
+        moves = int((small["kind"] == 0).sum())
+        print(
+            f"  M-SM full searches (playout cap): {int(full.sum()):,} of {moves:,} move decisions"
+        )
     branching = merged("branching")
     total = sum(branching.values())
     if total:

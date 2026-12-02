@@ -10,6 +10,17 @@ Two kinds of batch share the trunk:
   `--targets-cache`) for its equilibrium x*, y* and each action's regret, and each side's logits
   are fitted by cross entropy to the dense target ``(1 - lam) x* + lam softmax(-beta regret)``
   (Milestone 0's, `lam` 0.5 and `beta` 100 its sweep's best).
+* **Or policy batches from M-SM self-play** (`--policy-data`, `tools/encode_sm_policy.py`'s
+  `.npz`, Milestone 2B-2): each full search's own root equilibrium and regrets, recorded by the
+  game that played them, in place of the shards' matrices and their LPs. Exactly one of
+  `--shards` and `--policy-data`; the dense target and the loss are the same. Split by the
+  file's ``game_id``.
+
+`--search-value-weight w` fits the value to ``(1 - w) outcome + w v_s`` with ``v_s`` the mean of
+the two seats' search values (``searchValue`` and, where recorded, ``foeSearchValue``; both in
+side 0's units), on the rows of full searches only (`--search-value-full-only`, the default, when
+the dataset records M-SM's ``fullSearch``): KataGo's playout cap, where a fast search's value is
+too shallow to teach and its row keeps the outcome alone. Not with `--target-file`.
 
 Both are split by game, with the same `--holdout` and `--split-seed` (0.15 and 0 by default,
 Milestone 0's split of the shards), each in its own games: no game gives rows to both sides of a
@@ -35,6 +46,7 @@ The averaged net's held-out scores go to ``meta["averaged"]``; the last epoch's 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
 import time
@@ -123,6 +135,110 @@ def solve_targets(views: Any, reg: Any, cache: Path | None) -> dict[str, list[np
         cache.parent.mkdir(parents=True, exist_ok=True)
         write_bytes_atomic(cache, buffer.getvalue())
     return {"x": xs, "y": ys, "r0": r0s, "r1": r1s, "value": value, "ok": ok}
+
+
+class PolicyData:
+    """`tools/encode_sm_policy.py`'s views, with `q_train.Views`' interface (`encoded`, `acts0`,
+    `acts1`, `feats0`, `feats1`, `meta["game"]`, `split`, `duplicates`) and the targets
+    `solve_targets` would hand back (``x``, ``y``, ``r0``, ``r1``, ``value``, ``ok``)."""
+
+    def __init__(self, path: Path, encoder: Any, *, features: bool, limit: int | None = None) -> None:  # noqa: ANN401
+        from pokeuraou.encode import ENCODING_REVISION
+
+        with np.load(path, allow_pickle=False) as z:
+            data = {k: z[k] for k in z.files}
+        revision = int(data["encoding_revision"])
+        if revision != ENCODING_REVISION:
+            raise SystemExit(
+                f"{path} was encoded at revision {revision}, this encoder is at {ENCODING_REVISION}: "
+                "re-run tools/encode_sm_policy.py"
+            )
+        fingerprint = str(data["vocab_fingerprint"])
+        if fingerprint != encoder.vocab.fingerprint():
+            raise SystemExit(
+                f"{path} was encoded with vocabulary {fingerprint}, this encoder's is "
+                f"{encoder.vocab.fingerprint()}: re-run tools/encode_sm_policy.py"
+            )
+        if features and ("feats0" not in data or "feats1" not in data):
+            raise SystemExit(
+                f"{path} has no action features (encoded with --no-properties); a VPQ with "
+                "--properties reads them: re-encode with --properties, or train --no-properties"
+            )
+        self.meta_json = json.loads(str(data["meta_json"])) if "meta_json" in data else {}
+        n = len(data["game_id"])
+        if limit:
+            n = min(n, limit)
+        n0 = data["n0"][:n].astype(np.int64)
+        n1 = data["n1"][:n].astype(np.int64)
+        s0 = np.concatenate([[0], np.cumsum(n0)])
+        s1 = np.concatenate([[0], np.cumsum(n1)])
+
+        def cut(flat: np.ndarray, starts: np.ndarray) -> list[np.ndarray]:
+            return [flat[starts[v] : starts[v + 1]] for v in range(n)]
+
+        self.encoded = {name: data[name][:n] for name in ENCODED}
+        self.acts0 = cut(data["acts0"], s0)
+        self.acts1 = cut(data["acts1"], s1)
+        self.feats0 = cut(data["feats0"], s0) if features else None
+        self.feats1 = cut(data["feats1"], s1) if features else None
+        self.meta = {
+            "game": data["game_id"][:n],
+            "turn": data["turn"][:n] if "turn" in data else np.zeros(n, np.int16),
+            "shared": data["shared"][:n],
+        }
+        self.duplicates = 0
+        self.targets = {
+            "x": cut(data["x"], s0),
+            "y": cut(data["y"], s1),
+            "r0": cut(data["r0"], s0),
+            "r1": cut(data["r1"], s1),
+            "value": data["v0"][:n].astype(np.float64),
+            "ok": np.ones(n, bool),
+        }
+
+    def __len__(self) -> int:
+        return len(self.acts0)
+
+    def split(self, holdout: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
+        """`q_train.Views.split`'s rule on ``game_id``: whole games held out."""
+        games = np.unique(self.meta["game"])
+        rng = np.random.default_rng(seed)
+        held = rng.choice(games, size=max(1, int(len(games) * holdout)), replace=False)
+        is_held = np.isin(self.meta["game"], held)
+        return np.flatnonzero(~is_held), np.flatnonzero(is_held)
+
+
+def search_value_target(dataset: Any, weight: float, full_only: bool) -> tuple[np.ndarray, int, str]:  # noqa: ANN401
+    """``(1 - w) outcome + w v_s`` on the rows the playout cap searched in full, the outcome
+    elsewhere; with the count of mixed rows and which rows those were.
+
+    ``v_s`` is the mean of ``searchValue`` and ``foeSearchValue`` (`value.td_target`'s second
+    choice: symmetric in the seats), both side 0's win probability (`Dataset.foe_search_value`),
+    or ``searchValue`` alone where the foe's is NaN or absent. With `full_only` and a dataset
+    that records ``fullSearch`` the mix is on full searches' rows only; otherwise on every row
+    with a finite ``v_s``."""
+    if not 0.0 <= weight <= 1.0:
+        raise ValueError(f"--search-value-weight {weight}: in [0, 1]")
+    outcome = dataset.outcome.astype(np.float32)
+    if len(dataset.search_value) != len(dataset):
+        raise SystemExit("the dataset carries no search_value to mix in")
+    own = dataset.search_value.astype(np.float64)
+    foe = dataset.foe_search_value
+    if len(foe) == len(dataset):
+        foe = foe.astype(np.float64)
+        v_s = np.where(np.isfinite(foe), 0.5 * (own + foe), own)
+    else:
+        v_s = own
+    rows = np.isfinite(v_s)
+    which = "every row with a search value"
+    if full_only:
+        if len(dataset.full_search) == len(dataset):
+            rows &= dataset.full_search.astype(bool)
+            which = "full-search rows"
+        else:
+            which = "every row with a search value (the dataset records no fullSearch)"
+    mixed = (1.0 - weight) * outcome.astype(np.float64) + weight * np.where(rows, v_s, 0.0)
+    return np.where(rows, mixed, outcome).astype(np.float32), int(rows.sum()), which
 
 
 def dense_target(strategy: Any, regret: Any, valid: Any, lam: float, beta: float) -> Any:  # noqa: ANN401
@@ -270,7 +386,13 @@ class WeightAverage:
 
 def parse(argv: list[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--shards", type=Path, required=True, help="q_teach.py's shards (the policy's views)")
+    ap.add_argument("--shards", type=Path, default=None, help="q_teach.py's shards (the policy's views)")
+    ap.add_argument(
+        "--policy-data",
+        type=Path,
+        default=None,
+        help="tools/encode_sm_policy.py's views of M-SM self-play (in place of --shards)",
+    )
     ap.add_argument("--data", type=Path, default=None, help="an encoded dataset (the value's rows)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--regulation", default="gen9championsvgc2026regmc")
@@ -304,6 +426,19 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--aux-targets", default="")
     ap.add_argument(
         "--target-file", type=Path, default=None, help="per-row value targets (.npy) in place of outcomes"
+    )
+    ap.add_argument(
+        "--search-value-weight",
+        type=float,
+        default=0.0,
+        help="w: the value's target is (1 - w) outcome + w v_s (the seats' mean search value)",
+    )
+    ap.add_argument(
+        "--search-value-full-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="mix only on full-search rows (the dataset's fullSearch); fast searches keep the "
+        "outcome. --no-search-value-full-only: every row with a search value",
     )
     ap.add_argument("--holdout", type=float, default=0.15)
     ap.add_argument("--split-seed", type=int, default=0)
@@ -348,6 +483,14 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         "(a warm start's, or 0.4 fresh)",
     )
     args = ap.parse_args(argv)
+    if (args.shards is None) == (args.policy_data is None):
+        ap.error("exactly one of --shards and --policy-data")
+    if not 0.0 <= args.search_value_weight <= 1.0:
+        ap.error(f"--search-value-weight {args.search_value_weight}: in [0, 1]")
+    if args.search_value_weight > 0.0 and args.target_file is not None:
+        ap.error("--search-value-weight and --target-file both set the value's target: one of them")
+    if args.search_value_weight > 0.0 and args.data is None:
+        ap.error("--search-value-weight mixes the value's rows: it needs --data")
     if args.average != "none" and args.keep != "last":
         ap.error("an average is of the weights the schedule ends on: --average needs --keep last")
     if not 0.0 <= args.ema_decay < 1.0:
@@ -423,8 +566,16 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     net = net.to(device)
 
     # ---- the policy's views, split by game
-    views = Views(args.shards, args.limit, features=args.properties)
-    targets = solve_targets(views, reg, args.targets_cache)
+    if args.policy_data is not None:
+        views = PolicyData(args.policy_data, encoder, features=args.properties, limit=args.limit)
+        targets = views.targets
+        log(
+            f"policy: {args.policy_data} ({views.meta_json.get('games', '?')} games, "
+            f"{int(views.meta['shared'].sum())} of {len(views)} views shared)"
+        )
+    else:
+        views = Views(args.shards, args.limit, features=args.properties)
+        targets = solve_targets(views, reg, args.targets_cache)
     p_train, p_val = views.split(args.holdout, args.split_seed)
     log(
         f"policy: {len(views)} views, train {len(p_train)} held {len(p_val)} (split by game, "
@@ -443,6 +594,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         fitted = (np.load(args.target_file) if args.target_file else dataset.outcome).astype(np.float32)
         if len(fitted) != len(dataset):
             raise SystemExit(f"--target-file has {len(fitted)} rows, the dataset {len(dataset)}")
+        if args.search_value_weight > 0.0:
+            fitted, mixed, which = search_value_target(
+                dataset, args.search_value_weight, args.search_value_full_only
+            )
+            log(
+                f"value target: outcome mixed with the search value (w {args.search_value_weight}) "
+                f"on {mixed} of {len(dataset)} rows ({which}); the rest the outcome"
+            )
         if args.aux_weight > 0:
             aux = final_material_targets(dataset)
         if head_weights:

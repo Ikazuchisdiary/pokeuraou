@@ -739,6 +739,12 @@ class Dataset:
     foe_search_value: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=np.float32)
     )
+    #: Whether the move decision was a full search (M-SM's playout cap, the record's
+    #: ``fullSearch``, Milestone 2B-1): a full search's turn carries the policy target and a
+    #: search value worth fitting, a fast one only its move. False on replacements and fast
+    #: turns. Zero-length when no game of the shard records ``fullSearch`` (every pool before
+    #: M-SM self-play), so a legacy shard is the bytes it was.
+    full_search: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
 
     def __len__(self) -> int:
         return int(self.outcome.shape[0])
@@ -898,6 +904,20 @@ def concat_datasets(parts: Sequence[Dataset]) -> Dataset:
             )
             if any(len(p.foe_search_value) == len(p) for p in parts)
             else np.zeros(0, dtype=np.float32)
+        ),
+        # A shard without the column (no game recorded ``fullSearch``) had no full search:
+        # False for its rows. When no shard has it the join has none either.
+        full_search=(
+            np.concatenate(
+                [
+                    p.full_search.astype(bool)
+                    if len(p.full_search) == len(p)
+                    else np.zeros(len(p), dtype=bool)
+                    for p in parts
+                ]
+            )
+            if any(len(p.full_search) == len(p) for p in parts)
+            else np.zeros(0, dtype=bool)
         ),
     )
 
@@ -1302,6 +1322,7 @@ def load_dataset(path: str | Path, *, packed: bool = True, cache: bool = True) -
             if "foe_search_value" in data
             else np.zeros(0, np.float32)
         ),
+        full_search=data["full_search"] if "full_search" in data else np.zeros(0, dtype=bool),
     )
 
 
@@ -1341,15 +1362,22 @@ def save_dataset(path: str | Path, dataset: Dataset, meta: dict[str, Any]) -> No
         kind=dataset.kind,
         foe=dataset.foe,
         foe_search_value=dataset.foe_search_value,
-        meta_json=np.asarray(
-            json.dumps(
-                {
-                    **meta,
-                    "foe_names": list(dataset.foe_names),
-                    "unknown_volatiles": e.unknown_volatiles,
-                }
+    )
+    # Written only when the shard has it: a pool without M-SM games keeps its old members.
+    if len(dataset.full_search):
+        if len(dataset.full_search) != len(dataset):
+            raise ValueError(
+                f"full_search has {len(dataset.full_search)} rows, the dataset {len(dataset)}"
             )
-        ),
+        entries["full_search"] = dataset.full_search.astype(bool)
+    entries["meta_json"] = np.asarray(
+        json.dumps(
+            {
+                **meta,
+                "foe_names": list(dataset.foe_names),
+                "unknown_volatiles": e.unknown_volatiles,
+            }
+        )
     )
     if packed:
         save_npz_streamed(Path(path), entries)

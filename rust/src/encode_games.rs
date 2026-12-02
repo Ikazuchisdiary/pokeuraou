@@ -87,6 +87,10 @@ struct DecisionLine<'a> {
     search_value: &'a RawValue,
     #[serde(borrow, default, rename = "foeSearchValue")]
     foe_search_value: Option<&'a RawValue>,
+    /// M-SM's playout cap (Milestone 2B-1): present (true or false) on a move decision of an
+    /// M-SM game, absent elsewhere. `bool(decision.get("fullSearch", False))`.
+    #[serde(borrow, default, deserialize_with = "present", rename = "fullSearch")]
+    full_search: Option<&'a RawValue>,
 }
 
 /// The meta fields, in the order the header lists them.
@@ -137,11 +141,27 @@ struct Part {
     kind: Vec<i8>,
     foe: Vec<i32>,
     foe_search_value: Vec<f32>,
+    /// `fullSearch` per decision (0 or 1), and whether any decision of the file carried the key:
+    /// the column is written only when some file did.
+    full_search: Vec<u8>,
+    has_full_search: bool,
     /// Opponent labels as raw JSON text (`None`: the key was missing).
     foes: Ordered<Option<String>>,
     meta: [Ordered<Option<String>>; 6],
     branching: Ordered<usize>,
     unknown: Ordered<String>,
+}
+
+/// Python's `bool(value)` of a JSON value read with `.get(key, False)` (a missing key is false).
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
 }
 
 fn raw_f64(raw: &RawValue, what: &str, file: &str, line: usize) -> Result<f64, String> {
@@ -238,6 +258,14 @@ fn encode_file(job: &Job, path: &str) -> Result<Part, String> {
                 Some(raw) if raw.get().trim() == "null" => f32::NAN,
                 Some(raw) => raw_f64(raw, "foeSearchValue", path, at)? as f32,
             });
+            if decision.full_search.is_some() {
+                part.has_full_search = true;
+            }
+            let full = match decision.full_search {
+                None => false,
+                Some(raw) => truthy(&serde_json::from_str(raw.get()).map_err(|e| format!("{path}:{at}: {e}"))?),
+            };
+            part.full_search.push(u8::from(full));
             part.hp_share.push(hp_share(&position) as f32);
             part.kind.push(if decision.kind.as_str() == Some("move") { 0 } else { 1 });
             part.foe.push(foe);
@@ -426,6 +454,16 @@ pub fn main(args: &[String]) {
     let seconds = started.elapsed().as_secs_f64();
 
     let encoder = Encoder::new(&reg);
+    let full_search = parts.iter().any(|p| p.has_full_search);
+    let mut arrays = json!([["species", "<i8"], ["ability", "<i8"], ["item", "<i8"],
+                   ["moves", "<i8"], ["mon", "<f4"], ["mask", "<f4"], ["side", "<f4"],
+                   ["field", "<f4"], ["outcome", "<f4"], ["game", "<i4"], ["turn", "<i2"],
+                   ["search_value", "<f4"], ["hp_share", "<f4"], ["kind", "i1"],
+                   ["foe", "<i4"], ["foe_search_value", "<f4"]]);
+    if full_search {
+        // M-SM games (Milestone 2B-1): one byte a decision, 0 or 1, read as numpy's bool.
+        arrays.as_array_mut().expect("a list").push(json!(["full_search", "|b1"]));
+    }
     let header = json!({
         "games": games,
         "decisions": decisions,
@@ -444,11 +482,7 @@ pub fn main(args: &[String]) {
         "seconds": seconds,
         "control": cfg!(feature = "ika347-control"),
         // Python's encoder hands the indices over as int64, so they cross as int64.
-        "arrays": [["species", "<i8"], ["ability", "<i8"], ["item", "<i8"],
-                   ["moves", "<i8"], ["mon", "<f4"], ["mask", "<f4"], ["side", "<f4"],
-                   ["field", "<f4"], ["outcome", "<f4"], ["game", "<i4"], ["turn", "<i2"],
-                   ["search_value", "<f4"], ["hp_share", "<f4"], ["kind", "i1"],
-                   ["foe", "<i4"], ["foe_search_value", "<f4"]],
+        "arrays": arrays,
     });
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::with_capacity(1 << 20, stdout.lock());
@@ -505,6 +539,11 @@ pub fn main(args: &[String]) {
         }
         for p in &parts {
             write_all(&mut out, &p.foe_search_value, f32::to_le_bytes)?;
+        }
+        if full_search {
+            for p in &parts {
+                write_all(&mut out, &p.full_search, u8::to_le_bytes)?;
+            }
         }
         out.flush()
     })();
