@@ -33,8 +33,8 @@ JUNIT_PATH = ROOT / "reports" / "pytest.xml"
 DEFAULT_ABSENT_BUDGETS = {
     "standings": 9,
     "vendor": 2,
-    "torch": 30,
-    "cuda": 36,
+    "torch": 32,
+    "cuda": 48,
 }
 
 

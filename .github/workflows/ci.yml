@@ -276,11 +276,13 @@ jobs:
       #              tests/test_ladder_leaf.py, which skipped as a module for torch: 29.
       #              IKA-464 stage A3 removed Python's deepening and its tests, among them
       #              tests/test_deepen_guard.py and its batched Q pass with torch: 28.
+      #              Milestone 2A-1 added tests/test_vpq.py and tests/test_vpq_server.py, each
+      #              skipping as a module for torch here: torch 30 -> 32.
       - name: what the suite skipped, and whether it was allowed to
         if: always()
         run: >
           uv run python tools/ci_skip_audit.py --junit reports/pytest.xml
-          --absent standings=9 --absent torch=30 --absent cuda=0
+          --absent standings=9 --absent torch=32 --absent cuda=0
 
       # `learn` runs only the files that name torch (IKA-465). This is what makes that
       # enough: every test that skipped here for torch has to be in one of them.
@@ -360,12 +362,14 @@ jobs:
 
       # No `--absent torch`: with the learn group installed, a torch skip here means the
       # install did not take, which is the one thing this job is for. None of the nine
-      # standings skips is in a file that names torch, so their budget here is 0.
+      # standings skips is in a file that names torch, so their budget here is 0. cuda: the
+      # Rust inference server's card-only tests; Milestone 2A-1's VPQ arm added twelve
+      # (tests/test_vpq_server.py): 36 -> 48.
       - name: what the suite skipped, and whether it was allowed to
         if: always()
         run: >
           uv run --no-sync python tools/ci_skip_audit.py --junit reports/pytest-learn.xml
-          --absent standings=0 --absent cuda=36
+          --absent standings=0 --absent cuda=48
 
       - uses: actions/upload-artifact@v4
         if: always()

@@ -173,6 +173,7 @@ def start_server(
     arms: dict[str, Sequence[Path | str]],
     *,
     q_arms: dict[str, Path | str] | None = None,
+    vpq_arms: dict[str, Sequence[Path | str]] | None = None,
     regulation: str,
     log: Path,
     env: dict[str, str] | None = None,
@@ -192,6 +193,7 @@ def start_server(
     command = server_command(
         regulation, {name: list(files) for name, files in arms.items()},
         {name: file for name, file in (q_arms or {}).items()}, log.parent,
+        vpq_arms={name: list(files) for name, files in (vpq_arms or {}).items()},
     )
     log.parent.mkdir(parents=True, exist_ok=True)
     errors = log.open("w", encoding="utf-8")

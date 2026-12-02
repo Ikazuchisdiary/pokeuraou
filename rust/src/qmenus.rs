@@ -98,11 +98,13 @@ fn pool_arrays(
     Ok(Arrays { named, shape: (pools[0].len(), pools[1].len()) })
 }
 
-/// Which request the server is sent: `batched` (`q_batch`) or `matrices` (`q` / `q_many`).
+/// Which request the server is sent: `batched` (`q_batch`), `matrices` (`q` / `q_many`), or a
+/// VPQ arm's `vp_batch` (Milestone 2A-1: each position's V and both pools' policy logits).
 #[derive(Clone, Copy)]
 enum Op {
     Batch,
     Matrices,
+    Vp,
 }
 
 /// `RemoteQ.batched` of one chunk: the arrays laid into the Q's block as `RemoteQ._lay`
@@ -127,8 +129,12 @@ fn ask_chunk<A: std::borrow::Borrow<Arrays>>(server: &Server, chunk: &[A], stats
                 offset += bytes.len();
             }
             let (n0, n1) = arrays.shape;
+            let answer = match op {
+                Op::Vp => 1 + n0 + n1,
+                Op::Batch | Op::Matrices => n0 * n1,
+            };
             let result_offset = align(at + offset);
-            at = align(result_offset + n0 * n1 * 8);
+            at = align(result_offset + answer * 8);
             if at > server.capacity {
                 // `RemoteQ._lay`'s own RuntimeError, raised by the caller as it is.
                 return Err(Failed::Broken(format!(
@@ -139,13 +145,14 @@ fn ask_chunk<A: std::borrow::Borrow<Arrays>>(server: &Server, chunk: &[A], stats
             for ((_, _, _, bytes), place) in arrays.named.iter().zip(&places) {
                 client.block.write_at(*place, bytes).map_err(broken)?;
             }
-            items.push((json!({ "layout": layout, "shape": [n0, n1], "result_offset": result_offset }), result_offset, n0 * n1));
+            items.push((json!({ "layout": layout, "shape": [n0, n1], "result_offset": result_offset }), result_offset, answer));
         }
         stats.copy_ns += copied.elapsed().as_nanos() as u64;
         let listed: Vec<Value> = items.iter().map(|(item, _, _)| item.clone()).collect();
         let request = match op {
             // One forward pass for the children (`RemoteQ.batched`).
             Op::Batch => json!({ "op": "q_batch", "model": server.model, "shm": server.shm, "items": listed }),
+            Op::Vp => json!({ "op": "vp_batch", "model": server.model, "shm": server.shm, "items": listed }),
             // `RemoteQ.matrices` (IKA-457 stage 2.3): one position as `q`, several as `q_many`,
             // each answered as its own pass.
             Op::Matrices if listed.len() == 1 => {
@@ -363,6 +370,69 @@ pub(crate) fn rank_finish(prep: &RankPrep, q: &[f64], width: usize, eps: f64) ->
         scores: [rows.iter().map(|&i| both[0][i]).collect(), cols.iter().map(|&j| both[1][j]).collect()],
         q: sub,
         value,
+    }
+}
+
+/// A served VPQ arm's answer for one position (Milestone 2A-1): side 0's win probability and
+/// each side's policy logit of every action of its legal pool, in the pool's order.
+pub(crate) struct VpOut {
+    #[allow(dead_code)]
+    pub(crate) v: f64,
+    pub(crate) logits: [Vec<f64>; 2],
+}
+
+/// The VPQ's answer for each prep with arrays (None for the others): `vp_batch` requests of at
+/// most `chunk` positions and `max_acts` actions (both pools of every position) each.
+pub(crate) fn vp_ask(
+    server: &Server,
+    preps: &[RankPrep],
+    chunk: usize,
+    max_acts: usize,
+    stats: &mut Stats,
+) -> Result<Vec<Option<VpOut>>, Value> {
+    let wanted: Vec<usize> = (0..preps.len()).filter(|&k| preps[k].arrays.is_some()).collect();
+    let mut out: Vec<Option<VpOut>> = (0..preps.len()).map(|_| None).collect();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut acts = 0usize;
+    for &k in &wanted {
+        let (n0, n1) = preps[k].arrays.as_ref().expect("wanted").shape;
+        let open = groups.last().is_some_and(|g| g.len() < chunk.max(1) && acts + n0 + n1 <= max_acts);
+        if !open {
+            groups.push(Vec::new());
+            acts = 0;
+        }
+        groups.last_mut().expect("a group").push(k);
+        acts += n0 + n1;
+    }
+    for group in groups {
+        let arrays: Vec<&Arrays> = group.iter().map(|&k| preps[k].arrays.as_ref().expect("wanted")).collect();
+        let answers = ask_chunk(server, &arrays, stats, Op::Vp).map_err(|failed| match failed {
+            Failed::Refused { error, oom, cap_gb } => json!({ "serverError": error, "oom": oom, "capGb": cap_gb }),
+            Failed::Broken(error) => match error.strip_prefix("\u{0}tooBig ") {
+                Some(text) => json!({ "tooBig": text }),
+                None => json!({ "serverError": error, "broken": true }),
+            },
+        })?;
+        for (&k, got) in group.iter().zip(answers) {
+            let (n0, _n1) = preps[k].arrays.as_ref().expect("wanted").shape;
+            out[k] = Some(VpOut { v: got[0], logits: [got[1..1 + n0].to_vec(), got[1 + n0..].to_vec()] });
+        }
+    }
+    Ok(out)
+}
+
+/// A prep's `Ranked` by the VPQ's logits: each side's first `width` actions, highest logit first
+/// (ties by choice text, as `top`), their logits as the scores; no matrix and no game (`q` empty,
+/// `value` None). Pure arithmetic: another thread may make it.
+pub(crate) fn vp_finish(prep: &RankPrep, out: &VpOut, width: usize) -> Ranked {
+    let pools = &prep.pools;
+    let rows = top(&pools[0], &out.logits[0], width);
+    let cols = top(&pools[1], &out.logits[1], width);
+    Ranked {
+        menus: [rows.iter().map(|&i| pools[0][i].clone()).collect(), cols.iter().map(|&j| pools[1][j].clone()).collect()],
+        scores: [rows.iter().map(|&i| out.logits[0][i]).collect(), cols.iter().map(|&j| out.logits[1][j]).collect()],
+        q: Vec::new(),
+        value: None,
     }
 }
 

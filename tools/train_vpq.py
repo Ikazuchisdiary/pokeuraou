@@ -1,0 +1,449 @@
+"""Train a VPQ (`vpq.build_vpq`): the leaf's value and an O(N0 + N1) policy in one net (Milestone 2A-1).
+
+Two kinds of batch share the trunk:
+
+* **Value batches** from an encoded dataset (`--data`, `tools/encode_dataset.py`'s `.npz`): the
+  leaf's own loss (`value._batch_loss`: the cross entropy against the outcome or `--target-file`,
+  with `--aux-weight` / `--aux-targets` as `tools/train_value.py` takes them).
+* **Policy batches** from `q_teach.py`'s shards (`--shards`, with their `feat-*.npz` when the net
+  has properties): each view's teaching matrix M is solved once (the port's HiGHS LP, cached in
+  `--targets-cache`) for its equilibrium x*, y* and each action's regret, and each side's logits
+  are fitted by cross entropy to the dense target ``(1 - lam) x* + lam softmax(-beta regret)``
+  (Milestone 0's, `lam` 0.5 and `beta` 100 its sweep's best).
+
+Both are split by game, with the same `--holdout` and `--split-seed` (0.15 and 0 by default,
+Milestone 0's split of the shards), each in its own games: no game gives rows to both sides of a
+split. A step takes one value batch and, every `--policy-every` steps, one policy batch weighted
+`--policy-weight`; without `--data` an epoch is a pass over the policy batches. `--freeze-trunk`
+trains the policy branch alone (the trunk and its value head as they came: a quick probe).
+
+    python tools/train_vpq.py --shards <dir>/shards --data data/selfplay-mc-encoded.npz \\
+        --init-value data/models/value-mc7.pt --out data/models/vpq-mc1.pt --epochs 30
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tools"))
+
+ENCODED = ("species", "ability", "item", "moves", "mon", "mask", "side", "field")
+
+
+def log(*parts: Any) -> None:  # noqa: ANN401
+    print(time.strftime("%H:%M:%S"), *parts, flush=True)
+
+
+# --------------------------------------------------------------------------------------
+# the policy's targets
+
+
+def solve_targets(views: Any, reg: Any, cache: Path | None) -> dict[str, list[np.ndarray] | np.ndarray]:  # noqa: ANN401
+    """Each view's x*, y*, regrets r0 = v* - M y*, r1 = x* M - v* (clipped at 0) and value, by the
+    port's LP; a view whose LP fails keeps the uniform strategies and zero regrets (``ok`` False).
+    Read from `cache` when it holds the same views (their count and the matrices' digest)."""
+    import hashlib
+
+    from pokeuraou import engine_lp
+
+    digest = hashlib.sha1()
+    for cells in views.cells:
+        digest.update(np.ascontiguousarray(cells, dtype=np.float32).tobytes())
+    key = digest.hexdigest()
+    if cache is not None and cache.exists():
+        with np.load(cache) as z:
+            if str(z["key"]) == key:
+                n0 = [len(a) for a in views.acts0]
+                n1 = [len(a) for a in views.acts1]
+                return {
+                    "x": np.split(z["x"], np.cumsum(n0)[:-1]),
+                    "y": np.split(z["y"], np.cumsum(n1)[:-1]),
+                    "r0": np.split(z["r0"], np.cumsum(n0)[:-1]),
+                    "r1": np.split(z["r1"], np.cumsum(n1)[:-1]),
+                    "value": z["value"],
+                    "ok": z["ok"],
+                }
+    xs, ys, r0s, r1s = [], [], [], []
+    value = np.zeros(len(views), np.float64)
+    ok = np.ones(len(views), bool)
+    started = time.perf_counter()
+    for lo in range(0, len(views), 400):
+        mats = [np.asarray(views.cells[i], np.float64) for i in range(lo, min(len(views), lo + 400))]
+        for i, (m, got) in enumerate(zip(mats, engine_lp.solve_many(reg, mats), strict=True)):
+            if isinstance(got, Exception):
+                ok[lo + i] = False
+                xs.append(np.full(m.shape[0], 1.0 / m.shape[0]))
+                ys.append(np.full(m.shape[1], 1.0 / m.shape[1]))
+                r0s.append(np.zeros(m.shape[0]))
+                r1s.append(np.zeros(m.shape[1]))
+                continue
+            x, y, v = np.asarray(got.row_strategy), np.asarray(got.col_strategy), float(got.value)
+            xs.append(x)
+            ys.append(y)
+            r0s.append(np.maximum(v - m @ y, 0.0))
+            r1s.append(np.maximum(x @ m - v, 0.0))
+            value[lo + i] = v
+    log(f"targets: {len(views)} LPs in {time.perf_counter() - started:.0f} s, {int((~ok).sum())} failed")
+    if cache is not None:
+        import io
+
+        from pokeuraou.atomicfile import write_bytes_atomic
+
+        buffer = io.BytesIO()
+        np.savez(
+            buffer,
+            key=np.asarray(key),
+            x=np.concatenate(xs),
+            y=np.concatenate(ys),
+            r0=np.concatenate(r0s),
+            r1=np.concatenate(r1s),
+            value=value,
+            ok=ok,
+        )
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        write_bytes_atomic(cache, buffer.getvalue())
+    return {"x": xs, "y": ys, "r0": r0s, "r1": r1s, "value": value, "ok": ok}
+
+
+def dense_target(strategy: Any, regret: Any, valid: Any, lam: float, beta: float) -> Any:  # noqa: ANN401
+    """``(1 - lam) x* + lam softmax(-beta regret)`` over the valid actions (Milestone 0's)."""
+    import torch
+
+    soft = torch.softmax(torch.where(valid, -beta * regret, torch.full_like(regret, -1e9)), dim=-1)
+    return (1.0 - lam) * strategy + lam * soft
+
+
+def policy_batch(
+    views: Any, targets: dict, index: np.ndarray, properties: bool, device: Any
+) -> dict[str, Any]:  # noqa: ANN401
+    """Padded tensors of the views `index`: the positions, each side's actions (padding: a pass
+    by nobody), features, strategy, regret and validity."""
+    import torch
+
+    batch = {
+        name: torch.from_numpy(np.ascontiguousarray(views.encoded[name][index])).to(device)
+        for name in ENCODED
+    }
+    out: dict[str, Any] = {"batch": batch}
+    for side, (acts, strat, regret) in enumerate(
+        ((views.acts0, targets["x"], targets["r0"]), (views.acts1, targets["y"], targets["r1"]))
+    ):
+        n = max(len(acts[v]) for v in index)
+        a = np.full((len(index), n, 2, 7), -1, np.int64)
+        s = np.zeros((len(index), n), np.float32)
+        r = np.zeros((len(index), n), np.float32)
+        ok = np.zeros((len(index), n), bool)
+        f = np.zeros((len(index), n, 34), np.float32) if properties else None
+        feats = views.feats0 if side == 0 else views.feats1
+        for i, v in enumerate(index):
+            k = len(acts[v])
+            a[i, :k] = acts[v]
+            s[i, :k] = strat[v]
+            r[i, :k] = regret[v]
+            ok[i, :k] = True
+            if f is not None:
+                f[i, :k] = feats[v]
+        a[..., 0] = np.maximum(a[..., 0], 0)
+        a[..., 2:5] = np.maximum(a[..., 2:5], 0)
+        out[f"acts{side}"] = torch.from_numpy(a).to(device)
+        out[f"feats{side}"] = None if f is None else torch.from_numpy(f).to(device)
+        out[f"strat{side}"] = torch.from_numpy(s).to(device)
+        out[f"regret{side}"] = torch.from_numpy(r).to(device)
+        out[f"valid{side}"] = torch.from_numpy(ok).to(device)
+    return out
+
+
+def policy_loss(net: Any, pb: dict[str, Any], lam: float, beta: float) -> tuple[Any, Any, Any]:  # noqa: ANN401
+    """The mean of both sides' cross entropies to the dense target, and the two sides' logits."""
+    import torch
+
+    _v, l0, l1 = net.forward_vp(pb["batch"], pb["acts0"], pb["acts1"], pb["feats0"], pb["feats1"])
+    loss = 0.0
+    for side, logits in ((0, l0), (1, l1)):
+        valid = pb[f"valid{side}"]
+        wanted = dense_target(pb[f"strat{side}"], pb[f"regret{side}"], valid, lam, beta)
+        logp = torch.log_softmax(logits.masked_fill(~valid, -1e9), dim=-1)
+        loss = loss + (-(wanted * logp).sum(-1)).mean()
+    return loss / 2, l0, l1
+
+
+def by_size(views: Any, index: np.ndarray, size: int, rng: np.random.Generator) -> list[np.ndarray]:  # noqa: ANN401
+    """`index` shuffled and cut into batches of `size`, views of like pools together."""
+    order = rng.permutation(index)
+    total = np.array([len(views.acts0[v]) + len(views.acts1[v]) for v in order])
+    out = []
+    for lo in range(0, len(order), size * 50):
+        block = order[lo : lo + size * 50]
+        block = block[np.argsort(total[lo : lo + size * 50], kind="stable")]
+        out += [block[i : i + size] for i in range(0, len(block), size)]
+    rng.shuffle(out)
+    return out
+
+
+# --------------------------------------------------------------------------------------
+
+
+def parse(argv: list[str] | None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--shards", type=Path, required=True, help="q_teach.py's shards (the policy's views)")
+    ap.add_argument("--data", type=Path, default=None, help="an encoded dataset (the value's rows)")
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--regulation", default="gen9championsvgc2026regmc")
+    ap.add_argument(
+        "--init-value", type=Path, default=None, help="the trunk and value head from this value net"
+    )
+    ap.add_argument(
+        "--init-q", type=Path, default=None, help="the action layers from this Q where shapes agree"
+    )
+    ap.add_argument("--init-vpq", type=Path, default=None, help="every weight from this VPQ (a continuation)")
+    ap.add_argument(
+        "--properties",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="the dex's move properties and the port's features (qfeatures)",
+    )
+    ap.add_argument("--freeze-trunk", action="store_true", help="train the policy branch alone")
+    ap.add_argument("--epochs", type=int, default=8)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--weight-decay", type=float, default=1e-2)
+    ap.add_argument("--batch", type=int, default=1024, help="value rows a batch")
+    ap.add_argument("--policy-batch", type=int, default=128, help="views a policy batch")
+    ap.add_argument("--policy-weight", type=float, default=1.0)
+    ap.add_argument(
+        "--policy-every", type=int, default=1, help="a policy batch every this many value batches"
+    )
+    ap.add_argument("--lam", type=float, default=0.5, help="the dense target's softmax share")
+    ap.add_argument("--beta", type=float, default=100.0, help="the softmax's inverse temperature on regrets")
+    ap.add_argument("--aux-weight", type=float, default=0.0)
+    ap.add_argument("--aux-targets", default="")
+    ap.add_argument(
+        "--target-file", type=Path, default=None, help="per-row value targets (.npy) in place of outcomes"
+    )
+    ap.add_argument("--holdout", type=float, default=0.15)
+    ap.add_argument("--split-seed", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=None, help="views read from the shards at most")
+    ap.add_argument("--targets-cache", type=Path, default=None, help="the LP targets, kept between runs")
+    ap.add_argument("--device", default="cuda")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
+    args = parse(argv)
+    import torch
+    from q_train import Views
+
+    from pokeuraou import vpq
+    from pokeuraou.damage import register_mega_stones
+    from pokeuraou.encode import Encoder
+    from pokeuraou.regulation import load_regulation
+    from pokeuraou.value import (
+        ValueConfig,
+        _batch_loss,
+        aux_target_arrays,
+        final_material_targets,
+        load_dataset,
+        parse_aux_targets,
+    )
+
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+    device = torch.device(args.device)
+    reg = load_regulation(args.regulation)
+    register_mega_stones(reg)
+    encoder = Encoder(reg)
+    config = vpq.VPQConfig(properties=args.properties)
+
+    # ---- the net
+    if args.init_vpq is not None:
+        net = vpq.load_vpq(args.init_vpq, "cpu")
+        if net.config.properties != args.properties:
+            raise SystemExit(
+                f"{args.init_vpq} has properties {net.config.properties}; --properties says otherwise"
+            )
+    else:
+        net = vpq.bootstrap(
+            encoder,
+            config,
+            value=args.init_value,
+            q=args.init_q,
+            value_config=ValueConfig(state_inputs=True, bind_inputs=True),
+            seed=args.seed,
+        )
+    if args.aux_weight > 0 or args.aux_targets:
+        # The trunk's training heads: built fresh beside its weights (a saved net drops them).
+        from pokeuraou.value import build
+
+        vc = net.value_config
+        vc.aux_weight, vc.aux_targets = args.aux_weight, args.aux_targets
+        grown = build(encoder, vc)
+        grown._active_feature = net.trunk._active_feature  # noqa: SLF001
+        grown.load_state_dict(net.trunk.state_dict(), strict=False)
+        net.trunk = grown
+    net = net.to(device)
+
+    # ---- the policy's views, split by game
+    views = Views(args.shards, args.limit, features=args.properties)
+    targets = solve_targets(views, reg, args.targets_cache)
+    p_train, p_val = views.split(args.holdout, args.split_seed)
+    log(
+        f"policy: {len(views)} views, train {len(p_train)} held {len(p_val)} (split by game, "
+        f"holdout {args.holdout}, seed {args.split_seed}); duplicates dropped {views.duplicates}"
+    )
+
+    # ---- the value's rows, split by game
+    dataset = None
+    v_train = v_val = np.zeros(0, np.int64)
+    fitted = aux = None
+    heads: dict[str, np.ndarray] = {}
+    head_weights = dict(parse_aux_targets(args.aux_targets)) if args.aux_targets else {}
+    if args.data is not None and not args.freeze_trunk:
+        dataset = load_dataset(args.data)
+        v_train, v_val = dataset.split_by_game(args.holdout, args.split_seed)
+        fitted = (np.load(args.target_file) if args.target_file else dataset.outcome).astype(np.float32)
+        if len(fitted) != len(dataset):
+            raise SystemExit(f"--target-file has {len(fitted)} rows, the dataset {len(dataset)}")
+        if args.aux_weight > 0:
+            aux = final_material_targets(dataset)
+        if head_weights:
+            heads = aux_target_arrays(dataset, list(head_weights), encoder)
+        log(f"value: {len(dataset)} rows, train {len(v_train)} held {len(v_val)}")
+    elif args.data is not None:
+        log("value: --freeze-trunk trains the policy alone; --data is not read")
+
+    if args.freeze_trunk:
+        for p in net.trunk.parameters():
+            p.requires_grad_(False)
+    params = [p for p in net.parameters() if p.requires_grad]
+    value_steps = len(v_train) // args.batch if dataset is not None else 0
+    policy_per_epoch = max(1, -(-len(p_train) // args.policy_batch))
+    steps = value_steps if value_steps else policy_per_epoch
+    optimiser = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(
+        optimiser, max_lr=args.lr, total_steps=args.epochs * steps + 10, pct_start=0.1
+    )
+    history = []
+
+    def value_loss(index: np.ndarray) -> Any:  # noqa: ANN401
+        batch = dataset.tensors(index, device)
+        f = torch.from_numpy(fitted[index]).to(device)
+        a = None if aux is None else torch.from_numpy(aux[index]).to(device)
+        h = {name: torch.from_numpy(heads[name][index]).to(device) for name in head_weights}
+        return _batch_loss(net.trunk, batch, f, None, a, h, args.aux_weight, head_weights)
+
+    for epoch in range(args.epochs):
+        net.train()
+        if args.freeze_trunk:
+            net.trunk.eval()
+        started = time.perf_counter()
+        p_batches = by_size(views, p_train, args.policy_batch, rng)
+        v_order = rng.permutation(v_train) if value_steps else v_train
+        sums = {"value": 0.0, "policy": 0.0, "vn": 0, "pn": 0}
+        p_at = 0
+        for step in range(steps):
+            loss = 0.0
+            if value_steps:
+                lv = value_loss(v_order[step * args.batch : (step + 1) * args.batch])
+                loss = loss + lv
+                sums["value"] += float(lv.detach())
+                sums["vn"] += 1
+            if not value_steps or step % max(1, args.policy_every) == 0:
+                pb = policy_batch(views, targets, p_batches[p_at % len(p_batches)], args.properties, device)
+                p_at += 1
+                lp, _l0, _l1 = policy_loss(net, pb, args.lam, args.beta)
+                loss = loss + args.policy_weight * lp
+                sums["policy"] += float(lp.detach())
+                sums["pn"] += 1
+            optimiser.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            optimiser.step()
+            schedule.step()
+        report = evaluate(net, views, targets, p_val, dataset, v_val, args, device)
+        report.update(
+            {
+                "epoch": epoch + 1,
+                "seconds": time.perf_counter() - started,
+                "trainValue": sums["value"] / max(1, sums["vn"]),
+                "trainPolicy": sums["policy"] / max(1, sums["pn"]),
+            }
+        )
+        history.append(report)
+        log(
+            f"epoch {epoch + 1}/{args.epochs}: train value {report['trainValue']:.4f} policy "
+            f"{report['trainPolicy']:.4f} | held policy CE {report['policyCE']:.4f} top8 "
+            f"{report['top8']:.3f}"
+            + (
+                f" value logloss {report['valueLoss']:.4f} AUC {report['valueAuc']:.4f}"
+                if "valueLoss" in report
+                else ""
+            )
+            + f" ({report['seconds']:.0f} s)"
+        )
+    net = net.cpu()
+    if args.aux_weight > 0 or args.aux_targets:
+        net.value_config.aux_weight, net.value_config.aux_targets = 0.0, ""
+    meta = {
+        "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        "history": history,
+    }
+    vpq.save_vpq(args.out, net, encoder, meta=meta)
+    log(f"wrote {args.out}")
+    return {"history": history, "out": str(args.out)}
+
+
+def evaluate(
+    net: Any,
+    views: Any,
+    targets: dict,
+    p_val: np.ndarray,
+    dataset: Any,
+    v_val: np.ndarray,  # noqa: ANN401
+    args: argparse.Namespace,
+    device: Any,
+) -> dict[str, float]:  # noqa: ANN401
+    """Held-out games: the policy's cross entropy to the dense target and the share of x*'s (and
+    y*'s) mass inside each side's 8 highest logits; the value's log loss and AUC on the outcome."""
+    import torch
+
+    from pokeuraou.value import auc
+
+    net.eval()
+    out: dict[str, float] = {}
+    ce, top8, n = 0.0, 0.0, 0
+    with torch.no_grad():
+        for lo in range(0, len(p_val), args.policy_batch):
+            index = p_val[lo : lo + args.policy_batch]
+            pb = policy_batch(views, targets, index, args.properties, device)
+            loss, l0, l1 = policy_loss(net, pb, args.lam, args.beta)
+            ce += float(loss) * len(index)
+            for side, logits in ((0, l0), (1, l1)):
+                masked = logits.masked_fill(~pb[f"valid{side}"], -1e9)
+                k = min(8, masked.shape[1])
+                top = masked.topk(k, dim=-1).indices
+                top8 += float(torch.gather(pb[f"strat{side}"], 1, top).sum()) / 2
+            n += len(index)
+        out["policyCE"] = ce / max(1, n)
+        out["top8"] = top8 / max(1, n)
+        if dataset is not None and len(v_val):
+            preds = []
+            for lo in range(0, len(v_val), 4096):
+                batch = dataset.tensors(v_val[lo : lo + 4096], device)
+                preds.append(torch.sigmoid(net.forward_value(batch)).double().cpu().numpy())
+            p = np.clip(np.concatenate(preds), 1e-6, 1 - 1e-6)
+            y = dataset.outcome[v_val].astype(np.float64)
+            out["valueLoss"] = float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+            out["valueAuc"] = float(auc(p, y)) if 0 < y.mean() < 1 else float("nan")
+    return out
+
+
+if __name__ == "__main__":
+    main()

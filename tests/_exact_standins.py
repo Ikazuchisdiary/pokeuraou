@@ -87,3 +87,31 @@ class ExactQStub:
 
     def batch(self, requests: list[dict[str, np.ndarray]]) -> list[np.ndarray]:
         return [self._one(r) for r in requests]
+
+
+class ExactVPStub:
+    """A VPQ arm's policy road of the stand-in server (Milestone 2A-1): V is `exact_leaf`'s, and
+    each action's logit a squashed cyclic function of its codes and features beside the
+    position's Pokemon, from the same exact operations as `ExactQStub`."""
+
+    files = ["vpq-exact-stub"]
+    digests = ["0" * 64]
+
+    def __init__(self, fingerprint: str, properties: bool = True) -> None:
+        self.fingerprint = fingerprint
+        self.properties = properties
+
+    def __call__(self, arrays: dict[str, np.ndarray]) -> tuple[float, np.ndarray, np.ndarray]:
+        base = float(_sums(arrays["mon"][None])[0]) * 1e-4
+        w = np.arange(1, 15, dtype=np.int64)
+
+        def logits(side: int) -> np.ndarray:
+            acts = arrays[f"acts{side}"]
+            codes = acts.reshape(len(acts), -1).astype(np.int64)
+            width = min(codes.shape[1], len(w))
+            dot = (codes[:, :width] * w[:width]).sum(axis=1).astype(np.float64)
+            feats = _sums(arrays[f"feats{side}"]) * 0.05 if self.properties else 0.0
+            return 4.0 * _wave(dot * 0.013 + feats + base + 0.37 * side)
+
+        v = float(exact_leaf(arrays, 1)[0])
+        return v, logits(0), logits(1)

@@ -10,13 +10,21 @@
 //! the value server's, an expansion is the Q's ranking of both legal pools (`qmenus::ranked_of`:
 //! the priors a softmax of the Q's scores, the first-play values the Q's matrix).
 //!
+//! **The vp prior** (Milestone 2A-1, `"prior": "vp"`): an expansion asks a served VPQ arm
+//! (`vpServer`, op `vp_batch`) for each side's policy logit of every action of its legal pool,
+//! all of a batch's expansions in a few requests, and ranks each pool by its logits (ties by
+//! choice text): no pairwise matrix and no LP. The priors are a softmax of the kept logits over
+//! `vpTemp`; the cells start at the node's own leaf value (no first-play matrix, nothing to
+//! anchor). The Q road stays the default.
+//!
 //! ```text
 //! { "kind": "smStart", ...deepenStart's keys...,
 //!   "sm": { "batch": B, "k0": 6, "widenC": 1, "widenAlpha": 0.5, "rmIters": 2, "gammaC": 1,
 //!           "gammaMax": 0.4, "gammaFloor": 0.02, "nMin": 2, "seed": s, "tau": 0.05,
 //!           "attempts": 4, "avgPower": 2,
 //!           "qWidth": 48, "qFirst": true, "anchorQ": true, "oracleEvery": 4, "maxDepth": 64,
-//!           "maxNodes": 400000, "backup": "nash" | "sample", "decidedNode": 1e-6 } }
+//!           "maxNodes": 400000, "backup": "nash" | "sample", "decidedNode": 1e-6,
+//!           "prior": "q" | "vp", "vpServer": S?, "vpProperties": bool?, "vpTemp": 1 } }
 //! { "kind": "smRun", "id": n, "ms": t?, "cells": c?, "sims": s?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool? }
 //! { "kind": "smEnd", "id": n }
@@ -65,6 +73,27 @@ struct Phases {
     q_rank: f64,
 }
 
+/// How an expansion ranks a node's pools: the Q's matrix and its game (the default), or a served
+/// VPQ arm's per-action policy logits (Milestone 2A-1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Prior {
+    Q,
+    Vp,
+}
+
+/// The vp prior's settings: the VPQ arm's server, whether its arrays carry the port's features,
+/// and the softmax's temperature on the logits.
+pub(super) struct VpPrior {
+    server: crate::served::Server,
+    properties: bool,
+    temp: f64,
+}
+
+/// Most positions, and most actions of both pools of all of them, in one `vp_batch` request
+/// (the server's `infer_gpu::VP_ITEMS` / `VP_ACTS` bound them).
+const VP_CHUNK: usize = 64;
+const VP_MAX_ACTS: usize = crate::infer_gpu::VP_ACTS;
+
 /// M-SM's state in a read.
 pub(super) struct Sm {
     tree: Tree<Position, Menu>,
@@ -81,6 +110,8 @@ pub(super) struct Sm {
     /// Consecutive batches that did nothing.
     idle_run: u64,
     resolved_turns: u64,
+    /// The vp prior's settings (None: the Q's).
+    vp: Option<VpPrior>,
 }
 
 /// The first-play values `first[k][i][j]` this many actions per side keep at most.
@@ -150,9 +181,64 @@ struct Real<'a, 'r> {
     phases: &'a mut Phases,
     resolved: &'a mut u64,
     pool: Option<&'static crate::par::Pool>,
+    vp: Option<&'a VpPrior>,
 }
 
 impl Real<'_, '_> {
+    /// `Env::expand` by the vp prior: the pools and arrays (on the pool's threads), one
+    /// `vp_batch` request per `VP_CHUNK` positions, each pool ranked by its logits.
+    fn expand_vp(&mut self, states: &[&Position], vp: &VpPrior) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
+        let clock = Instant::now();
+        let (reg, rules, properties, width) = (self.reg, self.read.rules, vp.properties, self.q_width);
+        let pool = self.pool.filter(|_| states.len() > 1);
+        let preps: Vec<Result<crate::qmenus::RankPrep, String>> = match pool {
+            None => states.iter().map(|s| crate::qmenus::rank_prep(reg, self.encoder, rules, s, properties)).collect(),
+            Some(pool) => {
+                let lent = Lent(states);
+                pool.map_with(
+                    states.len(),
+                    || ThreadEncoder::of(reg),
+                    |own, i| {
+                        let copy = lent.get()[i].detached();
+                        crate::qmenus::rank_prep(reg, own.get(), rules, &copy, properties)
+                    },
+                )
+            }
+        };
+        let preps: Vec<crate::qmenus::RankPrep> =
+            preps.into_iter().collect::<Result<_, _>>().map_err(|e| json!({ "invalid": e }))?;
+        self.phases.q_prep += clock.elapsed().as_secs_f64() * 1e6;
+        let mut stats = crate::served::Stats::default();
+        let outs = crate::qmenus::vp_ask(&vp.server, &preps, VP_CHUNK, VP_MAX_ACTS, &mut stats)?;
+        crate::qmenus::MENUS.fetch_add(states.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let clock = Instant::now();
+        let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool {
+            None => preps.iter().zip(&outs).map(|(p, o)| o.as_ref().map(|o| crate::qmenus::vp_finish(p, o, width))).collect(),
+            Some(pool) => pool.map_with(
+                preps.len(),
+                || (),
+                |_, i| outs[i].as_ref().map(|o| crate::qmenus::vp_finish(&preps[i], o, width)),
+            ),
+        };
+        self.phases.q_rank += clock.elapsed().as_secs_f64() * 1e6;
+        let wait = stats.wait_ns as f64 / 1e3;
+        self.phases.q_wait += wait;
+        self.read.wait_us += wait;
+        self.read.q_requests += stats.requests;
+        self.read.child_passes += 1;
+        self.read.child_ranked += states.len() as u64;
+        Ok(ranked
+            .into_iter()
+            .map(|r| {
+                let r = r?;
+                let [rows, cols] = r.menus;
+                let n = [rows.len(), cols.len()];
+                let prior = [softmax(&r.scores[0], vp.temp), softmax(&r.scores[1], vp.temp)];
+                Some(Expansion { menu: Menu::Child { rows, cols }, n, prior, first_dims: [0, 0], first: Vec::new(), value: None })
+            })
+            .collect())
+    }
+
     /// A cell's `Prep` closed: counted in the read, and its branches as the tree reads them.
     fn close(&mut self, prep: Prep, depth: usize) -> Result<Branches<Position>, smnode::Fault> {
         *self.resolved += 1;
@@ -240,6 +326,9 @@ impl Env for Real<'_, '_> {
     }
 
     fn expand(&mut self, states: &[&Position]) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
+        if let Some(vp) = self.vp {
+            return self.expand_vp(states, vp);
+        }
         let clock = Instant::now();
         let (reg, rules, properties, width) = (self.reg, self.read.rules, self.read.properties, self.q_width);
         let pool = self.pool.filter(|_| states.len() > 1);
@@ -611,6 +700,7 @@ impl Read {
                     phases: &mut sm.phases,
                     resolved: &mut sm.resolved_turns,
                     pool: sm.pool,
+                    vp: sm.vp.as_ref(),
                 };
                 sm.tree.batch(&mut env)?
             };
@@ -684,6 +774,8 @@ impl Read {
             "rmIters": t.params.rm_iters,
             "seed": t.params.seed,
             "threads": sm.pool.map_or(1, |p| p.threads()),
+            "prior": if sm.vp.is_some() { "vp" } else { "q" },
+            "vpTemp": sm.vp.as_ref().map(|v| v.temp),
             "anchorQ": t.params.anchor,
             "anchored": c.anchored,
             "anchorMean": if c.anchored > 0 { c.anchor_sum / c.anchored as f64 } else { 0.0 },
@@ -698,11 +790,35 @@ impl Read {
     }
 }
 
+/// The vp prior's settings of `smStart`'s `sm` (None for the Q's prior, the default).
+fn vp_of(value: &Value) -> Result<Option<VpPrior>, String> {
+    let prior = match value.get("prior").filter(|v| !v.is_null()) {
+        None => Prior::Q,
+        Some(v) => match v.as_str() {
+            Some("q") => Prior::Q,
+            Some("vp") => Prior::Vp,
+            _ => return Err(format!("sm's prior is \"q\" or \"vp\", not {v}")),
+        },
+    };
+    if prior == Prior::Q {
+        return Ok(None);
+    }
+    let server = crate::served::Server::from_json(value.get("vpServer").unwrap_or(&Value::Null))
+        .map_err(|e| format!("sm's vp prior needs a vpServer: {e}"))?;
+    let temp = match value.get("vpTemp").filter(|v| !v.is_null()) {
+        None => 1.0,
+        Some(v) => v.as_f64().filter(|t| t.is_finite() && *t > 0.0).ok_or("sm's vpTemp is a positive number")?,
+    };
+    let properties = value.get("vpProperties").and_then(Value::as_bool).unwrap_or(true);
+    Ok(Some(VpPrior { server, properties, temp }))
+}
+
 /// `smStart`: `deepenStart`'s root, with M-SM below it.
 pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
     let fault = |e: String| json!({ "fault": e });
     let settings = value.get("sm").cloned().unwrap_or(json!({}));
     let (params, q_width, tau, q_first, oracle_every) = params_of(&settings).map_err(fault)?;
+    let vp = vp_of(&settings).map_err(fault)?;
     let leaf_server = crate::served::Server::from_json(&read.child_base["server"]).map_err(fault)?;
     let q_server = crate::served::Server::from_json(&read.q_server).map_err(fault)?;
     let (m, n, kn) = (read.root.m(), read.root.n(), read.root.comps.len());
@@ -729,6 +845,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         pool: crate::par::Pool::global(),
         idle_run: 0,
         resolved_turns: 0,
+        vp,
     }));
     Ok(())
 }

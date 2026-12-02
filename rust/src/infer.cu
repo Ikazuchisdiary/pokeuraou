@@ -327,3 +327,80 @@ extern "C" __global__ void pair_matrix(
     float logit = guv - gvu;
     out[(size_t)i * n1 + j] = (double)(1.0f / (1.0f + expf(-logit)));
 }
+
+// ---------------------------------------------------------------------------------------
+// The VPQ net (`vpq.build_vpq`, Milestone 2A-1): the leaf's trunk and value head over a batch of
+// positions, then one policy logit per action of either side of any position in the batch. An
+// action row names its position and side by `owner` (= position * 2 + side); an owner outside
+// [0, owners) reads position 0's side 0 (a padded row, computed and thrown away).
+
+__device__ __forceinline__ int owner_of(const int* owner, int n, int owners) {
+    int o = owner[n];
+    return ((unsigned)o < (unsigned)owners) ? o : 0;
+}
+
+// `action_input` over a batch: h is every position's rows (positions * 2 * m, hd).
+extern "C" __global__ void vp_action_input(
+    const int* acts, const int* owner, int owners, const float* h, int m, int hd,
+    const float* kind_w, const float* target_w, const float* move_w, int md, const float* props,
+    int pd, int nmv, float* out) {
+    int r = blockIdx.x;  // action * 2 + slot
+    int o = owner_of(owner, r >> 1, owners);
+    int b = o >> 1, side = o & 1;
+    const int* a = acts + (size_t)r * 7;
+    const float* rows = h + (size_t)b * 2 * m * hd;
+    const float* own = rows + (size_t)side * m * hd;
+    const float* foe = rows + (size_t)(1 - side) * m * hd;
+    int kind = min(max(a[0], 0), 2), move = safe_index(max(a[2], 0), nmv);
+    int tkind = min(max(a[4], 0), 2), trow = a[5];
+    int width = 16 + hd + md + pd + 1 + 8 + hd + hd;
+    for (int c = threadIdx.x; c < width; c += blockDim.x) {
+        float v;
+        int k = c;
+        if (k < 16) v = kind_w[kind * 16 + k];
+        else if ((k -= 16) < hd) v = row_of(own, m, a[1], k, hd);
+        else if ((k -= hd) < md) v = move_w[(size_t)move * md + k];
+        else if ((k -= md) < pd) v = props[(size_t)move * pd + k];
+        else if ((k -= pd) < 1) v = (float)max(a[3], 0);
+        else if ((k -= 1) < 8) v = target_w[tkind * 8 + k];
+        else if ((k -= 8) < hd) {
+            v = row_of(foe, m, tkind == 1 ? trow : -1, k, hd) + row_of(own, m, tkind == 2 ? trow : -1, k, hd);
+        } else v = row_of(own, m, a[6], k - hd, hd);
+        out[(size_t)r * width + c] = v;
+    }
+}
+
+// `slot_sum` over a batch: the context of the action's position and side is ctx's row
+// side * positions + position (`head_input`'s order: side 0's rows first).
+extern "C" __global__ void vp_slot_sum(const float* y, const float* bias, const float* pos,
+                                       const float* ctx, const int* owner, int owners, int positions,
+                                       const float* feats, int ad, int nf, float* out) {
+    int n = blockIdx.x;
+    int o = owner_of(owner, n, owners);
+    const float* c_row = ctx + ((size_t)(o & 1) * positions + (o >> 1)) * ad;
+    int width = 2 * ad + nf;
+    for (int c = threadIdx.x; c < width; c += blockDim.x) {
+        float v;
+        if (c < ad) {
+            v = (y[(size_t)(n * 2) * ad + c] + bias[c] + pos[c]) + (y[(size_t)(n * 2 + 1) * ad + c] + bias[c] + pos[ad + c]);
+        } else if (c < 2 * ad) v = c_row[c - ad];
+        else v = feats[(size_t)n * nf + (c - 2 * ad)];
+        out[(size_t)n * width + c] = v;
+    }
+}
+
+// x = gelu(x + bias), elementwise over rows of n.
+extern "C" __global__ void bias_gelu(float* x, const float* bias, int n, int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) x[i] = gelu_(x[i] + bias[i % n]);
+}
+
+// The policy head's last Linear (h -> 1) of each row, widened to double: out[row].
+extern "C" __global__ void row_logit(const float* h, int hd, const float* w, const float* bias, double* out) {
+    __shared__ float shared[32];
+    int row = blockIdx.x;
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < hd; c += blockDim.x) s += h[(size_t)row * hd + c] * w[c];
+    s = block_sum(s, shared);
+    if (threadIdx.x == 0) out[row] = (double)(s + bias[0]);
+}

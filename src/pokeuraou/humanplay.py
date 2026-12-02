@@ -598,6 +598,7 @@ def inference_address(given: str | None = None) -> str | None:
 def inference_address_or_start(
     given: str | None, reg: Regulation, values: Sequence[Path | str] | None,
     q_path: Path | None, say: Any,  # noqa: ANN401 - a callable
+    vpq_path: Path | None = None,
 ) -> str:
     """`inference_address`, and where none is named, the Rust inference server started for
     this process (IKA-460): the value arm on ``values`` and the Q arm on ``q_path`` (when it
@@ -621,10 +622,11 @@ def inference_address_or_start(
     from .regulation import repo_root
 
     arms_q = {"q": q_path} if q_path is not None and Path(q_path).exists() else None
+    arms_vpq = {"vpq": [Path(vpq_path)]} if vpq_path is not None else None
     log = repo_root() / "data" / "human" / "server" / "inference.log"
     try:
         process, address = start_server(
-            {"value": [Path(v) for v in values]}, q_arms=arms_q,
+            {"value": [Path(v) for v in values]}, q_arms=arms_q, vpq_arms=arms_vpq,
             regulation=reg.meta.format_id, log=log,
         )
     except (SystemExit, OSError, ImportError) as problem:
@@ -640,9 +642,11 @@ def inference_address_or_start(
 def served_leaf(
     reg: Regulation, address: str, values: Sequence[Path | str], *,
     arm: str = "value", q_path: Path | None = None, q_arm: str = "q",
+    vpq_path: Path | None = None, vpq_arm: str = "vpq",
 ) -> tuple[Any, Any]:
     """The agent's leaf on the machine's inference server (IKA-363): a `RemoteValue` on arm
-    ``arm`` and its encoder, and the server's Q arm installed when ``q_path`` is given. This
+    ``arm`` and its encoder, the server's Q arm installed when ``q_path`` is given, and its
+    VPQ arm ``vpq_arm`` (M-SM's vp prior, Milestone 2A-1) when ``vpq_path`` is. This
     process imports no torch and holds no CUDA context.
 
     The server is asked what its arms are, and a server holding other files than
@@ -664,6 +668,14 @@ def served_leaf(
         raise SystemExit(f"the inference server's arm {arm!r} holds {have}, not {wanted}")
     if q_path is not None:
         qrank.install(served_q(address, q_path, encoder, arm=q_arm))
+    if vpq_path is not None:
+        from . import vpq
+
+        remote = vpq.RemoteVP(address, vpq_arm, encoder)
+        if [Path(f).stem for f in remote.describe()] != [Path(vpq_path).stem]:
+            raise SystemExit(f"the inference server's VPQ arm {vpq_arm!r} holds {remote.describe()}, "
+                             f"not {Path(vpq_path).name}")
+        vpq.install(remote)
     return leaf, encoder
 
 
@@ -1253,6 +1265,9 @@ class Agent:
     sm_k0: int | None = None
     #: M-SM's anchoring of the Q's first-play values to the leaf (None: `engine_deepen.SM_ANCHOR`).
     sm_anchor: bool | None = None
+    #: M-SM's expansion prior, ``q`` or ``vp`` (None: `engine_deepen.SM_PRIOR`, ``q``; Milestone
+    #: 2A-1). ``vp`` needs a served VPQ arm installed (`served_leaf`'s ``vpq_path``).
+    sm_prior: str | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1950,7 +1965,8 @@ class HumanGame:
                 replace=agent.replace, knockouts=agent.knockouts, iterative=agent.iterative,
                 decided=agent.decided, child_oracle=agent.child_oracle,
                 child_cache=agent.child_cache, search=agent.search,
-                sm={"batch": agent.sm_batch, "k0": agent.sm_k0, "anchor": agent.sm_anchor},
+                sm={"batch": agent.sm_batch, "k0": agent.sm_k0, "anchor": agent.sm_anchor,
+                    "prior": agent.sm_prior},
             )
         except EquilibriumError:
             return None
@@ -2527,6 +2543,7 @@ def play(
         **({"smBatch": agent.sm_batch} if agent.sm_batch is not None else {}),
         **({"smK0": agent.sm_k0} if agent.sm_k0 is not None else {}),
         **({"smAnchor": agent.sm_anchor} if agent.sm_anchor is not None else {}),
+        **({"smPrior": agent.sm_prior} if agent.sm_prior is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

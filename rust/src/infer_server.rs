@@ -8,11 +8,20 @@
 //! A Q arm's ops (`q`, `q_many`, `q_batch`, `describe_q`) are passed on, line for line, to
 //! the Python server named by `--q-forward` until the Q arm is moved here.
 //!
+//! A VPQ arm (`--vpq-arm NAME FILE.rnet ...`, Milestone 2A-1) is two things under one name: a
+//! value arm (its files' trunks and value heads, on the leaf's own slots and graphs: `score`
+//! answers exactly as a value arm of those nets) and a policy arm (`vp` / `vp_batch`: each
+//! position's V and both pools' policy logits in one pass, `infer_gpu::VpSlot`;
+//! `describe_vp`).
+//!
 //! One thread a connection. A request takes a free slot (`infer_gpu::Slot`), copies its rows
 //! into the slot's pinned memory, replays a CUDA Graph and sleeps until the card is done.
 
 use crate::encode::Encoder;
-use crate::infer_gpu::{self, GemmMode, GemmModes, Geometry, Gpu, Net, QItem, QMode, QNet, QSlot, Slot, MAX_ROWS, Q_ARRAYS};
+use crate::infer_gpu::{
+    self, GemmMode, GemmModes, Geometry, Gpu, Net, QItem, QMode, QNet, QSlot, Slot, VpNet, VpSizes, VpSlot, MAX_ROWS, Q_ARRAYS,
+    VP_ACTS, VP_ITEMS,
+};
 use crate::reg::Reg;
 use crate::rnet;
 use crate::shm::Shared;
@@ -58,6 +67,21 @@ struct Stats {
     q_differ: AtomicU64,
     /// IKA-473: Q requests the eager road answered after the graph road failed.
     q_fallbacks: AtomicU64,
+    /// Milestone 2A-1: VP requests, their positions and actions, and their nanoseconds in the
+    /// copy and on the card.
+    vp_requests: AtomicU64,
+    vp_items: AtomicU64,
+    vp_acts: AtomicU64,
+    vp_copy_ns: AtomicU64,
+    vp_gpu_ns: AtomicU64,
+}
+
+/// A VPQ arm's policy road (its value road is an `Arm` of the same name).
+struct VpArm {
+    name: String,
+    files: Vec<String>,
+    net: VpNet,
+    gemm: GemmMode,
 }
 
 struct QArm {
@@ -81,6 +105,11 @@ struct Server {
     stats: Stats,
     /// IKA-473: how the Q is run (`POKEURAOU_Q_GRAPHS`).
     q_mode: QMode,
+    vp_arms: Vec<VpArm>,
+    vp_slots: Mutex<Vec<VpSlot>>,
+    vp_free: Condvar,
+    /// `POKEURAOU_VP_GRAPHS`: graphs (unset or `1`) or eager (`0`), both at the bucket's shapes.
+    vp_graphs: bool,
 }
 
 impl Server {
@@ -113,6 +142,188 @@ impl Server {
         self.q_slots.lock().unwrap().push(slot);
         self.q_free.notify_one();
     }
+
+    fn take_vp_slot(&self) -> VpSlot {
+        let mut slots = self.vp_slots.lock().unwrap();
+        loop {
+            if let Some(slot) = slots.pop() {
+                return slot;
+            }
+            slots = self.vp_free.wait(slots).unwrap();
+        }
+    }
+
+    fn give_vp_slot(&self, slot: VpSlot) {
+        self.vp_slots.lock().unwrap().push(slot);
+        self.vp_free.notify_one();
+    }
+}
+
+/// Where one VP item's answer lies: its position's row and its actions' first rows.
+struct VpPlace {
+    row: usize,
+    first: [usize; 2],
+    n: [usize; 2],
+    result_offset: usize,
+}
+
+/// A VP request's items staged into the slot: each position's eight arrays at its row, its two
+/// pools' actions (and features) one after another with their owners (row * 2 + side). The
+/// positions, the actions and where each item's answer goes.
+fn stage_vp(
+    slot: &mut VpSlot,
+    shared: &mut Shared,
+    feats: usize,
+    items: &[&Value],
+) -> Result<(usize, usize, Vec<VpPlace>), String> {
+    let geom = slot.geometry();
+    let row_bytes = geom.row_bytes();
+    let layout = slot.layout;
+    let act_bytes = crate::legal::SLOTS * crate::legal::ACTION_FIELDS * 4;
+    if items.len() > VP_ITEMS {
+        return Err(format!("a VP request of {} positions is over {VP_ITEMS}", items.len()));
+    }
+    let names: &[&str] = if feats > 0 { &Q_ARRAYS } else { &Q_ARRAYS[..10] };
+    let mut places = Vec::with_capacity(items.len());
+    let mut acts = 0usize;
+    for (row, item) in items.iter().enumerate() {
+        let entries = item["layout"].as_array().ok_or("a VP item without `layout`")?;
+        let mut first = [0usize; 2];
+        let mut n = [0usize; 2];
+        for (k, name) in names.iter().enumerate() {
+            let entry = entries
+                .iter()
+                .find(|e| e["name"].as_str() == Some(name))
+                .ok_or(format!("a VP item without `{name}`"))?;
+            let shape: Vec<usize> =
+                entry["shape"].as_array().ok_or("layout `shape`")?.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect();
+            let count: usize = shape.iter().product();
+            let dtype = entry["dtype"].as_str().unwrap_or("");
+            let src = entry["offset"].as_u64().ok_or("layout `offset`")? as usize;
+            let ints = k < 4 || (8..10).contains(&k);
+            let dst_at = match k {
+                0..=7 => {
+                    if shape.first() != Some(&1) || count * 4 != row_bytes[k] {
+                        return Err(format!("`{name}` is not one row of this server's encoder"));
+                    }
+                    layout.pos[k] + row * row_bytes[k]
+                }
+                8 | 9 => {
+                    let side = k - 8;
+                    first[side] = acts;
+                    n[side] = shape[0];
+                    if count != shape[0] * crate::legal::SLOTS * crate::legal::ACTION_FIELDS {
+                        return Err(format!("`{name}` is not ({}, 2, 7)", shape[0]));
+                    }
+                    if acts + shape[0] > VP_ACTS {
+                        return Err(format!("a VP request of more than {VP_ACTS} actions"));
+                    }
+                    acts += shape[0];
+                    layout.acts + first[side] * act_bytes
+                }
+                _ => {
+                    let side = k - 10;
+                    if shape.first() != Some(&n[side]) || count != n[side] * feats {
+                        return Err(format!("`{name}` is not ({}, {feats})", n[side]));
+                    }
+                    layout.feats + first[side] * feats * 4
+                }
+            };
+            let dst = slot.stage_mut(dst_at, count * 4)?;
+            match (ints, dtype) {
+                (true, "<i4") | (false, "<f4") => shared.read_at(src, dst).map_err(|e| e.to_string())?,
+                (true, "<i8") => {
+                    let mut raw = vec![0u8; count * 8];
+                    shared.read_at(src, &mut raw).map_err(|e| e.to_string())?;
+                    for (d, s) in dst.chunks_exact_mut(4).zip(raw.chunks_exact(8)) {
+                        let v = i64::from_le_bytes(s.try_into().unwrap());
+                        d.copy_from_slice(&(v as i32).to_le_bytes());
+                    }
+                }
+                _ => return Err(format!("`{name}` has dtype {dtype}")),
+            }
+        }
+        let asked = item["shape"].as_array().map(|s| (s[0].as_u64().unwrap_or(0) as usize, s[1].as_u64().unwrap_or(0) as usize));
+        if asked != Some((n[0], n[1])) {
+            return Err(format!("a VP item's pools are {} x {} and its shape says {asked:?}", n[0], n[1]));
+        }
+        for side in 0..2 {
+            let owner = ((row * 2 + side) as i32).to_le_bytes();
+            let at = layout.owner + first[side] * 4;
+            let dst = slot.stage_mut(at, n[side] * 4)?;
+            for d in dst.chunks_exact_mut(4) {
+                d.copy_from_slice(&owner);
+            }
+        }
+        let result_offset = item["result_offset"].as_u64().ok_or("`result_offset` is missing")? as usize;
+        places.push(VpPlace { row, first, n, result_offset });
+    }
+    Ok((items.len(), acts, places))
+}
+
+fn vp_request(server: &Server, req: &Value, attached: &mut HashMap<String, Shared>) -> Result<Value, String> {
+    let name = req["model"].as_str().ok_or("`model` is missing")?;
+    let arm = server
+        .vp_arms
+        .iter()
+        .find(|a| a.name == name)
+        .ok_or(format!("no VPQ arm named {name:?}; have {:?}", server.vp_arms.iter().map(|a| &a.name).collect::<Vec<_>>()))?;
+    if req["op"].as_str() == Some("describe_vp") {
+        return Ok(json!({
+            "ok": true, "files": arm.files, "fingerprint": arm.net.fingerprint,
+            "properties": arm.net.properties, "sha256": arm.net.sha256, "members": arm.net.members.len(),
+            "maxItems": VP_ITEMS, "maxActions": VP_ACTS,
+        }));
+    }
+    let items: Vec<&Value> = match req["items"].as_array() {
+        Some(list) => list.iter().collect(),
+        None => vec![req],
+    };
+    if items.is_empty() {
+        return Ok(json!({ "ok": true }));
+    }
+    let mut needed = 0usize;
+    for item in &items {
+        let n = item["shape"].as_array().map(|s| s[0].as_u64().unwrap_or(0) + s[1].as_u64().unwrap_or(0)).unwrap_or(0);
+        needed = needed.max(item["result_offset"].as_u64().unwrap_or(0) as usize + (1 + n as usize) * 8);
+        for e in item["layout"].as_array().into_iter().flatten() {
+            needed = needed.max(e["offset"].as_u64().unwrap_or(0) as usize + e["nbytes"].as_u64().unwrap_or(0) as usize);
+        }
+    }
+    let shared = attach(attached, req["shm"].as_str().ok_or("`shm` is missing")?, needed)?;
+    let mut slot = server.take_vp_slot();
+    let mut note: Option<String> = None;
+    let result = (|| -> Result<usize, String> {
+        let started = Instant::now();
+        let (count, acts, places) = stage_vp(&mut slot, shared, arm.net.feats(), &items)?;
+        server.stats.vp_copy_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        let on_card = Instant::now();
+        let (values, rows, failed) = slot.answer(&server.gpu, &arm.net, arm.gemm, count, acts, server.vp_graphs)?;
+        server.stats.vp_gpu_ns.fetch_add(on_card.elapsed().as_nanos() as u64, Relaxed);
+        if let Some(why) = failed {
+            note = Some(format!("a VP graph capture failed and the request was answered eagerly: {why}"));
+        }
+        for place in &places {
+            let mut out = Vec::with_capacity((1 + place.n[0] + place.n[1]) * 8);
+            out.extend_from_slice(&values[place.row].to_le_bytes());
+            for side in 0..2 {
+                for v in &values[rows + place.first[side]..rows + place.first[side] + place.n[side]] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            shared.write_at(place.result_offset, &out).map_err(|e| e.to_string())?;
+        }
+        Ok(acts)
+    })();
+    server.give_vp_slot(slot);
+    let acts = result?;
+    server.stats.vp_requests.fetch_add(1, Relaxed);
+    server.stats.vp_items.fetch_add(items.len() as u64, Relaxed);
+    server.stats.vp_acts.fetch_add(acts as u64, Relaxed);
+    Ok(match note {
+        Some(note) => json!({ "ok": true, "note": note }),
+        None => json!({ "ok": true }),
+    })
 }
 
 /// A Q request's items (`q`: the request itself; `q_many`, `q_batch`: its `items`): their
@@ -542,6 +753,16 @@ fn handle(server: Arc<Server>, stream: TcpStream) {
                 q_request(&server, &request, &mut attached)
             }
             "q" | "q_many" | "q_batch" | "describe_q" => forward_q(&server, &mut q, line.trim_end()),
+            "vp" | "vp_batch" | "describe_vp" => vp_request(&server, &request, &mut attached),
+            "vp_stats" => Ok(json!({
+                "ok": true,
+                "graphs": server.vp_graphs,
+                "captured": infer_gpu::VP_CAPTURED.load(Relaxed),
+                "captureFailed": infer_gpu::VP_CAPTURE_FAILED.load(Relaxed),
+                "requests": server.stats.vp_requests.load(Relaxed),
+                "items": server.stats.vp_items.load(Relaxed),
+                "actions": server.stats.vp_acts.load(Relaxed),
+            })),
             other => Err(format!("unknown op {other:?}")),
         };
         let reply = reply.unwrap_or_else(error_reply);
@@ -615,7 +836,8 @@ pub(crate) fn process_cpu_seconds() -> f64 {
 fn usage() -> ! {
     eprintln!(
         "usage: inference-server --regulation <regulation.json> --arm NAME FILE.rnet [FILE.rnet ...] \
-         [--arm ...] [--hp-share-arm NAME] [--q-forward HOST:PORT] [--host H] [--port P] [--slots N] [--dll-dir DIR] \
+         [--arm ...] [--vpq-arm NAME FILE.rnet [FILE.rnet ...]] [--hp-share-arm NAME] [--q-forward HOST:PORT] \
+         [--host H] [--port P] [--slots N] [--dll-dir DIR] \
          [--report-every SECONDS]"
     );
     std::process::exit(2);
@@ -643,6 +865,7 @@ pub fn main(args: &[String]) {
         ("127.0.0.1".to_string(), 0u16, slots_env.unwrap_or(4usize), every.unwrap_or(60.0f64));
     let mut q_forward = None;
     let mut q_specs: Vec<(String, String)> = Vec::new();
+    let mut vpq_specs: Vec<(String, Vec<String>)> = Vec::new();
     let mut dll_dir = None;
     let mut i = 0;
     let value = |i: usize| args.get(i + 1).cloned().unwrap_or_else(|| usage());
@@ -664,6 +887,19 @@ pub fn main(args: &[String]) {
                     usage();
                 }
                 arm_specs.push((name, files));
+            }
+            "--vpq-arm" => {
+                let name = value(i);
+                let mut files = Vec::new();
+                i += 2;
+                while i < args.len() && !args[i].starts_with("--") {
+                    files.push(args[i].clone());
+                    i += 1;
+                }
+                if files.is_empty() {
+                    usage();
+                }
+                vpq_specs.push((name, files));
             }
             "--hp-share-arm" => {
                 hp_specs.push(value(i));
@@ -701,7 +937,9 @@ pub fn main(args: &[String]) {
             _ => usage(),
         }
     }
-    let (Some(regulation), false) = (regulation, arm_specs.is_empty() && hp_specs.is_empty()) else { usage() };
+    let (Some(regulation), false) = (regulation, arm_specs.is_empty() && hp_specs.is_empty() && vpq_specs.is_empty()) else {
+        usage()
+    };
     // Where CUDA 12's DLLs are: --dll-dir, else POKEURAOU_CUDA_DLLS, else the bin folder of an
     // installed CUDA 12 Toolkit (`CUDA_PATH_V12_*`), else whatever PATH already holds.
     let toolkit = || {
@@ -769,7 +1007,7 @@ pub fn main(args: &[String]) {
         std::process::exit(2)
     });
     for (name, _) in &gemm.arms {
-        if !arm_specs.iter().any(|(a, _)| a == name) {
+        if !arm_specs.iter().chain(&vpq_specs).any(|(a, _)| a == name) {
             eprintln!("POKEURAOU_GEMM_ARMS names {name:?}, which is not a value arm of this server");
             std::process::exit(2)
         }
@@ -790,6 +1028,37 @@ pub fn main(args: &[String]) {
         }
         let sources = nets.iter().map(|n| n.source.clone()).collect();
         arms.push(Arm { name: name.clone(), files: sources, nets, gemm: gemm.of_arm(name) });
+    }
+    // VPQ arms: the files' trunks as a value arm of the same name (the leaf's road), and the
+    // whole nets as a policy arm.
+    let mut vp_arms: Vec<VpArm> = Vec::new();
+    for (name, files) in &vpq_specs {
+        let rnets: Vec<rnet::RNet> = files
+            .iter()
+            .map(|f| rnet::read(f))
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| {
+                eprintln!("VPQ arm {name}: {e}");
+                std::process::exit(1);
+            });
+        let mut nets = Vec::new();
+        for r in &rnets {
+            let net = Net::upload(&stream, r).unwrap_or_else(|e| {
+                eprintln!("VPQ arm {name}: {e}");
+                std::process::exit(1);
+            });
+            let w = Slot::widths_of(&net);
+            widest = (widest.0.max(w.0), widest.1.max(w.1), widest.2.max(w.2));
+            nets.push(net);
+        }
+        let vp = VpNet::upload(&stream, &rnets).unwrap_or_else(|e| {
+            eprintln!("VPQ arm {name}: {e}");
+            std::process::exit(1);
+        });
+        let sources: Vec<String> = nets.iter().map(|n| n.source.clone()).collect();
+        let mode = gemm.of_arm(name);
+        arms.push(Arm { name: name.clone(), files: sources.clone(), nets, gemm: mode });
+        vp_arms.push(VpArm { name: name.clone(), files: sources, net: vp, gemm: mode });
     }
     stream.synchronize().expect("weights uploaded");
     let mut pool = Vec::new();
@@ -833,7 +1102,29 @@ pub fn main(args: &[String]) {
             }
         }
     }
+    let mut vp_pool = Vec::new();
+    if !vp_arms.is_empty() {
+        let sizes = vp_arms.iter().fold(VpSizes::default(), |a, arm| a.max(arm.net.sizes()));
+        for _ in 0..slots {
+            vp_pool.push(VpSlot::new(&gpu, geom, sizes).unwrap_or_else(|e| {
+                eprintln!("VP slot: {e}");
+                std::process::exit(1);
+            }));
+        }
+    }
+    let vp_graphs = match std::env::var("POKEURAOU_VP_GRAPHS").as_deref() {
+        Err(_) | Ok("1") => true,
+        Ok("0") => false,
+        Ok(other) => {
+            eprintln!("POKEURAOU_VP_GRAPHS is {other:?}; it takes 0 or 1");
+            std::process::exit(2)
+        }
+    };
     let server = Arc::new(Server {
+        vp_arms,
+        vp_slots: Mutex::new(vp_pool),
+        vp_free: Condvar::new(),
+        vp_graphs,
         gpu,
         arms,
         q_arms,
@@ -869,6 +1160,15 @@ pub fn main(args: &[String]) {
     }
     for name in &server.hp_arms {
         eprintln!("  arm {name}: hp-share (read off the encoding, no net)");
+    }
+    for arm in &server.vp_arms {
+        eprintln!(
+            "  VPQ arm {}: {} ({}; V the members' mean logit, the policy the first member's){}",
+            arm.name,
+            arm.files.join(", "),
+            if arm.net.properties { "properties" } else { "no properties" },
+            if server.vp_graphs { "" } else { "; eager (POKEURAOU_VP_GRAPHS=0)" }
+        );
     }
     for arm in &server.q_arms {
         eprintln!(
@@ -907,6 +1207,7 @@ pub fn main(args: &[String]) {
                      {:.2} ms waiting for a slot, {:.2} ms copying, {:.2} ms on the card; Q items {}; \
                      Q requests {}, per Q request {:.2} ms copying, {:.2} ms on the card; \
                      Q {:?}, cells checked {}, differing {}, answered eagerly after a graph failed {}; \
+                     VP requests {}, positions {}, actions {}, per VP request {:.2} ms copying, {:.2} ms on the card; \
                      process CPU {:.1} s (+{:.1})",
                     req - last.0,
                     per(&s.handled_ns),
@@ -921,6 +1222,11 @@ pub fn main(args: &[String]) {
                     s.q_checked.load(Relaxed),
                     s.q_differ.load(Relaxed),
                     s.q_fallbacks.load(Relaxed),
+                    s.vp_requests.load(Relaxed),
+                    s.vp_items.load(Relaxed),
+                    s.vp_acts.load(Relaxed),
+                    s.vp_copy_ns.load(Relaxed) as f64 / 1e6 / s.vp_requests.load(Relaxed).max(1) as f64,
+                    s.vp_gpu_ns.load(Relaxed) as f64 / 1e6 / s.vp_requests.load(Relaxed).max(1) as f64,
                     cpu,
                     cpu - last.2
                 );

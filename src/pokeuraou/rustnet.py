@@ -178,6 +178,72 @@ def write_q(
     return header
 
 
+def write_vpq(
+    net: Any,  # noqa: ANN401
+    encoder: Any,  # noqa: ANN401
+    out: str | Path,
+    *,
+    source: str,
+    sha256: str = "",
+) -> dict[str, Any]:
+    """Write a loaded VPQ (`vpq.build_vpq`) as the `.rnet` file `out`; returns the header.
+
+    The header is the trunk's (`net_header`: the Rust forward pass refuses what it does not
+    implement) with ``kind`` "vpq" and the policy branch's sizes; the tensors are the trunk's
+    (value head included, under "trunk."), the policy branch's and, with properties, the move
+    table (``move_props``). Only a branch with attention is written (the Rust branch has it).
+    """
+    from . import qhead
+
+    config = net.config
+    if not config.attend:
+        raise ValueError("the Rust VPQ reads a policy branch with attention")
+    header = net_header(net.trunk, encoder)
+    header.update({
+        "kind": "vpq",
+        "source": source,
+        "sha256": sha256,
+        "format_id": encoder.vocab.format_id,
+        "vocab_fingerprint": encoder.vocab.fingerprint(),
+        "vpq": {
+            "act_dim": config.act_dim, "policy_hidden": config.policy_hidden,
+            "features": qhead.FEATURE_WIDTH if config.properties else 0, "heads": 4,
+            "slots": qhead.SLOTS, "properties": bool(config.properties),
+        },
+    })
+    named = [
+        (name, tensor.detach().cpu().numpy())
+        for name, tensor in net.state_dict().items()
+        if not name.startswith(("trunk.aux", "trunk.move_props"))
+    ]
+    _pack(header, named, out)
+    return header
+
+
+def ensure_exported_vpq(pt: str | Path, out_dir: str | Path) -> Path:
+    """The `.rnet` of the VPQ file `pt` in `out_dir`, written when missing or its source changed."""
+    from . import vpq
+    from .encode import Encoder
+    from .regulation import load_regulation
+
+    pt = Path(pt)
+    digest = file_sha256(pt)
+    out = Path(out_dir) / f"{pt.stem}.rnet"
+    if out.exists():
+        try:
+            if read_header(out).get("sha256") == digest:
+                return out
+        except (ValueError, OSError):
+            pass
+    import torch
+
+    net = vpq.load_vpq(pt, "cpu")
+    blob = torch.load(pt, map_location="cpu", weights_only=False)
+    encoder = Encoder(load_regulation(blob["regulation"]))
+    write_vpq(net, encoder, out, source=pt.name, sha256=digest)
+    return out
+
+
 def ensure_exported_q(pt: str | Path, out_dir: str | Path) -> Path:
     """The `.rnet` of the Q file `pt` in `out_dir`, written when missing or its source changed."""
     from . import qhead
@@ -208,11 +274,14 @@ def server_command(
     q_arms: dict[str, str | Path],
     out_dir: str | Path,
     hp_arms: Sequence[str] = (),
+    vpq_arms: dict[str, list[str | Path]] | None = None,
 ) -> list[str]:
     """The command of one `pokeuraou-engine inference-server`, the nets exported first.
 
     `arms` maps an arm's name to its `.pt` files (several: an ensemble, logits averaged);
-    `q_arms` maps a Q arm's name to its `.pt`; `hp_arms` names arms with no net, which answer
+    `q_arms` maps a Q arm's name to its `.pt`; `vpq_arms` a VPQ arm's name to its `.pt` files
+    (`vpq.save_vpq`: a value arm of their trunks and a policy arm under one name, Milestone
+    2A-1); `hp_arms` names arms with no net, which answer
     `payoff.HP_SHARE` read off the encoding (IKA-460 step 4, the M-C origin's leaf). The
     `.rnet` files go to `out_dir` (reused when
     their source hash is unchanged). The CUDA 12 DLLs are the server's own search
@@ -243,6 +312,9 @@ def server_command(
             command += ["--arm", name, *map(str, rnets)]
         for name, file in q_arms.items():
             command += ["--q-arm", name, str(ensure_exported_q(file, Path(out_dir) / "rnet"))]
+        for name, files in (vpq_arms or {}).items():
+            rnets = [ensure_exported_vpq(f, Path(out_dir) / "rnet") for f in files]
+            command += ["--vpq-arm", name, *map(str, rnets)]
     except ValueError as problem:
         raise SystemExit(
             f"the Rust inference server cannot take this net: {problem}."

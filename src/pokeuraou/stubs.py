@@ -94,6 +94,8 @@ class _Handler(socketserver.StreamRequestHandler):
             }
         if op in ("q", "q_many", "q_batch", "describe_q"):
             return _serve_q(server, request, attached)
+        if op in ("vp", "vp_batch", "describe_vp"):
+            return _serve_vp(server, request, attached)
         if op not in ("score", "score_segments"):
             raise ValueError(f"unknown op {op!r}")
         name = request["model"]
@@ -161,6 +163,33 @@ def _serve_q(server: Any, request: dict[str, Any], attached: dict) -> dict[str, 
     return {"ok": True}
 
 
+def _serve_vp(server: Any, request: dict[str, Any], attached: dict) -> dict[str, Any]:  # noqa: ANN401
+    """A VPQ arm's policy road (Milestone 2A-1): each item's [V, logits0, logits1] as float64."""
+    name = request["model"]
+    vp_models = getattr(server, "vp_models", {})
+    if name not in vp_models:
+        raise KeyError(f"no VPQ arm named {name!r}; have {sorted(vp_models)}")
+    model = vp_models[name]
+    if request["op"] == "describe_vp":
+        return {"ok": True, "files": list(model.files), "fingerprint": model.fingerprint,
+                "properties": bool(model.properties), "sha256": list(getattr(model, "digests", [])),
+                "members": 1}
+    handle = request["shm"]
+    if handle not in attached:
+        attached[handle] = shared_memory.SharedMemory(name=handle)
+    buffer = attached[handle].buf
+    items = request["items"] if request["op"] == "vp_batch" else [request]
+    for item in items:
+        v, l0, l1 = model(_views(buffer, item["layout"]))
+        n0, n1 = (int(n) for n in item["shape"])
+        if (len(l0), len(l1)) != (n0, n1):
+            raise ValueError(f"VP answered {len(l0)} x {len(l1)}, asked {item['shape']}")
+        out = np.concatenate([[float(v)], np.asarray(l0, np.float64), np.asarray(l1, np.float64)])
+        start = int(item["result_offset"])
+        buffer[start : start + out.nbytes] = out.tobytes()
+    return {"ok": True}
+
+
 class _Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -169,6 +198,7 @@ class _Server(socketserver.ThreadingTCPServer):
         super().__init__(address, handler)
         self.models = models
         self.q_models: dict = {}
+        self.vp_models: dict = {}
         self.arms = arms or {name: [] for name in models}
         self.oom_replies = 0
         self.memory_cap_gb: float | None = None
@@ -227,13 +257,16 @@ def serve(
     port: int = 0,
     arms: dict | None = None,
     q_models: dict | None = None,
+    vp_models: dict | None = None,
 ) -> tuple[_Server, str]:
     """Starts the stand-in server on a thread of this process. ``models`` maps a name to a callable
     ``(arrays, rows) -> scores``; ``arms`` the names to the files `describe` reports;
     ``q_models`` the Q arms (objects with ``files``, ``fingerprint``, ``properties``, a call on
-    the arrays and ``batch``)."""
+    the arrays and ``batch``); ``vp_models`` the VPQ arms' policy roads (the same attributes and
+    a call on one item's arrays giving ``(V, logits0, logits1)``)."""
     server = _Server((host, port), _Handler, models, arms)
     server.q_models = dict(q_models or {})
+    server.vp_models = dict(vp_models or {})
     threading.Thread(target=server.serve_forever, daemon=True).start()
     shown_host, shown_port = server.server_address[:2]
     return server, f"{shown_host}:{shown_port}"

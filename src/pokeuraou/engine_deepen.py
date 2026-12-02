@@ -154,18 +154,37 @@ SM_K0 = 6
 #: M-SM anchors an expansion's first-play values (the Q's matrix) to the node's leaf: shifted
 #: by the leaf less the Q game's value, clamped to [0, 1] (Milestone 1C).
 SM_ANCHOR = True
+#: How M-SM ranks an expanded node's pools (Milestone 2A-1): ``q`` (the Q's pairwise matrix and
+#: its game, the default) or ``vp`` (a served VPQ arm's per-action policy logits, no matrix and no
+#: LP; `vpq.install` names the arm).
+SM_PRIORS = ("q", "vp")
+SM_PRIOR = "q"
 
 
 def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | None = None,
-                **more: Any) -> dict[str, Any]:  # noqa: ANN401
+                prior: str | None = None, **more: Any) -> dict[str, Any]:  # noqa: ANN401
     """`smStart`'s ``sm`` settings: the batch, k0 and the anchoring (None: `SM_BATCH`, `SM_K0`,
-    `SM_ANCHOR`) and any of `rust/src/smmcts.rs`' other keys given by name (``seed``,
-    ``rmIters``, ``tau``, ...)."""
+    `SM_ANCHOR`), the prior (None: `SM_PRIOR`; written only when it is not ``q``) and any of
+    `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ``vpTemp``,
+    ...)."""
     out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
                            "k0": int(SM_K0 if k0 is None else k0),
                            "anchorQ": bool(SM_ANCHOR if anchor is None else anchor)}
+    chosen = SM_PRIOR if prior is None else prior
+    if chosen not in SM_PRIORS:
+        raise ValueError(f"M-SM's prior is one of {SM_PRIORS}, not {chosen!r}")
+    if chosen != "q":
+        out["prior"] = chosen
     out.update({k: v for k, v in more.items() if v is not None})
     return out
+
+
+def _vp_server() -> dict[str, Any]:
+    """The installed VPQ arm (`vpq.install`) as M-SM's vp prior reads it (`smmcts.rs`)."""
+    from . import vpq
+
+    model = vpq.installed()
+    return {"vpServer": model.server_json(), "vpProperties": bool(model.properties)}
 
 
 #: A slice of wall time between two readings of the move's budget, in milliseconds.
@@ -391,6 +410,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     start.update(children)
     if with_sm:
         start["sm"] = sm_settings(**(sm or {}))
+        if start["sm"].get("prior") == "vp":
+            start["sm"].update(_vp_server())
     oracle = ChildOracle(**children["childOracle"]) if "childOracle" in children else None
     answer = engine.ask(reg, lambda node: node._exchange(start))  # noqa: SLF001
     if "fault" in answer or "serverError" in answer or "tooBig" in answer:

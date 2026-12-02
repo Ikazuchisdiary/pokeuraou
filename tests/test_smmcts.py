@@ -332,3 +332,85 @@ def test_a_thread_count_is_a_number_or_a_preset(monkeypatch) -> None:  # noqa: A
     monkeypatch.setattr(os, "cpu_count", lambda: 12)
     assert timematch.parse_condition("a:seconds=1,threads=all").threads == 12
     assert timematch.parse_condition("a:seconds=1,threads=2").threads == 2
+
+
+@pytest.fixture(scope="module")
+def vp_served(pool):  # noqa: ANN001, ANN201, F811
+    """The stand-in server with the exact leaf, the exact Q and an exact VPQ arm's policy road
+    (Milestone 2A-1), the Q and the VPQ installed."""
+    from pokeuraou import qrank, vpq
+    from pokeuraou.encode import Encoder
+    from pokeuraou.inference import RemoteValue
+    from pokeuraou.stubs import serve
+
+    from ._exact_standins import ExactQStub, ExactVPStub, exact_leaf
+
+    encoder = Encoder(pool.reg)
+    fingerprint = encoder.vocab.fingerprint()
+    server, address = serve({"value": exact_leaf}, arms={"value": ["exact.pt"]},
+                            q_models={"qstub": ExactQStub(fingerprint)},
+                            vp_models={"vpstub": ExactVPStub(fingerprint)})
+    leaf = RemoteValue(address, "value", Encoder(pool.reg))
+    q_model = qrank.RemoteQ(address, "qstub", encoder)
+    vp_model = vpq.RemoteVP(address, "vpstub", encoder)
+    saved_q, saved_vp = dict(qrank._INSTALLED), dict(vpq._INSTALLED)  # noqa: SLF001
+    qrank.install(q_model)
+    vpq.install(vp_model)
+    yield leaf
+    qrank._INSTALLED.clear()  # noqa: SLF001
+    qrank._INSTALLED.update(saved_q)  # noqa: SLF001
+    vpq._INSTALLED.clear()  # noqa: SLF001
+    vpq._INSTALLED.update(saved_vp)  # noqa: SLF001
+    for model in (q_model, vp_model, leaf):
+        model.close()
+    server.shutdown()
+    server.server_close()
+
+
+def test_the_vp_prior_reads_the_same_tree_on_one_thread_and_on_four(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """Milestone 2A-1: with ``prior="vp"`` an expansion ranks the pools by the VPQ arm's policy
+    logits (no Q matrix, no anchoring: the cells start at the node's leaf), and four threads read
+    the same tree as one, to the bit, on open, hidden, faint and self-switch positions. The
+    positive controls: the vp reads asked the server and anchored nothing, and the Q prior's
+    read of the same position is another tree."""
+    from pokeuraou import engine_client
+
+    open_ = _positions(pool, 2, seed=53)
+    hidden = open_[0]
+    cases = [(pos, me, None) for pos in open_ for me in (0, 1)]
+    cases += [(pos, 0, None) for pos in _weak_positions(pool, 1, seed=41)]
+    cases += [(pos, 1, None) for pos in _parting_shot_positions(pool, 1, seed=43)]
+    cases.append((hidden, 0, _hidden_spreads(pool, hidden)))
+    sm = {"batch": 48, "prior": "vp"}
+    before = engine_client.port_threads()
+    reads: dict[int, list] = {}
+    try:
+        for threads in (1, 4):
+            engine_client.set_port_threads(threads)
+            reads[threads] = []
+            for pos, me, spreads in cases:
+                got, snap = _sm_read(pool, pos, me, vp_served, 1200, exact=spreads is None, spreads=spreads,
+                                     sm=sm)
+                reads[threads].append((got.strategy.tolist(), got.value, snap))
+    finally:
+        engine_client.set_port_threads(before)
+    for (s1, v1, one), (s4, v4, four) in zip(reads[1], reads[4], strict=True):
+        assert _same(one, four) == {}, _same(one, four)
+        assert s1 == s4 and v1 == v4
+        assert one["sm"]["prior"] == "vp" and one["sm"]["vpTemp"] == 1.0
+        assert one["sm"]["sims"] > 0 and one["sm"]["expansions"] > 0
+        assert one["sm"]["anchored"] == 0 and one["qRequests"] > 0
+    _q, by_q = _sm_read(pool, open_[0], 0, vp_served, 1200, sm={"batch": 48})
+    assert by_q["sm"]["prior"] == "q" and by_q["sm"]["anchored"] > 0
+    assert _same(reads[1][0][2], by_q), "the vp prior read the Q's tree"
+
+
+def test_the_vp_prior_needs_a_server_and_takes_only_q_or_vp(pool, vp_served) -> None:  # noqa: ANN001, F811
+    from pokeuraou import engine_lp
+
+    with pytest.raises(ValueError, match="prior"):
+        engine_deepen.sm_settings(prior="pairwise")
+    assert "prior" not in engine_deepen.sm_settings()
+    pos = _positions(pool, 1, seed=59)[0]
+    with pytest.raises(engine_lp.EngineFault, match="vpTemp"):
+        _sm_read(pool, pos, 0, vp_served, 200, sm={"prior": "vp", "vpTemp": -1.0})

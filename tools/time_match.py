@@ -117,6 +117,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="a running server holding the Q (--q-model) as arm 'q', asked for the "
                     "menus of both conditions; default: the --inference server")
     ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {qrank.DEFAULT_Q}")
+    ap.add_argument("--vpq-model", type=Path, default=None,
+                    help="Milestone 2A-1: a VPQ file (`vpq.save_vpq`), served as arm 'vpq' beside the "
+                    "Q and read by a condition with sm_prior=vp (M-SM's expansion by its policy "
+                    "logits). With --served it joins the Q's server; with --inference that server "
+                    "must hold it as arm 'vpq'")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
     ap.add_argument("--max-turns", type=int, default=MAX_TURNS)
     ap.add_argument("--served", action="store_true",
@@ -359,6 +364,7 @@ def settings(args: argparse.Namespace, tested, other, values, q_path) -> dict:  
         **({"otherLeaf": [str(v) for v in other_files(args)]} if args.other_value else {}),
         "rankFill": Q_FILL,
         "qModel": str(q_path),
+        **({"vpqModel": str(args.vpq_model)} if getattr(args, "vpq_model", None) is not None else {}),
         "benchDrop": args.bench_drop,
         "pool": {"id": args.pool, "sha256": hashlib.sha256(pool_path.read_bytes()).hexdigest()},
         "seed": args.seed,
@@ -416,6 +422,10 @@ def worker(args: argparse.Namespace) -> None:
         reg, args.inference, values, q_path=None if args.q_inference else q_path)
     if args.q_inference:
         qrank.install(humanplay.served_q(args.q_inference, q_path, encoder))
+    if args.vpq_model is not None:
+        from pokeuraou import vpq
+
+        vpq.install(vpq.RemoteVP(args.q_inference or args.inference, "vpq", encoder))
     device = f"server {args.inference}"
     q = qrank.installed()
     humanplay.use_threads(threads)
@@ -870,6 +880,7 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
         if other_values is None:
             server, inference = start_server(
                 {"value": values}, q_arms={"q": q_path}, regulation=regulation,
+                vpq_arms=None if args.vpq_model is None else {"vpq": [args.vpq_model]},
                 log=out / "logs" / "inference.log", env=env,
             )
         else:
@@ -884,6 +895,7 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
                 log=out / "logs" / "inference-other.log", env=env)
             q_server, q_inference = start_server(
                 {"value": other_values}, q_arms={"q": q_path}, regulation=regulation,
+                vpq_arms=None if args.vpq_model is None else {"vpq": [args.vpq_model]},
                 log=out / "logs" / "inference-q.log", env=env)
             extra_servers = [other_server, q_server]
             print(f"  other leaf's server {other_inference}, Q's server {q_inference}",

@@ -89,7 +89,7 @@ struct Dims {
 pub struct Net {
     dims: Dims,
     ptr: HashMap<String, u64>,
-    /// "trunk." for a Q file (the value net is its trunk), "" for a value net.
+    /// "trunk." for a Q or VPQ file (the value net is its trunk), "" for a value net.
     prefix: &'static str,
     _hold: Vec<CudaSlice<f32>>,
     pub source: String,
@@ -112,8 +112,11 @@ impl Net {
             ptr.insert(name.clone(), dev.device_ptr(stream).0);
             hold.push(dev);
         }
-        let is_q = h.get("kind").and_then(|k| k.as_str()) == Some("q");
-        let prefix: &'static str = if is_q { "trunk." } else { "" };
+        // A Q file's trunk is under "trunk." and has no value head to read; a VPQ file's
+        // (Milestone 2A-1) is under "trunk." with its value head.
+        let kind = h.get("kind").and_then(|k| k.as_str());
+        let is_q = kind == Some("q");
+        let prefix: &'static str = if matches!(kind, Some("q") | Some("vpq")) { "trunk." } else { "" };
         let vocab = |name: &str| {
             rnet.tensors.get(&format!("{prefix}{name}")).map(|t| t.0[0]).ok_or(format!("no tensor {prefix}{name}"))
         };
@@ -180,6 +183,10 @@ pub struct Kernels {
     action_input: CudaFunction,
     slot_sum: CudaFunction,
     pair_matrix: CudaFunction,
+    vp_action_input: CudaFunction,
+    vp_slot_sum: CudaFunction,
+    bias_gelu: CudaFunction,
+    row_logit: CudaFunction,
 }
 
 /// The versions of the libraries this process loaded, for the start-up line.
@@ -245,6 +252,10 @@ impl Gpu {
             action_input: f("action_input")?,
             slot_sum: f("slot_sum")?,
             pair_matrix: f("pair_matrix")?,
+            vp_action_input: f("vp_action_input")?,
+            vp_slot_sum: f("vp_slot_sum")?,
+            bias_gelu: f("bias_gelu")?,
+            row_logit: f("row_logit")?,
         };
         let stream = ctx.new_stream().map_err(|e| e.to_string())?;
         let blas = CudaBlas::new(stream).map_err(|e| format!("cuBLAS: {e}"))?;
@@ -1337,9 +1348,625 @@ impl QSlot {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// The VPQ net (`vpq.build_vpq`, Milestone 2A-1): the leaf's trunk and value head, and an
+// O(N0 + N1) policy branch (attention over the Pokemon rows, a context per side, Q's action
+// encoding, a per-action MLP). One `vp_batch` request is a few positions with both pools each;
+// its answer per position is [V, logits0 (N0), logits1 (N1)], all of them in ONE pass on the
+// card: the trunk over the batch's positions, then the policy over every action of every
+// position at once (each action names its position and side, `owner`).
+//
+// An ensemble arm of several VPQ files: V is the sigmoid of the mean of the members' value
+// logits (as a value arm's ensemble); the policy logits are the first member's alone (the other
+// members run their trunk and value head only).
+
+/// Most positions in one `vp_batch` request.
+pub const VP_ITEMS: usize = 128;
+/// Most actions (both sides, every position) in one `vp_batch` request.
+pub const VP_ACTS: usize = 16384;
+/// Most graphs a VP slot keeps; past this many, a new (positions, actions) bucket runs eagerly
+/// (the same kernels at the same shapes, so the same answer).
+pub const VP_GRAPHS: usize = 384;
+
+/// The positions a graph is captured for: the next power of two.
+pub fn vp_items_bucket(n: usize) -> usize {
+    n.max(1).next_power_of_two()
+}
+
+/// The actions a graph is captured for: 128-action steps up to 1,024, then 512-action steps.
+pub fn vp_acts_bucket(n: usize) -> usize {
+    let n = n.max(1);
+    if n <= 1024 {
+        n.div_ceil(128) * 128
+    } else {
+        n.div_ceil(512) * 512
+    }
+}
+
+/// VP graphs captured by this process, and the captures that failed.
+pub static VP_CAPTURED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static VP_CAPTURE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VpDims {
+    act: usize,
+    hidden: usize,
+    /// The port's feature columns of an action (0 without properties).
+    feats: usize,
+    /// The move properties' columns (0 without properties).
+    props: usize,
+    heads: usize,
+}
+
+/// A VPQ arm on the card: its members (each a `Net`, the trunk under "trunk.") and the policy
+/// branch's sizes (the first member's layers are the ones read).
+pub struct VpNet {
+    pub members: Vec<Net>,
+    d: VpDims,
+    pub properties: bool,
+    pub fingerprint: String,
+    pub sha256: Vec<String>,
+}
+
+impl VpNet {
+    pub fn upload(stream: &Arc<CudaStream>, rnets: &[RNet]) -> Result<VpNet, String> {
+        let first = rnets.first().ok_or("a VPQ arm without a file")?;
+        let h = &first.header;
+        if h.get("kind").and_then(|k| k.as_str()) != Some("vpq") {
+            return Err("not a VPQ .rnet (kind is not \"vpq\")".into());
+        }
+        let num = |key: &str| -> Result<usize, String> {
+            h["vpq"][key].as_u64().map(|n| n as usize).ok_or(format!("the .rnet's vpq.{key}"))
+        };
+        let properties = h["vpq"]["properties"].as_bool().unwrap_or(false);
+        let mut members = Vec::new();
+        let mut sha256 = Vec::new();
+        let fingerprint = h["vocab_fingerprint"].as_str().unwrap_or("").to_string();
+        for rnet in rnets {
+            if rnet.header.get("kind").and_then(|k| k.as_str()) != Some("vpq") {
+                return Err(format!("{}: not a VPQ .rnet", rnet.source));
+            }
+            if rnet.header["vocab_fingerprint"].as_str().unwrap_or("") != fingerprint {
+                return Err(format!("{}: another vocabulary than the arm's first file", rnet.source));
+            }
+            let net = Net::upload(stream, rnet)?;
+            if let Some(m0) = members.first() {
+                if Slot::widths_of(m0) != Slot::widths_of(&net) || m0.dims.mon != net.dims.mon || m0.dims.side != net.dims.side {
+                    return Err(format!("{}: a trunk of another shape than the arm's first", rnet.source));
+                }
+            }
+            sha256.push(rnet.header["sha256"].as_str().unwrap_or("").to_string());
+            members.push(net);
+        }
+        let net = &members[0];
+        let mut needed = vec![
+            "attend.in_proj_weight", "attend.in_proj_bias", "attend.out_proj.weight", "attend.out_proj.bias",
+            "attend_norm.weight", "attend_norm.bias", "context.0.weight", "context.0.bias", "context.1.weight",
+            "context.1.bias", "kind.weight", "target.weight", "slot_pos.weight", "slot_mlp.0.weight",
+            "slot_mlp.0.bias", "slot_mlp.1.weight", "slot_mlp.1.bias", "slot_mlp.3.weight", "slot_mlp.3.bias",
+            "act_mlp.0.weight", "act_mlp.0.bias", "act_mlp.1.weight", "act_mlp.1.bias", "act_mlp.4.weight",
+            "act_mlp.4.bias", "act_mlp.5.weight", "act_mlp.5.bias", "policy_head.0.weight", "policy_head.0.bias",
+            "policy_head.2.weight", "policy_head.2.bias",
+        ];
+        if properties {
+            needed.push("move_props");
+        }
+        for name in needed {
+            if !net.ptr.contains_key(name) {
+                return Err(format!("the VPQ .rnet has no tensor {name}"));
+            }
+        }
+        let d = VpDims {
+            act: num("act_dim")?,
+            hidden: num("policy_hidden")?,
+            feats: if properties { num("features")? } else { 0 },
+            props: if properties { first.tensors["move_props"].0[1] } else { 0 },
+            heads: num("heads")?,
+        };
+        if d.act > 256 || d.hidden > 256 || d.heads * 32 > 256 || net.dims.mon % d.heads != 0 {
+            return Err("a VPQ wider than infer.cu's blocks".into());
+        }
+        Ok(VpNet { members, d, properties, fingerprint, sha256 })
+    }
+
+    pub fn feats(&self) -> usize {
+        self.d.feats
+    }
+
+    /// Bytes of one action's row of acts (2 slots x 7 ints).
+    fn act_bytes() -> usize {
+        crate::legal::SLOTS * crate::legal::ACTION_FIELDS * 4
+    }
+
+    /// The sizes a slot's buffers are made for (the largest over a server's VPQ arms).
+    pub fn sizes(&self) -> VpSizes {
+        let n = &self.members[0].dims;
+        VpSizes {
+            mon_in: n.mon_in,
+            mon: n.mon,
+            pooled: n.pooled,
+            side: n.side,
+            head_in: n.head_in,
+            head: n.head,
+            act: self.d.act,
+            hidden: self.d.hidden,
+            feats: self.d.feats,
+            slot_width: 16 + n.mon + n.md + self.d.props + 1 + 8 + n.mon + n.mon,
+            members: self.members.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VpSizes {
+    pub mon_in: usize,
+    pub mon: usize,
+    pub pooled: usize,
+    pub side: usize,
+    pub head_in: usize,
+    pub head: usize,
+    pub act: usize,
+    pub hidden: usize,
+    pub feats: usize,
+    pub slot_width: usize,
+    pub members: usize,
+}
+
+impl VpSizes {
+    pub fn max(self, o: VpSizes) -> VpSizes {
+        VpSizes {
+            mon_in: self.mon_in.max(o.mon_in),
+            mon: self.mon.max(o.mon),
+            pooled: self.pooled.max(o.pooled),
+            side: self.side.max(o.side),
+            head_in: self.head_in.max(o.head_in),
+            head: self.head.max(o.head),
+            act: self.act.max(o.act),
+            hidden: self.hidden.max(o.hidden),
+            feats: self.feats.max(o.feats),
+            slot_width: self.slot_width.max(o.slot_width),
+            members: self.members.max(o.members),
+        }
+    }
+}
+
+/// Where a VP request's arrays lie in a slot's staging block (host and card alike): each of the
+/// position's eight arrays with room for VP_ITEMS rows, then the actions, their owners and their
+/// features with room for VP_ACTS rows; each at a 64-byte boundary.
+#[derive(Clone, Copy, Debug)]
+pub struct VpLayout {
+    pub pos: [usize; 8],
+    pub acts: usize,
+    pub owner: usize,
+    pub feats: usize,
+    pub total: usize,
+}
+
+pub fn vp_layout(geom: Geometry, feats: usize) -> VpLayout {
+    let row = geom.row_bytes();
+    let mut at = 0usize;
+    let mut next = |n: usize| {
+        at = (at + 63) & !63;
+        let here = at;
+        at += n;
+        here
+    };
+    let mut pos = [0usize; 8];
+    for (k, p) in pos.iter_mut().enumerate() {
+        *p = next(row[k] * VP_ITEMS);
+    }
+    let acts = next(VP_ACTS * VpNet::act_bytes());
+    let owner = next(VP_ACTS * 4);
+    let feats = next(VP_ACTS * feats.max(1) * 4);
+    let total = (at + 63) & !63;
+    VpLayout { pos, acts, owner, feats, total }
+}
+
+pub struct VpSlot {
+    stream: Arc<CudaStream>,
+    blas: CudaBlas,
+    gemm: std::cell::Cell<GemmMode>,
+    event: CudaEvent,
+    geom: Geometry,
+    pub layout: VpLayout,
+    stage_host: Pinned,
+    stage_dev: CudaSlice<u8>,
+    out_dev: CudaSlice<f64>,
+    out_host: Pinned,
+    _workspace: CudaSlice<u8>,
+    feat: CudaSlice<f32>,
+    h0: CudaSlice<f32>,
+    h1: CudaSlice<f32>,
+    pooled: CudaSlice<f32>,
+    sides: CudaSlice<f32>,
+    head_in: CudaSlice<f32>,
+    ha: CudaSlice<f32>,
+    hb: CudaSlice<f32>,
+    vlogits: CudaSlice<f32>,
+    qkv: CudaSlice<f32>,
+    att: CudaSlice<f32>,
+    hq: CudaSlice<f32>,
+    hfin: CudaSlice<f32>,
+    ctx: CudaSlice<f32>,
+    x: CudaSlice<f32>,
+    s0: CudaSlice<f32>,
+    s1: CudaSlice<f32>,
+    act_in: CudaSlice<f32>,
+    a0: CudaSlice<f32>,
+    u: CudaSlice<f32>,
+    ph: CudaSlice<f32>,
+    /// (arm's address, positions bucket, actions bucket) -> its graph.
+    graphs: HashMap<(usize, usize, usize), CudaGraph>,
+    failed: std::collections::HashSet<(usize, usize, usize)>,
+}
+
+unsafe impl Send for VpSlot {}
+
+impl VpSlot {
+    pub fn new(gpu: &Gpu, geom: Geometry, sizes: VpSizes) -> Result<VpSlot, String> {
+        if 2 * geom.m > 32 {
+            return Err("the VPQ's attention reads at most 32 Pokemon rows a position".into());
+        }
+        let e = |e: cudarc::driver::DriverError| e.to_string();
+        let stream = gpu.ctx.new_stream().map_err(e)?;
+        let blas = CudaBlas::new(stream.clone()).map_err(|e| e.to_string())?;
+        let workspace = stream.alloc_zeros::<u8>(32 << 20).map_err(e)?;
+        unsafe { bsys::cublasSetWorkspace_v2(*blas.handle(), ptr(&workspace, &stream) as *mut _, 32 << 20) }
+            .result()
+            .map_err(|e| e.to_string())?;
+        let layout = vp_layout(geom, sizes.feats);
+        let t = 2 * geom.m * VP_ITEMS;
+        let r = VP_ITEMS;
+        let a = VP_ACTS;
+        let buf = |n: usize| stream.alloc_zeros::<f32>(n.max(1)).map_err(e);
+        Ok(VpSlot {
+            event: gpu.ctx.new_event(Some(dsys::CUevent_flags::CU_EVENT_BLOCKING_SYNC)).map_err(e)?,
+            stage_host: Pinned::new(layout.total)?,
+            stage_dev: stream.alloc_zeros::<u8>(layout.total).map_err(e)?,
+            out_dev: stream.alloc_zeros::<f64>(VP_ITEMS + VP_ACTS).map_err(e)?,
+            out_host: Pinned::new((VP_ITEMS + VP_ACTS) * 8)?,
+            feat: buf(t * sizes.mon_in)?,
+            h0: buf(t * sizes.mon)?,
+            h1: buf(t * sizes.mon)?,
+            pooled: buf(2 * r * sizes.pooled)?,
+            sides: buf(2 * r * sizes.side)?,
+            head_in: buf(2 * r * sizes.head_in)?,
+            ha: buf(2 * r * sizes.head)?,
+            hb: buf(2 * r * sizes.head)?,
+            vlogits: buf(sizes.members.max(1) * r)?,
+            qkv: buf(t * 3 * sizes.mon)?,
+            att: buf(t * sizes.mon)?,
+            hq: buf(t * sizes.mon)?,
+            hfin: buf(t * sizes.mon)?,
+            ctx: buf(2 * r * sizes.act)?,
+            x: buf(2 * a * sizes.slot_width)?,
+            s0: buf(2 * a * sizes.act)?,
+            s1: buf(2 * a * sizes.act)?,
+            act_in: buf(a * (2 * sizes.act + sizes.feats))?,
+            a0: buf(a * sizes.act)?,
+            u: buf(a * sizes.act)?,
+            ph: buf(a * sizes.hidden)?,
+            graphs: HashMap::new(),
+            failed: Default::default(),
+            _workspace: workspace,
+            stream,
+            blas,
+            gemm: std::cell::Cell::new(GemmMode::Fp32),
+            geom,
+            layout,
+        })
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        self.geom
+    }
+
+    /// The pinned staging block, `n` bytes from `at`.
+    pub fn stage_mut(&mut self, at: usize, n: usize) -> Result<&mut [u8], String> {
+        if at + n > self.layout.total {
+            return Err("a VP request's arrays do not fit the slot".into());
+        }
+        Ok(self.stage_host.slice_mut(at, n))
+    }
+
+    fn p<T>(&self, s: &CudaSlice<T>) -> u64 {
+        ptr(s, &self.stream)
+    }
+
+    fn lin(&self, w: u64, x: u64, y: u64, n: usize, k: usize, rows: usize) -> Result<(), String> {
+        sgemm_nt(&self.blas, self.gemm.get(), w, x, y, n, k, rows, 0.0)
+    }
+
+    fn bln(&self, k: &Kernels, x: u64, rows: usize, n: usize, b: u64, g: u64, be: u64) -> Result<(), String> {
+        let n = n as i32;
+        let mut l = self.stream.launch_builder(&k.bias_ln_gelu);
+        l.arg(&x).arg(&b).arg(&g).arg(&be).arg(&n);
+        unsafe { l.launch(cfg(rows, 256)) }.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn bias(&self, k: &Kernels, x: u64, rows: usize, n: usize, b: u64) -> Result<(), String> {
+        let (n, total) = (n as i32, (rows * n) as i32);
+        let mut l = self.stream.launch_builder(&k.add_bias);
+        l.arg(&x).arg(&b).arg(&n).arg(&total);
+        unsafe { l.launch(cfg((total as usize).div_ceil(256).max(1), 256)) }.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Member `j`'s trunk and value head on the first `rows` positions: the Pokemon rows (`h1`),
+    /// the side vectors, the head's input (`head_in`: both orders) and the logit into
+    /// `vlogits[j * rows ..]`.
+    fn trunk(&self, k: &Kernels, net: &Net, rows: usize, j: usize) -> Result<(), String> {
+        let d = &net.dims;
+        let g = self.geom;
+        let s = &self.stream;
+        let t = 2 * g.m * rows;
+        let base = self.p(&self.stage_dev);
+        let inp: Vec<u64> = self.layout.pos.iter().map(|o| base + *o as u64).collect();
+        let (feat, h0, h1) = (self.p(&self.feat), self.p(&self.h0), self.p(&self.h1));
+        let (pooled, sides, head_in) = (self.p(&self.pooled), self.p(&self.sides), self.p(&self.head_in));
+        let (ha, hb) = (self.p(&self.ha), self.p(&self.hb));
+        let i = |v: usize| v as i32;
+        {
+            let (sd, ad, idd, md) = (i(d.sd), i(d.ad), i(d.id), i(d.md));
+            let (nsp, nab, nit, nmv) = (i(d.vocab[0]), i(d.vocab[1]), i(d.vocab[2]), i(d.vocab[3]));
+            let (wm, id_lo, n_ids, cut, mon_in) = (i(g.wm), i(d.id_lo), i(d.n_ids), i(d.mon_cut), i(d.mon_in));
+            let (es, ea, ei, em) =
+                (net.w("species.weight"), net.w("ability.weight"), net.w("item.weight"), net.w("move.weight"));
+            let mut l = s.launch_builder(&k.mon_features);
+            l.arg(&inp[0]).arg(&inp[1]).arg(&inp[2]).arg(&inp[3]).arg(&inp[4]);
+            l.arg(&es).arg(&ea).arg(&ei).arg(&em);
+            l.arg(&sd).arg(&ad).arg(&idd).arg(&md).arg(&nsp).arg(&nab).arg(&nit).arg(&nmv);
+            l.arg(&wm).arg(&id_lo).arg(&n_ids).arg(&cut).arg(&mon_in).arg(&feat);
+            unsafe { l.launch(cfg(t, 128)) }.map_err(|e| e.to_string())?;
+        }
+        self.lin(net.w("mon_mlp.0.weight"), feat, h0, d.mon, d.mon_in, t)?;
+        self.bln(k, h0, t, d.mon, net.w("mon_mlp.0.bias"), net.w("mon_mlp.1.weight"), net.w("mon_mlp.1.bias"))?;
+        self.lin(net.w("mon_mlp.3.weight"), h0, h1, d.mon, d.mon, t)?;
+        self.bln(k, h1, t, d.mon, net.w("mon_mlp.3.bias"), net.w("mon_mlp.4.weight"), net.w("mon_mlp.4.bias"))?;
+        {
+            let (m, wm, act, ws, sc, dd) = (i(g.m), i(g.wm), i(d.active), i(g.ws), i(d.side_cut), i(d.mon));
+            let mut l = s.launch_builder(&k.pool);
+            l.arg(&m).arg(&h1).arg(&inp[5]).arg(&inp[4]).arg(&wm).arg(&act).arg(&inp[6]);
+            l.arg(&ws).arg(&sc).arg(&dd).arg(&pooled);
+            unsafe { l.launch(cfg(2 * rows, 256)) }.map_err(|e| e.to_string())?;
+        }
+        self.lin(net.w("side_mlp.0.weight"), pooled, sides, d.side, d.pooled, 2 * rows)?;
+        self.bln(k, sides, 2 * rows, d.side, net.w("side_mlp.0.bias"), net.w("side_mlp.1.weight"), net.w("side_mlp.1.bias"))?;
+        {
+            let (r, sd, wf, fc) = (i(rows), i(d.side), i(g.wf), i(d.field_cut));
+            let mut l = s.launch_builder(&k.head_input);
+            l.arg(&r).arg(&sides).arg(&sd).arg(&inp[7]).arg(&wf).arg(&fc).arg(&head_in);
+            unsafe { l.launch(cfg(2 * rows, 256)) }.map_err(|e| e.to_string())?;
+        }
+        self.lin(net.w("head.0.weight"), head_in, ha, d.head, d.head_in, 2 * rows)?;
+        self.bln(k, ha, 2 * rows, d.head, net.w("head.0.bias"), net.w("head.1.weight"), net.w("head.1.bias"))?;
+        self.lin(net.w("head.4.weight"), ha, hb, d.head, d.head, 2 * rows)?;
+        self.bln(k, hb, 2 * rows, d.head, net.w("head.4.bias"), net.w("head.5.weight"), net.w("head.5.bias"))?;
+        {
+            let (r, hd) = (i(rows), i(d.head));
+            let logits = self.p(&self.vlogits) + (j * rows * 4) as u64;
+            let (w, b) = (net.w("head.8.weight"), net.w("head.8.bias"));
+            let mut l = s.launch_builder(&k.head_final);
+            l.arg(&r).arg(&hb).arg(&hd).arg(&w).arg(&b).arg(&logits);
+            unsafe { l.launch(cfg(rows, 256)) }.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The policy branch of `net` (the first member, its trunk just run) on `rows` positions
+    /// and `acts` actions: each action's logit into the output after the V's (`out[rows + n]`).
+    fn policy(&self, k: &Kernels, vp: &VpNet, rows: usize, acts: usize) -> Result<(), String> {
+        let net = &vp.members[0];
+        let (d, q) = (&net.dims, &vp.d);
+        let g = self.geom;
+        let s = &self.stream;
+        let t = 2 * g.m * rows;
+        let i = |v: usize| v as i32;
+        let base = self.p(&self.stage_dev);
+        let (acts_at, owner_at, feats_at) =
+            (base + self.layout.acts as u64, base + self.layout.owner as u64, base + self.layout.feats as u64);
+        // attention over each position's rows: hfin = attend_norm(h1 + attention(h1))
+        let (h1, qkv, att, hq, hfin) = (self.p(&self.h1), self.p(&self.qkv), self.p(&self.att), self.p(&self.hq), self.p(&self.hfin));
+        let mask = base + self.layout.pos[5] as u64;
+        self.lin(net.raw("attend.in_proj_weight"), h1, qkv, 3 * d.mon, d.mon, t)?;
+        self.bias(k, qkv, t, 3 * d.mon, net.raw("attend.in_proj_bias"))?;
+        {
+            let (tokens, heads, hd) = (i(2 * g.m), i(q.heads), i(d.mon / q.heads));
+            let mut l = s.launch_builder(&k.attend);
+            l.arg(&qkv).arg(&mask).arg(&tokens).arg(&heads).arg(&hd).arg(&att);
+            unsafe { l.launch(cfg(t, d.mon)) }.map_err(|e| e.to_string())?;
+        }
+        self.lin(net.raw("attend.out_proj.weight"), att, hq, d.mon, d.mon, t)?;
+        self.bias(k, hq, t, d.mon, net.raw("attend.out_proj.bias"))?;
+        {
+            let (gamma, beta, n) = (net.raw("attend_norm.weight"), net.raw("attend_norm.bias"), i(d.mon));
+            let mut l = s.launch_builder(&k.ln_residual);
+            l.arg(&h1).arg(&hq).arg(&gamma).arg(&beta).arg(&hfin).arg(&n);
+            unsafe { l.launch(cfg(t, 256)) }.map_err(|e| e.to_string())?;
+        }
+        // each side's context: `head_in` holds (own, other, field) of side 0 then of side 1
+        let (head_in, ctx) = (self.p(&self.head_in), self.p(&self.ctx));
+        self.lin(net.raw("context.0.weight"), head_in, ctx, q.act, d.head_in, 2 * rows)?;
+        self.bln(k, ctx, 2 * rows, q.act, net.raw("context.0.bias"), net.raw("context.1.weight"), net.raw("context.1.bias"))?;
+        let slot_width = 16 + d.mon + d.md + q.props + 1 + 8 + d.mon + d.mon;
+        let (x, s0, s1, act_in, a0, u, ph) = (
+            self.p(&self.x), self.p(&self.s0), self.p(&self.s1), self.p(&self.act_in), self.p(&self.a0), self.p(&self.u),
+            self.p(&self.ph),
+        );
+        let owners = i(2 * rows);
+        {
+            let (m, hd, md, pd, nmv) = (i(g.m), i(d.mon), i(d.md), i(q.props), i(d.vocab[3]));
+            let (kind_w, target_w, move_w) = (net.raw("kind.weight"), net.raw("target.weight"), net.w("move.weight"));
+            let props = if q.props > 0 { net.raw("move_props") } else { kind_w };
+            let mut l = s.launch_builder(&k.vp_action_input);
+            l.arg(&acts_at).arg(&owner_at).arg(&owners).arg(&hfin).arg(&m).arg(&hd).arg(&kind_w).arg(&target_w);
+            l.arg(&move_w).arg(&md).arg(&props).arg(&pd).arg(&nmv).arg(&x);
+            unsafe { l.launch(cfg(acts * 2, 256)) }.map_err(|e| e.to_string())?;
+        }
+        self.lin(net.raw("slot_mlp.0.weight"), x, s0, q.act, slot_width, acts * 2)?;
+        self.bln(k, s0, acts * 2, q.act, net.raw("slot_mlp.0.bias"), net.raw("slot_mlp.1.weight"), net.raw("slot_mlp.1.bias"))?;
+        self.lin(net.raw("slot_mlp.3.weight"), s0, s1, q.act, q.act, acts * 2)?;
+        {
+            let (bias, pos) = (net.raw("slot_mlp.3.bias"), net.raw("slot_pos.weight"));
+            let (ad, nf, positions) = (i(q.act), i(q.feats), i(rows));
+            let mut l = s.launch_builder(&k.vp_slot_sum);
+            l.arg(&s1).arg(&bias).arg(&pos).arg(&ctx).arg(&owner_at).arg(&owners).arg(&positions);
+            l.arg(&feats_at).arg(&ad).arg(&nf).arg(&act_in);
+            unsafe { l.launch(cfg(acts, 256)) }.map_err(|e| e.to_string())?;
+        }
+        self.lin(net.raw("act_mlp.0.weight"), act_in, a0, q.act, 2 * q.act + q.feats, acts)?;
+        self.bln(k, a0, acts, q.act, net.raw("act_mlp.0.bias"), net.raw("act_mlp.1.weight"), net.raw("act_mlp.1.bias"))?;
+        self.lin(net.raw("act_mlp.4.weight"), a0, u, q.act, q.act, acts)?;
+        self.bln(k, u, acts, q.act, net.raw("act_mlp.4.bias"), net.raw("act_mlp.5.weight"), net.raw("act_mlp.5.bias"))?;
+        self.lin(net.raw("policy_head.0.weight"), u, ph, q.hidden, q.act, acts)?;
+        {
+            let (n, total) = (i(q.hidden), i(acts * q.hidden));
+            let b = net.raw("policy_head.0.bias");
+            let mut l = s.launch_builder(&k.bias_gelu);
+            l.arg(&ph).arg(&b).arg(&n).arg(&total);
+            unsafe { l.launch(cfg((acts * q.hidden).div_ceil(256).max(1), 256)) }.map_err(|e| e.to_string())?;
+        }
+        {
+            let out = self.p(&self.out_dev) + (rows * 8) as u64;
+            let (hd, w, b) = (i(q.hidden), net.raw("policy_head.2.weight"), net.raw("policy_head.2.bias"));
+            let mut l = s.launch_builder(&k.row_logit);
+            l.arg(&ph).arg(&hd).arg(&w).arg(&b).arg(&out);
+            unsafe { l.launch(cfg(acts, 256)) }.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Every member's trunk, the first's policy, and the V's: the whole answer on the card.
+    fn compute(&self, k: &Kernels, vp: &VpNet, rows: usize, acts: usize) -> Result<(), String> {
+        for (j, net) in vp.members.iter().enumerate() {
+            self.trunk(k, net, rows, j)?;
+            if j == 0 {
+                self.policy(k, vp, rows, acts)?;
+            }
+        }
+        let (r, n) = (rows as i32, vp.members.len() as i32);
+        let (logits, out) = (self.p(&self.vlogits), self.p(&self.out_dev));
+        let mut l = self.stream.launch_builder(&k.finalize);
+        l.arg(&r).arg(&n).arg(&logits).arg(&out);
+        unsafe { l.launch(cfg(rows.div_ceil(256), 256)) }.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// The staged block's first `rows` positions and `acts` actions to the card.
+    fn copy_in(&self, vp: &VpNet, rows: usize, acts: usize) -> Result<(), String> {
+        let row = self.geom.row_bytes();
+        let base = self.p(&self.stage_dev);
+        let mut pieces: Vec<(usize, usize)> = (0..8).map(|k| (self.layout.pos[k], rows * row[k])).collect();
+        pieces.push((self.layout.acts, acts * VpNet::act_bytes()));
+        pieces.push((self.layout.owner, acts * 4));
+        if vp.d.feats > 0 {
+            pieces.push((self.layout.feats, acts * vp.d.feats * 4));
+        }
+        for (at, n) in pieces {
+            let src = unsafe { std::slice::from_raw_parts(self.stage_host.ptr.add(at), n) };
+            unsafe { dres::memcpy_htod_async(base + at as u64, src, self.stream.cu_stream()) }.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn copy_out(&self, n: usize) -> Result<(), String> {
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.out_host.ptr as *mut f64, n) };
+        unsafe { dres::memcpy_dtoh_async(dst, self.p(&self.out_dev), self.stream.cu_stream()) }.map_err(|e| e.to_string())
+    }
+
+    /// The answer of `items` positions and `acts` actions laid into the staging block (positions
+    /// at their rows, actions at theirs with their owners): `[V of each position (rows
+    /// padded to its bucket)][each action's logit]`, valid until the next call, and the bucket's
+    /// positions (where the logits start). With `graphs` the bucket's graph is replayed (captured
+    /// on first use); without, or where a capture fails, the same kernels run eagerly at the
+    /// bucket's shapes. A failure of the graph road comes back beside the values.
+    pub fn answer(
+        &mut self,
+        gpu: &Gpu,
+        vp: &VpNet,
+        gemm: GemmMode,
+        items: usize,
+        acts: usize,
+        graphs: bool,
+    ) -> Result<(&[f64], usize, Option<String>), String> {
+        if items == 0 || items > VP_ITEMS {
+            return Err(format!("a VP request holds 1 to {VP_ITEMS} positions, not {items}"));
+        }
+        if acts > VP_ACTS {
+            return Err(format!("a VP request holds at most {VP_ACTS} actions, not {acts}"));
+        }
+        let (rows, n) = (vp_items_bucket(items), vp_acts_bucket(acts).min(VP_ACTS));
+        self.gemm.set(gemm);
+        let k = &gpu.kernels;
+        let key = (vp as *const VpNet as usize, rows, n);
+        let mut note = None;
+        let mut done = false;
+        if graphs && !self.failed.contains(&key) && (self.graphs.contains_key(&key) || self.graphs.len() < VP_GRAPHS) {
+            if !self.graphs.contains_key(&key) {
+                match self.capture(k, vp, rows, n) {
+                    Ok(graph) => {
+                        self.graphs.insert(key, graph);
+                    }
+                    Err(why) => {
+                        if VP_CAPTURE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                            eprintln!("  a VP capture failed; that bucket runs eagerly from now on: {why}");
+                        }
+                        self.failed.insert(key);
+                        note = Some(why);
+                    }
+                }
+            }
+            if let Some(graph) = self.graphs.get(&key) {
+                graph.launch().map_err(|e| e.to_string())?;
+                done = true;
+            }
+        }
+        if !done {
+            self.copy_in(vp, rows, n)?;
+            self.compute(k, vp, rows, n)?;
+            self.copy_out(rows + n)?;
+        }
+        self.event.record(&self.stream).map_err(|e| e.to_string())?;
+        self.event.synchronize().map_err(|e| e.to_string())?;
+        Ok((unsafe { std::slice::from_raw_parts(self.out_host.ptr as *const f64, rows + n) }, rows, note))
+    }
+
+    /// One eager run (kernels loaded, cuBLAS set up), then the copies and the kernels captured.
+    fn capture(&self, k: &Kernels, vp: &VpNet, rows: usize, n: usize) -> Result<CudaGraph, String> {
+        self.compute(k, vp, rows, n)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.stream
+            .begin_capture(dsys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(|e| e.to_string())?;
+        let result = (|| {
+            self.copy_in(vp, rows, n)?;
+            self.compute(k, vp, rows, n)?;
+            self.copy_out(rows + n)
+        })();
+        let graph = self
+            .stream
+            .end_capture(dsys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+            .map_err(|e| e.to_string())?;
+        result?;
+        VP_CAPTURED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        graph.ok_or_else(|| "a VP capture came back empty".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vp_buckets_hold_their_counts() {
+        for n in 1..=VP_ITEMS {
+            let b = vp_items_bucket(n);
+            assert!(b >= n && b <= VP_ITEMS && (b == 1 || b / 2 < n), "{n} -> {b}");
+        }
+        for n in 1..=VP_ACTS {
+            let b = vp_acts_bucket(n);
+            assert!(b >= n && b <= VP_ACTS, "{n} -> {b}");
+            assert!(b - n < if n <= 1024 { 128 } else { 512 }, "{n} -> {b}");
+        }
+    }
 
     #[test]
     fn every_row_count_has_a_bucket_that_holds_it_and_is_the_smallest() {
