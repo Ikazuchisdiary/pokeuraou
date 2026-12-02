@@ -175,6 +175,8 @@ pub(super) struct Sm {
     /// Cached replacement node scores from `leaves()` for `expand_in()` so each replacement node
     /// is scored and counted once.
     replace_cache: std::collections::HashMap<u64, Vec<(Position, [Vec<Vec<SlotAction>>; 2], Vec<f32>)>>,
+    /// Whether the last `sm_sync` root LP solve succeeded.
+    solved: bool,
 }
 
 /// Information sets: the other side (the completions' side) and each completion's hidden
@@ -1094,7 +1096,7 @@ impl Read {
             self.root.children.insert((k, i, j), Vec::new());
         }
         self.root.refused.extend(refused);
-        self.root.solve();
+        sm.solved = self.root.solve();
         sm.phases.solve += clock.elapsed().as_secs_f64() * 1e6;
     }
 
@@ -1356,6 +1358,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         reveals: 0,
         replace_nodes: 0,
         replace_cache: std::collections::HashMap::new(),
+        solved: false,
     }));
     Ok(())
 }
@@ -1490,10 +1493,20 @@ pub(crate) fn sm_decide(reg: &Reg, encoder: &crate::encode::Encoder, start: &Val
     let stopped = got?;
     let root = &read.root;
     let (m, n) = (root.m(), root.n());
-    if root.eq.x.len() != m || root.eq.ys.len() != root.prices.len() {
+    if !sm.solved || root.eq.x.len() != m || root.eq.ys.len() != root.prices.len() {
         return Err(json!({ "fault": "the M-SM root has no equilibrium" }));
     }
+    if !root.eq.value.is_finite()
+        || !root.eq.x.iter().all(|v| v.is_finite())
+        || !root.eq.ys.iter().flatten().all(|v| v.is_finite())
+        || !root.prices.iter().flatten().all(|v| v.is_finite())
+    {
+        return Err(json!({ "fault": "non-finite M-SM root equilibrium or prices" }));
+    }
     let (row_regret, col_regret) = root_regrets(&root.prices, m, n, &root.w, &root.eq.x, &root.eq.ys, root.eq.value);
+    if !row_regret.iter().all(|v| v.is_finite()) || !col_regret.iter().flatten().all(|v| v.is_finite()) {
+        return Err(json!({ "fault": "non-finite M-SM root regrets" }));
+    }
     let c = &sm.tree.counts;
     let stats = json!({
         "side": root.side,

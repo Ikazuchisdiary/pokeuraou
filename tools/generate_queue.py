@@ -354,7 +354,7 @@ def main() -> None:
         runmanifest.write_manifest(out_dir, runmanifest.build_manifest(
             "generation", sys.argv,
             pool=args.pool, seed=args.seed, games=args.games,
-            value_models=[args.value] if args.value else [],
+            value_models=[args.value] if args.value else ([args.vp_model] if args.vp_model else []),
             q_models={"q": str(args.q_model)} if args.q_model else None,
             extra={"firstGame": args.first_game, "limit": args.limit,
                    "workers": args.workers, "servers": args.servers, "rest": list(extra),

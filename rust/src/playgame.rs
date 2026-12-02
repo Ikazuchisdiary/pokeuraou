@@ -441,6 +441,9 @@ fn run(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
     let mut seen: [Vec<String>; 2] = hidden.seen.clone();
     // Phase 2-B: the AIVAT terms of the game's move decisions, when asked (`aivat.rs`).
     let aivat = crate::aivat::Config::from_json(value).map_err(fault)?;
+    if aivat.is_some() && sm.is_some() {
+        return Err(fault("playGame does not combine aivat and sm".into()));
+    }
     let mut ledger = crate::aivat::Ledger::default();
 
     let mut events: Vec<Value> = Vec::new();

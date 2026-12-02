@@ -105,10 +105,12 @@ def sm_node_settings(args: Any, vp: Any) -> dict[str, Any]:  # noqa: ANN401
     run (`worker.rs` sets its address and block, and each game's ``key``)."""
     from .engine_deepen import sm_settings
 
-    full, fast = int(args.sm_full_sims), int(args.sm_fast_sims)
+    full, fast, batch = int(args.sm_full_sims), int(args.sm_fast_sims), int(args.sm_batch)
     p_full = float(args.sm_p_full)
     if not 1 <= fast <= full:
         raise SystemExit(f"--sm-fast-sims {fast} and --sm-full-sims {full}: want 1 <= fast <= full")
+    if not 1 <= batch <= fast:
+        raise SystemExit(f"--sm-batch {batch} and --sm-fast-sims {fast}: want 1 <= batch <= fast")
     if not 0.0 <= p_full <= 1.0:
         raise SystemExit(f"--sm-p-full {p_full} is not in [0, 1]")
     if args.sm_is not in ("on", "off"):
