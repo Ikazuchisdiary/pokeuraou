@@ -329,12 +329,13 @@ def main(argv: list[str] | None = None) -> None:
                     help="the cores the budget rule prices a move at and, unless --threads says "
                     "otherwise, the threads. Default: the threads on the wall clock, 1 on the "
                     "count clock (the only count priced, deepen.COSTS)")
-    ap.add_argument("--threads", type=int, default=None,
+    ap.add_argument("--threads", type=humanplay.thread_count, default=None,
                     help="threads a move spreads over (the port's cells, the deepening's cells "
                     "expanded ahead, a big game's two LPs at once). Default: --cores when given, "
                     f"else {humanplay.PLAY_THREADS} (IKA-32 stage 2; fewer on a smaller machine). "
                     "They change no move: a count-clock game is the same game at any number; "
-                    "--threads 1 turns them off")
+                    "--threads 1 turns them off; physical is the physical cores, all every "
+                    "logical core")
     ap.add_argument("--clock", default="wall", choices=humanplay.CLOCKS,
                     help="wall: stop the deepening at the budget by the clock (default); "
                     "count: spend it at measured prices, reproducible by seed")

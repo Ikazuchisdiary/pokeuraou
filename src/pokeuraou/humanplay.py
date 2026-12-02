@@ -521,6 +521,42 @@ PLAY_SELECTION_READING = "rects=8-11,confirm=2,shift=add"
 PLAY_SELECTION_SECONDS = 90.0
 
 
+#: The thread presets a tool's ``--threads`` (and a condition's ``threads=``) takes besides a
+#: count: the machine's physical cores, or all its logical ones (M-SM Milestone 1C).
+THREAD_PRESETS = ("physical", "all")
+
+
+def physical_cores() -> int:
+    """The machine's physical cores (``psutil``, a dev dependency), else half its logical ones
+    (``os.cpu_count`` counts hyper-threads), at least 1."""
+    try:
+        import psutil  # noqa: PLC0415 - optional
+
+        count = psutil.cpu_count(logical=False)
+    except Exception:  # noqa: BLE001 - absent or failing: the fallback
+        count = None
+    if not count:
+        count = (os.cpu_count() or 2) // 2
+    return max(1, int(count))
+
+
+def thread_count(spec: int | str) -> int:
+    """A thread count from ``N`` (1 or more), ``physical`` (`physical_cores`) or ``all`` (every
+    logical core, ``os.cpu_count``). For argparse's ``type=`` and a condition's ``threads=``."""
+    text = str(spec).strip().lower()
+    if text == "physical":
+        return physical_cores()
+    if text == "all":
+        return max(1, os.cpu_count() or 1)
+    try:
+        count = int(text)
+    except ValueError:
+        raise ValueError(f"threads is a count, physical or all, not {spec!r}") from None
+    if count < 1:
+        raise ValueError(f"threads must be >= 1, not {spec!r}")
+    return count
+
+
 def default_threads(cpus: int | None = None) -> int:
     """`PLAY_THREADS`, or fewer on a machine with fewer physical cores (half the logical
     ones, as ``os.cpu_count`` counts them with hyper-threading)."""
@@ -1215,6 +1251,8 @@ class Agent:
     #: M-SM's descents per batch and first width (None: `engine_deepen.SM_BATCH`, `SM_K0`).
     sm_batch: int | None = None
     sm_k0: int | None = None
+    #: M-SM's anchoring of the Q's first-play values to the leaf (None: `engine_deepen.SM_ANCHOR`).
+    sm_anchor: bool | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1912,7 +1950,7 @@ class HumanGame:
                 replace=agent.replace, knockouts=agent.knockouts, iterative=agent.iterative,
                 decided=agent.decided, child_oracle=agent.child_oracle,
                 child_cache=agent.child_cache, search=agent.search,
-                sm={"batch": agent.sm_batch, "k0": agent.sm_k0},
+                sm={"batch": agent.sm_batch, "k0": agent.sm_k0, "anchor": agent.sm_anchor},
             )
         except EquilibriumError:
             return None
@@ -2488,6 +2526,7 @@ def play(
         **({"search": agent.search} if agent.search is not None else {}),
         **({"smBatch": agent.sm_batch} if agent.sm_batch is not None else {}),
         **({"smK0": agent.sm_k0} if agent.sm_k0 is not None else {}),
+        **({"smAnchor": agent.sm_anchor} if agent.sm_anchor is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

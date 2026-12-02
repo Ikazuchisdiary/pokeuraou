@@ -166,9 +166,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "Default: their processes are ended at once (the test decided on the pairs "
                     "before them in order, so the answer is the same); a torn last line is cut "
                     "off and kept as .torn")
-    ap.add_argument("--port-threads", type=int, default=None,
+    ap.add_argument("--port-threads", type=humanplay.thread_count, default=None,
                     help="the port's cell threads in every read, whatever the conditions' threads "
-                    "(node-time runs only: their games do not depend on it; IKA-362)")
+                    "(node-time runs only: their games do not depend on it; IKA-362): a count, "
+                    "physical or all")
     ap.add_argument("--resume", action="store_true",
                     help="play more pairs in a run's --out: the same settings (bar the pairs, the "
                     "processes and the checkout's head), the SPRT going on from the pairs in, in "

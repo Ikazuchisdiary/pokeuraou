@@ -15,7 +15,7 @@
 //!   "sm": { "batch": B, "k0": 6, "widenC": 1, "widenAlpha": 0.5, "rmIters": 2, "gammaC": 1,
 //!           "gammaMax": 0.4, "gammaFloor": 0.02, "nMin": 2, "seed": s, "tau": 0.05,
 //!           "attempts": 4, "avgPower": 2,
-//!           "qWidth": 48, "qFirst": true, "oracleEvery": 4, "maxDepth": 64,
+//!           "qWidth": 48, "qFirst": true, "anchorQ": true, "oracleEvery": 4, "maxDepth": 64,
 //!           "maxNodes": 400000, "backup": "nash" | "sample", "decidedNode": 1e-6 } }
 //! { "kind": "smRun", "id": n, "ms": t?, "cells": c?, "sims": s?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool? }
@@ -28,10 +28,15 @@
 //! and `expanded` the cells resolved, `fills` the leaf requests, `steps` the batches, `depth`
 //! one more than the deepest descent; and `sm`: the simulations, evaluations, expansions,
 //! nodes, the depths reached, and `phaseUs` by M-SM's phases.
+//!
+//! **Threads** (Milestone 1C): with the port's cell pool (`par::Pool`, `--threads` /
+//! `POKEURAOU_PORT_THREADS`) a batch's turns, its expansions' legal pools, arrays and Q games,
+//! and its leaves' encodings are made on the pool's threads, each item from its own copy of its
+//! position (`Position::detached`), and taken back in the order they were asked: a read is the
+//! same tree to the bit at any thread count.
 
 use super::*;
-use crate::smnode::{self, Branches, Env, Expansion, Next, Params, Tree, Turn};
-use std::fmt::Write as _;
+use crate::smnode::{self, Branches, Env, Expansion, Next, Params, Tree, Turn, TurnAsk};
 
 /// A node's menus: the root's are the read's own (`Read::root`), a child's its two ranked lists.
 pub(super) enum Menu {
@@ -49,6 +54,15 @@ struct Phases {
     q_wait: f64,
     solve: f64,
     oracle: f64,
+    /// The batch's turns resolved (`resolve_turn`, on the pool's threads where there is one).
+    resolve: f64,
+    /// The cells' turns read on after `resolve_turn` (`turn_cut_after`: the mid-turn
+    /// replacements, each a request), and the server's share of it.
+    resume: f64,
+    resume_wait: f64,
+    /// The expansions' legal pools and Q arrays, and their Q games solved and ranked.
+    q_prep: f64,
+    q_rank: f64,
 }
 
 /// M-SM's state in a read.
@@ -62,6 +76,8 @@ pub(super) struct Sm {
     q_first: bool,
     oracle_every: u64,
     phases: Phases,
+    /// The pool the batch's work is spread over (None: one thread).
+    pool: Option<&'static crate::par::Pool>,
     /// Consecutive batches that did nothing.
     idle_run: u64,
     resolved_turns: u64,
@@ -70,31 +86,33 @@ pub(super) struct Sm {
 /// The first-play values `first[k][i][j]` this many actions per side keep at most.
 const FIRST_CAP: usize = 48;
 
-/// A hasher written to through `fmt::Write`: a position's `Debug` text hashed without
-/// building it.
-struct HashWriter(u64);
-
-impl std::fmt::Write for HashWriter {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let mut h = self.0;
-        let bytes = s.as_bytes();
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let w = u64::from_le_bytes(c.try_into().expect("8 bytes"));
-            h = (h.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-        }
-        for &b in chunks.remainder() {
-            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-        }
-        self.0 = h;
-        Ok(())
-    }
+/// The transposition table's key of a position: its structural hash (every field, nothing
+/// built; `==` settles a collision).
+fn position_key(pos: &Position) -> u64 {
+    pos.structural_hash()
 }
 
-fn position_key(pos: &Position) -> u64 {
-    let mut w = HashWriter(0xcbf2_9ce4_8422_2325);
-    let _ = write!(w, "{pos:?}");
-    w.0
+/// Leaves a batch encodes on one thread below this many (a pool's map costs more than it saves).
+const LEAF_PAR_MIN: usize = 32;
+
+/// The tree's positions lent to the pool's threads for one map (`par::Pool::map_with`).
+///
+/// A `Position` holds `Rc`s and is not `Sync`. Reading one from several threads at once is
+/// sound while nothing writes to it and no thread touches its reference counts: the tree is not
+/// touched while a map runs (the asking thread is inside it), and an item only reads its
+/// borrow to make a copy of its own (`Position::detached`), never cloning or dropping a part of
+/// it. What an item hands back is built from that copy (`par::Handoff`'s rule).
+struct Lent<T>(T);
+
+// SAFETY: see the type's documentation.
+unsafe impl<T> Sync for Lent<T> {}
+
+impl<T> Lent<T> {
+    /// The lent value. Closures call this rather than naming `.0`: a closure that names the
+    /// field captures the field alone (not `Sync`), not the wrapper.
+    fn get(&self) -> &T {
+        &self.0
+    }
 }
 
 /// The softmax of `scores / tau`.
@@ -131,6 +149,7 @@ struct Real<'a, 'r> {
     q_first: bool,
     phases: &'a mut Phases,
     resolved: &'a mut u64,
+    pool: Option<&'static crate::par::Pool>,
 }
 
 impl Real<'_, '_> {
@@ -181,10 +200,34 @@ impl Env for Real<'_, '_> {
 
     fn leaves(&mut self, states: &[&Position]) -> Result<Vec<f64>, smnode::Fault> {
         let clock = Instant::now();
-        let encoded = self.encoder.encode_positions_with(states, self.read.child_rules);
+        let rules = self.read.child_rules;
+        // The rows are the server's in the order asked, however they are cut into blocks.
+        let (encoded, rows): (Vec<crate::encode::Encoded>, Vec<usize>) = match self.pool.filter(|_| states.len() >= LEAF_PAR_MIN) {
+            None => (vec![self.encoder.encode_positions_with(states, rules)], vec![states.len()]),
+            Some(pool) => {
+                let parts = pool.threads().min(states.len());
+                let size = states.len().div_ceil(parts);
+                let cuts: Vec<(usize, usize)> =
+                    (0..states.len()).step_by(size).map(|start| (start, (start + size).min(states.len()))).collect();
+                let reg = self.reg;
+                let lent = Lent(states);
+                let blocks = pool.map_with(
+                    cuts.len(),
+                    || ThreadEncoder::of(reg),
+                    |own, c| {
+                        let (start, stop) = cuts[c];
+                        let copies: Vec<Position> = lent.get()[start..stop].iter().map(|p| p.detached()).collect();
+                        let refs: Vec<&Position> = copies.iter().collect();
+                        own.get().encode_positions_with(&refs, rules)
+                    },
+                );
+                (blocks, cuts.iter().map(|(a, b)| b - a).collect())
+            }
+        };
         self.phases.encode += clock.elapsed().as_secs_f64() * 1e6;
         let mut stats = crate::served::Stats::default();
-        let batch = crate::served::begin(self.leaf_server, &self.encoder.widths, &[&encoded], &[states.len()], &mut stats)
+        let blocks: Vec<&crate::encode::Encoded> = encoded.iter().collect();
+        let batch = crate::served::begin(self.leaf_server, &self.encoder.widths, &blocks, &rows, &mut stats)
             .map_err(crate::beliefnode::server_failed)?;
         let values = crate::served::finish(self.leaf_server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
         let wait = stats.wait_ns as f64 / 1e3;
@@ -197,17 +240,39 @@ impl Env for Real<'_, '_> {
     }
 
     fn expand(&mut self, states: &[&Position]) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
-        let (ranked, stats) = crate::qmenus::ranked_of(
-            self.reg,
-            self.encoder,
-            states,
-            self.q_width,
-            self.q_server,
-            self.read.rules,
-            self.read.properties,
-            EPS,
-            Q_CHUNK,
-        )?;
+        let clock = Instant::now();
+        let (reg, rules, properties, width) = (self.reg, self.read.rules, self.read.properties, self.q_width);
+        let pool = self.pool.filter(|_| states.len() > 1);
+        let preps: Vec<Result<crate::qmenus::RankPrep, String>> = match pool {
+            None => states.iter().map(|s| crate::qmenus::rank_prep(reg, self.encoder, rules, s, properties)).collect(),
+            Some(pool) => {
+                let lent = Lent(states);
+                pool.map_with(
+                    states.len(),
+                    || ThreadEncoder::of(reg),
+                    |own, i| {
+                        let copy = lent.get()[i].detached();
+                        crate::qmenus::rank_prep(reg, own.get(), rules, &copy, properties)
+                    },
+                )
+            }
+        };
+        let preps: Vec<crate::qmenus::RankPrep> =
+            preps.into_iter().collect::<Result<_, _>>().map_err(|e| json!({ "invalid": e }))?;
+        self.phases.q_prep += clock.elapsed().as_secs_f64() * 1e6;
+        let mut stats = crate::served::Stats::default();
+        let matrices = crate::qmenus::rank_ask(self.q_server, &preps, Q_CHUNK, &mut stats)?;
+        crate::qmenus::MENUS.fetch_add(states.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let clock = Instant::now();
+        let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool {
+            None => preps.iter().zip(&matrices).map(|(p, q)| q.as_ref().map(|q| crate::qmenus::rank_finish(p, q, width, EPS))).collect(),
+            Some(pool) => pool.map_with(
+                preps.len(),
+                || (),
+                |_, i| matrices[i].as_ref().map(|q| crate::qmenus::rank_finish(&preps[i], q, width, EPS)),
+            ),
+        };
+        self.phases.q_rank += clock.elapsed().as_secs_f64() * 1e6;
         let wait = stats.wait_ns as f64 / 1e3;
         self.phases.q_wait += wait;
         self.read.wait_us += wait;
@@ -221,60 +286,95 @@ impl Env for Real<'_, '_> {
                 let [rows, cols] = r.menus;
                 let n = [rows.len(), cols.len()];
                 let prior = [softmax(&r.scores[0], self.tau), softmax(&r.scores[1], self.tau)];
-                let (first_dims, first) = if self.q_first {
+                let (first_dims, first, value) = if self.q_first {
                     let dims = [n[0].min(FIRST_CAP), n[1].min(FIRST_CAP)];
                     let first = (0..dims[0]).flat_map(|i| (0..dims[1]).map(move |j| (i, j))).map(|(i, j)| r.q[i * n[1] + j] as f32).collect();
-                    (dims, first)
+                    (dims, first, r.value)
                 } else {
-                    ([0, 0], Vec::new())
+                    ([0, 0], Vec::new(), None)
                 };
-                Some(Expansion { menu: Menu::Child { rows, cols }, n, prior, first_dims, first })
+                Some(Expansion { menu: Menu::Child { rows, cols }, n, prior, first_dims, first, value })
             })
             .collect())
     }
 
-    fn turn(
-        &mut self,
-        s: &Position,
-        menu: &Menu,
-        depth: usize,
-        k: usize,
-        a: usize,
-        b: usize,
-    ) -> Result<Turn<Position, Box<Held>>, smnode::Fault> {
-        let (pos, pair, target) = match menu {
-            Menu::Root => (self.read.root.comps[k].clone(), self.read.root.pair(a, b), Target::Root((k, a, b))),
-            Menu::Child { rows, cols } => (s.clone(), [rows[a].clone(), cols[b].clone()], Target::Node(0, (a, b))),
+    fn turns(&mut self, asks: &[TurnAsk<'_, Position, Menu>]) -> Result<Vec<Turn<Position, Box<Held>>>, smnode::Fault> {
+        let clock = Instant::now();
+        let (reg, budget) = (self.reg, self.read.budget);
+        let targets: Vec<Target> = asks
+            .iter()
+            .map(|q| match q.menu {
+                Menu::Root => Target::Root((q.k, q.a, q.b)),
+                Menu::Child { .. } => Target::Node(0, (q.a, q.b)),
+            })
+            .collect();
+        let results: Vec<Result<crate::resolve::TurnResult<'_>, String>> = {
+            let read = &*self.read;
+            // Each cell's position (a root cell's is its completion's) and its two actions.
+            let places: Vec<(&Position, [Vec<SlotAction>; 2])> = asks
+                .iter()
+                .map(|q| match q.menu {
+                    Menu::Root => {
+                        let pair = read.root.pair(q.a, q.b);
+                        (&read.root.comps[q.k], [slot_actions(&pair[0]), slot_actions(&pair[1])])
+                    }
+                    Menu::Child { rows, cols } => (q.state, [slot_actions(&rows[q.a]), slot_actions(&cols[q.b])]),
+                })
+                .collect();
+            match self.pool.filter(|_| places.len() > 1) {
+                None => places.iter().map(|(pos, actions)| resolve_turn(reg, pos, actions, budget)).collect(),
+                Some(pool) => {
+                    let lent = Lent(&places);
+                    pool.map_with(places.len(), HashMap::<usize, Position>::new, |copies, i| {
+                        let (pos, actions) = &lent.get()[i];
+                        // A thread copies each position once a map (a node's cells share it).
+                        let own = copies.entry(*pos as *const Position as usize).or_insert_with(|| pos.detached());
+                        resolve_turn(reg, own, actions, budget)
+                    })
+                }
+            }
         };
-        let prep = Prep {
-            target,
-            level: depth,
-            branches: None,
-            notes: Vec::new(),
-            replace_cells: 0,
-            live: 0,
-            owed: 0,
-            replaced: 0,
-            resumed: 0,
-            fault: None,
-        };
-        let (prep, cut) = self.read.turn_cut(self.reg, self.encoder, &pos, &pair, prep);
-        if let Some(fault) = prep.fault {
-            return Err(fault);
+        self.phases.resolve += clock.elapsed().as_secs_f64() * 1e6;
+        let mut out = Vec::with_capacity(asks.len());
+        for ((q, target), result) in asks.iter().zip(targets).zip(results) {
+            let depth = q.depth;
+            let prep = Prep {
+                target,
+                level: depth,
+                branches: None,
+                notes: Vec::new(),
+                replace_cells: 0,
+                live: 0,
+                owed: 0,
+                replaced: 0,
+                resumed: 0,
+                fault: None,
+            };
+            let (clock, waited) = (Instant::now(), self.read.wait_us);
+            let (prep, cut) = self.read.turn_cut_after(self.reg, self.encoder, result, prep);
+            self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
+            self.phases.resume_wait += self.read.wait_us - waited;
+            if let Some(fault) = prep.fault {
+                return Err(fault);
+            }
+            let Some(mut branches) = cut else {
+                out.push(Turn::Ready(self.close(prep, depth)?));
+                continue;
+            };
+            if !self.read.replace {
+                out.push(Turn::Ready(self.close(Read::turn_close(prep, branches), depth)?));
+                continue;
+            }
+            if branches.iter().any(|(_, b)| !b.ended && owes(b)) {
+                out.push(Turn::Pending(Box::new(Held { prep, branches, depth })));
+                continue;
+            }
+            // `turn_replace`'s order with nothing to replace: its stack's, sorted (ties reversed).
+            branches.reverse();
+            branches.sort_by(|a, b| b.0.total_cmp(&a.0));
+            out.push(Turn::Ready(self.close(Read::turn_close(prep, branches), depth)?));
         }
-        let Some(mut branches) = cut else {
-            return Ok(Turn::Ready(self.close(prep, depth)?));
-        };
-        if !self.read.replace {
-            return Ok(Turn::Ready(self.close(Read::turn_close(prep, branches), depth)?));
-        }
-        if branches.iter().any(|(_, b)| !b.ended && owes(b)) {
-            return Ok(Turn::Pending(Box::new(Held { prep, branches, depth })));
-        }
-        // `turn_replace`'s order with nothing to replace: its stack's, sorted (ties reversed).
-        branches.reverse();
-        branches.sort_by(|a, b| b.0.total_cmp(&a.0));
-        Ok(Turn::Ready(self.close(Read::turn_close(prep, branches), depth)?))
+        Ok(out)
     }
 
     /// The batch's cells whose branches owe replacements (`turn_replace`'s loop, batched): each
@@ -397,6 +497,10 @@ fn params_of(value: &Value) -> Result<(Params, usize, f64, bool, u64), String> {
         decided: number("decidedNode", d.decided)?,
         max_depth: count("maxDepth", d.max_depth)?,
         max_nodes: count("maxNodes", d.max_nodes)?.max(2),
+        anchor: match value.get("anchorQ").filter(|v| !v.is_null()) {
+            None => d.anchor,
+            Some(v) => v.as_bool().ok_or("sm's anchorQ is not a flag")?,
+        },
     };
     if !(0.0..=1.0).contains(&params.gamma_max) || params.gamma_floor < 0.0 || params.gamma_floor > params.gamma_max {
         return Err("sm wants 0 <= gammaFloor <= gammaMax <= 1".into());
@@ -506,6 +610,7 @@ impl Read {
                     q_first: sm.q_first,
                     phases: &mut sm.phases,
                     resolved: &mut sm.resolved_turns,
+                    pool: sm.pool,
                 };
                 sm.tree.batch(&mut env)?
             };
@@ -549,6 +654,11 @@ impl Read {
             "backup": clock.backup,
             "solve": p.solve,
             "oracle": p.oracle,
+            "resolve": p.resolve,
+            "resume": p.resume,
+            "resumeWait": p.resume_wait,
+            "qPrep": p.q_prep,
+            "qRank": p.q_rank,
         });
         let root = t.root();
         out["sm"] = json!({
@@ -573,6 +683,14 @@ impl Read {
             "k0": t.params.k0,
             "rmIters": t.params.rm_iters,
             "seed": t.params.seed,
+            "threads": sm.pool.map_or(1, |p| p.threads()),
+            "anchorQ": t.params.anchor,
+            "anchored": c.anchored,
+            "anchorMean": if c.anchored > 0 { c.anchor_sum / c.anchored as f64 } else { 0.0 },
+            "anchorAbsMean": if c.anchored > 0 { c.anchor_abs / c.anchored as f64 } else { 0.0 },
+            "anchorValues": c.anchor_values,
+            "anchorClamped": c.anchor_clamped,
+            "waits": c.waits,
             "rootValue": root.avg_value(),
             "rootX": root.avg_x(),
         });
@@ -594,6 +712,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         prior: [vec![1.0 / m as f64; m], vec![1.0 / n as f64; n]],
         first_dims: [m, n],
         first: read.root_own(),
+        value: None,
     };
     debug_assert_eq!(exp.first.len(), kn * m * n);
     let state = read.root.comps[0].clone();
@@ -607,6 +726,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         q_first,
         oracle_every,
         phases: Phases::default(),
+        pool: crate::par::Pool::global(),
         idle_run: 0,
         resolved_turns: 0,
     }));
@@ -670,4 +790,69 @@ pub(super) fn first_snapshot(read: &mut Read) -> Value {
     let out = read.sm_snapshot(&sm, true);
     read.sm = Some(sm);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Milestone 1A's key: the `Debug` text hashed as it is written (for the timing below).
+    struct DebugHash(u64);
+
+    impl std::fmt::Write for DebugHash {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let mut h = self.0;
+            let mut chunks = s.as_bytes().chunks_exact(8);
+            for c in &mut chunks {
+                let w = u64::from_le_bytes(c.try_into().expect("8 bytes"));
+                h = (h.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+            }
+            for &b in chunks.remainder() {
+                h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+            }
+            self.0 = h;
+            Ok(())
+        }
+    }
+
+    /// The transposition key's cost on recorded positions, Milestone 1A's `Debug` text against
+    /// the structural hash, and a copy for a batch thread (`detached`) against the wire's round
+    /// trip. `SM_KEY_BENCH=<positions.jsonl> cargo test --release key_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn key_cost() {
+        use std::fmt::Write as _;
+        let Ok(path) = std::env::var("SM_KEY_BENCH") else { return };
+        let text = std::fs::read_to_string(path).unwrap();
+        let positions: Vec<Position> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|e| e["turn"].as_i64().unwrap_or(0) >= 2)
+            .take(2000)
+            .map(|e| Position::from_json(&e["position"]))
+            .collect();
+        let n = positions.len();
+        let reps = 20;
+        let time = |f: &dyn Fn(&Position) -> u64| {
+            let clock = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..reps {
+                for p in &positions {
+                    acc = acc.wrapping_add(f(p));
+                }
+            }
+            std::hint::black_box(acc);
+            clock.elapsed().as_secs_f64() * 1e9 / (reps * n) as f64
+        };
+        let debug = time(&|p| {
+            let mut w = DebugHash(0xcbf2_9ce4_8422_2325);
+            let _ = write!(w, "{p:?}");
+            w.0
+        });
+        let structural = time(&|p| p.structural_hash());
+        let detached = time(&|p| p.detached().turn as u64);
+        let wire = time(&|p| Position::from_json(&p.to_json()).turn as u64);
+        eprintln!("{n} positions: debug key {debug:.0} ns, structural key {structural:.0} ns ({:.1}x), detached copy {detached:.0} ns, wire round trip {wire:.0} ns", debug / structural);
+    }
 }

@@ -151,13 +151,19 @@ SM_BATCH = 16
 #: M-SM's progressive widening starts each side at this many actions (Milestone 0: the Q's
 #: policy is weaker than q-mc6 at 4 and level from 8).
 SM_K0 = 6
+#: M-SM anchors an expansion's first-play values (the Q's matrix) to the node's leaf: shifted
+#: by the leaf less the Q game's value, clamped to [0, 1] (Milestone 1C).
+SM_ANCHOR = True
 
 
-def sm_settings(batch: int | None = None, k0: int | None = None, **more: Any) -> dict[str, Any]:  # noqa: ANN401
-    """`smStart`'s ``sm`` settings: the batch and k0 (None: `SM_BATCH`, `SM_K0`) and any of
-    `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
+def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | None = None,
+                **more: Any) -> dict[str, Any]:  # noqa: ANN401
+    """`smStart`'s ``sm`` settings: the batch, k0 and the anchoring (None: `SM_BATCH`, `SM_K0`,
+    `SM_ANCHOR`) and any of `rust/src/smmcts.rs`' other keys given by name (``seed``,
+    ``rmIters``, ``tau``, ...)."""
     out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
-                           "k0": int(SM_K0 if k0 is None else k0)}
+                           "k0": int(SM_K0 if k0 is None else k0),
+                           "anchorQ": bool(SM_ANCHOR if anchor is None else anchor)}
     out.update({k: v for k, v in more.items() if v is not None})
     return out
 
@@ -555,5 +561,5 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 
 
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
-           "SLICE_MS", "SM_BATCH", "SM_K0", "Answer", "ChildOracle", "ChildOracleSetting",
+           "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_K0", "Answer", "ChildOracle", "ChildOracleSetting",
            "child_oracle_label", "child_settings", "deepen_move", "sm_settings"]

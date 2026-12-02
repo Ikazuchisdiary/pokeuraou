@@ -1467,10 +1467,23 @@ impl Read {
         encoder: &crate::encode::Encoder,
         pos: &Position,
         pair: &[SideAct; 2],
-        mut prep: Prep,
+        prep: Prep,
     ) -> (Prep, Option<Vec<(f64, Position)>>) {
         let actions = [slot_actions(&pair[0]), slot_actions(&pair[1])];
-        let result = match resolve_turn(reg, &pos, &actions, self.budget) {
+        let result = resolve_turn(reg, pos, &actions, self.budget);
+        self.turn_cut_after(reg, encoder, result, prep)
+    }
+
+    /// `turn_cut` on its turn already resolved (M-SM resolves a batch's turns on its threads,
+    /// `smmcts.rs`).
+    fn turn_cut_after(
+        &mut self,
+        reg: &Reg,
+        encoder: &crate::encode::Encoder,
+        result: Result<crate::resolve::TurnResult<'_>, String>,
+        mut prep: Prep,
+    ) -> (Prep, Option<Vec<(f64, Position)>>) {
+        let result = match result {
             Ok(result) => result,
             Err(reason) => {
                 prep.notes.push(format!("the port refused a deepened cell's turn: {reason}"));

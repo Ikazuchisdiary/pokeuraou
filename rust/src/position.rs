@@ -811,3 +811,475 @@ impl Position {
         Some(Rc::make_mut(shared))
     }
 }
+
+// ---------------------------------------------------------------------------
+// M-SM (Milestone 1C): a copy for another thread, and a structural hash
+// ---------------------------------------------------------------------------
+
+/// A blob of its own: the same map in a new `Rc` (`src`'s count is not touched).
+fn detached_blob(src: &Blob) -> Blob {
+    if src.is_empty() {
+        empty_blob()
+    } else {
+        Rc::new((**src).clone())
+    }
+}
+
+impl Effect {
+    fn detached(&self) -> Effect {
+        Effect {
+            id: self.id,
+            duration: self.duration,
+            layers: self.layers,
+            counter: self.counter,
+            source_slot: self.source_slot,
+            move_id: self.move_id,
+            extra: detached_blob(&self.extra),
+        }
+    }
+}
+
+impl Pokemon {
+    fn detached(&self) -> Pokemon {
+        Pokemon {
+            slot: self.slot,
+            species: self.species,
+            base_species: self.base_species,
+            types: self.types,
+            ability: self.ability,
+            nature: self.nature,
+            moves: self.moves,
+            hp: self.hp,
+            maxhp: self.maxhp,
+            level: self.level,
+            gender: self.gender,
+            item: self.item,
+            base_item: self.base_item,
+            sp: self.sp,
+            fainted: self.fainted,
+            status: self.status,
+            status_duration: self.status_duration,
+            status_counter: self.status_counter,
+            boosts: self.boosts,
+            volatiles: self.volatiles.iter().map(Effect::detached).collect(),
+            unmodelled_volatiles: self.unmodelled_volatiles.clone(),
+            is_mega: self.is_mega,
+            active_index: self.active_index,
+            trapped: self.trapped,
+            newly_switched: self.newly_switched,
+            last_move: self.last_move,
+            locked_move: self.locked_move,
+            move_last_turn_failed: self.move_last_turn_failed,
+            times_attacked: self.times_attacked,
+            active_move_actions: self.active_move_actions,
+            ability_state: detached_blob(&self.ability_state),
+            stats_override: self.stats_override,
+            transformed: self.transformed,
+            transform_base: self.transform_base.clone(),
+        }
+    }
+}
+
+impl Side {
+    fn detached(&self) -> Side {
+        Side {
+            id: Rc::from(&*self.id),
+            name: Rc::from(&*self.name),
+            active: Shared::new((*self.active).clone()),
+            pokemon: Shared::new(self.pokemon.iter().map(|m| Rc::new(m.detached())).collect()),
+            side_conditions: Shared::new(self.side_conditions.iter().map(Effect::detached).collect()),
+            slot_conditions: Shared::new(
+                self.slot_conditions.iter().map(|g| g.iter().map(Effect::detached).collect()).collect(),
+            ),
+            mega_used: self.mega_used,
+            mega_capable_slots: Shared::new((*self.mega_capable_slots).clone()),
+        }
+    }
+}
+
+/// A word hasher for `Position::structural_hash` (FxHash over whole words).
+type Words = crate::bind::WordHasher;
+
+fn hash_id(h: &mut Words, id: Id) {
+    for w in id.words() {
+        std::hash::Hasher::write_u64(h, w);
+    }
+}
+
+fn hash_opt_id(h: &mut Words, id: Option<Id>) {
+    match id {
+        None => std::hash::Hasher::write_u64(h, u64::MAX),
+        Some(id) => hash_id(h, id),
+    }
+}
+
+fn hash_i64(h: &mut Words, v: i64) {
+    std::hash::Hasher::write_u64(h, v as u64);
+}
+
+fn hash_opt_i64(h: &mut Words, v: Option<i64>) {
+    match v {
+        None => std::hash::Hasher::write_u64(h, 0x9e37_79b9_7f4a_7c15),
+        Some(v) => {
+            std::hash::Hasher::write_u64(h, 1);
+            hash_i64(h, v);
+        }
+    }
+}
+
+fn hash_str(h: &mut Words, s: &str) {
+    std::hash::Hasher::write_u64(h, s.len() as u64);
+    std::hash::Hasher::write(h, s.as_bytes());
+}
+
+/// A JSON value's hash; a map's entries summed, so two maps equal in another key order hash
+/// alike (`==` on them ignores the order too).
+fn value_hash(v: &Value) -> u64 {
+    let mut h = Words::default();
+    match v {
+        Value::Null => std::hash::Hasher::write_u64(&mut h, 1),
+        Value::Bool(b) => std::hash::Hasher::write_u64(&mut h, 2 + *b as u64),
+        Value::Number(n) => {
+            std::hash::Hasher::write_u64(&mut h, 4);
+            match (n.as_i64(), n.as_u64(), n.as_f64()) {
+                (Some(i), _, _) => hash_i64(&mut h, i),
+                (None, Some(u), _) => std::hash::Hasher::write_u64(&mut h, u),
+                (None, None, Some(f)) => std::hash::Hasher::write_u64(&mut h, f.to_bits()),
+                _ => {}
+            }
+        }
+        Value::String(s) => {
+            std::hash::Hasher::write_u64(&mut h, 5);
+            hash_str(&mut h, s);
+        }
+        Value::Array(a) => {
+            std::hash::Hasher::write_u64(&mut h, 6);
+            for x in a {
+                std::hash::Hasher::write_u64(&mut h, value_hash(x));
+            }
+        }
+        Value::Object(m) => {
+            std::hash::Hasher::write_u64(&mut h, 7);
+            std::hash::Hasher::write_u64(&mut h, map_hash(m));
+        }
+    }
+    std::hash::Hasher::finish(&h)
+}
+
+fn map_hash(m: &Map<String, Value>) -> u64 {
+    let mut sum = m.len() as u64;
+    for (k, v) in m {
+        let mut h = Words::default();
+        hash_str(&mut h, k);
+        std::hash::Hasher::write_u64(&mut h, value_hash(v));
+        sum = sum.wrapping_add(std::hash::Hasher::finish(&h));
+    }
+    sum
+}
+
+fn hash_blob(h: &mut Words, b: &Blob) {
+    if b.is_empty() {
+        std::hash::Hasher::write_u64(h, 0);
+    } else {
+        std::hash::Hasher::write_u64(h, map_hash(b));
+    }
+}
+
+fn hash_effect(h: &mut Words, e: &Effect) {
+    hash_id(h, e.id);
+    hash_opt_i64(h, e.duration);
+    hash_opt_i64(h, e.layers);
+    hash_opt_i64(h, e.counter);
+    hash_opt_id(h, e.source_slot);
+    hash_opt_id(h, e.move_id);
+    hash_blob(h, &e.extra);
+}
+
+fn hash_effects(h: &mut Words, list: &[Effect]) {
+    std::hash::Hasher::write_u64(h, list.len() as u64);
+    for e in list {
+        hash_effect(h, e);
+    }
+}
+
+fn hash_moves(h: &mut Words, moves: &Moves) {
+    std::hash::Hasher::write_u64(h, moves.len() as u64);
+    for m in moves.iter() {
+        hash_id(h, m.id);
+        hash_i64(h, m.pp);
+        hash_i64(h, m.maxpp);
+        std::hash::Hasher::write_u64(h, m.disabled as u64 | (m.used as u64) << 1);
+    }
+}
+
+fn hash_stats(h: &mut Words, s: Option<[i64; 6]>) {
+    match s {
+        None => std::hash::Hasher::write_u64(h, u64::MAX - 1),
+        Some(s) => s.iter().for_each(|v| hash_i64(h, *v)),
+    }
+}
+
+fn hash_pokemon(h: &mut Words, p: &Pokemon) {
+    std::hash::Hasher::write_u64(h, p.slot as u64);
+    hash_id(h, p.species);
+    hash_id(h, p.base_species);
+    std::hash::Hasher::write_u64(h, p.types.as_slice().len() as u64);
+    for t in p.types.as_slice() {
+        hash_id(h, *t);
+    }
+    hash_id(h, p.ability);
+    hash_id(h, p.nature);
+    hash_moves(h, &p.moves);
+    hash_i64(h, p.hp);
+    hash_i64(h, p.maxhp);
+    hash_i64(h, p.level);
+    hash_id(h, p.gender);
+    hash_opt_id(h, p.item);
+    hash_opt_id(h, p.base_item);
+    hash_stats(h, p.sp);
+    hash_opt_id(h, p.status);
+    hash_opt_i64(h, p.status_duration);
+    hash_opt_i64(h, p.status_counter);
+    let mut boosts = 0u64;
+    for (i, b) in p.boosts.iter().enumerate() {
+        boosts |= (*b as u8 as u64) << (8 * i);
+    }
+    std::hash::Hasher::write_u64(h, boosts);
+    hash_effects(h, &p.volatiles);
+    std::hash::Hasher::write_u64(h, p.unmodelled_volatiles.len() as u64);
+    for v in &p.unmodelled_volatiles {
+        hash_id(h, *v);
+    }
+    let flags = p.fainted as u64
+        | (p.is_mega as u64) << 1
+        | (p.trapped as u64) << 2
+        | (p.newly_switched as u64) << 3
+        | (p.move_last_turn_failed as u64) << 4
+        | (p.transformed as u64) << 5;
+    std::hash::Hasher::write_u64(h, flags);
+    std::hash::Hasher::write_u64(h, p.active_index.map_or(u64::MAX, |i| i as u64));
+    hash_opt_id(h, p.last_move);
+    hash_opt_id(h, p.locked_move);
+    hash_i64(h, p.times_attacked);
+    hash_i64(h, p.active_move_actions);
+    hash_blob(h, &p.ability_state);
+    hash_stats(h, p.stats_override);
+    match p.transform_base.as_deref() {
+        None => std::hash::Hasher::write_u64(h, 0),
+        Some(base) => {
+            std::hash::Hasher::write_u64(h, 1);
+            hash_id(h, base.ability);
+            hash_moves(h, &base.moves);
+        }
+    }
+}
+
+fn hash_side(h: &mut Words, s: &Side) {
+    hash_str(h, &s.id);
+    hash_str(h, &s.name);
+    std::hash::Hasher::write_u64(h, s.active.len() as u64);
+    for a in s.active.iter() {
+        std::hash::Hasher::write_u64(h, a.map_or(u64::MAX, |i| i as u64));
+    }
+    std::hash::Hasher::write_u64(h, s.pokemon.len() as u64);
+    for p in s.pokemon.iter() {
+        hash_pokemon(h, p);
+    }
+    hash_effects(h, &s.side_conditions);
+    std::hash::Hasher::write_u64(h, s.slot_conditions.len() as u64);
+    for g in s.slot_conditions.iter() {
+        hash_effects(h, g);
+    }
+    std::hash::Hasher::write_u64(h, s.mega_used as u64);
+    std::hash::Hasher::write_u64(h, s.mega_capable_slots.len() as u64);
+    for slot in s.mega_capable_slots.iter() {
+        std::hash::Hasher::write_u64(h, *slot as u64);
+    }
+}
+
+impl Position {
+    /// A copy that shares no `Rc` with `self` (a new graph of its own), made by reading `self`
+    /// alone: no reference count of `self`'s is touched, so another thread may make one while
+    /// nothing writes to `self` (M-SM's batch threads, `smmcts.rs`). `==` to `self`.
+    pub fn detached(&self) -> Position {
+        Position {
+            format: Rc::from(&*self.format),
+            sides: [self.sides[0].detached(), self.sides[1].detached()],
+            turn: self.turn,
+            field: Field {
+                weather: self.field.weather,
+                weather_duration: self.field.weather_duration,
+                terrain: self.field.terrain,
+                terrain_duration: self.field.terrain_duration,
+                pseudo_weather: Shared::new(self.field.pseudo_weather.iter().map(Effect::detached).collect()),
+            },
+            request_state: Rc::from(&*self.request_state),
+            ended: self.ended,
+            winner: self.winner.as_deref().map(Rc::from),
+        }
+    }
+
+    /// A hash of every field, written word by word (no text built, nothing allocated but a
+    /// non-empty blob's entries): equal positions hash alike. M-SM's transposition table keys
+    /// on it and settles a collision with `==`.
+    pub fn structural_hash(&self) -> u64 {
+        let mut h = Words::default();
+        hash_str(&mut h, &self.format);
+        for s in &self.sides {
+            hash_side(&mut h, s);
+        }
+        hash_i64(&mut h, self.turn);
+        let f = &self.field;
+        hash_opt_id(&mut h, f.weather);
+        hash_opt_i64(&mut h, f.weather_duration);
+        hash_opt_id(&mut h, f.terrain);
+        hash_opt_i64(&mut h, f.terrain_duration);
+        hash_effects(&mut h, &f.pseudo_weather);
+        hash_str(&mut h, &self.request_state);
+        std::hash::Hasher::write_u64(&mut h, self.ended as u64);
+        match self.winner.as_deref() {
+            None => std::hash::Hasher::write_u64(&mut h, 0),
+            Some(w) => hash_str(&mut h, w),
+        }
+        std::hash::Hasher::finish(&h)
+    }
+}
+
+#[cfg(test)]
+mod structural_tests {
+    use super::*;
+
+    fn mon(slot: usize, species: &str, active: Option<usize>) -> Value {
+        json!({
+            "slot": slot, "species": species, "types": ["water"], "ability": "intimidate",
+            "item": "sitrusberry", "nature": "Adamant", "hp": 120, "maxhp": 150, "level": 50,
+            "moves": [{ "id": "protect", "pp": 16, "maxpp": 16 }, { "id": "surf", "pp": 24, "maxpp": 24 }],
+            "boosts": { "atk": 1 }, "status": null, "activeIndex": active,
+            "volatiles": [{ "id": "substitute", "duration": 3, "extra": { "hp": 37 } }],
+            "abilityState": { "seen": true },
+        })
+    }
+
+    fn sample() -> Position {
+        let side = |id: &str| {
+            json!({
+                "id": id, "active": [0, 1],
+                "pokemon": [mon(0, "a", Some(0)), mon(1, "b", Some(1)), mon(2, "c", None)],
+                "sideConditions": [{ "id": "tailwind", "duration": 2 }],
+                "slotConditions": [[], [{ "id": "wish", "duration": 1, "extra": { "hp": 50 } }]],
+                "megaUsed": false, "megaCapableSlots": [1],
+            })
+        };
+        Position::from_json(&json!({
+            "format": "f", "turn": 4, "sides": [side("p1"), side("p2")],
+            "field": { "weather": "raindance", "weatherDuration": 3, "terrain": null,
+                       "pseudoWeather": [{ "id": "trickroom", "duration": 2 }] },
+        }))
+    }
+
+    fn mon_mut(p: &mut Position, side: usize, k: usize) -> &mut Pokemon {
+        Rc::make_mut(&mut p.sides[side].pokemon[k])
+    }
+
+    #[test]
+    fn a_detached_copy_is_equal_and_shares_nothing() {
+        let p = sample();
+        let before = Rc::strong_count(&p.sides[0].pokemon[0]);
+        let q = p.detached();
+        assert_eq!(Rc::strong_count(&p.sides[0].pokemon[0]), before, "the source's counts were touched");
+        assert!(p == q);
+        assert_eq!(p.structural_hash(), q.structural_hash());
+        assert!(!Rc::ptr_eq(&p.sides[0].pokemon[0], &q.sides[0].pokemon[0]));
+        assert!(!Rc::ptr_eq(&p.sides[0].pokemon[0].ability_state, &q.sides[0].pokemon[0].ability_state));
+        assert!(!Rc::ptr_eq(&p.sides[1].pokemon[1].volatiles[0].extra, &q.sides[1].pokemon[1].volatiles[0].extra));
+        // A clone (shared Rcs) hashes alike too: the hash reads values, not addresses.
+        assert_eq!(p.clone().structural_hash(), p.structural_hash());
+    }
+
+    /// Each field a turn can change moves the hash (and `==`): no two positions that differ in
+    /// one are read as one node.
+    #[test]
+    fn every_field_moves_the_structural_hash() {
+        type Edit = fn(&mut Position);
+        let edits: Vec<(&str, Edit)> = vec![
+            ("hp", |p| mon_mut(p, 0, 0).hp -= 1),
+            ("maxhp", |p| mon_mut(p, 0, 0).maxhp += 1),
+            ("status", |p| mon_mut(p, 1, 0).status = Some(Id::new("par"))),
+            ("statusDuration", |p| mon_mut(p, 1, 0).status_duration = Some(2)),
+            ("statusCounter", |p| mon_mut(p, 1, 0).status_counter = Some(1)),
+            ("boost", |p| mon_mut(p, 0, 1).boosts[4] = -1),
+            ("boost sign", |p| mon_mut(p, 0, 0).boosts[0] = -1),
+            ("volatile added", |p| mon_mut(p, 0, 0).volatiles.push(Effect::new(Id::new("taunt")))),
+            ("volatile duration", |p| mon_mut(p, 0, 0).volatiles[0].duration = Some(2)),
+            ("volatile extra", |p| {
+                let m = mon_mut(p, 0, 0);
+                Rc::make_mut(&mut m.volatiles[0].extra).insert("hp".into(), json!(36));
+            }),
+            ("unmodelled volatile", |p| mon_mut(p, 0, 0).unmodelled_volatiles.push(Id::new("x"))),
+            ("pp", |p| mon_mut(p, 0, 0).moves.iter_mut().next().unwrap().pp -= 1),
+            ("disabled", |p| mon_mut(p, 0, 0).moves.iter_mut().nth(1).unwrap().disabled = true),
+            ("item", |p| mon_mut(p, 0, 0).item = None),
+            ("ability", |p| mon_mut(p, 0, 0).ability = Id::new("levitate")),
+            ("ability state", |p| {
+                Rc::make_mut(&mut mon_mut(p, 0, 0).ability_state).insert("seen".into(), json!(false));
+            }),
+            ("species", |p| mon_mut(p, 0, 2).species = Id::new("d")),
+            ("types", |p| mon_mut(p, 0, 0).types = Types::from_slice(&[Id::new("fire")])),
+            ("fainted", |p| mon_mut(p, 0, 2).fainted = true),
+            ("is mega", |p| mon_mut(p, 0, 1).is_mega = true),
+            ("active index", |p| mon_mut(p, 0, 2).active_index = Some(0)),
+            ("trapped", |p| mon_mut(p, 1, 1).trapped = true),
+            ("newly switched", |p| mon_mut(p, 1, 1).newly_switched = true),
+            ("last move", |p| mon_mut(p, 1, 1).last_move = Some(Id::new("surf"))),
+            ("locked move", |p| mon_mut(p, 1, 1).locked_move = Some(Id::new("outrage"))),
+            ("times attacked", |p| mon_mut(p, 1, 1).times_attacked += 1),
+            ("stats override", |p| mon_mut(p, 1, 1).stats_override = Some([1, 2, 3, 4, 5, 6])),
+            ("transformed", |p| mon_mut(p, 1, 1).transformed = true),
+            ("slot", |p| mon_mut(p, 1, 2).slot = 5),
+            ("mega used", |p| p.sides[1].mega_used = true),
+            ("mega capable slots", |p| p.sides[1].mega_capable_slots.push(2)),
+            ("active", |p| p.sides[0].active[1] = Some(2)),
+            ("bench order", |p| p.sides[0].pokemon.swap(1, 2)),
+            ("side condition", |p| p.sides[0].side_conditions[0].duration = Some(1)),
+            ("side condition added", |p| p.sides[1].side_conditions.push(Effect::new(Id::new("reflect")))),
+            ("slot condition", |p| p.sides[1].slot_conditions[1].clear()),
+            ("slot condition moved", |p| {
+                let s = &mut p.sides[1].slot_conditions;
+                let wish = s[1].pop().unwrap();
+                s[0].push(wish);
+            }),
+            ("weather", |p| p.field.weather = Some(Id::new("sunnyday"))),
+            ("weather duration", |p| p.field.weather_duration = Some(2)),
+            ("terrain", |p| p.field.terrain = Some(Id::new("psychicterrain"))),
+            ("terrain duration", |p| p.field.terrain_duration = Some(5)),
+            ("pseudo weather", |p| p.field.pseudo_weather[0].duration = Some(1)),
+            ("pseudo weather gone", |p| p.field.pseudo_weather.clear()),
+            ("turn", |p| p.turn += 1),
+            ("request state", |p| p.request_state = Rc::from("switch")),
+            ("ended", |p| p.ended = true),
+            ("winner", |p| p.winner = Some(Rc::from("p1"))),
+            ("side id", |p| p.sides[0].id = Rc::from("p3")),
+        ];
+        let base = sample();
+        let h = base.structural_hash();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(h);
+        for (name, edit) in edits {
+            let mut p = base.clone();
+            edit(&mut p);
+            assert!(p != base, "{name}: the edit changed nothing");
+            let got = p.structural_hash();
+            assert_ne!(got, h, "{name}: the hash did not move");
+            assert!(seen.insert(got), "{name}: two edits hash alike");
+        }
+    }
+
+    /// A position read back from its wire format hashes as it did.
+    #[test]
+    fn the_structural_hash_survives_the_wire() {
+        let p = sample();
+        let back = Position::from_json(&p.to_json());
+        assert!(back == p);
+        assert_eq!(back.structural_hash(), p.structural_hash());
+    }
+}

@@ -27,7 +27,8 @@ from .test_portdeepen import (  # noqa: F401 - the fixture
 #: What two reads of one seed must agree on, to the bit.
 KEYS = ("cells", "steps", "expanded", "refused", "fills", "nodes", "depth", "value", "x", "ys",
         "prices", "deep", "refusedCells", "replaced", "resumed")
-SM_KEYS = ("sims", "leafEvals", "expansions", "cellsMade", "ttHits", "maxDepth", "rootValue", "rootX")
+SM_KEYS = ("sims", "leafEvals", "expansions", "cellsMade", "ttHits", "maxDepth", "rootValue", "rootX",
+           "anchored", "anchorMean", "anchorAbsMean", "anchorClamped", "waits", "depthHist", "still")
 
 
 def _sm_read(pool, pos, me, leaf, cells, *, exact=True, spreads=None, sm=None, steps=None,  # noqa: ANN001, ANN202, F811
@@ -76,11 +77,23 @@ def test_an_sm_read_is_oriented_for_either_seat(pool, served) -> None:  # noqa: 
     """The two seats read one open game: side 1's root values are side 0's turned over
     (``flip``), so the two reads' values (side 1's prices are side 0's values negated) agree
     within the reads' noise. A flip done wrong reads side 1's cells as 1 - v and moves its value
-    by the game's distance from a half."""
-    for pos in _positions(pool, 3, seed=7):
-        _zero, zero = _sm_read(pool, pos, 0, served, 1500)
-        _one, one = _sm_read(pool, pos, 1, served, 1500)
+    by the game's distance from a half, so at least one position is 0.15 or more from a half
+    (a sign error cannot hide near it)."""
+    # Near a finished game: side 1's bench fainted, its two on the field at 30% (side 0's value
+    # about 0.95). Its seats agree within 0.02 at 6000 cells (0.1 at 1500: the reads' noise).
+    lopsided = _positions(pool, 2, seed=17)[1]
+    for mon in lopsided.sides[1].pokemon:
+        if mon.active_index is None:
+            mon.hp, mon.fainted = 0, True
+        else:
+            mon.hp = max(1, int(mon.maxhp * 0.3))
+    far = 0.0
+    for pos, cells in [(pos, 1500) for pos in _positions(pool, 3, seed=7)] + [(lopsided, 6000)]:
+        _zero, zero = _sm_read(pool, pos, 0, served, cells)
+        _one, one = _sm_read(pool, pos, 1, served, cells)
         assert abs(zero["value"] + one["value"]) < 0.06, (zero["value"], one["value"])
+        far = max(far, abs(zero["value"] - 0.5))
+    assert far >= 0.15, f"every position is within {far:.3f} of a half: a flip error could hide"
 
 
 def test_an_sm_read_of_a_hidden_bench_reads_every_completion(pool, served) -> None:  # noqa: ANN001, F811
@@ -197,9 +210,15 @@ def test_a_condition_names_its_search() -> None:
         timematch.parse_condition("c:seconds=1,search=mcts")
     with pytest.raises(ValueError, match="sm_batch"):
         timematch.parse_condition("c:seconds=1,sm_batch=0")
-    assert engine_deepen.sm_settings() == {"batch": engine_deepen.SM_BATCH, "k0": engine_deepen.SM_K0}
+    assert engine_deepen.sm_settings() == {"batch": engine_deepen.SM_BATCH, "k0": engine_deepen.SM_K0,
+                                           "anchorQ": engine_deepen.SM_ANCHOR}
     assert engine_deepen.sm_settings(batch=None, k0=8, seed=3) == {"batch": engine_deepen.SM_BATCH, "k0": 8,
-                                                                   "seed": 3}
+                                                                   "anchorQ": True, "seed": 3}
+    assert engine_deepen.sm_settings(anchor=False)["anchorQ"] is False
+    off = timematch.parse_condition("d:seconds=1,search=sm,sm_anchor=off")
+    assert off.sm_anchor is False and "M-SM anchor off" in off.describe()
+    assert timematch.parse_condition("e:seconds=1,sm_anchor=on").sm_anchor is True
+    assert timematch.parse_condition("f:seconds=1").sm_anchor is None
 
 
 def test_an_sm_read_on_the_wall_clock_stops_on_time(pool, served) -> None:  # noqa: ANN001, F811
@@ -217,3 +236,99 @@ def test_an_sm_read_on_the_wall_clock_stops_on_time(pool, served) -> None:  # no
     took = time.perf_counter() - started
     assert got.deepened.steps > 0 and np.isfinite(got.value)
     assert took < 5.0, took
+
+
+def test_the_q_anchor_moves_the_first_play_values_and_can_be_turned_off(pool, served) -> None:  # noqa: ANN001, F811
+    """``anchorQ`` (on by default): every expansion's first-play values were shifted to its leaf
+    (``anchored`` counts them, the mean shift is off zero on the stand-in Q), and the read with
+    it off anchors none and reads another tree."""
+    pos = _positions(pool, 1, seed=37)[0]
+    _on, on = _sm_read(pool, pos, 0, served, 1000)
+    _off, off = _sm_read(pool, pos, 0, served, 1000, sm={"anchor": False})
+    assert on["sm"]["anchorQ"] is True and off["sm"]["anchorQ"] is False
+    assert on["sm"]["anchored"] == on["sm"]["expansions"] > 0, on["sm"]
+    assert on["sm"]["anchorAbsMean"] > 0.0
+    assert off["sm"]["anchored"] == 0 and off["sm"]["anchorAbsMean"] == 0.0
+    assert _same(on, off), "the anchor changed nothing"
+
+
+def test_an_sm_read_is_the_same_tree_on_one_thread_and_on_four(pool, served) -> None:  # noqa: ANN001, F811
+    """The batch's turns, expansions and leaf encodings on the port's cell pool (Milestone 1C):
+    four threads read the same tree as one, to the bit, on open, hidden, faint and self-switch
+    positions. The positive controls: the four-thread port ran maps on its pool, with items
+    off the asking thread; the one-thread port ran none."""
+    from pokeuraou import engine as engine_mod
+    from pokeuraou import engine_client
+
+    def parallel() -> dict:
+        return engine_mod.ask(pool.reg, lambda node: node.parallel())
+
+    open_ = _positions(pool, 2, seed=47)
+    hidden = open_[0]
+    cases = [(pos, me, None) for pos in open_ for me in (0, 1)]
+    cases += [(pos, 0, None) for pos in _weak_positions(pool, 1, seed=41)]
+    cases += [(pos, 1, None) for pos in _parting_shot_positions(pool, 1, seed=43)]
+    cases.append((hidden, 0, _hidden_spreads(pool, hidden)))
+    # A batch of 48: its leaves (more than `LEAF_PAR_MIN`) are encoded on the pool too.
+    sm = {"batch": 48}
+    before = engine_client.port_threads()
+    reads: dict[int, list] = {}
+    counted: dict[int, dict] = {}
+    try:
+        for threads in (1, 4):
+            engine_client.set_port_threads(threads)
+            reads[threads] = []
+            for pos, me, spreads in cases:
+                got, snap = _sm_read(pool, pos, me, served, 1200, exact=spreads is None, spreads=spreads,
+                                     sm=sm)
+                reads[threads].append((got.strategy.tolist(), got.value, snap))
+            counted[threads] = parallel()
+    finally:
+        engine_client.set_port_threads(before)
+    for (s1, v1, one), (s4, v4, four) in zip(reads[1], reads[4], strict=True):
+        assert _same(one, four) == {}, _same(one, four)
+        assert s1 == s4 and v1 == v4
+        assert one["sm"]["threads"] == 1 and four["sm"]["threads"] == 4
+        assert one["sm"]["sims"] > 0 and one["sm"]["expansions"] > 0
+    assert sum(int(r[2]["replaced"]) for r in reads[1]) > 0
+    assert sum(int(r[2]["resumed"]) for r in reads[1]) > 0
+    assert counted[4]["threads"] == 4 and counted[4]["maps"] > 0 and counted[4]["offMain"] > 0, counted[4]
+    assert counted[1]["maps"] == 0, counted[1]
+
+
+def test_a_thread_count_is_a_number_or_a_preset(monkeypatch) -> None:  # noqa: ANN001
+    """``--threads`` and a condition's ``threads=`` take a count, ``physical`` (the physical
+    cores, half the logical ones without psutil) or ``all`` (every logical core)."""
+    import builtins
+    import os
+    import sys
+
+    from pokeuraou import timematch
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    assert humanplay.thread_count("3") == 3 and humanplay.thread_count(5) == 5
+    assert humanplay.thread_count("all") == 16 and humanplay.thread_count(" ALL ") == 16
+    fake = type(sys)("psutil")
+    fake.cpu_count = lambda logical=True: 16 if logical else 8
+    monkeypatch.setitem(sys.modules, "psutil", fake)
+    assert humanplay.thread_count("physical") == 8
+    fake.cpu_count = lambda logical=True: None
+    assert humanplay.thread_count("physical") == 8
+    real_import = builtins.__import__
+
+    def no_psutil(name, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        if name == "psutil":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_psutil)
+    monkeypatch.setattr(os, "cpu_count", lambda: 6)
+    assert humanplay.physical_cores() == 3
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert humanplay.physical_cores() == 1 and humanplay.thread_count("all") == 1
+    for bad in ("0", "-2", "many", ""):
+        with pytest.raises(ValueError, match="threads"):
+            humanplay.thread_count(bad)
+    monkeypatch.setattr(os, "cpu_count", lambda: 12)
+    assert timematch.parse_condition("a:seconds=1,threads=all").threads == 12
+    assert timematch.parse_condition("a:seconds=1,threads=2").threads == 2

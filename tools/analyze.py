@@ -110,9 +110,10 @@ def main(argv: list[str] | None = None) -> None:
                     help="enable IKA-477 iterative deepening at this level share (e.g. 0.1); default off")
     ap.add_argument("--open", action="store_true",
                     help="read with the opponent's bench open (the recorded position whole)")
-    ap.add_argument("--threads", type=int, default=humanplay.default_threads(),
+    ap.add_argument("--threads", type=humanplay.thread_count, default=humanplay.default_threads(),
                     help="cores the read spreads over (IKA-32 stage 2: worker processes expand "
-                    "cells ahead, a big game's two LPs at once); they change no answer")
+                    "cells ahead, a big game's two LPs at once): a count, physical (the "
+                    "physical cores) or all (every logical core); they change no answer")
     ap.add_argument("--value", type=Path, nargs="+", default=None,
                     help=f"the leaf (one model or an ensemble). Default: {' '.join(DEFAULT_VALUE)}")
     ap.add_argument("--hp-share", action="store_true", help="no leaf: the hp-share proxy")

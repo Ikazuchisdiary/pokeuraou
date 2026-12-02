@@ -107,13 +107,14 @@ enum Op {
 
 /// `RemoteQ.batched` of one chunk: the arrays laid into the Q's block as `RemoteQ._lay`
 /// lays them, one `q_batch` request, and each child's matrix read back.
-fn ask_chunk(server: &Server, chunk: &[Arrays], stats: &mut Stats, op: Op) -> Result<Vec<Vec<f64>>, Failed> {
+fn ask_chunk<A: std::borrow::Borrow<Arrays>>(server: &Server, chunk: &[A], stats: &mut Stats, op: Op) -> Result<Vec<Vec<f64>>, Failed> {
     served::with_q_client(server, |client| {
         let broken = |e: std::io::Error| Failed::Broken(e.to_string());
         let copied = std::time::Instant::now();
         let mut items = Vec::with_capacity(chunk.len());
         let mut at = 0usize;
         for arrays in chunk {
+            let arrays: &Arrays = arrays.borrow();
             let mut layout = Vec::with_capacity(arrays.named.len());
             let mut offset = 0usize;
             let mut places = Vec::with_capacity(arrays.named.len());
@@ -187,6 +188,12 @@ fn col_means(q: &[f64], m: usize, n: usize) -> Vec<f64> {
 /// minus the column values against the row mix; the means where the game has no answer),
 /// and whether the game was solved.
 fn scores(q: &[f64], m: usize, n: usize, eps: f64) -> ([Vec<f64>; 2], bool) {
+    let (both, value) = scores_valued(q, m, n, eps);
+    (both, value.is_some())
+}
+
+/// `scores`, and the game's value where it was solved.
+fn scores_valued(q: &[f64], m: usize, n: usize, eps: f64) -> ([Vec<f64>; 2], Option<f64>) {
     match crate::lp::solve(q, m, n, eps) {
         Ok(solved) => {
             let y = &solved.ys[0];
@@ -197,11 +204,11 @@ fn scores(q: &[f64], m: usize, n: usize, eps: f64) -> ([Vec<f64>; 2], bool) {
                     *c -= xi * v;
                 }
             }
-            ([row, col], true)
+            ([row, col], Some(solved.value()))
         }
         Err(_) => {
             let col: Vec<f64> = col_means(q, m, n).into_iter().map(|v| -v).collect();
-            ([row_means(q, m, n), col], false)
+            ([row_means(q, m, n), col], None)
         }
     }
 }
@@ -292,6 +299,71 @@ pub(crate) struct Ranked {
     pub(crate) menus: [Vec<SideAct>; 2],
     pub(crate) scores: [Vec<f64>; 2],
     pub(crate) q: Vec<f64>,
+    /// The value of the Q's game on the whole pools (side 0's), where it was solved.
+    pub(crate) value: Option<f64>,
+}
+
+/// One position's half of `ranked_of` before the server: its two legal pools and, where both
+/// have an action, its arrays. It holds no part of the position, so another thread may make it
+/// (M-SM's batch threads, `smmcts.rs`).
+pub(crate) struct RankPrep {
+    pools: [Vec<SideAct>; 2],
+    arrays: Option<Arrays>,
+}
+
+/// `RankPrep` of `pos`; an error is `pool_arrays`'.
+pub(crate) fn rank_prep(
+    reg: &Reg,
+    encoder: &Encoder,
+    rules: EncodeRules,
+    pos: &Position,
+    properties: bool,
+) -> Result<RankPrep, String> {
+    let pools = [legal::legal_pool(reg, pos, 0), legal::legal_pool(reg, pos, 1)];
+    let arrays = if pools[0].is_empty() || pools[1].is_empty() {
+        None
+    } else {
+        Some(pool_arrays(reg, encoder, rules, pos, &pools, properties)?)
+    };
+    Ok(RankPrep { pools, arrays })
+}
+
+/// The Q's matrix of each prep with arrays (None for the others), one `q_batch` request per
+/// `chunk` of them.
+pub(crate) fn rank_ask(server: &Server, preps: &[RankPrep], chunk: usize, stats: &mut Stats) -> Result<Vec<Option<Vec<f64>>>, Value> {
+    let wanted: Vec<usize> = (0..preps.len()).filter(|&k| preps[k].arrays.is_some()).collect();
+    let mut out: Vec<Option<Vec<f64>>> = (0..preps.len()).map(|_| None).collect();
+    for group in wanted.chunks(chunk.max(1)) {
+        let arrays: Vec<&Arrays> = group.iter().map(|&k| preps[k].arrays.as_ref().expect("wanted")).collect();
+        let matrices = ask_chunk(server, &arrays, stats, Op::Batch).map_err(|failed| match failed {
+            Failed::Refused { error, oom, cap_gb } => json!({ "serverError": error, "oom": oom, "capGb": cap_gb }),
+            Failed::Broken(error) => match error.strip_prefix("\u{0}tooBig ") {
+                Some(text) => json!({ "tooBig": text }),
+                None => json!({ "serverError": error, "broken": true }),
+            },
+        })?;
+        for (&k, q) in group.iter().zip(matrices) {
+            out[k] = Some(q);
+        }
+    }
+    Ok(out)
+}
+
+/// A prep's `Ranked` on its Q matrix `q`: the game solved, each side's first `width` by
+/// score. Pure arithmetic: another thread may make it.
+pub(crate) fn rank_finish(prep: &RankPrep, q: &[f64], width: usize, eps: f64) -> Ranked {
+    let pools = &prep.pools;
+    let (m, n) = (pools[0].len(), pools[1].len());
+    let (both, value) = scores_valued(q, m, n, eps);
+    let rows = top(&pools[0], &both[0], width);
+    let cols = top(&pools[1], &both[1], width);
+    let sub: Vec<f64> = rows.iter().flat_map(|&i| cols.iter().map(move |&j| q[i * n + j])).collect();
+    Ranked {
+        menus: [rows.iter().map(|&i| pools[0][i].clone()).collect(), cols.iter().map(|&j| pools[1][j].clone()).collect()],
+        scores: [rows.iter().map(|&i| both[0][i]).collect(), cols.iter().map(|&j| both[1][j]).collect()],
+        q: sub,
+        value,
+    }
 }
 
 /// `Ranked` of each of `positions` (None where a side has no legal action), with `menus_of`'
@@ -308,42 +380,13 @@ pub(crate) fn ranked_of(
     eps: f64,
     chunk: usize,
 ) -> Result<(Vec<Option<Ranked>>, Stats), Value> {
-    let pools: Vec<[Vec<SideAct>; 2]> =
-        positions.iter().map(|pos| [legal::legal_pool(reg, pos, 0), legal::legal_pool(reg, pos, 1)]).collect();
-    let wanted: Vec<usize> = (0..positions.len()).filter(|&k| !pools[k][0].is_empty() && !pools[k][1].is_empty()).collect();
-    let mut stats = Stats::default();
-    let mut out: Vec<Option<Ranked>> = (0..positions.len()).map(|_| None).collect();
-    for group in wanted.chunks(chunk.max(1)) {
-        let mut arrays = Vec::with_capacity(group.len());
-        for &k in group {
-            match pool_arrays(reg, encoder, rules, positions[k], &pools[k], properties) {
-                Ok(a) => arrays.push(a),
-                Err(e) => return Err(json!({ "invalid": e })),
-            }
-        }
-        let matrices = ask_chunk(server, &arrays, &mut stats, Op::Batch).map_err(|failed| match failed {
-            Failed::Refused { error, oom, cap_gb } => json!({ "serverError": error, "oom": oom, "capGb": cap_gb }),
-            Failed::Broken(error) => match error.strip_prefix("\u{0}tooBig ") {
-                Some(text) => json!({ "tooBig": text }),
-                None => json!({ "serverError": error, "broken": true }),
-            },
-        })?;
-        for (&k, q) in group.iter().zip(&matrices) {
-            let (m, n) = (pools[k][0].len(), pools[k][1].len());
-            let (both, _solved) = scores(q, m, n, eps);
-            let rows = top(&pools[k][0], &both[0], width);
-            let cols = top(&pools[k][1], &both[1], width);
-            let sub: Vec<f64> = rows.iter().flat_map(|&i| cols.iter().map(move |&j| q[i * n + j])).collect();
-            out[k] = Some(Ranked {
-                menus: [
-                    rows.iter().map(|&i| pools[k][0][i].clone()).collect(),
-                    cols.iter().map(|&j| pools[k][1][j].clone()).collect(),
-                ],
-                scores: [rows.iter().map(|&i| both[0][i]).collect(), cols.iter().map(|&j| both[1][j]).collect()],
-                q: sub,
-            });
-        }
+    let mut preps = Vec::with_capacity(positions.len());
+    for pos in positions {
+        preps.push(rank_prep(reg, encoder, rules, pos, properties).map_err(|e| json!({ "invalid": e }))?);
     }
+    let mut stats = Stats::default();
+    let matrices = rank_ask(server, &preps, chunk, &mut stats)?;
+    let out = preps.iter().zip(&matrices).map(|(prep, q)| q.as_ref().map(|q| rank_finish(prep, q, width, eps))).collect();
     MENUS.fetch_add(positions.len() as u64, std::sync::atomic::Ordering::Relaxed);
     Ok((out, stats))
 }

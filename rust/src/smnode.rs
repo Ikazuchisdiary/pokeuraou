@@ -27,9 +27,16 @@
 //! in prior order; an action that enters starts its cells at their first-play values.
 //!
 //! **Batches**: `batch` descents each step, virtual visits steering them apart (the counts
-//! rise at selection, the values only at backup), the new leaves and the new expansions each
-//! one request (`Env::leaves`, `Env::expand`), and the paths backed up in order. With one
-//! thread and a seed the read is the same to the bit.
+//! rise at selection, the values only at backup), the cells they reach resolved together
+//! (`Env::turns`: an environment may resolve them on several threads), the new leaves and the
+//! new expansions each one request (`Env::leaves`, `Env::expand`), and the paths backed up in
+//! order. A cell selected again in the batch that resolves it waits for the next batch. The
+//! tree takes the batch's answers in the order it asked, so with a seed the read is the same
+//! to the bit at any thread count.
+//!
+//! **Anchoring** (Milestone 1C, `Params::anchor`): an expansion's first-play values (the Q's)
+//! are shifted by the node's leaf value less their own game's value (`Expansion::value`),
+//! clamped to [0, 1]: the Q's matrix keeps its shape and takes the value net's level.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -81,6 +88,9 @@ pub struct Params {
     pub max_depth: usize,
     /// No cell is resolved once the tree has this many nodes.
     pub max_nodes: usize,
+    /// Shift an expansion's first-play values by its leaf less their game's value
+    /// (`Expansion::value`), clamped to [0, 1].
+    pub anchor: bool,
 }
 
 impl Default for Params {
@@ -102,6 +112,7 @@ impl Default for Params {
             decided: 1e-6,
             max_depth: 64,
             max_nodes: 400_000,
+            anchor: true,
         }
     }
 }
@@ -133,6 +144,30 @@ pub struct Expansion<M> {
     /// the node's orientation; a cell outside them starts at the node's leaf value.
     pub first_dims: [usize; 2],
     pub first: Vec<f32>,
+    /// The value of the game on the whole first-play matrix (the node's orientation; K = 1),
+    /// which `Params::anchor` moves to the node's leaf. None: no anchoring.
+    pub value: Option<f64>,
+}
+
+/// The first-play values `first` shifted by `leaf - value` and clamped to [0, 1] (`Params::
+/// anchor`), and the shift. Antisymmetric: the mirror (`1 - first'`, `1 - leaf`, `1 - value`)
+/// gives the mirror's values.
+pub fn anchored(first: &mut [f32], leaf: f64, value: f64) -> f64 {
+    let shift = leaf - value;
+    for f in first.iter_mut() {
+        *f = (*f as f64 + shift).clamp(0.0, 1.0) as f32;
+    }
+    shift
+}
+
+/// A cell's turn the batch asks for (`Env::turns`).
+pub struct TurnAsk<'a, S, M> {
+    pub state: &'a S,
+    pub menu: &'a M,
+    pub depth: usize,
+    pub k: usize,
+    pub a: usize,
+    pub b: usize,
 }
 
 /// The environment the tree reads: states, their leaves, their menus and their turns.
@@ -147,17 +182,13 @@ pub trait Env {
     fn leaves(&mut self, states: &[&Self::State]) -> Result<Vec<f64>, Fault>;
     /// The expansions of `states`, one request; None: the state is read as a leaf for good.
     fn expand(&mut self, states: &[&Self::State]) -> Result<Vec<Option<Expansion<Self::Menu>>>, Fault>;
-    /// Cell (k, a, b)'s turn at `s`: its branches (weights summing to 1), None where it is
-    /// refused (the cell keeps its first-play value), or a pending token.
-    fn turn(
+    /// The batch's cells' turns, answered in the order asked: each cell (k, a, b)'s at its
+    /// state, its branches (weights summing to 1), None where it is refused (the cell keeps
+    /// its first-play value), or a pending token.
+    fn turns(
         &mut self,
-        s: &Self::State,
-        menu: &Self::Menu,
-        depth: usize,
-        k: usize,
-        a: usize,
-        b: usize,
-    ) -> Result<Turn<Self::State, Self::Pending>, Fault>;
+        asks: &[TurnAsk<'_, Self::State, Self::Menu>],
+    ) -> Result<Vec<Turn<Self::State, Self::Pending>>, Fault>;
     /// The batch's pending turns, in order, finished together.
     fn finish(&mut self, pending: Vec<Self::Pending>) -> Result<Vec<Branches<Self::State>>, Fault>;
 }
@@ -448,6 +479,16 @@ pub struct Counts {
     pub still: u64,
     pub leaf_requests: u64,
     pub expand_requests: u64,
+    /// Expansions anchored (`Params::anchor`), their shifts' sum and absolute sum, the
+    /// first-play values they moved, and those the clamp held short of the shift (a value
+    /// already at 0 or 1 included).
+    pub anchored: u64,
+    pub anchor_sum: f64,
+    pub anchor_abs: f64,
+    pub anchor_values: u64,
+    pub anchor_clamped: u64,
+    /// Cells selected again in the batch resolving them (they wait for the next one).
+    pub waits: u64,
 }
 
 impl Counts {
@@ -493,7 +534,7 @@ impl Rng {
 pub struct Clock {
     /// Descents, turns excluded.
     pub select: f64,
-    /// `Env::turn`.
+    /// `Env::turns`, `Env::finish` and making the cells.
     pub turns: f64,
     /// `Env::leaves`.
     pub leaves: f64,
@@ -551,11 +592,27 @@ impl<S, M> Tree<S, M> {
         tree
     }
 
-    fn install(&mut self, at: u32, exp: Expansion<M>, w: Vec<f64>, flip: bool, width: [usize; 2], widens: bool) {
+    fn install(&mut self, at: u32, mut exp: Expansion<M>, w: Vec<f64>, flip: bool, width: [usize; 2], widens: bool) {
         let node = &mut self.nodes[at as usize];
         let leaf = if node.leaf.is_nan() { 0.5 } else { node.leaf };
         let leaf_own = if flip { 1.0 - leaf } else { leaf };
         let kn = w.len();
+        if self.params.anchor && !node.leaf.is_nan() && !exp.first.is_empty() {
+            if let Some(value) = exp.value.filter(|v| v.is_finite()) {
+                let before: Vec<f32> = exp.first.clone();
+                let shift = anchored(&mut exp.first, leaf_own, value);
+                let c = &mut self.counts;
+                c.anchored += 1;
+                c.anchor_sum += shift;
+                c.anchor_abs += shift.abs();
+                c.anchor_values += exp.first.len() as u64;
+                c.anchor_clamped += before
+                    .iter()
+                    .zip(&exp.first)
+                    .filter(|(b, a)| ((**b as f64) + shift - (**a as f64)).abs() > 1e-6)
+                    .count() as u64;
+            }
+        }
         let width = [width[0].min(exp.n[0]).max(1), width[1].min(exp.n[1]).max(1)];
         let mut e = Exp {
             menu: exp.menu,
@@ -724,12 +781,11 @@ impl<S, M> Tree<S, M> {
 
     /// One descent from the root: the selections it made (counted at once: virtual visits)
     /// and where it stopped.
-    fn descend<E: Env<State = S, Menu = M>>(
+    fn descend(
         &mut self,
-        env: &mut E,
         leaf_q: &mut Vec<u32>,
         exp_q: &mut Vec<u32>,
-        pend: &mut Vec<(u32, usize, usize, E::Pending)>,
+        asks: &mut Vec<(u32, usize, usize, usize, usize, usize)>,
     ) -> Result<Path, Fault> {
         let mut at = ROOT;
         let mut steps: Vec<Step> = Vec::new();
@@ -790,6 +846,9 @@ impl<S, M> Tree<S, M> {
             let cell = e.cells[idx];
             let mut step = Step { node: at, k: k as u32, a: a as u32, b: b as u32, branch: NONE };
             if cell.refused || cell.chance == PENDING {
+                if cell.chance == PENDING {
+                    self.counts.waits += 1;
+                }
                 steps.push(step);
                 break End::Still;
             }
@@ -799,25 +858,9 @@ impl<S, M> Tree<S, M> {
                     break End::Still;
                 }
                 steps.push(step);
-                let started = std::time::Instant::now();
-                let got = {
-                    let node = &self.nodes[at as usize];
-                    let e = node.exp.as_ref().expect("expanded");
-                    env.turn(&node.state, &e.menu, depth, k, a, b)
-                };
-                self.clock.turns += started.elapsed().as_secs_f64() * 1e6;
-                match got? {
-                    Turn::Ready(branches) => {
-                        if !self.make_cell(env, at, idx, depth, branches, leaf_q) {
-                            break End::Still;
-                        }
-                    }
-                    Turn::Pending(token) => {
-                        let e = self.nodes[at as usize].exp.as_mut().expect("expanded");
-                        e.cells[idx].chance = PENDING;
-                        pend.push((at, idx, depth, token));
-                    }
-                }
+                // Resolved with the batch's others (`Env::turns`); until then it is pending.
+                self.nodes[at as usize].exp.as_mut().expect("expanded").cells[idx].chance = PENDING;
+                asks.push((at, idx, depth, k, a, b));
                 break End::Made;
             }
             // Stratified: the branch with the fewest descents for its weight.
@@ -895,12 +938,12 @@ impl<S, M> Tree<S, M> {
         let mut paths = Vec::with_capacity(self.params.batch);
         let made_before = self.counts.cells_made;
         let turns_before = self.clock.turns;
-        let mut pend: Vec<(u32, usize, usize, E::Pending)> = Vec::new();
+        let mut asks: Vec<(u32, usize, usize, usize, usize, usize)> = Vec::new();
         let want = self.params.batch.max(1);
         let cap = want * self.params.attempts.max(1);
         let mut productive = 0usize;
         while productive < want && paths.len() < cap {
-            let path = self.descend(env, &mut leaf_q, &mut exp_q, &mut pend)?;
+            let path = self.descend(&mut leaf_q, &mut exp_q, &mut asks)?;
             if path.end == End::Still {
                 self.counts.still += 1;
             } else {
@@ -909,6 +952,35 @@ impl<S, M> Tree<S, M> {
             paths.push(path);
         }
         self.clock.select += started.elapsed().as_secs_f64() * 1e6 - (self.clock.turns - turns_before);
+        let mut pend: Vec<(u32, usize, usize, E::Pending)> = Vec::new();
+        if !asks.is_empty() {
+            let clock = std::time::Instant::now();
+            let got = {
+                let list: Vec<TurnAsk<'_, S, M>> = asks
+                    .iter()
+                    .map(|&(at, _, depth, k, a, b)| {
+                        let node = &self.nodes[at as usize];
+                        let e = node.exp.as_ref().expect("expanded");
+                        TurnAsk { state: &node.state, menu: &e.menu, depth, k, a, b }
+                    })
+                    .collect();
+                env.turns(&list)?
+            };
+            if got.len() != asks.len() {
+                return Err(serde_json::json!({ "fault": "the turns were answered another count" }));
+            }
+            for (&(at, idx, depth, _, _, _), turn) in asks.iter().zip(got) {
+                match turn {
+                    Turn::Ready(branches) => {
+                        if !self.make_cell(env, at, idx, depth, branches, &mut leaf_q) {
+                            self.counts.still += 1;
+                        }
+                    }
+                    Turn::Pending(token) => pend.push((at, idx, depth, token)),
+                }
+            }
+            self.clock.turns += clock.elapsed().as_secs_f64() * 1e6;
+        }
         if !pend.is_empty() {
             let clock = std::time::Instant::now();
             let (places, tokens): (Vec<(u32, usize, usize)>, Vec<E::Pending>) =
@@ -987,19 +1059,19 @@ impl<S, M> Tree<S, M> {
                 Some(s) => {
                     let e = self.nodes[s.node as usize].exp.as_ref().expect("expanded");
                     let cell = e.cell(s.k as usize, s.a as usize, s.b as usize);
-                    let v = if cell.chance > 0 && cell.chance != PENDING {
+                    // A branch's and a chance's values are side 0's already; only the cell's own
+                    // value is in the node's orientation.
+                    if cell.chance > 0 && cell.chance != PENDING {
                         if s.branch != NONE {
                             let kid = self.chances[(cell.chance - 1) as usize].kids[s.branch as usize].1;
                             return self.kid_value(kid);
                         }
-                        self.chance_value(cell.chance)
+                        return self.chance_value(cell.chance);
+                    }
+                    if e.flip {
+                        1.0 - cell.v
                     } else {
                         cell.v
-                    };
-                    if e.flip {
-                        1.0 - v
-                    } else {
-                        v
                     }
                 }
             },
@@ -1143,6 +1215,8 @@ mod tests {
         m: usize,
         n: usize,
         cells: Vec<Vec<(f64, Option<usize>, f64)>>,
+        /// Type k's cells where the node is a Bayesian game (empty: `cells` for every type).
+        by_type: Vec<Vec<Vec<(f64, Option<usize>, f64)>>>,
         leaf: f64,
         prior: [Vec<f64>; 2],
         first: Option<Vec<f32>>,
@@ -1170,14 +1244,20 @@ mod tests {
         fn expand(&mut self, states: &[&usize]) -> Result<Vec<Option<Expansion<()>>>, Fault> {
             Ok(states.iter().map(|s| Some(expansion(&self.game.nodes[**s]))).collect())
         }
-        fn turn(&mut self, s: &usize, _: &(), _: usize, _k: usize, a: usize, b: usize) -> Result<Turn<usize, ()>, Fault> {
-            let g = &self.game.nodes[*s];
-            Ok(Turn::Ready(Some(
-                g.cells[a * g.n + b]
-                    .iter()
-                    .map(|(w, to, v)| (*w, match to { Some(t) => Next::State(*t), None => Next::Done(*v) }))
-                    .collect(),
-            )))
+        fn turns(&mut self, asks: &[TurnAsk<'_, usize, ()>]) -> Result<Vec<Turn<usize, ()>>, Fault> {
+            Ok(asks
+                .iter()
+                .map(|q| {
+                    let g = &self.game.nodes[*q.state];
+                    let cells = if g.by_type.is_empty() { &g.cells } else { &g.by_type[q.k] };
+                    Turn::Ready(Some(
+                        cells[q.a * g.n + q.b]
+                            .iter()
+                            .map(|(w, to, v)| (*w, match to { Some(t) => Next::State(*t), None => Next::Done(*v) }))
+                            .collect(),
+                    ))
+                })
+                .collect())
         }
         fn finish(&mut self, pending: Vec<()>) -> Result<Vec<Branches<usize>>, Fault> {
             assert!(pending.is_empty());
@@ -1190,7 +1270,12 @@ mod tests {
             Some(f) => ([g.m, g.n], f.clone()),
             None => ([0, 0], Vec::new()),
         };
-        Expansion { menu: (), n: [g.m, g.n], prior: g.prior.clone(), first_dims, first }
+        // The first-play game's value, as the real environment gives the Q's (`smmcts.rs`).
+        let value = g.first.as_ref().map(|f| {
+            let p: Vec<f64> = f.iter().map(|v| *v as f64).collect();
+            lp_value(&p, g.m, g.n).0
+        });
+        Expansion { menu: (), n: [g.m, g.n], prior: g.prior.clone(), first_dims, first, value }
     }
 
     fn uniform(m: usize) -> Vec<f64> {
@@ -1204,6 +1289,7 @@ mod tests {
                 m,
                 n,
                 cells: p.iter().map(|v| vec![(1.0, None, *v)]).collect(),
+                by_type: Vec::new(),
                 leaf: 0.5,
                 prior,
                 first,
@@ -1215,23 +1301,34 @@ mod tests {
     /// its own expansion (root widths are full, so this widens its own way: the root is given
     /// k0-wide widths by `widen_root`).
     fn run(game: &Game, params: Params, sims: usize) -> Tree<usize, ()> {
+        run_with(game, params, sims, vec![1.0], false)
+    }
+
+    /// `run` on a root of `w.len()` types, its rows side 1's where `flip`. The root is not
+    /// anchored (the real root's first-play values are its depth-1 prices).
+    fn run_with(game: &Game, params: Params, sims: usize, w: Vec<f64>, flip: bool) -> Tree<usize, ()> {
         let g = &game.nodes[0];
         let mut env = GEnv { game, leaves: 0 };
-        let mut exp = expansion(g);
-        if exp.first.is_empty() {
-            exp.first_dims = [0, 0];
-        }
-        let mut tree = Tree::new(params.clone(), 0usize, 0, g.leaf, exp, vec![1.0], false);
+        let root_exp = || {
+            let mut exp = expansion(g);
+            exp.value = None;
+            if exp.first.is_empty() {
+                exp.first_dims = [0, 0];
+            } else if w.len() > 1 {
+                exp.first = exp.first.repeat(w.len());
+            }
+            exp
+        };
+        let mut tree = Tree::new(params.clone(), 0usize, 0, g.leaf, root_exp(), w.clone(), flip);
         // The synthetic root widens as any node does.
         {
             let e = tree.nodes[0].exp.as_mut().unwrap();
             e.widens = true;
-            let w = [params.k0.min(g.m), params.k0.min(g.n)];
-            if w != e.width {
+            let width = [params.k0.min(g.m), params.k0.min(g.n)];
+            if width != e.width {
                 // Rebuild at the k0 widths.
-                let exp = expansion(g);
                 tree.nodes[0].exp = None;
-                tree.install(0, exp, vec![1.0], false, w, true);
+                tree.install(0, root_exp(), w.clone(), flip, width, true);
             }
         }
         tree.table.insert(0, vec![0]);
@@ -1349,7 +1446,8 @@ mod tests {
     fn depth2() -> (Game, Vec<f64>) {
         let mut rng = Rng::new(11);
         let (m, n) = (3usize, 3usize);
-        let mut nodes = vec![GNode { m, n, cells: Vec::new(), leaf: 0.5, prior: [uniform(m), uniform(n)], first: None }];
+        let mut nodes =
+            vec![GNode { m, n, cells: Vec::new(), by_type: Vec::new(), leaf: 0.5, prior: [uniform(m), uniform(n)], first: None }];
         let mut child_values = Vec::new();
         let children = 4;
         for c in 0..children {
@@ -1363,6 +1461,7 @@ mod tests {
                 m: 6,
                 n: 2,
                 cells: p.iter().map(|v| vec![(1.0, None, *v)]).collect(),
+                by_type: Vec::new(),
                 leaf: 0.5 + 0.1 * (c as f64 - 1.5),
                 prior: [uniform(6), uniform(2)],
                 first: None,
@@ -1490,6 +1589,242 @@ ys {ys:?}");
         assert!(t.root().width[0] <= 4 + 5, "{:?}", t.root().width);
         let t = run(&game, Params { k0: 4, ..Params::default() }, 400);
         assert_eq!(t.root().width, [20, 20]);
+    }
+
+
+    /// The depth-2 game with its root's rows and columns swapped (the root's rows side 1's
+    /// actions; the children, side 0's, unchanged).
+    fn transposed(game: &Game) -> Game {
+        let mut out = game.clone();
+        let g = &game.nodes[0];
+        let (m, n) = (g.m, g.n);
+        let root = &mut out.nodes[0];
+        root.m = n;
+        root.n = m;
+        root.cells = (0..n).flat_map(|j| (0..m).map(move |i| (i, j))).map(|(i, j)| g.cells[i * n + j].clone()).collect();
+        root.prior = [g.prior[1].clone(), g.prior[0].clone()];
+        out
+    }
+
+    /// A flipped root (side 1's rows, `flip`) on the transposed depth-2 game reads side 1's
+    /// game: its value `1 - v` of the plain read's `v`, its strategies the plain read's swapped.
+    /// The control: the same game read unflipped is another game, at least 0.02 away.
+    #[test]
+    fn a_flipped_root_reads_the_transposed_game_turned_over() {
+        let (game, root_matrix) = depth2();
+        let (v, xs, ys) = lp_value(&root_matrix, 3, 3);
+        let plain = run(&game, Params::default(), 30_000);
+        let flipped = run_with(&transposed(&game), Params::default(), 30_000, vec![1.0], true);
+        // Side 1's own matrix: rows its actions, values 1 - side 0's.
+        let own: Vec<f64> = (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).map(|(i, j)| 1.0 - root_matrix[j * 3 + i]).collect();
+        let (vp, (x, y)) = (plain.root().avg_value(), root_eq(&plain));
+        let (vf, (xf, yf)) = (flipped.root().avg_value(), root_eq(&flipped));
+        let gap = exploitability(&own, 3, 3, &xf, &yf);
+        eprintln!("flip: plain {vp:.5}, flipped {vf:.5} (1 - v = {:.5}), gap {gap:.5}, TV {:.4} {:.4}", 1.0 - v, tv(&xf, &y), tv(&yf, &x));
+        assert!((vp - v).abs() < DEPTH2_TOL, "{vp} {v}");
+        assert!((vf - (1.0 - v)).abs() < DEPTH2_TOL, "{vf} {}", 1.0 - v);
+        assert!((flipped.nodes[ROOT as usize].value - vp).abs() < 2.0 * DEPTH2_TOL);
+        assert!(gap < DEPTH2_TOL, "{gap}");
+        assert!(tv(&xf, &y) < 0.02 && tv(&yf, &x) < 0.02, "{xf:?} {y:?} {yf:?} {x:?}");
+        assert!(tv(&xf, &ys) < 0.02 && tv(&yf, &xs) < 0.02);
+        let transposed: Vec<f64> = (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).map(|(i, j)| root_matrix[j * 3 + i]).collect();
+        let (wrong, _, _) = lp_value(&transposed, 3, 3);
+        assert!((wrong - (1.0 - v)).abs() >= 0.02, "the control cannot tell a missing flip: {wrong} {}", 1.0 - v);
+    }
+
+    /// `Backup::Sample`'s sample of a descent that stopped on a resolved cell of a flipped root
+    /// is the cell's chance value, side 0's: `1 - v` of the cell's own value, not turned over
+    /// twice (Milestone 1A's review).
+    #[test]
+    fn a_flipped_roots_sample_is_side_zeros() {
+        let (game, _) = depth2();
+        let tree = run_with(&transposed(&game), Params { backup: Backup::Nash, ..Params::default() }, 2_000, vec![1.0], true);
+        let e = tree.root();
+        let mut seen = 0;
+        for a in 0..e.width[0] {
+            for b in 0..e.width[1] {
+                let c = e.cell(0, a, b);
+                if c.chance == 0 || c.chance == PENDING {
+                    continue;
+                }
+                let path = Path { steps: vec![Step { node: ROOT, k: 0, a: a as u32, b: b as u32, branch: NONE }], end: End::Made };
+                let got = tree.end_value(&path);
+                let side0 = tree.chance_value(c.chance);
+                assert!((got - side0).abs() < 1e-12, "{got} {side0}");
+                // The cell's own value was its chance's at its last backup (the children have
+                // moved since): side 1's, near `1 - got`. A second flip would put the sample
+                // near `c.v`, 2|c.v - 0.5| away, and `seen` counts the cells where that shows.
+                assert!((got - (1.0 - c.v)).abs() < 0.02, "{got} {}", c.v);
+                seen += usize::from((c.v - 0.5).abs() > 0.03);
+            }
+        }
+        assert!(seen >= 3, "too few cells away from a half to see a flip: {seen}");
+    }
+
+    /// A root of K = 3 types (a Bayesian game: the column player knows its type) reads the
+    /// game `lp::solve_bayesian` solves: its value, its row strategy and each type's reply.
+    #[test]
+    fn a_bayesian_root_reads_the_bayesian_games_value() {
+        let mut rng = Rng::new(21);
+        let (kn, m, n) = (3usize, 4usize, 4usize);
+        let mats: Vec<Vec<f64>> = (0..kn).map(|_| random_matrix(&mut rng, m, n)).collect();
+        let w = vec![0.5, 0.3, 0.2];
+        let game = Game {
+            nodes: vec![GNode {
+                m,
+                n,
+                cells: Vec::new(),
+                by_type: mats.iter().map(|p| p.iter().map(|v| vec![(1.0, None, *v)]).collect()).collect(),
+                leaf: 0.5,
+                prior: [uniform(m), uniform(n)],
+                first: None,
+            }],
+        };
+        let tree = run_with(&game, Params::default(), 40_000, w.clone(), false);
+        let listed: Vec<(Vec<f64>, usize, usize)> = mats.iter().map(|p| (p.clone(), m, n)).collect();
+        let solved = crate::lp::solve_bayesian(&listed, &w, 1e-9).unwrap();
+        let e = tree.root();
+        let v = e.avg_value();
+        let x = e.avg_x();
+        let ys: Vec<Vec<f64>> = (0..kn).map(|k| e.avg_y(k)).collect();
+        // The Bayesian game's exploitability: the best row against the replies less the rows'
+        // value against each type's best reply.
+        let best_row = (0..m)
+            .map(|i| (0..kn).map(|k| w[k] * (0..n).map(|j| mats[k][i * n + j] * ys[k][j]).sum::<f64>()).sum::<f64>())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let best_cols: f64 = (0..kn)
+            .map(|k| w[k] * (0..n).map(|j| (0..m).map(|i| x[i] * mats[k][i * n + j]).sum::<f64>()).fold(f64::INFINITY, f64::min))
+            .sum();
+        let gap = best_row - best_cols;
+        let tv_y = (0..kn).map(|k| tv(&ys[k], &solved.ys[k])).fold(0.0, f64::max);
+        eprintln!("bayesian: value {v:.5} lp {:.5}, gap {gap:.5}, TV x {:.4}, TV y {tv_y:.4}", solved.value(), tv(&x, &solved.x));
+        assert!((v - solved.value()).abs() < 0.003, "{v} {}", solved.value());
+        assert!(gap < 0.005, "{gap}");
+        assert!(tv(&x, &solved.x) < 0.05, "{x:?} {:?}", solved.x);
+        assert!(tv_y < 0.05, "{ys:?} {:?}", solved.ys);
+        // Every type was read, each about its weight's share.
+        let share: Vec<f64> = e.types.iter().map(|t| *t as f64 / e.types.iter().sum::<u64>() as f64).collect();
+        assert!(share.iter().zip(&w).all(|(s, w)| (s - w).abs() < 0.02), "{share:?}");
+    }
+
+    /// The anchor is antisymmetric: the mirror's first-play values (`1 - F'`), leaf and value
+    /// anchor to the mirror of the anchored values; and it moves the game's value to the leaf
+    /// where nothing is clamped.
+    #[test]
+    fn anchoring_is_antisymmetric() {
+        let mut rng = Rng::new(17);
+        let (m, n) = (5usize, 4usize);
+        for leaf in [0.2, 0.5, 0.83] {
+            let q: Vec<f32> = (0..m * n).map(|_| (0.3 + 0.4 * rng.unit()) as f32).collect();
+            let p: Vec<f64> = q.iter().map(|v| *v as f64).collect();
+            let (v, _, _) = lp_value(&p, m, n);
+            let mut f = q.clone();
+            let shift = anchored(&mut f, leaf, v);
+            let qm: Vec<f32> = (0..n).flat_map(|j| (0..m).map(move |i| (i, j))).map(|(i, j)| 1.0 - q[i * n + j]).collect();
+            let pm: Vec<f64> = qm.iter().map(|v| *v as f64).collect();
+            let (vm, _, _) = lp_value(&pm, n, m);
+            assert!((vm - (1.0 - v)).abs() < 1e-6, "{vm} {v}");
+            let mut fm = qm.clone();
+            let shift_m = anchored(&mut fm, 1.0 - leaf, vm);
+            assert!((shift + shift_m).abs() < 1e-6);
+            for i in 0..m {
+                for j in 0..n {
+                    assert!((fm[j * m + i] - (1.0 - f[i * n + j])).abs() < 1e-5, "{leaf} {i} {j}");
+                }
+            }
+            let fp: Vec<f64> = f.iter().map(|v| *v as f64).collect();
+            if f.iter().all(|v| *v > 0.0 && *v < 1.0) {
+                assert!((lp_value(&fp, m, n).0 - leaf).abs() < 1e-5);
+            }
+        }
+    }
+
+    /// A mirror game (the root symmetric, its cells' children in mirrored pairs whose Q-like
+    /// first-play values sit away from their leaves) with anchoring on: the anchors moved the
+    /// children's first-play values, and the root is still worth a half with both sides alike.
+    #[test]
+    fn an_anchored_mirror_game_is_worth_a_half_and_plays_alike() {
+        let mut rng = Rng::new(29);
+        let m = 4usize;
+        let cm = 3usize;
+        let mut nodes = vec![GNode {
+            m,
+            n: m,
+            cells: Vec::new(),
+            by_type: Vec::new(),
+            leaf: 0.5,
+            prior: [uniform(m), uniform(m)],
+            first: None,
+        }];
+        // A child of matrix p (finished games), leaf `leaf`, first-play values `first`.
+        let child = |p: Vec<f64>, first: Vec<f32>, leaf: f64| GNode {
+            m: cm,
+            n: cm,
+            cells: p.iter().map(|v| vec![(1.0, None, *v)]).collect(),
+            by_type: Vec::new(),
+            leaf,
+            prior: [uniform(cm), uniform(cm)],
+            first: Some(first),
+        };
+        let mirror = |p: &[f64]| -> Vec<f64> { (0..cm).flat_map(|i| (0..cm).map(move |j| (i, j))).map(|(i, j)| 1.0 - p[j * cm + i]).collect() };
+        let mirror32 = |p: &[f32]| -> Vec<f32> { (0..cm).flat_map(|i| (0..cm).map(move |j| (i, j))).map(|(i, j)| 1.0 - p[j * cm + i]).collect() };
+        // The diagonal's child: symmetric, its first-play values symmetric and biased low.
+        let mut sym = vec![0.5; cm * cm];
+        let mut sym_first = vec![0.5f32; cm * cm];
+        for i in 0..cm {
+            for j in (i + 1)..cm {
+                let v = rng.unit();
+                sym[i * cm + j] = v;
+                sym[j * cm + i] = 1.0 - v;
+                let f = (v * 0.6 + 0.1) as f32;
+                sym_first[i * cm + j] = f;
+                sym_first[j * cm + i] = 1.0 - f;
+            }
+        }
+        nodes.push(child(sym, sym_first, 0.5));
+        let mut root_cells = vec![Vec::new(); m * m];
+        for i in 0..m {
+            root_cells[i * m + i] = vec![(1.0, Some(1usize), 0.0)];
+            for j in (i + 1)..m {
+                let p: Vec<f64> = (0..cm * cm).map(|_| rng.unit()).collect();
+                // Q-like: the matrix's shape, a level 0.15 off (clamped), and a leaf off the game.
+                let first: Vec<f32> = p.iter().map(|v| (v * 0.7 + 0.25).clamp(0.0, 1.0) as f32).collect();
+                let leaf = 0.2 + 0.6 * rng.unit();
+                let a = nodes.len();
+                nodes.push(child(p.clone(), first.clone(), leaf));
+                nodes.push(child(mirror(&p), mirror32(&first), 1.0 - leaf));
+                // Cell (i, j) leads to a, cell (j, i) to its mirror (with a finished game beside).
+                let w = 0.4 + 0.2 * rng.unit();
+                let done = rng.unit();
+                root_cells[i * m + j] = vec![(w, Some(a), 0.0), (1.0 - w, None, done)];
+                root_cells[j * m + i] = vec![(w, Some(a + 1), 0.0), (1.0 - w, None, 1.0 - done)];
+            }
+        }
+        nodes[0].cells = root_cells;
+        let game = Game { nodes };
+        for anchor in [true, false] {
+            let tree = run(&game, Params { anchor, ..Params::default() }, 40_000);
+            let (x, y) = root_eq(&tree);
+            let v = tree.root().avg_value();
+            let c = &tree.counts;
+            eprintln!(
+                "anchored mirror (anchor {anchor}): value {v:.5}, TV(x, y) {:.5}, anchored {} mean |shift| {:.4}",
+                tv(&x, &y),
+                c.anchored,
+                c.anchor_abs / c.anchored.max(1) as f64
+            );
+            assert!((v - 0.5).abs() < 0.005, "{v}");
+            assert!(tv(&x, &y) < 0.02, "{x:?} {y:?}");
+            if anchor {
+                assert!(c.anchored >= 13 && c.anchor_abs / c.anchored as f64 > 0.05, "{c:?}");
+                // Every child expanded: the mirrored pairs' shifts cancel.
+                if c.anchored == 13 {
+                    assert!(c.anchor_sum.abs() < 1e-4, "{c:?}");
+                }
+            } else {
+                assert_eq!(c.anchored, 0);
+            }
+        }
     }
 
     #[test]

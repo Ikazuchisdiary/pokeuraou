@@ -122,6 +122,9 @@ class Condition:
     #: `engine_deepen.SM_BATCH`, `engine_deepen.SM_K0`.
     sm_batch: int | None = None
     sm_k0: int | None = None
+    #: M-SM's anchoring of the Q's first-play values (``sm_anchor=on|off``), or None:
+    #: `engine_deepen.SM_ANCHOR` (on).
+    sm_anchor: bool | None = None
 
     @property
     def price_cores(self) -> int:
@@ -157,6 +160,7 @@ class Condition:
             + (f", search {self.search}" if self.search is not None else "")
             + (f", M-SM batch {self.sm_batch}" if self.sm_batch is not None else "")
             + (f", M-SM k0 {self.sm_k0}" if self.sm_k0 is not None else "")
+            + (f", M-SM anchor {'on' if self.sm_anchor else 'off'}" if self.sm_anchor is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -170,7 +174,7 @@ class Condition:
 CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "width_only",
                   "width", "selection",
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
-                  "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0")
+                  "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor")
 
 
 def _oracle(spec: str) -> int | None:
@@ -219,7 +223,9 @@ def parse_condition(spec: str) -> Condition:
         value = value.strip()
         if key == "seconds":
             got["seconds"] = float(value)
-        elif key in ("threads", "cores"):
+        elif key == "threads":
+            got[key] = humanplay.thread_count(value)
+        elif key == "cores":
             got[key] = int(value)
         elif key == "clock":
             if value not in humanplay.CLOCKS:
@@ -243,6 +249,8 @@ def parse_condition(spec: str) -> Condition:
             got["child_oracle"] = engine_deepen.ChildOracle.parse(value)
         elif key == "ccache":
             got["child_cache"] = _flag(value)
+        elif key == "sm_anchor":
+            got[key] = _flag(value)
         elif key == "search":
             if value not in engine_deepen.SEARCHES:
                 raise ValueError(f"search is one of {engine_deepen.SEARCHES}, not {value!r}")
@@ -626,7 +634,7 @@ class Match:
             replace=condition.replace, knockouts=condition.knockouts, iterative=condition.iterative,
             decided=condition.decided, child_oracle=condition.child_oracle,
             child_cache=condition.child_cache, search=condition.search,
-            sm_batch=condition.sm_batch, sm_k0=condition.sm_k0,
+            sm_batch=condition.sm_batch, sm_k0=condition.sm_k0, sm_anchor=condition.sm_anchor,
         )
 
 
