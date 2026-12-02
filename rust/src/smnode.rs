@@ -1,0 +1,1503 @@
+//! M-SM: matrix-backed simultaneous-move MCTS with per-node full-information RM+ (Milestone 1A).
+//!
+//! A generic core over an environment (`Env`): the tree, the selection, the batched
+//! evaluation, the Nash backup and the per-node RM+. `deepen.rs` reads a move's root with its
+//! own Bayesian fill and LP and hangs this tree below it (`smmcts.rs`, the environment of real
+//! positions); the tests below run it on synthetic games with exact leaves.
+//!
+//! **A node** is a simultaneous-move decision: `K` types (a Bayesian game whose column player
+//! has `K` completions of weight `w_k`, the root's; `K = 1` below it), each side's actions
+//! ranked by a prior, and the cells `[K][rows][cols]` of the widened actions. A cell's value is
+//! in the node's orientation (side 0's for every node but a flipped root, whose rows are the
+//! reading side's). A node first holds its leaf value; its second visit expands it (menus,
+//! priors and first-play values: `Env::expand`), and from then its value is its average
+//! strategies' value on its matrix (`x_bar' M y_bar`, Nash backup), once visited `n_min` times.
+//!
+//! **A cell** is resolved once (`Env::turn`): its branches, each a finished game's value or a
+//! child node shared through the transposition table (a DAG: the cell's value is read from
+//! its children's values, never from the path's samples). Every new child's leaf is evaluated
+//! in the batch that made the cell, so the cell's first value is the turn's whole expectation;
+//! later visits descend into the branch with the fewest visits for its weight (stratified).
+//!
+//! **Selection**: each side samples from `(1 - g) sigma + g e`, `sigma` RM+'s current
+//! strategy, `e(a) ~ prior(a) sqrt(N) / (1 + N(a))`, `g = clamp(c / sqrt(N), floor, max)`; a
+//! node of K types picks the type with the fewest visits for its weight.
+//!
+//! **Progressive widening**: side i's actions in play are `min(|A_i|, k0 + floor(c N^alpha))`,
+//! in prior order; an action that enters starts its cells at their first-play values.
+//!
+//! **Batches**: `batch` descents each step, virtual visits steering them apart (the counts
+//! rise at selection, the values only at backup), the new leaves and the new expansions each
+//! one request (`Env::leaves`, `Env::expand`), and the paths backed up in order. With one
+//! thread and a seed the read is the same to the bit.
+
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// A fault (the server failed, ...): the read stops on it.
+pub type Fault = Value;
+
+/// How a cell's value is backed up. `Nash` is M-SM's (the children's values); `Sample` is
+/// the plain running mean of the samples the path returned (the positive control the tests
+/// use to show the Nash backup is what the convergence needs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backup {
+    Nash,
+    Sample,
+}
+
+#[derive(Clone, Debug)]
+pub struct Params {
+    /// Actions each side starts with at an expansion (`k_0`).
+    pub k0: usize,
+    /// Progressive widening: `k0 + floor(widen_c * N^widen_alpha)`.
+    pub widen_c: f64,
+    pub widen_alpha: f64,
+    /// RM+ iterations on a node's matrix after each backup through it.
+    pub rm_iters: usize,
+    /// The average strategies weigh RM+ iteration t by t^avg_power (1: linear averaging; 2,
+    /// the default, forgets the early iterations on a matrix still being revealed faster:
+    /// 16 x 16 games with an adversarial prior, 160k descents, exploitability 0.00086 linear,
+    /// 0.00023 quadratic).
+    pub avg_power: f64,
+    /// Exploration: `g = clamp(gamma_c / sqrt(N), gamma_floor, gamma_max)`.
+    pub gamma_c: f64,
+    pub gamma_max: f64,
+    pub gamma_floor: f64,
+    /// A node's value is its matrix's once it has this many visits (its leaf before).
+    pub n_min: u64,
+    /// Productive descents per batch (one that evaluates, expands or resolves something).
+    pub batch: usize,
+    /// Descents a batch may make at most, as a multiple of `batch`: a descent that stops on a
+    /// decided node, a finished game or a refused cell only replays known values, and a batch
+    /// tries again (exploration then reaches cells off the decided line) up to this many.
+    pub attempts: usize,
+    pub seed: u64,
+    pub backup: Backup,
+    /// A node whose average strategies play only visited cells with d(1 - d) below this is
+    /// decided: no descent goes below it (0: off).
+    pub decided: f64,
+    /// No node is expanded this deep (the root is depth 0).
+    pub max_depth: usize,
+    /// No cell is resolved once the tree has this many nodes.
+    pub max_nodes: usize,
+}
+
+impl Default for Params {
+    fn default() -> Params {
+        Params {
+            k0: 6,
+            widen_c: 1.0,
+            widen_alpha: 0.5,
+            rm_iters: 2,
+            avg_power: 2.0,
+            gamma_c: 1.0,
+            gamma_max: 0.4,
+            gamma_floor: 0.02,
+            n_min: 2,
+            batch: 16,
+            attempts: 4,
+            seed: 0x5eed,
+            backup: Backup::Nash,
+            decided: 1e-6,
+            max_depth: 64,
+            max_nodes: 400_000,
+        }
+    }
+}
+
+/// A turn's branch: a finished game's value (side 0's) or a state to read on.
+pub enum Next<S> {
+    Done(f64),
+    State(S),
+}
+
+/// A cell's turn: its branches now (None: refused), or a token the batch finishes with the
+/// other pending turns in one `Env::finish` (the real positions' post-faint replacement nodes,
+/// scored in one request a round).
+pub enum Turn<S, P> {
+    Ready(Option<Vec<(f64, Next<S>)>>),
+    Pending(P),
+}
+
+/// A turn's branches (weights summing to 1), or None where it is refused.
+pub type Branches<S> = Option<Vec<(f64, Next<S>)>>;
+
+/// What a node's second visit gives it.
+pub struct Expansion<M> {
+    pub menu: M,
+    /// Actions of each side, in prior order (best first).
+    pub n: [usize; 2],
+    pub prior: [Vec<f64>; 2],
+    /// First-play values of the first `first_dims` actions of each side, `[K][f0][f1]`, in
+    /// the node's orientation; a cell outside them starts at the node's leaf value.
+    pub first_dims: [usize; 2],
+    pub first: Vec<f32>,
+}
+
+/// The environment the tree reads: states, their leaves, their menus and their turns.
+pub trait Env {
+    type State;
+    type Menu;
+    type Pending;
+    /// A fast key of a state (the transposition table's; `same` settles a collision).
+    fn key(&mut self, s: &Self::State) -> u64;
+    fn same(&self, a: &Self::State, b: &Self::State) -> bool;
+    /// Side 0's leaf values of `states`, one request.
+    fn leaves(&mut self, states: &[&Self::State]) -> Result<Vec<f64>, Fault>;
+    /// The expansions of `states`, one request; None: the state is read as a leaf for good.
+    fn expand(&mut self, states: &[&Self::State]) -> Result<Vec<Option<Expansion<Self::Menu>>>, Fault>;
+    /// Cell (k, a, b)'s turn at `s`: its branches (weights summing to 1), None where it is
+    /// refused (the cell keeps its first-play value), or a pending token.
+    fn turn(
+        &mut self,
+        s: &Self::State,
+        menu: &Self::Menu,
+        depth: usize,
+        k: usize,
+        a: usize,
+        b: usize,
+    ) -> Result<Turn<Self::State, Self::Pending>, Fault>;
+    /// The batch's pending turns, in order, finished together.
+    fn finish(&mut self, pending: Vec<Self::Pending>) -> Result<Vec<Branches<Self::State>>, Fault>;
+}
+
+#[derive(Clone, Copy)]
+pub enum Kid {
+    Done(f64),
+    Node(u32),
+}
+
+pub struct Chance {
+    pub kids: Vec<(f64, Kid, u32)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Cell {
+    pub v: f64,
+    /// Backups through the cell.
+    pub n: u32,
+    /// 0: not resolved; else the chance's index + 1.
+    pub chance: u32,
+    pub refused: bool,
+    /// `Backup::Sample`'s sum of the samples.
+    pub sum: f64,
+}
+
+pub struct Exp<M> {
+    pub menu: M,
+    pub w: Vec<f64>,
+    pub flip: bool,
+    pub n: [usize; 2],
+    pub prior: [Vec<f64>; 2],
+    pub width: [usize; 2],
+    first_dims: [usize; 2],
+    first: Vec<f32>,
+    /// `[K][width0][width1]`.
+    pub cells: Vec<Cell>,
+    /// Selections of each action (virtual visits included).
+    act: [Vec<u32>; 2],
+    /// Selections of each type.
+    types: Vec<u64>,
+    r0: Vec<f64>,
+    s0: Vec<f64>,
+    pub x: Vec<f64>,
+    r1: Vec<Vec<f64>>,
+    s1: Vec<Vec<f64>>,
+    pub y: Vec<Vec<f64>>,
+    t: f64,
+    pub decided: bool,
+    /// Whether the node's width may grow (not the root's: its menus are the read's).
+    widens: bool,
+}
+
+impl<M> Exp<M> {
+    fn kn(&self) -> usize {
+        self.w.len()
+    }
+
+    #[inline]
+    fn at(&self, k: usize, a: usize, b: usize) -> usize {
+        (k * self.width[0] + a) * self.width[1] + b
+    }
+
+    pub fn cell(&self, k: usize, a: usize, b: usize) -> &Cell {
+        &self.cells[self.at(k, a, b)]
+    }
+
+    fn first_value(&self, k: usize, a: usize, b: usize, leaf: f64) -> f64 {
+        let [f0, f1] = self.first_dims;
+        if a < f0 && b < f1 {
+            self.first[(k * f0 + a) * f1 + b] as f64
+        } else {
+            leaf
+        }
+    }
+
+    /// The average strategies (the RM+ sums normalised; the current ones before any).
+    pub fn avg_x(&self) -> Vec<f64> {
+        normalised(&self.s0).unwrap_or_else(|| self.x.clone())
+    }
+
+    pub fn avg_y(&self, k: usize) -> Vec<f64> {
+        normalised(&self.s1[k]).unwrap_or_else(|| self.y[k].clone())
+    }
+
+    /// `sum_k w_k x' M_k y_k`.
+    pub fn value_of(&self, x: &[f64], ys: &[Vec<f64>]) -> f64 {
+        let (w0, w1) = (self.width[0], self.width[1]);
+        let mut total = 0.0;
+        for k in 0..self.kn() {
+            let mut v = 0.0;
+            for (a, xa) in x.iter().enumerate().take(w0) {
+                if *xa == 0.0 {
+                    continue;
+                }
+                let row = &self.cells[self.at(k, a, 0)..self.at(k, a, 0) + w1];
+                let mut r = 0.0;
+                for (c, yb) in row.iter().zip(&ys[k]) {
+                    r += c.v * yb;
+                }
+                v += xa * r;
+            }
+            total += self.w[k] * v;
+        }
+        total
+    }
+
+    pub fn avg_value(&self) -> f64 {
+        let x = self.avg_x();
+        let ys: Vec<Vec<f64>> = (0..self.kn()).map(|k| self.avg_y(k)).collect();
+        self.value_of(&x, &ys)
+    }
+
+    /// Full-information RM+ (alternating; iteration t weighs t^power in the averages) on the
+    /// matrix as it stands.
+    fn rm_plus(&mut self, iters: usize, power: f64) {
+        let (w0, w1, kn) = (self.width[0], self.width[1], self.kn());
+        let mut u_row = vec![0.0; w0];
+        let mut u_col = vec![0.0; w1];
+        for _ in 0..iters {
+            self.t += 1.0;
+            u_row.iter_mut().for_each(|u| *u = 0.0);
+            for k in 0..kn {
+                let wk = self.w[k];
+                for (a, u) in u_row.iter_mut().enumerate() {
+                    let base = (k * w0 + a) * w1;
+                    let mut r = 0.0;
+                    for b in 0..w1 {
+                        r += self.cells[base + b].v * self.y[k][b];
+                    }
+                    *u += wk * r;
+                }
+            }
+            let v: f64 = u_row.iter().zip(&self.x).map(|(u, x)| u * x).sum();
+            for (r, u) in self.r0.iter_mut().zip(&u_row) {
+                *r = (*r + u - v).max(0.0);
+            }
+            self.x = normalised(&self.r0).unwrap_or_else(|| vec![1.0 / w0 as f64; w0]);
+            for k in 0..kn {
+                u_col.iter_mut().for_each(|u| *u = 0.0);
+                for a in 0..w0 {
+                    let xa = self.x[a];
+                    if xa == 0.0 {
+                        continue;
+                    }
+                    let base = (k * w0 + a) * w1;
+                    for (b, u) in u_col.iter_mut().enumerate() {
+                        *u += xa * self.cells[base + b].v;
+                    }
+                }
+                let vk: f64 = u_col.iter().zip(&self.y[k]).map(|(u, y)| u * y).sum();
+                for (r, u) in self.r1[k].iter_mut().zip(&u_col) {
+                    *r = (*r + vk - u).max(0.0);
+                }
+                self.y[k] = normalised(&self.r1[k]).unwrap_or_else(|| vec![1.0 / w1 as f64; w1]);
+            }
+            let t = if power == 1.0 { self.t } else if power == 2.0 { self.t * self.t } else { self.t.powf(power) };
+            for (s, x) in self.s0.iter_mut().zip(&self.x) {
+                *s += t * x;
+            }
+            for k in 0..kn {
+                for (s, y) in self.s1[k].iter_mut().zip(&self.y[k]) {
+                    *s += t * y;
+                }
+            }
+        }
+    }
+
+    /// Grow the widths to `want` (each at most `n`), the new cells at their first-play values.
+    fn widen_to(&mut self, want: [usize; 2], leaf: f64) {
+        let want = [want[0].min(self.n[0]).max(self.width[0]), want[1].min(self.n[1]).max(self.width[1])];
+        if want == self.width {
+            return;
+        }
+        let (o0, o1, kn) = (self.width[0], self.width[1], self.kn());
+        let mut cells = Vec::with_capacity(kn * want[0] * want[1]);
+        for k in 0..kn {
+            for a in 0..want[0] {
+                for b in 0..want[1] {
+                    if a < o0 && b < o1 {
+                        cells.push(self.cells[(k * o0 + a) * o1 + b]);
+                    } else {
+                        let v = self.first_value(k, a, b, leaf);
+                        cells.push(Cell { v, n: 0, chance: 0, refused: false, sum: 0.0 });
+                    }
+                }
+            }
+        }
+        self.cells = cells;
+        self.width = want;
+        for v in [&mut self.r0, &mut self.s0, &mut self.x] {
+            v.resize(want[0], 0.0);
+        }
+        self.act[0].resize(want[0], 0);
+        self.act[1].resize(want[1], 0);
+        for k in 0..kn {
+            for v in [&mut self.r1[k], &mut self.s1[k], &mut self.y[k]] {
+                v.resize(want[1], 0.0);
+            }
+        }
+        // The current strategies stay distributions (a new action's regret is 0).
+        if self.x.iter().sum::<f64>() <= 0.0 {
+            self.x = vec![1.0 / want[0] as f64; want[0]];
+        }
+        for k in 0..kn {
+            if self.y[k].iter().sum::<f64>() <= 0.0 {
+                self.y[k] = vec![1.0 / want[1] as f64; want[1]];
+            }
+        }
+    }
+}
+
+fn normalised(v: &[f64]) -> Option<Vec<f64>> {
+    let total: f64 = v.iter().sum();
+    if total > 0.0 && total.is_finite() {
+        Some(v.iter().map(|x| x / total).collect())
+    } else {
+        None
+    }
+}
+
+pub struct Node<S, M> {
+    pub state: S,
+    /// The transposition table's key.
+    #[allow(dead_code)]
+    pub key: u64,
+    /// Side 0's leaf value (NaN until evaluated).
+    pub leaf: f64,
+    /// Backups through the node, its own leaf's evaluation the first.
+    pub visits: u64,
+    /// Selections at the node (virtual visits included).
+    sel: u64,
+    pub depth: usize,
+    pub exp: Option<Box<Exp<M>>>,
+    /// Read as a leaf for good (no expansion).
+    pub dead: bool,
+    /// Its leaf or its expansion is asked in the batch under way.
+    queued: bool,
+    /// The value its parents read (the leaf's before `n_min` visits of an expanded node).
+    pub value: f64,
+}
+
+/// Where a descent stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// A node whose leaf the batch evaluates (new, or queued by another descent).
+    Leaf(u32),
+    /// A node the batch expands.
+    Expand(u32),
+    /// A cell the batch resolved (its new children's leaves evaluated in the batch).
+    Made,
+    /// Nothing to evaluate: a finished game, a refused cell, a decided or dead node.
+    Still,
+}
+
+#[derive(Clone, Copy)]
+struct Step {
+    node: u32,
+    k: u32,
+    a: u32,
+    b: u32,
+    /// The branch descended (u32::MAX: none, the cell was made or is refused).
+    branch: u32,
+}
+
+struct Path {
+    steps: Vec<Step>,
+    end: End,
+}
+
+/// What the tree did (the snapshot's counts).
+#[derive(Clone, Default, Debug)]
+pub struct Counts {
+    pub sims: u64,
+    pub batches: u64,
+    pub leaf_evals: u64,
+    pub expansions: u64,
+    pub cells_made: u64,
+    pub refused_cells: u64,
+    pub tt_hits: u64,
+    pub depth_sum: u64,
+    pub max_depth: usize,
+    /// Descents by the depth they stopped at.
+    pub depth_hist: Vec<u64>,
+    /// Batches that evaluated, expanded and made nothing.
+    pub idle_batches: u64,
+    /// Descents that stopped with nothing to evaluate (included in `sims`).
+    pub still: u64,
+    pub leaf_requests: u64,
+    pub expand_requests: u64,
+}
+
+impl Counts {
+    pub fn median_depth(&self) -> usize {
+        let total: u64 = self.depth_hist.iter().sum();
+        if total == 0 {
+            return 0;
+        }
+        let mut seen = 0;
+        for (d, n) in self.depth_hist.iter().enumerate() {
+            seen += n;
+            if 2 * seen >= total {
+                return d;
+            }
+        }
+        0
+    }
+}
+
+/// splitmix64: a seeded generator, the same on every machine.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// The phases a batch spends its time in (microseconds; `Env` adds its own).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Clock {
+    /// Descents, turns excluded.
+    pub select: f64,
+    /// `Env::turn`.
+    pub turns: f64,
+    /// `Env::leaves`.
+    pub leaves: f64,
+    /// `Env::expand`.
+    pub expand: f64,
+    /// Backups and RM+.
+    pub backup: f64,
+}
+
+pub struct Tree<S, M> {
+    pub params: Params,
+    pub nodes: Vec<Node<S, M>>,
+    pub chances: Vec<Chance>,
+    table: HashMap<u64, Vec<u32>>,
+    rng: Rng,
+    pub counts: Counts,
+    pub clock: Clock,
+}
+
+pub const ROOT: u32 = 0;
+const NONE: u32 = u32::MAX;
+/// A cell whose turn the batch finishes (`Turn::Pending`).
+const PENDING: u32 = u32::MAX;
+
+impl<S, M> Tree<S, M> {
+    /// A tree whose root is `state`, expanded with `exp` over types weighted `w` (`flip`:
+    /// the root's values are side 1's, `1 - v` of side 0's). The root's widths are its whole
+    /// menus and do not grow.
+    pub fn new(params: Params, state: S, key: u64, leaf: f64, exp: Expansion<M>, w: Vec<f64>, flip: bool) -> Tree<S, M> {
+        let rng = Rng::new(params.seed);
+        let leaf = if leaf.is_nan() { 0.5 } else { leaf };
+        let mut tree = Tree {
+            params,
+            nodes: Vec::new(),
+            chances: Vec::new(),
+            table: HashMap::new(),
+            rng,
+            counts: Counts::default(),
+            clock: Clock::default(),
+        };
+        tree.nodes.push(Node {
+            state,
+            key,
+            leaf,
+            visits: 1,
+            sel: 0,
+            depth: 0,
+            exp: None,
+            dead: false,
+            queued: false,
+            value: leaf,
+        });
+        let width = exp.n;
+        tree.install(ROOT, exp, w, flip, width, false);
+        tree
+    }
+
+    fn install(&mut self, at: u32, exp: Expansion<M>, w: Vec<f64>, flip: bool, width: [usize; 2], widens: bool) {
+        let node = &mut self.nodes[at as usize];
+        let leaf = if node.leaf.is_nan() { 0.5 } else { node.leaf };
+        let leaf_own = if flip { 1.0 - leaf } else { leaf };
+        let kn = w.len();
+        let width = [width[0].min(exp.n[0]).max(1), width[1].min(exp.n[1]).max(1)];
+        let mut e = Exp {
+            menu: exp.menu,
+            w,
+            flip,
+            n: exp.n,
+            prior: exp.prior,
+            width,
+            first_dims: exp.first_dims,
+            first: exp.first,
+            cells: Vec::new(),
+            act: [vec![0; width[0]], vec![0; width[1]]],
+            types: vec![0; kn],
+            r0: vec![0.0; width[0]],
+            s0: vec![0.0; width[0]],
+            x: vec![1.0 / width[0] as f64; width[0]],
+            r1: vec![vec![0.0; width[1]]; kn],
+            s1: vec![vec![0.0; width[1]]; kn],
+            y: vec![vec![1.0 / width[1] as f64; width[1]]; kn],
+            t: 0.0,
+            decided: false,
+            widens,
+        };
+        let mut cells = Vec::with_capacity(kn * width[0] * width[1]);
+        for k in 0..kn {
+            for a in 0..width[0] {
+                for b in 0..width[1] {
+                    cells.push(Cell { v: e.first_value(k, a, b, leaf_own), n: 0, chance: 0, refused: false, sum: 0.0 });
+                }
+            }
+        }
+        e.cells = cells;
+        let iters = self.params.rm_iters.max(1);
+        e.rm_plus(iters, self.params.avg_power);
+        node.exp = Some(Box::new(e));
+        self.refresh_value(at);
+    }
+
+    /// The root's menus changed (the swap oracle, a widening): the new cell (k, i, j) is old
+    /// cell (k, rows_from[i], cols_from[j]) where both are Some, else a fresh cell at
+    /// `first[(k * m + i) * n + j]` (the root's orientation). RM+ starts again from the kept
+    /// cells.
+    pub fn remap_root(&mut self, rows_from: &[Option<usize>], cols_from: &[Option<usize>], first: Vec<f32>) {
+        let iters = self.params.rm_iters.max(1);
+        let power = self.params.avg_power;
+        let node = &mut self.nodes[ROOT as usize];
+        let e = node.exp.as_mut().expect("an expanded root");
+        let (m, n, kn) = (rows_from.len(), cols_from.len(), e.kn());
+        let mut cells = Vec::with_capacity(kn * m * n);
+        for k in 0..kn {
+            for (i, ri) in rows_from.iter().enumerate() {
+                for (j, cj) in cols_from.iter().enumerate() {
+                    match (ri, cj) {
+                        (Some(a), Some(b)) => cells.push(*e.cell(k, *a, *b)),
+                        _ => cells.push(Cell { v: first[(k * m + i) * n + j] as f64, n: 0, chance: 0, refused: false, sum: 0.0 }),
+                    }
+                }
+            }
+        }
+        let act0: Vec<u32> = rows_from.iter().map(|r| r.map_or(0, |a| e.act[0][a])).collect();
+        let act1: Vec<u32> = cols_from.iter().map(|c| c.map_or(0, |b| e.act[1][b])).collect();
+        e.cells = cells;
+        e.n = [m, n];
+        e.width = [m, n];
+        e.first_dims = [m, n];
+        e.first = first;
+        e.prior = [vec![1.0 / m as f64; m], vec![1.0 / n as f64; n]];
+        e.act = [act0, act1];
+        e.r0 = vec![0.0; m];
+        e.s0 = vec![0.0; m];
+        e.x = vec![1.0 / m as f64; m];
+        e.r1 = vec![vec![0.0; n]; kn];
+        e.s1 = vec![vec![0.0; n]; kn];
+        e.y = vec![vec![1.0 / n as f64; n]; kn];
+        e.t = 0.0;
+        e.rm_plus(iters, power);
+    }
+
+    pub fn root(&self) -> &Exp<M> {
+        self.nodes[ROOT as usize].exp.as_ref().expect("an expanded root")
+    }
+
+    /// A node's value as its parents read it (side 0's for a node below the root).
+    fn refresh_value(&mut self, at: u32) {
+        let n_min = self.params.n_min;
+        let decided = self.params.decided;
+        let node = &mut self.nodes[at as usize];
+        node.value = match &mut node.exp {
+            Some(e) if node.visits >= n_min || at == ROOT => {
+                let v = e.avg_value();
+                if decided > 0.0 && at != ROOT {
+                    e.decided = decided_at(e, decided);
+                }
+                if e.flip {
+                    1.0 - v
+                } else {
+                    v
+                }
+            }
+            _ => node.leaf,
+        };
+    }
+
+    fn kid_value(&self, kid: Kid) -> f64 {
+        match kid {
+            Kid::Done(v) => v,
+            Kid::Node(c) => self.nodes[c as usize].value,
+        }
+    }
+
+    /// The node `state` stands for: the one the table holds, or a new one (its leaf to be
+    /// evaluated).
+    fn intern<E: Env<State = S, Menu = M>>(&mut self, env: &mut E, state: S, depth: usize) -> (u32, bool) {
+        let key = env.key(&state);
+        if let Some(list) = self.table.get(&key) {
+            for &id in list {
+                if env.same(&self.nodes[id as usize].state, &state) {
+                    self.counts.tt_hits += 1;
+                    return (id, false);
+                }
+            }
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(Node {
+            state,
+            key,
+            leaf: f64::NAN,
+            visits: 0,
+            sel: 0,
+            depth,
+            exp: None,
+            dead: false,
+            queued: false,
+            value: f64::NAN,
+        });
+        self.table.entry(key).or_default().push(id);
+        (id, true)
+    }
+
+    /// Samples an index of `x`'s `(1 - g) x + g e` mixture.
+    fn sample(rng: &mut Rng, x: &[f64], prior: &[f64], act: &[u32], n: f64, gamma: f64) -> usize {
+        let w = x.len();
+        let root = n.max(1.0).sqrt();
+        let mut e = vec![0.0; w];
+        let mut total = 0.0;
+        for a in 0..w {
+            let p = prior.get(a).copied().unwrap_or(0.0).max(1e-6);
+            e[a] = p * root / (1.0 + act[a] as f64);
+            total += e[a];
+        }
+        let u = rng.unit();
+        let mut acc = 0.0;
+        let mut last = 0;
+        for a in 0..w {
+            let p = (1.0 - gamma) * x[a] + gamma * e[a] / total;
+            if p > 0.0 {
+                last = a;
+            }
+            acc += p;
+            if u < acc {
+                return a;
+            }
+        }
+        last
+    }
+
+    /// One descent from the root: the selections it made (counted at once: virtual visits)
+    /// and where it stopped.
+    fn descend<E: Env<State = S, Menu = M>>(
+        &mut self,
+        env: &mut E,
+        leaf_q: &mut Vec<u32>,
+        exp_q: &mut Vec<u32>,
+        pend: &mut Vec<(u32, usize, usize, E::Pending)>,
+    ) -> Result<Path, Fault> {
+        let mut at = ROOT;
+        let mut steps: Vec<Step> = Vec::new();
+        let p = self.params.clone();
+        let end = loop {
+            let node = &mut self.nodes[at as usize];
+            if node.leaf.is_nan() {
+                if !node.queued {
+                    node.queued = true;
+                    leaf_q.push(at);
+                }
+                break End::Leaf(at);
+            }
+            if node.dead {
+                break End::Still;
+            }
+            let depth = node.depth;
+            let Some(e) = node.exp.as_mut() else {
+                if depth >= p.max_depth {
+                    break End::Still;
+                }
+                if !node.queued {
+                    node.queued = true;
+                    exp_q.push(at);
+                }
+                break End::Expand(at);
+            };
+            if e.decided {
+                break End::Still;
+            }
+            node.sel += 1;
+            let big_n = node.sel as f64;
+            let gamma = (p.gamma_c / big_n.sqrt()).clamp(p.gamma_floor, p.gamma_max);
+            // The type: the fewest selections for its weight.
+            let k = if e.kn() == 1 {
+                0
+            } else {
+                let mut best = 0;
+                let mut low = f64::INFINITY;
+                for (k, (n, w)) in e.types.iter().zip(&e.w).enumerate() {
+                    if *w <= 0.0 {
+                        continue;
+                    }
+                    let r = *n as f64 / w;
+                    if r < low {
+                        low = r;
+                        best = k;
+                    }
+                }
+                best
+            };
+            e.types[k] += 1;
+            let a = Self::sample(&mut self.rng, &e.x, &e.prior[0], &e.act[0], big_n, gamma);
+            let b = Self::sample(&mut self.rng, &e.y[k], &e.prior[1], &e.act[1], big_n, gamma);
+            e.act[0][a] += 1;
+            e.act[1][b] += 1;
+            let idx = e.at(k, a, b);
+            let cell = e.cells[idx];
+            let mut step = Step { node: at, k: k as u32, a: a as u32, b: b as u32, branch: NONE };
+            if cell.refused || cell.chance == PENDING {
+                steps.push(step);
+                break End::Still;
+            }
+            if cell.chance == 0 {
+                if self.nodes.len() >= p.max_nodes {
+                    steps.push(step);
+                    break End::Still;
+                }
+                steps.push(step);
+                let started = std::time::Instant::now();
+                let got = {
+                    let node = &self.nodes[at as usize];
+                    let e = node.exp.as_ref().expect("expanded");
+                    env.turn(&node.state, &e.menu, depth, k, a, b)
+                };
+                self.clock.turns += started.elapsed().as_secs_f64() * 1e6;
+                match got? {
+                    Turn::Ready(branches) => {
+                        if !self.make_cell(env, at, idx, depth, branches, leaf_q) {
+                            break End::Still;
+                        }
+                    }
+                    Turn::Pending(token) => {
+                        let e = self.nodes[at as usize].exp.as_mut().expect("expanded");
+                        e.cells[idx].chance = PENDING;
+                        pend.push((at, idx, depth, token));
+                    }
+                }
+                break End::Made;
+            }
+            // Stratified: the branch with the fewest descents for its weight.
+            let chance = &mut self.chances[(cell.chance - 1) as usize];
+            let mut best = 0;
+            let mut low = f64::INFINITY;
+            for (i, (w, _, n)) in chance.kids.iter().enumerate() {
+                if *w <= 0.0 {
+                    continue;
+                }
+                let r = *n as f64 / w;
+                if r < low {
+                    low = r;
+                    best = i;
+                }
+            }
+            chance.kids[best].2 += 1;
+            step.branch = best as u32;
+            steps.push(step);
+            match chance.kids[best].1 {
+                Kid::Done(_) => break End::Still,
+                Kid::Node(c) => at = c,
+            }
+        };
+        Ok(Path { steps, end })
+    }
+
+    /// Cell `idx` of node `at` made of its turn's `branches` (its new children's leaves queued),
+    /// or refused (None): whether it was made.
+    fn make_cell<E: Env<State = S, Menu = M>>(
+        &mut self,
+        env: &mut E,
+        at: u32,
+        idx: usize,
+        depth: usize,
+        branches: Branches<S>,
+        leaf_q: &mut Vec<u32>,
+    ) -> bool {
+        let Some(branches) = branches else {
+            let e = self.nodes[at as usize].exp.as_mut().expect("expanded");
+            e.cells[idx].chance = 0;
+            e.cells[idx].refused = true;
+            self.counts.refused_cells += 1;
+            return false;
+        };
+        let mut kids = Vec::with_capacity(branches.len());
+        for (w, next) in branches {
+            match next {
+                Next::Done(v) => kids.push((w, Kid::Done(v), 0)),
+                Next::State(s) => {
+                    let (id, fresh) = self.intern(env, s, depth + 1);
+                    let child = &mut self.nodes[id as usize];
+                    if (fresh || child.leaf.is_nan()) && !child.queued {
+                        child.queued = true;
+                        leaf_q.push(id);
+                    }
+                    kids.push((w, Kid::Node(id), 0));
+                }
+            }
+        }
+        self.chances.push(Chance { kids });
+        let e = self.nodes[at as usize].exp.as_mut().expect("expanded");
+        e.cells[idx].chance = self.chances.len() as u32;
+        self.counts.cells_made += 1;
+        true
+    }
+
+    /// One batch: `params.batch` descents, their pending turns finished together, their leaves
+    /// and expansions in one request each, and the paths backed up in order. Returns whether
+    /// it did anything.
+    pub fn batch<E: Env<State = S, Menu = M>>(&mut self, env: &mut E) -> Result<bool, Fault> {
+        let started = std::time::Instant::now();
+        let mut leaf_q: Vec<u32> = Vec::new();
+        let mut exp_q: Vec<u32> = Vec::new();
+        let mut paths = Vec::with_capacity(self.params.batch);
+        let made_before = self.counts.cells_made;
+        let turns_before = self.clock.turns;
+        let mut pend: Vec<(u32, usize, usize, E::Pending)> = Vec::new();
+        let want = self.params.batch.max(1);
+        let cap = want * self.params.attempts.max(1);
+        let mut productive = 0usize;
+        while productive < want && paths.len() < cap {
+            let path = self.descend(env, &mut leaf_q, &mut exp_q, &mut pend)?;
+            if path.end == End::Still {
+                self.counts.still += 1;
+            } else {
+                productive += 1;
+            }
+            paths.push(path);
+        }
+        self.clock.select += started.elapsed().as_secs_f64() * 1e6 - (self.clock.turns - turns_before);
+        if !pend.is_empty() {
+            let clock = std::time::Instant::now();
+            let (places, tokens): (Vec<(u32, usize, usize)>, Vec<E::Pending>) =
+                pend.into_iter().map(|(at, idx, depth, token)| ((at, idx, depth), token)).unzip();
+            let done = env.finish(tokens)?;
+            if done.len() != places.len() {
+                return Err(serde_json::json!({ "fault": "the pending turns were answered another count" }));
+            }
+            for ((at, idx, depth), branches) in places.into_iter().zip(done) {
+                self.make_cell(env, at, idx, depth, branches, &mut leaf_q);
+            }
+            self.clock.turns += clock.elapsed().as_secs_f64() * 1e6;
+        }
+        if !leaf_q.is_empty() {
+            let clock = std::time::Instant::now();
+            let states: Vec<&S> = leaf_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
+            let values = env.leaves(&states)?;
+            if values.len() != leaf_q.len() {
+                return Err(serde_json::json!({ "fault": "the leaves were answered another count" }));
+            }
+            for (&id, v) in leaf_q.iter().zip(values) {
+                let node = &mut self.nodes[id as usize];
+                node.leaf = v;
+                node.value = v;
+                node.visits = node.visits.max(1);
+                node.queued = false;
+            }
+            self.counts.leaf_evals += leaf_q.len() as u64;
+            self.counts.leaf_requests += 1;
+            self.clock.leaves += clock.elapsed().as_secs_f64() * 1e6;
+        }
+        if !exp_q.is_empty() {
+            let clock = std::time::Instant::now();
+            let states: Vec<&S> = exp_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
+            let got = env.expand(&states)?;
+            if got.len() != exp_q.len() {
+                return Err(serde_json::json!({ "fault": "the expansions were answered another count" }));
+            }
+            self.clock.expand += clock.elapsed().as_secs_f64() * 1e6;
+            let clock = std::time::Instant::now();
+            let k0 = self.params.k0;
+            for (&id, exp) in exp_q.iter().zip(got) {
+                self.nodes[id as usize].queued = false;
+                match exp {
+                    None => self.nodes[id as usize].dead = true,
+                    Some(exp) => {
+                        let width = [k0.min(exp.n[0]), k0.min(exp.n[1])];
+                        self.install(id, exp, vec![1.0], false, width, true);
+                    }
+                }
+            }
+            self.counts.expansions += exp_q.len() as u64;
+            self.counts.expand_requests += 1;
+            self.clock.backup += clock.elapsed().as_secs_f64() * 1e6;
+        }
+        let clock = std::time::Instant::now();
+        for path in &paths {
+            self.backup(path);
+        }
+        self.clock.backup += clock.elapsed().as_secs_f64() * 1e6;
+        self.counts.batches += 1;
+        self.counts.sims += paths.len() as u64;
+        let busy = !leaf_q.is_empty() || !exp_q.is_empty() || self.counts.cells_made > made_before;
+        if !busy {
+            self.counts.idle_batches += 1;
+        }
+        Ok(busy)
+    }
+
+    /// The sample a stopped descent returns (`Backup::Sample`'s; side 0's).
+    fn end_value(&self, path: &Path) -> f64 {
+        match path.end {
+            End::Leaf(id) | End::Expand(id) => self.nodes[id as usize].value,
+            End::Made | End::Still => match path.steps.last() {
+                None => self.nodes[ROOT as usize].value,
+                Some(s) => {
+                    let e = self.nodes[s.node as usize].exp.as_ref().expect("expanded");
+                    let cell = e.cell(s.k as usize, s.a as usize, s.b as usize);
+                    let v = if cell.chance > 0 && cell.chance != PENDING {
+                        if s.branch != NONE {
+                            let kid = self.chances[(cell.chance - 1) as usize].kids[s.branch as usize].1;
+                            return self.kid_value(kid);
+                        }
+                        self.chance_value(cell.chance)
+                    } else {
+                        cell.v
+                    };
+                    if e.flip {
+                        1.0 - v
+                    } else {
+                        v
+                    }
+                }
+            },
+        }
+    }
+
+    fn chance_value(&self, chance: u32) -> f64 {
+        self.chances[(chance - 1) as usize].kids.iter().map(|(w, kid, _)| w * self.kid_value(*kid)).sum()
+    }
+
+    fn backup(&mut self, path: &Path) {
+        let mut sample = self.end_value(path);
+        let iters = self.params.rm_iters;
+        let power = self.params.avg_power;
+        let backup = self.params.backup;
+        for step in path.steps.iter().rev() {
+            let at = step.node;
+            let (k, a, b) = (step.k as usize, step.a as usize, step.b as usize);
+            let chance = self.nodes[at as usize].exp.as_ref().expect("expanded").cell(k, a, b).chance;
+            let fresh = if chance > 0 && chance != PENDING { Some(self.chance_value(chance)) } else { None };
+            let node = &mut self.nodes[at as usize];
+            node.visits += 1;
+            let leaf = node.leaf;
+            let e = node.exp.as_mut().expect("expanded");
+            let idx = e.at(k, a, b);
+            let flip = e.flip;
+            let own = |v: f64| if flip { 1.0 - v } else { v };
+            let cell = &mut e.cells[idx];
+            cell.n += 1;
+            match backup {
+                Backup::Nash => {
+                    if let Some(v) = fresh {
+                        if v.is_finite() {
+                            cell.v = own(v);
+                        }
+                    }
+                }
+                Backup::Sample => {
+                    if sample.is_finite() {
+                        cell.sum += own(sample);
+                        cell.v = cell.sum / cell.n as f64;
+                    }
+                }
+            }
+            e.rm_plus(iters, power);
+            if e.widens {
+                let big_n = node.visits as f64;
+                let grow = self.params.k0 + (self.params.widen_c * big_n.powf(self.params.widen_alpha)).floor() as usize;
+                let l = if leaf.is_nan() { 0.5 } else { leaf };
+                e.widen_to([grow, grow], l);
+            }
+            self.refresh_value(at);
+            if backup == Backup::Nash {
+                sample = self.nodes[at as usize].value;
+            }
+            // Under `Sample` the path's own sample goes up unchanged.
+        }
+        let depth = path.steps.len();
+        self.counts.depth_sum += depth as u64;
+        self.counts.max_depth = self.counts.max_depth.max(depth);
+        if self.counts.depth_hist.len() <= depth {
+            self.counts.depth_hist.resize(depth + 1, 0);
+        }
+        self.counts.depth_hist[depth] += 1;
+    }
+
+    /// The root's cells that were resolved (k, i, j), with their values (the root's
+    /// orientation), and those refused.
+    pub fn root_cells(&self) -> (Vec<((usize, usize, usize), f64)>, Vec<(usize, usize, usize)>) {
+        let e = self.root();
+        let mut read = Vec::new();
+        let mut refused = Vec::new();
+        for k in 0..e.kn() {
+            for a in 0..e.width[0] {
+                for b in 0..e.width[1] {
+                    let c = e.cell(k, a, b);
+                    if c.chance > 0 && c.chance != PENDING && c.n > 0 {
+                        read.push(((k, a, b), c.v));
+                    } else if c.refused {
+                        refused.push((k, a, b));
+                    }
+                }
+            }
+        }
+        (read, refused)
+    }
+}
+
+/// Whether every visited cell the average strategies play has d(1 - d) below `below` (and
+/// they play at least one visited cell).
+fn decided_at<M>(e: &Exp<M>, below: f64) -> bool {
+    let x = e.avg_x();
+    let mut any = false;
+    for k in 0..e.kn() {
+        let y = e.avg_y(k);
+        for (a, xa) in x.iter().enumerate() {
+            if *xa <= 1e-9 {
+                continue;
+            }
+            for (b, yb) in y.iter().enumerate() {
+                if *yb <= 1e-9 {
+                    continue;
+                }
+                let c = e.cell(k, a, b);
+                if c.n == 0 {
+                    return false;
+                }
+                if c.v * (1.0 - c.v) >= below {
+                    return false;
+                }
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+#[cfg(test)]
+/// The exploitability of (x, y) on the m x n matrix `p` (row maximises): the best row's
+/// value against y less the best column's against x.
+pub fn exploitability(p: &[f64], m: usize, n: usize, x: &[f64], y: &[f64]) -> f64 {
+    let best_row = (0..m).map(|i| (0..n).map(|j| p[i * n + j] * y[j]).sum::<f64>()).fold(f64::NEG_INFINITY, f64::max);
+    let best_col = (0..n).map(|j| (0..m).map(|i| x[i] * p[i * n + j]).sum::<f64>()).fold(f64::INFINITY, f64::min);
+    best_row - best_col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A synthetic game: states are nodes of an explicit tree. Node `s` has `m x n` cells; a
+    /// cell is a list of branches (weight, Done(v) or another state). Leaves are exact where
+    /// `leaf_exact`, else a fixed value. First-play values and priors are given.
+    #[derive(Clone)]
+    struct Game {
+        nodes: Vec<GNode>,
+    }
+
+    #[derive(Clone)]
+    struct GNode {
+        m: usize,
+        n: usize,
+        cells: Vec<Vec<(f64, Option<usize>, f64)>>,
+        leaf: f64,
+        prior: [Vec<f64>; 2],
+        first: Option<Vec<f32>>,
+    }
+
+    struct GEnv<'a> {
+        game: &'a Game,
+        leaves: u64,
+    }
+
+    impl Env for GEnv<'_> {
+        type State = usize;
+        type Menu = ();
+        type Pending = ();
+        fn key(&mut self, s: &usize) -> u64 {
+            *s as u64
+        }
+        fn same(&self, a: &usize, b: &usize) -> bool {
+            a == b
+        }
+        fn leaves(&mut self, states: &[&usize]) -> Result<Vec<f64>, Fault> {
+            self.leaves += states.len() as u64;
+            Ok(states.iter().map(|s| self.game.nodes[**s].leaf).collect())
+        }
+        fn expand(&mut self, states: &[&usize]) -> Result<Vec<Option<Expansion<()>>>, Fault> {
+            Ok(states.iter().map(|s| Some(expansion(&self.game.nodes[**s]))).collect())
+        }
+        fn turn(&mut self, s: &usize, _: &(), _: usize, _k: usize, a: usize, b: usize) -> Result<Turn<usize, ()>, Fault> {
+            let g = &self.game.nodes[*s];
+            Ok(Turn::Ready(Some(
+                g.cells[a * g.n + b]
+                    .iter()
+                    .map(|(w, to, v)| (*w, match to { Some(t) => Next::State(*t), None => Next::Done(*v) }))
+                    .collect(),
+            )))
+        }
+        fn finish(&mut self, pending: Vec<()>) -> Result<Vec<Branches<usize>>, Fault> {
+            assert!(pending.is_empty());
+            Ok(Vec::new())
+        }
+    }
+
+    fn expansion(g: &GNode) -> Expansion<()> {
+        let (first_dims, first) = match &g.first {
+            Some(f) => ([g.m, g.n], f.clone()),
+            None => ([0, 0], Vec::new()),
+        };
+        Expansion { menu: (), n: [g.m, g.n], prior: g.prior.clone(), first_dims, first }
+    }
+
+    fn uniform(m: usize) -> Vec<f64> {
+        vec![1.0 / m as f64; m]
+    }
+
+    /// A one-node game on matrix `p` (every cell a finished game).
+    fn matrix_game(p: &[f64], m: usize, n: usize, prior: [Vec<f64>; 2], first: Option<Vec<f32>>) -> Game {
+        Game {
+            nodes: vec![GNode {
+                m,
+                n,
+                cells: p.iter().map(|v| vec![(1.0, None, *v)]).collect(),
+                leaf: 0.5,
+                prior,
+                first,
+            }],
+        }
+    }
+
+    /// Runs a tree on `game` from node 0 for `sims` descents; the root expanded at once from
+    /// its own expansion (root widths are full, so this widens its own way: the root is given
+    /// k0-wide widths by `widen_root`).
+    fn run(game: &Game, params: Params, sims: usize) -> Tree<usize, ()> {
+        let g = &game.nodes[0];
+        let mut env = GEnv { game, leaves: 0 };
+        let mut exp = expansion(g);
+        if exp.first.is_empty() {
+            exp.first_dims = [0, 0];
+        }
+        let mut tree = Tree::new(params.clone(), 0usize, 0, g.leaf, exp, vec![1.0], false);
+        // The synthetic root widens as any node does.
+        {
+            let e = tree.nodes[0].exp.as_mut().unwrap();
+            e.widens = true;
+            let w = [params.k0.min(g.m), params.k0.min(g.n)];
+            if w != e.width {
+                // Rebuild at the k0 widths.
+                let exp = expansion(g);
+                tree.nodes[0].exp = None;
+                tree.install(0, exp, vec![1.0], false, w, true);
+            }
+        }
+        tree.table.insert(0, vec![0]);
+        let batches = sims.div_ceil(params.batch.max(1));
+        for _ in 0..batches {
+            tree.batch(&mut env).unwrap();
+        }
+        tree
+    }
+
+    fn root_eq(tree: &Tree<usize, ()>) -> (Vec<f64>, Vec<f64>) {
+        let e = tree.root();
+        let mut x = e.avg_x();
+        let mut y = e.avg_y(0);
+        x.resize(e.n[0], 0.0);
+        y.resize(e.n[1], 0.0);
+        (x, y)
+    }
+
+    fn lp_value(p: &[f64], m: usize, n: usize) -> (f64, Vec<f64>, Vec<f64>) {
+        let s = crate::lp::solve(p, m, n, 1e-9).unwrap();
+        (s.value(), s.x.clone(), s.ys[0].clone())
+    }
+
+    fn tv(a: &[f64], b: &[f64]) -> f64 {
+        0.5 * a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>()
+    }
+
+    fn random_matrix(rng: &mut Rng, m: usize, n: usize) -> Vec<f64> {
+        (0..m * n).map(|_| rng.unit()).collect()
+    }
+
+    #[test]
+    fn random_zero_sum_matrices_converge() {
+        let mut rng = Rng::new(7);
+        let mut worst: f64 = 0.0;
+        for (m, n) in [(3, 3), (4, 6), (8, 8), (12, 10), (16, 16)] {
+            for adversarial in [false, true] {
+                let p = random_matrix(&mut rng, m, n);
+                let (_, xs, ys) = lp_value(&p, m, n);
+                // The adversarial prior puts its mass on the actions the equilibrium plays least.
+                let prior = |s: &[f64]| -> Vec<f64> {
+                    if adversarial {
+                        let raw: Vec<f64> = s.iter().map(|v| (1.0 - v).powi(4) + 1e-3).collect();
+                        let t: f64 = raw.iter().sum();
+                        raw.iter().map(|v| v / t).collect()
+                    } else {
+                        uniform(s.len())
+                    }
+                };
+                let game = matrix_game(&p, m, n, [prior(&xs), prior(&ys)], None);
+                let params = Params { batch: 16, ..Params::default() };
+                // Each cell a few hundred visits: an off-support pair is revealed only when both
+                // sides explore at once, and a late reveal moves the average (`diag_sixteen`).
+                let sims = (600 * m * n).max(20_000);
+                let tree = run(&game, params, sims);
+                let (x, y) = root_eq(&tree);
+                let gap = exploitability(&p, m, n, &x, &y);
+                eprintln!("{m}x{n} adversarial={adversarial}: exploitability {gap:.5}");
+                worst = worst.max(gap);
+                assert!(gap < 0.005, "{m}x{n} adversarial={adversarial}: {gap}");
+            }
+        }
+        eprintln!("worst exploitability {worst:.5}");
+    }
+
+    /// Rock-paper-scissors in [0, 1] (unique NE uniform), and a Protect / target doubles toy
+    /// (unique fully mixed NE), with a first-play matrix that lies about one action of each side
+    /// (it looks lost): exploration must find it.
+    fn mixed_games() -> Vec<(&'static str, Vec<f64>, usize, usize)> {
+        let rps = vec![0.5, 0.0, 1.0, 1.0, 0.5, 0.0, 0.0, 1.0, 0.5];
+        // Rows: attack A, attack B, protect-and-setup. Columns: protect A, protect B, attack.
+        let toy = vec![0.2, 0.9, 0.6, 0.85, 0.25, 0.55, 0.7, 0.65, 0.1];
+        vec![("rps", rps, 3, 3), ("protect", toy, 3, 3)]
+    }
+
+    fn mixed_run(p: &[f64], m: usize, n: usize, params: Params) -> f64 {
+        // The lie: row 1's cells look like 0 (lost) and column 2's like 1 (lost for the columns).
+        let first: Vec<f32> = (0..m * n)
+            .map(|c| if c / n == 1 { 0.0 } else if c % n == 2 { 1.0 } else { p[c] as f32 })
+            .collect();
+        let game = matrix_game(p, m, n, [uniform(m), uniform(n)], Some(first));
+        let tree = run(&game, params, 20_000);
+        let (x, y) = root_eq(&tree);
+        let (_, xs, ys) = lp_value(p, m, n);
+        tv(&x, &xs).max(tv(&y, &ys))
+    }
+
+    #[test]
+    fn a_mixed_equilibrium_stays_mixed() {
+        for (name, p, m, n) in mixed_games() {
+            let d = mixed_run(&p, m, n, Params::default());
+            eprintln!("{name}: TV to the NE {d:.5}");
+            assert!(d < 0.02, "{name}: {d}");
+        }
+    }
+
+    /// Positive control: with no exploration (g = 0), the lying first-play values are never
+    /// visited and the average strategy misses the equilibrium.
+    #[test]
+    fn without_exploration_the_mixed_test_fails() {
+        for (name, p, m, n) in mixed_games() {
+            let params = Params { gamma_c: 0.0, gamma_floor: 0.0, gamma_max: 0.0, ..Params::default() };
+            let d = mixed_run(&p, m, n, params);
+            eprintln!("{name} with g = 0: TV to the NE {d:.5}");
+            assert!(d >= 0.02, "{name}: {d}: the control did not fail");
+        }
+    }
+
+    /// A depth-2 game: the root's cells lead (with chance) to child matrix games whose values,
+    /// by backward induction, make the root's game. Each child is a 6 x 2 game: rows 0 and 1 a
+    /// matching-pennies core around a centre (its value), rows 2 to 5 traps worth 0 that the
+    /// equilibrium never plays and exploration keeps visiting, so a sample average of the
+    /// child's played cells sits below its value.
+    fn depth2() -> (Game, Vec<f64>) {
+        let mut rng = Rng::new(11);
+        let (m, n) = (3usize, 3usize);
+        let mut nodes = vec![GNode { m, n, cells: Vec::new(), leaf: 0.5, prior: [uniform(m), uniform(n)], first: None }];
+        let mut child_values = Vec::new();
+        let children = 4;
+        for c in 0..children {
+            let centre = 0.35 + 0.4 * rng.unit();
+            let s = 0.15;
+            let mut p = vec![centre + s, centre - s, centre - s, centre + s];
+            p.extend(std::iter::repeat_n(0.0, 8));
+            let (v, _, _) = lp_value(&p, 6, 2);
+            child_values.push(v);
+            nodes.push(GNode {
+                m: 6,
+                n: 2,
+                cells: p.iter().map(|v| vec![(1.0, None, *v)]).collect(),
+                leaf: 0.5 + 0.1 * (c as f64 - 1.5),
+                prior: [uniform(6), uniform(2)],
+                first: None,
+            });
+        }
+        // Root cells: a chance over two children, or a finished game.
+        let mut root_matrix = Vec::new();
+        for a in 0..m {
+            for b in 0..n {
+                let c1 = 1 + (a + b) % children;
+                let c2 = 1 + (a * 2 + b + 1) % children;
+                let w = 0.3 + 0.1 * a as f64;
+                let branches = vec![(w, Some(c1), 0.0), (1.0 - w, Some(c2), 0.0)];
+                root_matrix.push(w * child_values[c1 - 1] + (1.0 - w) * child_values[c2 - 1]);
+                nodes[0].cells.push(branches);
+            }
+        }
+        (Game { nodes }, root_matrix)
+    }
+
+    fn depth2_error(params: Params) -> (f64, f64) {
+        let (game, root_matrix) = depth2();
+        let tree = run(&game, params, 30_000);
+        let (x, y) = root_eq(&tree);
+        let (v, _, _) = lp_value(&root_matrix, 3, 3);
+        let got = tree.root().avg_value();
+        let gap = exploitability(&root_matrix, 3, 3, &x, &y);
+        ((got - v).abs(), gap)
+    }
+
+    /// The depth-2 test's tolerance on the root's value error and exploitability.
+    const DEPTH2_TOL: f64 = 0.002;
+
+    #[test]
+    fn a_depth_two_game_reads_its_backward_induction_value() {
+        let (err, gap) = depth2_error(Params::default());
+        eprintln!("depth-2: value error {err:.5}, exploitability {gap:.5}");
+        assert!(err < DEPTH2_TOL && gap < DEPTH2_TOL, "{err} {gap}");
+    }
+
+    /// Positive control: the sample-average backup reads the children's exploring play, not
+    /// their equilibrium, and misses the root's value.
+    #[test]
+    fn a_sample_average_backup_fails_the_depth_two_game() {
+        let params = Params { backup: Backup::Sample, ..Params::default() };
+        let (err, gap) = depth2_error(params);
+        eprintln!("depth-2, sample backup: value error {err:.5}, exploitability {gap:.5}");
+        // It fails the depth-2 test, and by a margin (not by a last bit).
+        assert!(err.max(gap) >= 2.0 * DEPTH2_TOL, "the control did not fail: {err} {gap}");
+    }
+
+    /// A mirror: a symmetric game (p[j][i] = 1 - p[i][j]) is worth 0.5 and both sides play the
+    /// same strategy, through two levels of shared children.
+    #[test]
+    fn a_mirror_game_is_worth_a_half_and_plays_alike() {
+        let mut rng = Rng::new(3);
+        let m = 5;
+        let mut p = vec![0.5; m * m];
+        for i in 0..m {
+            for j in (i + 1)..m {
+                let v = rng.unit();
+                p[i * m + j] = v;
+                p[j * m + i] = 1.0 - v;
+            }
+        }
+        let game = matrix_game(&p, m, m, [uniform(m), uniform(m)], None);
+        let tree = run(&game, Params::default(), 30_000);
+        let (x, y) = root_eq(&tree);
+        let v = tree.root().avg_value();
+        eprintln!("mirror: value {v:.5}, TV(x, y) {:.5}", tv(&x, &y));
+        assert!((v - 0.5).abs() < 0.005, "{v}");
+        assert!(tv(&x, &y) < 0.02, "{x:?} {y:?}");
+    }
+
+    #[test]
+    fn a_seed_reads_the_same_tree_twice() {
+        let (game, _) = depth2();
+        let a = run(&game, Params { seed: 9, ..Params::default() }, 3000);
+        let b = run(&game, Params { seed: 9, ..Params::default() }, 3000);
+        let c = run(&game, Params { seed: 10, ..Params::default() }, 3000);
+        let bits = |t: &Tree<usize, ()>| -> Vec<u64> { t.root().avg_x().iter().map(|v| v.to_bits()).collect() };
+        assert_eq!(bits(&a), bits(&b));
+        assert_eq!(a.counts.sims, b.counts.sims);
+        assert_ne!(bits(&a), bits(&c), "another seed should move the bits");
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_sixteen() {
+        let mut rng = Rng::new(7);
+        let mut last = None;
+        for (m, n) in [(3, 3), (4, 6), (8, 8), (12, 10), (16, 16)] {
+            for adversarial in [false, true] {
+                let p = random_matrix(&mut rng, m, n);
+                last = Some((p, m, n, adversarial));
+            }
+        }
+        let (p, m, n, _) = last.unwrap();
+        let (_, xs, ys) = lp_value(&p, m, n);
+        let prior = |s: &[f64]| -> Vec<f64> {
+            let raw: Vec<f64> = s.iter().map(|v| (1.0 - v).powi(4) + 1e-3).collect();
+            let t: f64 = raw.iter().sum();
+            raw.iter().map(|v| v / t).collect()
+        };
+        eprintln!("xs {xs:?}
+ys {ys:?}");
+        for sims in [10_000, 40_000, 160_000] {
+            let game = matrix_game(&p, m, n, [prior(&xs), prior(&ys)], None);
+            let tree = run(&game, Params::default(), sims);
+            let (x, y) = root_eq(&tree);
+            let e = tree.root();
+            let unvisited = e.cells.iter().filter(|c| c.n == 0).count();
+            eprintln!("{sims}: gap {:.5} unvisited {unvisited} width {:?} t {}", exploitability(&p, m, n, &x, &y), e.width, e.t);
+            let cur = exploitability(&p, m, n, &e.x, &e.y[0]);
+            eprintln!("   current-strategy gap {cur:.5}");
+        }
+    }
+
+    #[test]
+    fn widening_starts_at_k0_and_grows_with_visits() {
+        let mut rng = Rng::new(5);
+        let p = random_matrix(&mut rng, 20, 20);
+        let game = matrix_game(&p, 20, 20, [uniform(20), uniform(20)], None);
+        let t = run(&game, Params { k0: 4, attempts: 1, ..Params::default() }, 16);
+        assert!(t.root().width[0] <= 4 + 5, "{:?}", t.root().width);
+        let t = run(&game, Params { k0: 4, ..Params::default() }, 400);
+        assert_eq!(t.root().width, [20, 20]);
+    }
+
+    #[test]
+    fn shared_children_are_one_node() {
+        let (game, _) = depth2();
+        let t = run(&game, Params::default(), 2000);
+        // The root and its four children, however many cells lead to each.
+        assert_eq!(t.nodes.len(), 5);
+        assert!(t.counts.tt_hits > 0);
+    }
+}

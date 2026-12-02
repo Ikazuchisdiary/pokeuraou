@@ -1210,6 +1210,11 @@ class Agent:
     child_oracle: Any = None
     #: H5: the deepening's child cache (None: `engine_deepen.CHILD_CACHE`, off).
     child_cache: bool | None = None
+    #: The search below the root (``deepen`` or ``sm``; None: `engine_deepen.SEARCH`).
+    search: str | None = None
+    #: M-SM's descents per batch and first width (None: `engine_deepen.SM_BATCH`, `SM_K0`).
+    sm_batch: int | None = None
+    sm_k0: int | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
@@ -1348,6 +1353,8 @@ def solve_move(
     decided: float | None = None,
     child_oracle: Any = None,  # noqa: ANN401 - engine_deepen.ChildOracleSetting
     child_cache: bool | None = None,
+    search: str | None = None,
+    sm: dict[str, Any] | None = None,
 ) -> SolvedMove:
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
@@ -1377,7 +1384,7 @@ def solve_move(
             cost=cost, levels=levels, discount=discount, outside=outside, progress=progress,
             hidden=not exact, grow=grow, batch=batch, replace=replace, knockouts=knockouts,
             iterative=iterative, decided=decided, child_oracle=child_oracle,
-            child_cache=child_cache,
+            child_cache=child_cache, search=search, sm=sm,
         )
         ev_loss: list[float] | None = None
         foe_ev_loss: list[float] | None = None
@@ -1904,7 +1911,8 @@ class HumanGame:
                 outside=outside, progress=progress, batch=agent.batch, discount=agent.discount,
                 replace=agent.replace, knockouts=agent.knockouts, iterative=agent.iterative,
                 decided=agent.decided, child_oracle=agent.child_oracle,
-                child_cache=agent.child_cache,
+                child_cache=agent.child_cache, search=agent.search,
+                sm={"batch": agent.sm_batch, "k0": agent.sm_k0},
             )
         except EquilibriumError:
             return None
@@ -2477,6 +2485,9 @@ def play(
         **({"childOracle": "off" if agent.child_oracle is False else agent.child_oracle.label()}
            if agent.child_oracle is not None else {}),
         **({"childCache": agent.child_cache} if agent.child_cache is not None else {}),
+        **({"search": agent.search} if agent.search is not None else {}),
+        **({"smBatch": agent.sm_batch} if agent.sm_batch is not None else {}),
+        **({"smK0": agent.sm_k0} if agent.sm_k0 is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

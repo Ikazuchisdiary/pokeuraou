@@ -141,6 +141,27 @@ def child_settings(child_oracle: ChildOracleSetting, child_cache: bool | None) -
 #: position the read has already ranked and filled, is a copy of the first, at no cell. Off by
 #: default (a read without it is the read before it, to the bit).
 CHILD_CACHE = False
+#: The search below the root: ``deepen`` (the best-first deepening, the default) or ``sm``
+#: (M-SM, Milestone 1A: simultaneous-move MCTS with per-node RM+ below the same root,
+#: `rust/src/smmcts.rs`; the root's fill, swap oracle and final LP are the deepening's).
+SEARCHES = ("deepen", "sm")
+SEARCH = "deepen"
+#: M-SM's descents per batch (one leaf request and one Q request a batch).
+SM_BATCH = 16
+#: M-SM's progressive widening starts each side at this many actions (Milestone 0: the Q's
+#: policy is weaker than q-mc6 at 4 and level from 8).
+SM_K0 = 6
+
+
+def sm_settings(batch: int | None = None, k0: int | None = None, **more: Any) -> dict[str, Any]:  # noqa: ANN401
+    """`smStart`'s ``sm`` settings: the batch and k0 (None: `SM_BATCH`, `SM_K0`) and any of
+    `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
+    out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
+                           "k0": int(SM_K0 if k0 is None else k0)}
+    out.update({k: v for k, v in more.items() if v is not None})
+    return out
+
+
 #: A slice of wall time between two readings of the move's budget, in milliseconds.
 SLICE_MS = 250.0
 #: Steps in a slice where the budget is read off counted work (a `deepen.Cost`).
@@ -159,14 +180,15 @@ COUNTS = {"reads": 0, "slices": 0, "walks": 0}
 
 
 def _ask_run(reg: Regulation, run: dict[str, Any]) -> dict[str, Any]:
-    """One `deepenRun` and its answer, a fault raised."""
+    """One `deepenRun` (or `smRun`) and its answer, a fault raised."""
+    kind = str(run.get("kind", "deepenRun"))
     got = engine.ask(reg, lambda node: node._exchange(run))  # noqa: SLF001
     if "no deepening is held" in str(got.get("fault", "")):
         raise engine_lp.EngineFault(
-            "deepenRun", "the read was lost: the port was started again mid-read, and a "
+            kind, "the read was lost: the port was started again mid-read, and a "
             "read lives only in the process that began it")
     if "fault" in got or "serverError" in got or "tooBig" in got:
-        raise engine_lp.EngineFault("deepenRun", str(got))
+        raise engine_lp.EngineFault(kind, str(got))
     return got
 
 
@@ -313,6 +335,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     hidden: bool = True,
     grow: Callable[[float], Any] | None = None,
     batch: int | None = None,
+    search: str | None = None,
+    sm: dict[str, Any] | None = None,
 ) -> Answer:
     """Side ``me``'s deepened answer on the menus ``ours`` (side 0's) x ``theirs`` over the
     other side's completions ``items`` (one exact item for an open node), the budget
@@ -320,12 +344,18 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     (`deepen.Grow`, IKA-354) is asked before each slice for actions to add to the root.
     ``batch`` is the cells a step refines (None: `BATCH`). ``child_oracle`` is H2's eager
     child oracle (None: `CHILD_ORACLE`, off by default; False: off); ``child_cache`` H5's child
-    cache (None: `CHILD_CACHE`, off by default; False: off). See `child_settings`."""
+    cache (None: `CHILD_CACHE`, off by default; False: off). See `child_settings`.
+    ``search`` is the search below the root (None: `SEARCH`, ``deepen``); ``sm`` M-SM's
+    settings (`sm_settings`; None: its defaults)."""
     from .beliefnode import _encoder_for, node_request, served_leaf  # noqa: PLC2701
     from .deepen import MAX_LEVELS
     from .encode import rules_of
 
     you = 1 - me
+    search = SEARCH if search is None else search
+    if search not in SEARCHES:
+        raise ValueError(f"search is one of {SEARCHES}, not {search!r}")
+    with_sm = search == "sm"
     served = served_leaf(leaf, "the port's deepening")
     rules = rules_of(served)
     encoder = getattr(served, "encoder", None) or _encoder_for(reg)
@@ -338,7 +368,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     # The node's request with the deepening's keys beside them: `RustNode._defined` defines the
     # held positions and actions a request names at its top level only.
     start = {
-        **request, "kind": "deepenStart", "side": me,
+        **request, "kind": "smStart" if with_sm else "deepenStart", "side": me,
         "menus": [_codes(ours), _codes(theirs)],
         "weights": [float(w) for w in weights],
         "outside": None if outside is None else [_codes(outside[0]), _codes(outside[1])],
@@ -351,18 +381,21 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         "batch": max(1, int(BATCH if batch is None else batch)),
         **_q_server(reg),
     }
-    children = child_settings(child_oracle, child_cache)
+    children = {} if with_sm else child_settings(child_oracle, child_cache)
     start.update(children)
+    if with_sm:
+        start["sm"] = sm_settings(**(sm or {}))
     oracle = ChildOracle(**children["childOracle"]) if "childOracle" in children else None
     answer = engine.ask(reg, lambda node: node._exchange(start))  # noqa: SLF001
     if "fault" in answer or "serverError" in answer or "tooBig" in answer:
-        raise engine_lp.EngineFault("deepenStart", str(answer))
+        raise engine_lp.EngineFault(str(start["kind"]), str(answer))
     COUNTS["reads"] += 1
     ident = int(answer["id"])
     try:
         return _run(reg, ident, answer, me, ours, theirs, items, weights, cells=cells, cost=cost,
                     levels=levels, outside=outside, progress=progress, hidden=hidden, grow=grow,
-                    child_cells=CHILD_WIDTH ** 2 if oracle is None else oracle.child_cells())
+                    child_cells=CHILD_WIDTH ** 2 if oracle is None else oracle.child_cells(),
+                    run_kind="smRun" if with_sm else "deepenRun")
     finally:
         # Whatever stopped the read, the port lets it go (`deepenCounts.held` back to 0).
         engine.ask(reg, lambda node: node._exchange({"kind": "deepenEnd", "id": ident}))  # noqa: SLF001
@@ -374,6 +407,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
     cost: Any, levels: int | None, outside: Any, progress: Any, hidden: bool,  # noqa: ANN401
     grow: Any,  # noqa: ANN401
     child_cells: int = CHILD_WIDTH ** 2,
+    run_kind: str = "deepenRun",
 ) -> Answer:
     """`deepen_move`'s slices on the read ``ident`` the port holds, and its report."""
     from .engine_candidates import _action  # noqa: PLC2701
@@ -430,7 +464,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
         if meter(snap) >= cells:
             stop = "budget"
             break
-        run: dict[str, Any] = {"kind": "deepenRun", "id": ident}
+        run: dict[str, Any] = {"kind": run_kind, "id": ident}
         if cost is None:
             run["cells"] = int(cells)
             if grow is not None or progress is not None:
@@ -441,6 +475,10 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
             # The wall clock: this slice, or what is left of the budget, at least
             # `SLICE_MIN_MS` (a pondering move's gate reads just under its budget).
             run["ms"] = max(SLICE_MIN_MS, min(SLICE_MS, float(cells) - meter(snap)))
+        elif run_kind == "smRun":
+            # M-SM on a priced budget: one batch a slice (its units are not priced yet:
+            # Milestone 1B fits a `Cost` to its counts).
+            run["steps"] = 1
         else:
             # A cost's units are read before every step, as `deepen._Meter` reads them. A
             # step of several cells (IKA-467) takes no more of them than what is left of the
@@ -484,7 +522,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
         announce("refine", snap)
     if snap.get("linesFresh") is False:
         # The report's lines are the tree's as it ended: one walk, no step.
-        snap = _ask_run(reg, {"kind": "deepenRun", "id": ident, "steps": 0, "walk": True})
+        snap = _ask_run(reg, {"kind": run_kind, "id": ident, "steps": 0, "walk": True})
         COUNTS["walks"] += 1
     own = [_action(a) for a in snap["own"]]
     other = [_action(a) for a in snap["other"]]
@@ -516,5 +554,6 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
     )
 
 
-__all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SLICE_MS", "Answer",
-           "ChildOracle", "ChildOracleSetting", "child_oracle_label", "child_settings", "deepen_move"]
+__all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
+           "SLICE_MS", "SM_BATCH", "SM_K0", "Answer", "ChildOracle", "ChildOracleSetting",
+           "child_oracle_label", "child_settings", "deepen_move", "sm_settings"]

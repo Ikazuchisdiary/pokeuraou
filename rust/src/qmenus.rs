@@ -283,6 +283,71 @@ pub(crate) fn menus_of(
     Ok(QMenus { menus, stats })
 }
 
+/// One position's two legal pools ranked by the Q (M-SM's expansion, `smmcts.rs`): each side's
+/// first `width` actions in `menus_of`' order (best first, ties by choice text), their scores
+/// (side 0's row values against the Q game's column mix; side 1's the negated column values
+/// against its row mix: higher is better for that side), and the Q's matrix on the kept
+/// actions, row-major in side 0's orientation.
+pub(crate) struct Ranked {
+    pub(crate) menus: [Vec<SideAct>; 2],
+    pub(crate) scores: [Vec<f64>; 2],
+    pub(crate) q: Vec<f64>,
+}
+
+/// `Ranked` of each of `positions` (None where a side has no legal action), with `menus_of`'
+/// pools, arrays, requests and ranking, and what the server was asked.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ranked_of(
+    reg: &Reg,
+    encoder: &Encoder,
+    positions: &[&Position],
+    width: usize,
+    server: &Server,
+    rules: EncodeRules,
+    properties: bool,
+    eps: f64,
+    chunk: usize,
+) -> Result<(Vec<Option<Ranked>>, Stats), Value> {
+    let pools: Vec<[Vec<SideAct>; 2]> =
+        positions.iter().map(|pos| [legal::legal_pool(reg, pos, 0), legal::legal_pool(reg, pos, 1)]).collect();
+    let wanted: Vec<usize> = (0..positions.len()).filter(|&k| !pools[k][0].is_empty() && !pools[k][1].is_empty()).collect();
+    let mut stats = Stats::default();
+    let mut out: Vec<Option<Ranked>> = (0..positions.len()).map(|_| None).collect();
+    for group in wanted.chunks(chunk.max(1)) {
+        let mut arrays = Vec::with_capacity(group.len());
+        for &k in group {
+            match pool_arrays(reg, encoder, rules, positions[k], &pools[k], properties) {
+                Ok(a) => arrays.push(a),
+                Err(e) => return Err(json!({ "invalid": e })),
+            }
+        }
+        let matrices = ask_chunk(server, &arrays, &mut stats, Op::Batch).map_err(|failed| match failed {
+            Failed::Refused { error, oom, cap_gb } => json!({ "serverError": error, "oom": oom, "capGb": cap_gb }),
+            Failed::Broken(error) => match error.strip_prefix("\u{0}tooBig ") {
+                Some(text) => json!({ "tooBig": text }),
+                None => json!({ "serverError": error, "broken": true }),
+            },
+        })?;
+        for (&k, q) in group.iter().zip(&matrices) {
+            let (m, n) = (pools[k][0].len(), pools[k][1].len());
+            let (both, _solved) = scores(q, m, n, eps);
+            let rows = top(&pools[k][0], &both[0], width);
+            let cols = top(&pools[k][1], &both[1], width);
+            let sub: Vec<f64> = rows.iter().flat_map(|&i| cols.iter().map(move |&j| q[i * n + j])).collect();
+            out[k] = Some(Ranked {
+                menus: [
+                    rows.iter().map(|&i| pools[k][0][i].clone()).collect(),
+                    cols.iter().map(|&j| pools[k][1][j].clone()).collect(),
+                ],
+                scores: [rows.iter().map(|&i| both[0][i]).collect(), cols.iter().map(|&j| both[1][j]).collect()],
+                q: sub,
+            });
+        }
+    }
+    MENUS.fetch_add(positions.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok((out, stats))
+}
+
 /// `legal`: both sides' legal pools of each position, as `qhead.legal_pool` lists them --
 /// for the check that holds the port's to the Python's (`tests/test_port_menus.py`).
 pub fn legal_command(reg: &Reg, value: &Value) -> Value {

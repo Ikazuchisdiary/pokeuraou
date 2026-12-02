@@ -797,6 +797,11 @@ fn answer<R: BufRead, W: Write>(
         Ok(value) if value["kind"].as_str() == Some("deepenRun") => crate::deepen::deepen_run(reg, encoder, &value),
         Ok(value) if value["kind"].as_str() == Some("deepenEnd") => crate::deepen::deepen_end(&value),
         Ok(value) if value["kind"].as_str() == Some("deepenCounts") => crate::deepen::counts(),
+        // M-SM (Milestone 1A): the deepening's root with simultaneous-move MCTS below it.
+        Ok(value) if value["kind"].as_str() == Some("smStart") => crate::deepen::sm_start(reg, encoder, &value),
+        Ok(value) if value["kind"].as_str() == Some("smRun") => crate::deepen::sm_run(reg, encoder, &value),
+        // An M-SM read is a deepening's read: `deepenEnd` lets either go.
+        Ok(value) if value["kind"].as_str() == Some("smEnd") => crate::deepen::deepen_end(&value),
         // IKA-463: a selection game's matrices, scores and Bayesian game in one request.
         Ok(value) if value["kind"].as_str() == Some("selectionSolve") => {
             crate::selection::selection_solve(reg, encoder, &value)

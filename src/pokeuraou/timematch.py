@@ -115,6 +115,13 @@ class Condition:
     #: H5: the deepening's child cache (``ccache=on``; ``ccache=off``), or None:
     #: `engine_deepen.CHILD_CACHE` (off).
     child_cache: bool | None = None
+    #: The search below the root (``search=sm``: M-SM, Milestone 1A; ``search=deepen``), or
+    #: None: `engine_deepen.SEARCH` (the deepening).
+    search: str | None = None
+    #: M-SM's descents per batch (``sm_batch=B``) and first width (``sm_k0=K``), or None:
+    #: `engine_deepen.SM_BATCH`, `engine_deepen.SM_K0`.
+    sm_batch: int | None = None
+    sm_k0: int | None = None
 
     @property
     def price_cores(self) -> int:
@@ -147,6 +154,9 @@ class Condition:
             + (f", child cache {'on' if self.child_cache else 'off'}" if self.child_cache is not None else "")
             + (f", replace {'on' if self.replace else 'off'}" if self.replace is not None else "")
             + (f", knock-outs {'on' if self.knockouts else 'off'}" if self.knockouts is not None else "")
+            + (f", search {self.search}" if self.search is not None else "")
+            + (f", M-SM batch {self.sm_batch}" if self.sm_batch is not None else "")
+            + (f", M-SM k0 {self.sm_k0}" if self.sm_k0 is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -160,7 +170,7 @@ class Condition:
 CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "width_only",
                   "width", "selection",
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
-                  "decided", "coracle", "ccache")
+                  "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0")
 
 
 def _oracle(spec: str) -> int | None:
@@ -233,6 +243,14 @@ def parse_condition(spec: str) -> Condition:
             got["child_oracle"] = engine_deepen.ChildOracle.parse(value)
         elif key == "ccache":
             got["child_cache"] = _flag(value)
+        elif key == "search":
+            if value not in engine_deepen.SEARCHES:
+                raise ValueError(f"search is one of {engine_deepen.SEARCHES}, not {value!r}")
+            got[key] = value
+        elif key in ("sm_batch", "sm_k0"):
+            if int(value) < 1:
+                raise ValueError(f"{key} is a count, 1 or more, not {value!r}")
+            got[key] = int(value)
         elif key == "iterative":
             if not 0.0 < float(value) < 1.0:
                 raise ValueError(f"iterative is a level's share, between 0 and 1, not {value!r}")
@@ -607,7 +625,8 @@ class Match:
             batch=condition.batch, discount=condition.discount,
             replace=condition.replace, knockouts=condition.knockouts, iterative=condition.iterative,
             decided=condition.decided, child_oracle=condition.child_oracle,
-            child_cache=condition.child_cache,
+            child_cache=condition.child_cache, search=condition.search,
+            sm_batch=condition.sm_batch, sm_k0=condition.sm_k0,
         )
 
 

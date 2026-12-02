@@ -79,6 +79,7 @@ mod selfswitch;
 mod semi_invulnerable;
 mod served;
 mod shm;
+mod smnode;
 mod small_rules;
 mod speed;
 mod steel_beam;

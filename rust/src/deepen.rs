@@ -104,6 +104,11 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// M-SM below the root (Milestone 1A): `smStart`, `smRun`, `smEnd`.
+#[path = "smmcts.rs"]
+mod sm;
+pub use sm::{sm_run, sm_start};
+
 /// `deepen.GAP_FLOOR`.
 const GAP_FLOOR: f64 = 1e-3;
 /// `deepen.WEIGHTLESS`.
@@ -324,6 +329,13 @@ impl Pending {
 enum Replacing {
     Refused(String),
     Fault(Value),
+}
+
+/// A replacement node's job (`Read::replace_job`): each side's options and every pair's phase
+/// encoded, waiting for the server's values.
+struct ReplaceJob {
+    options: [Vec<Vec<crate::resolve::SlotAction>>; 2],
+    job: crate::replacenode::EncodedJob,
 }
 
 /// A `beliefNode` answer as the tree reads it: its notes, its wait on the server, the requests it
@@ -1070,6 +1082,8 @@ struct Read {
     /// The adopted children's cells folded from a paused turn's tree (`foldedCells`): the
     /// positive control of a test that holds `RectLeaves::matrix` to the `beliefNode` road.
     folded_cells: u64,
+    /// M-SM below the root (`smStart`; None: the best-first deepening's tree).
+    sm: Option<Box<sm::Sm>>,
 }
 
 thread_local! {
@@ -1413,7 +1427,7 @@ impl Read {
                 (node.pos.clone(), [node.rows[i].clone(), node.cols[j].clone()], node.level)
             }
         };
-        let mut prep = Prep {
+        let prep = Prep {
             target,
             level,
             branches: None,
@@ -1425,24 +1439,54 @@ impl Read {
             resumed: 0,
             fault: None,
         };
+        self.turn_prep(reg, encoder, &pos, &pair, prep)
+    }
+
+    /// `prepare`'s turn at `pos` on `pair` (side 0's action, side 1's), into `prep`: the
+    /// branches kept, the mid-turn and post-faint replacements read on (IKA-476, IKA-477). M-SM's
+    /// cells (`smmcts.rs`) resolve their turns here too.
+    fn turn_prep(
+        &mut self,
+        reg: &Reg,
+        encoder: &crate::encode::Encoder,
+        pos: &Position,
+        pair: &[SideAct; 2],
+        prep: Prep,
+    ) -> Prep {
+        match self.turn_cut(reg, encoder, pos, pair, prep) {
+            (prep, None) => prep,
+            (prep, Some(branches)) => self.turn_replace(reg, encoder, prep, branches),
+        }
+    }
+
+    /// `turn_prep`'s first half: the turn resolved, a mid-turn replacement read on, and the
+    /// likeliest branches kept; None where the cell stops here (`prep` says why).
+    fn turn_cut(
+        &mut self,
+        reg: &Reg,
+        encoder: &crate::encode::Encoder,
+        pos: &Position,
+        pair: &[SideAct; 2],
+        mut prep: Prep,
+    ) -> (Prep, Option<Vec<(f64, Position)>>) {
         let actions = [slot_actions(&pair[0]), slot_actions(&pair[1])];
         let result = match resolve_turn(reg, &pos, &actions, self.budget) {
             Ok(result) => result,
             Err(reason) => {
                 prep.notes.push(format!("the port refused a deepened cell's turn: {reason}"));
-                return prep;
+                return (prep, None);
             }
         };
         prep.notes.extend(result.unmodelled.iter().cloned());
         if result.branches.is_empty() && result.suspended.is_empty() {
-            return prep;
+            return (prep, None);
         }
         // IKA-477: a turn that pauses for a mid-turn replacement (a self-switching move, an Eject
         // Button) is read on as a game is: the side that owes it sends in the option whose rest of
         // the turn the leaf values best for it, as the depth-1 fill folds it (`Best`). Before,
         // such a cell was refused and kept its depth-1 value.
         if !result.suspended.is_empty() && !self.replace {
-            return prep;
+            return (prep, None);
         }
         let mut branches: Vec<(f64, Position)> = result.branches.into_iter().map(|b| (b.probability, b.position)).collect();
         if !result.suspended.is_empty() {
@@ -1456,11 +1500,11 @@ impl Read {
                 }
                 Err(Replacing::Refused(why)) => {
                     prep.notes.push(format!("a deepened cell's mid-turn replacement was refused: {why}"));
-                    return prep;
+                    return (prep, None);
                 }
                 Err(Replacing::Fault(fault)) => {
                     prep.fault = Some(fault);
-                    return prep;
+                    return (prep, None);
                 }
             }
         }
@@ -1480,6 +1524,18 @@ impl Read {
             });
             prep.notes.push(format!("depth-2 kept the {} likeliest branches of a refined cell", self.branches));
         }
+        (prep, Some(branches))
+    }
+
+    /// `turn_prep`'s second half: the kept branches that owe a replacement read after it
+    /// (with `replace`), and the cell's branches closed (`turn_close`).
+    fn turn_replace(
+        &mut self,
+        reg: &Reg,
+        encoder: &crate::encode::Encoder,
+        mut prep: Prep,
+        mut branches: Vec<(f64, Position)>,
+    ) -> Prep {
         // IKA-476: a branch that owes a replacement (a faint at the end of the turn) is read after
         // the replacement, as a game is played: the replacement node solved on the leaf, each
         // pair of replacements a branch at the product of the two strategies' weights. Before,
@@ -1518,6 +1574,12 @@ impl Read {
             out.sort_by(|a, b| b.0.total_cmp(&a.0));
             branches = out;
         }
+        Self::turn_close(prep, branches)
+    }
+
+    /// A cell's branches as its `Prep` keeps them: their total, and the live ones and those
+    /// still owing a replacement counted.
+    fn turn_close(mut prep: Prep, branches: Vec<(f64, Position)>) -> Prep {
         let total: f64 = branches.iter().map(|b| b.0).sum();
         if total <= 0.0 {
             return prep;
@@ -1547,25 +1609,45 @@ impl Read {
         encoder: &crate::encode::Encoder,
         pos: &Position,
     ) -> Result<(Vec<(f64, Position)>, u64), Replacing> {
-        let refused = Replacing::Refused;
-        let needed = crate::resolve::commands::replacements_needed(pos);
-        let options = [crate::replacephase::options_of(pos, 0, &needed[0]), crate::replacephase::options_of(pos, 1, &needed[1])];
-        let (m, n) = (options[0].len(), options[1].len());
-        let pairs: Vec<[Vec<crate::resolve::SlotAction>; 2]> =
-            options[0].iter().flat_map(|a| options[1].iter().map(move |b| [a.clone(), b.clone()])).collect();
         let server = crate::served::Server::from_json(&self.child_base["server"])
             .map_err(|e| Replacing::Fault(json!({ "fault": e })))?;
-        let job = crate::replacenode::encode_job(reg, encoder, pos, &pairs, self.rules)
-            .map_err(|v| refused(v.to_string()))?;
+        let job = self.replace_job(reg, encoder, pos)?;
         let mut stats = crate::served::Stats::default();
-        let values = crate::replacenode::score_jobs(&server, &encoder.widths, &[&job], &mut stats)
+        let values = crate::replacenode::score_jobs(&server, &encoder.widths, &[&job.job], &mut stats)
             .map_err(Replacing::Fault)?
             .pop()
             .ok_or_else(|| Replacing::Fault(json!({ "fault": "the replacement node was not scored" })))?;
         self.wait_us += stats.wait_ns as f64 / 1e3;
         self.leaf_requests += stats.requests;
+        self.replace_finish(reg, pos, &job, values)
+    }
+
+    /// `replaced`'s first half: each side's options and every pair's phase encoded (M-SM
+    /// scores a batch's jobs in one request, `smmcts.rs`).
+    fn replace_job(&mut self, reg: &Reg, encoder: &crate::encode::Encoder, pos: &Position) -> Result<ReplaceJob, Replacing> {
+        let needed = crate::resolve::commands::replacements_needed(pos);
+        let options = [crate::replacephase::options_of(pos, 0, &needed[0]), crate::replacephase::options_of(pos, 1, &needed[1])];
+        let pairs: Vec<[Vec<crate::resolve::SlotAction>; 2]> =
+            options[0].iter().flat_map(|a| options[1].iter().map(move |b| [a.clone(), b.clone()])).collect();
+        let job = crate::replacenode::encode_job(reg, encoder, pos, &pairs, self.rules)
+            .map_err(|v| Replacing::Refused(v.to_string()))?;
+        Ok(ReplaceJob { options, job })
+    }
+
+    /// `replaced`'s second half on the job's scored `values`: the game solved and each pair it
+    /// plays read to the positions its phase ends in, at its weight; and the node's cells.
+    fn replace_finish(
+        &mut self,
+        reg: &Reg,
+        pos: &Position,
+        job: &ReplaceJob,
+        values: Vec<f64>,
+    ) -> Result<(Vec<(f64, Position)>, u64), Replacing> {
+        let refused = Replacing::Refused;
+        let options = &job.options;
+        let (m, n) = (options[0].len(), options[1].len());
         let mut ended = 0u64;
-        let (cells, _) = crate::replacenode::job_matrix(&job, values, false, &mut ended, m, n)
+        let (cells, _) = crate::replacenode::job_matrix(&job.job, values, false, &mut ended, m, n)
             .map_err(|v| refused(v.to_string()))?;
         let eq = solve_zero(&cells, m, n).ok_or_else(|| refused("the replacement node's game was not solved".into()))?;
         let mut out = Vec::new();
@@ -2820,6 +2902,11 @@ impl Drop for KeptOnce {
 }
 
 fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<Value, Value> {
+    start_with(reg, encoder, value, false)
+}
+
+/// `deepenStart`, or with `with_sm` `smStart` (M-SM below the same root).
+fn start_with(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value, with_sm: bool) -> Result<Value, Value> {
     let fault = |e: String| json!({ "fault": e });
     let node = value;
     if node["netScoresEnds"].as_bool().unwrap_or(false) {
@@ -3002,12 +3089,16 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
         q_requests: 0,
         child_cache: value["childCache"].as_bool().unwrap_or(false).then(ChildCache::default),
         folded_cells: 0,
+        sm: None,
     };
     let (own, other) = (read.root.own.clone(), read.root.other.clone());
     read.root.prices = read.root_fill(reg, encoder, &own, &other)?;
     read.fills = 0;
     if !read.root.solve() {
         return Err(fault("the depth-1 game was not solved".into()));
+    }
+    if with_sm {
+        sm::attach(&mut read, value)?;
     }
     read.elapsed = started.elapsed();
     read.root_id = root_kept.take();
@@ -3016,7 +3107,7 @@ fn start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Result<V
         next.set(id + 1);
         id
     });
-    let mut answer = read.snapshot(true);
+    let mut answer = if with_sm { sm::first_snapshot(&mut read) } else { read.snapshot(true) };
     answer["id"] = json!(id);
     READS.with(|reads| reads.borrow_mut().insert(id, read));
     STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3036,6 +3127,10 @@ pub fn deepen_run(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) ->
     let Some(mut read) = READS.with(|reads| reads.borrow_mut().remove(&id)) else {
         return json!({ "fault": format!("no deepening is held under {id} (the port restarted?)") });
     };
+    if read.sm.is_some() {
+        READS.with(|reads| reads.borrow_mut().insert(id, read));
+        return json!({ "fault": "deepenRun on an M-SM read (smStart): run it with smRun" });
+    }
     // IKA-354's widening of the root, asked before the slice (the analysis mode's `grow`).
     let grown = match value.get("grow").and_then(Value::as_array).filter(|g| g.len() == 2) {
         None => Ok(0),
