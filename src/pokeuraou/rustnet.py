@@ -12,8 +12,8 @@ a row. The layout is
 The header names the net's sizes, the columns of each block it reads, where the move ids
 sit among the Pokemon's columns, and every tensor's name, shape and offset (from the start
 of the data). `export_net` refuses the nets the Rust forward pass does not implement
-(attention, the move-property layers, grouped LayerNorm, a head of more than two hidden
-layers) rather than writing a file that answers differently.
+(attention, the move-property layers, grouped LayerNorm) rather than writing a file that
+answers differently. The head may have any number (>= 2) of hidden layers (``head_layers``).
 """
 
 from __future__ import annotations
@@ -46,8 +46,8 @@ def net_header(net: Any, encoder: Any) -> dict[str, Any]:  # noqa: ANN401
         raise ValueError(
             "the Rust forward pass has no attention, move-property layers or grouped LayerNorm"
         )
-    if config.head_layers != 2:
-        raise ValueError(f"the Rust forward pass has a head of 2 hidden layers, not {config.head_layers}")
+    if config.head_layers < 2:
+        raise ValueError(f"the Rust forward pass needs 2 or more head layers, not {config.head_layers}")
     widths = net.in_widths
     k = int(net._move_ids)  # noqa: SLF001 -- the number of move-id columns
     cut = int(widths["mon"])
@@ -78,6 +78,9 @@ def net_header(net: Any, encoder: Any) -> dict[str, Any]:  # noqa: ANN401
         "mon_in": int(mon_in),
         "pooled": int(4 * config.mon_dim + widths["side"]),
         "head_in": int(2 * config.side_dim + widths["field"]),
+        # hidden layer k is `head.{4k}` (Linear) + `head.{4k+1}` (LayerNorm), the final
+        # Linear `head.{4 * head_layers}`; the Rust side reads 2 when this field is absent
+        "head_layers": int(config.head_layers),
     }
 
 

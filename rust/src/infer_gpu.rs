@@ -73,6 +73,8 @@ struct Dims {
     mon: usize,
     side: usize,
     head: usize,
+    /// Hidden layers of the value head (`ValueConfig.head_layers`; 2 when the header has none).
+    head_layers: usize,
     mon_cut: usize,
     side_cut: usize,
     field_cut: usize,
@@ -128,6 +130,10 @@ impl Net {
             mon: num(&["dims", "mon"])?,
             side: num(&["dims", "side"])?,
             head: num(&["dims", "head"])?,
+            head_layers: match h.get("head_layers") {
+                None => 2,
+                Some(v) => v.as_u64().map(|n| n as usize).ok_or("`head_layers` is not a number")?,
+            },
             mon_cut: num(&["mon_cut"])?,
             side_cut: num(&["side_cut"])?,
             field_cut: num(&["field_cut"])?,
@@ -149,7 +155,21 @@ impl Net {
         }
         let trunk = ["mon_mlp.0.weight", "mon_mlp.1.weight", "mon_mlp.3.weight", "mon_mlp.4.weight",
             "side_mlp.0.weight", "side_mlp.1.weight"];
-        let head = ["head.0.weight", "head.1.weight", "head.4.weight", "head.5.weight", "head.8.weight", "head.8.bias"];
+        if dims.head_layers < 2 {
+            return Err(format!("head_layers {}: the value head has at least 2 hidden layers", dims.head_layers));
+        }
+        // hidden layer k is the Linear `head.{4k}` and the LayerNorm `head.{4k+1}`; the
+        // final Linear is `head.{4 * head_layers}` (`value.ValueNet.head`).
+        let mut head: Vec<String> = Vec::new();
+        for layer in 0..dims.head_layers {
+            for part in ["weight", "bias"] {
+                head.push(format!("head.{}.{part}", 4 * layer));
+                head.push(format!("head.{}.{part}", 4 * layer + 1));
+            }
+        }
+        head.push(format!("head.{}.weight", 4 * dims.head_layers));
+        head.push(format!("head.{}.bias", 4 * dims.head_layers));
+        let trunk: Vec<String> = trunk.iter().map(|s| s.to_string()).collect();
         for name in trunk.iter().chain(if is_q { [].iter() } else { head.iter() }) {
             if !ptr.contains_key(&format!("{prefix}{name}")) {
                 return Err(format!("the .rnet has no tensor {prefix}{name}"));
@@ -594,17 +614,27 @@ impl Slot {
             unsafe { l.launch(cfg(2 * rows, 256)) }.map_err(|e| e.to_string())?;
         }
         stage("head_in", head_in, 2 * rows * d.head_in, d.head_in);
+        // hidden layers ping-pong between `ha` and `hb`; `top` holds the last one's output
         self.gemm(net.w("head.0.weight"), head_in, ha, d.head, d.head_in, 2 * rows)?;
         self.bln(k, ha, 2 * rows, d.head, net.w("head.0.bias"), net.w("head.1.weight"), net.w("head.1.bias"))?;
-        self.gemm(net.w("head.4.weight"), ha, hb, d.head, d.head, 2 * rows)?;
-        self.bln(k, hb, 2 * rows, d.head, net.w("head.4.bias"), net.w("head.5.weight"), net.w("head.5.bias"))?;
-        stage("head", hb, 2 * rows * d.head, d.head);
+        let mut top = ha;
+        for layer in 1..d.head_layers {
+            let next = if top == ha { hb } else { ha };
+            let (lin, norm) = (format!("head.{}", 4 * layer), format!("head.{}", 4 * layer + 1));
+            self.gemm(net.w(&format!("{lin}.weight")), top, next, d.head, d.head, 2 * rows)?;
+            let (b, g, be) =
+                (net.w(&format!("{lin}.bias")), net.w(&format!("{norm}.weight")), net.w(&format!("{norm}.bias")));
+            self.bln(k, next, 2 * rows, d.head, b, g, be)?;
+            top = next;
+        }
+        stage("head", top, 2 * rows * d.head, d.head);
         {
             let (r, hd) = (i(rows), i(d.head));
             let logits = ptr(&self.logits, s) + (net_index * rows * 4) as u64;
-            let (w, b) = (net.w("head.8.weight"), net.w("head.8.bias"));
+            let last = format!("head.{}", 4 * d.head_layers);
+            let (w, b) = (net.w(&format!("{last}.weight")), net.w(&format!("{last}.bias")));
             let mut l = s.launch_builder(&k.head_final);
-            l.arg(&r).arg(&hb).arg(&hd).arg(&w).arg(&b).arg(&logits);
+            l.arg(&r).arg(&top).arg(&hd).arg(&w).arg(&b).arg(&logits);
             unsafe { l.launch(cfg(rows, 256)) }.map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -1737,16 +1767,26 @@ impl VpSlot {
             l.arg(&r).arg(&sides).arg(&sd).arg(&inp[7]).arg(&wf).arg(&fc).arg(&head_in);
             unsafe { l.launch(cfg(2 * rows, 256)) }.map_err(|e| e.to_string())?;
         }
+        // hidden layers ping-pong between `ha` and `hb` (as `Slot::run_net`)
         self.lin(net.w("head.0.weight"), head_in, ha, d.head, d.head_in, 2 * rows)?;
         self.bln(k, ha, 2 * rows, d.head, net.w("head.0.bias"), net.w("head.1.weight"), net.w("head.1.bias"))?;
-        self.lin(net.w("head.4.weight"), ha, hb, d.head, d.head, 2 * rows)?;
-        self.bln(k, hb, 2 * rows, d.head, net.w("head.4.bias"), net.w("head.5.weight"), net.w("head.5.bias"))?;
+        let mut top = ha;
+        for layer in 1..d.head_layers {
+            let next = if top == ha { hb } else { ha };
+            let (lin, norm) = (format!("head.{}", 4 * layer), format!("head.{}", 4 * layer + 1));
+            self.lin(net.w(&format!("{lin}.weight")), top, next, d.head, d.head, 2 * rows)?;
+            let (b, g, be) =
+                (net.w(&format!("{lin}.bias")), net.w(&format!("{norm}.weight")), net.w(&format!("{norm}.bias")));
+            self.bln(k, next, 2 * rows, d.head, b, g, be)?;
+            top = next;
+        }
         {
             let (r, hd) = (i(rows), i(d.head));
             let logits = self.p(&self.vlogits) + (j * rows * 4) as u64;
-            let (w, b) = (net.w("head.8.weight"), net.w("head.8.bias"));
+            let last = format!("head.{}", 4 * d.head_layers);
+            let (w, b) = (net.w(&format!("{last}.weight")), net.w(&format!("{last}.bias")));
             let mut l = s.launch_builder(&k.head_final);
-            l.arg(&r).arg(&hb).arg(&hd).arg(&w).arg(&b).arg(&logits);
+            l.arg(&r).arg(&top).arg(&hd).arg(&w).arg(&b).arg(&logits);
             unsafe { l.launch(cfg(rows, 256)) }.map_err(|e| e.to_string())?;
         }
         Ok(())

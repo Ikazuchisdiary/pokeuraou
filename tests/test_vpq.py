@@ -528,3 +528,130 @@ def test_train_vpq_as_a_graph_trains_as_its_eager_loop(reg, encoder, requests, t
         for (va, a0, a1), (vb, b0, b1) in zip(same[0], vpq.vp_outputs(off_net, asked, "cuda"), strict=True)
     )
     assert gap > 2e-4 or moved > 2e-3, (gap, moved)
+
+
+#: VPQ-Large: every width at most 256 (infer.cu's blocks) and a third hidden layer in the head.
+LARGE = {
+    "mon_dim": 256,
+    "side_dim": 256,
+    "head_dim": 256,
+    "head_layers": 3,
+    "act_dim": 256,
+    "policy_hidden": 256,
+}
+
+
+def _large_flags() -> list[str]:
+    return [x for name, value in LARGE.items() for x in (f"--{name.replace('_', '-')}", str(value))]
+
+
+def test_train_vpq_builds_trains_and_saves_a_large_net(reg, encoder, requests, tmp_path):
+    from pokeuraou.rustnet import read_header, write_net
+    from pokeuraou.value import load_model, save_model
+
+    tool = _tool()
+    shards = _shard(reg, encoder, tmp_path / "shards", views=6)
+    data = _dataset(reg, encoder, tmp_path / "data.npz")
+    got = _small_run(tool, shards, data, tmp_path / "large.pt", "--epochs", "1", *_large_flags())
+    assert np.isfinite(got["history"][0]["trainValue"]) and np.isfinite(got["history"][0]["trainPolicy"])
+    net = vpq.load_vpq(tmp_path / "large.pt")
+    for name in ("mon_dim", "side_dim", "head_dim", "head_layers"):
+        assert getattr(net.value_config, name) == LARGE[name], name
+    assert net.config.act_dim == LARGE["act_dim"] and net.config.policy_hidden == LARGE["policy_hidden"]
+    # The head's Linear layers sit at 0, 4, 8 and (the final one) 12.
+    linears = [i for i, m in enumerate(net.trunk.head) if isinstance(m, torch.nn.Linear)]
+    assert linears == [0, 4, 8, 12]
+    base = sum(p.numel() for p in _net(reg, encoder, True).parameters())
+    large = sum(p.numel() for p in net.parameters())
+    assert large > 1.5 * base, (large, base)
+    for v, l0, l1 in vpq.vp_outputs(net, list(requests), "cpu"):
+        assert np.isfinite(v) and np.isfinite(l0).all() and np.isfinite(l1).all()
+    # The trunk alone, as a value net file: it loads with its 3 layers and answers the VPQ's V.
+    trunk = net.trunk
+    save_model(tmp_path / "trunk.pt", trunk, trunk.state_dict(), encoder.vocab, net.value_config, {})
+    leaf, _meta = load_model(tmp_path / "trunk.pt", encoder)
+    assert leaf.config.head_layers == 3 and leaf.config.mon_dim == 256
+    batch = {k: torch.from_numpy(np.asarray(requests[0][k])) for k in qhead.POSITION_ARRAYS}
+    with torch.no_grad():
+        assert torch.equal(leaf.eval()(batch), net.forward_value(batch))
+    header = write_net(leaf, encoder, tmp_path / "trunk.rnet", source="trunk.pt")
+    assert header["head_layers"] == 3 == read_header(tmp_path / "trunk.rnet")["head_layers"]
+    names = {t["name"] for t in header["tensors"]}
+    assert {"head.8.weight", "head.9.weight", "head.12.weight", "head.12.bias"} <= names
+
+
+def test_the_capacity_flags_default_to_the_configs(reg, encoder, tmp_path):
+    tool = _tool()
+    args = tool.parse(["--shards", str(tmp_path), "--out", str(tmp_path / "x.pt")])
+    assert tool.dims_given(args, tool.TRUNK_DIMS + tool.POLICY_DIMS) == {}
+    shards = _shard(reg, encoder, tmp_path / "shards", views=6)
+    data = _dataset(reg, encoder, tmp_path / "data.npz")
+    _small_run(tool, shards, data, tmp_path / "plain.pt", "--epochs", "1")
+    net = vpq.load_vpq(tmp_path / "plain.pt")
+    vc, fresh = net.value_config, ValueConfig()
+    assert (
+        (vc.mon_dim, vc.side_dim, vc.head_dim, vc.head_layers)
+        == (fresh.mon_dim, fresh.side_dim, fresh.head_dim, fresh.head_layers)
+        == (160, 192, 256, 2)
+    )
+    assert (net.config.act_dim, net.config.policy_hidden) == (128, 128)
+
+
+@pytest.mark.parametrize("bad", [["--head-layers", "1"], ["--mon-dim", "0"]])
+def test_a_capacity_flag_out_of_range_stops_the_parse(tmp_path, bad, capsys):
+    tool = _tool()
+    with pytest.raises(SystemExit):
+        tool.parse(["--shards", str(tmp_path), "--out", str(tmp_path / "x.pt"), *bad])
+    assert bad[0] in capsys.readouterr().err
+
+
+def test_a_warm_start_refuses_capacity_flags_it_contradicts(reg, encoder, tmp_path):
+    from pokeuraou.value import build, save_model
+
+    tool = _tool()
+    shards = _shard(reg, encoder, tmp_path / "shards", views=6)
+    config = ValueConfig(state_inputs=True, bind_inputs=True)
+    torch.manual_seed(1)
+    leaf = build(encoder, config)
+    save_model(tmp_path / "leaf.pt", leaf, leaf.state_dict(), encoder.vocab, config, {})
+    common = ["--shards", str(shards), "--epochs", "1", "--policy-batch", "3", "--holdout", "0.34"]
+    common += ["--device", "cpu", "--freeze-trunk"]
+    with pytest.raises(SystemExit, match="--head-layers 3"):
+        tool.main(
+            [
+                *common,
+                "--out",
+                str(tmp_path / "a.pt"),
+                "--init-value",
+                str(tmp_path / "leaf.pt"),
+                "--head-layers",
+                "3",
+            ]
+        )
+    # A flag the value net agrees with, and the policy's sizes (fresh under --init-value), pass.
+    tool.main(
+        [
+            *common,
+            "--out",
+            str(tmp_path / "b.pt"),
+            "--init-value",
+            str(tmp_path / "leaf.pt"),
+            "--mon-dim",
+            "160",
+            "--act-dim",
+            "64",
+        ]
+    )
+    assert vpq.load_vpq(tmp_path / "b.pt").config.act_dim == 64
+    with pytest.raises(SystemExit, match="--act-dim 256"):
+        tool.main(
+            [
+                *common,
+                "--out",
+                str(tmp_path / "c.pt"),
+                "--init-vpq",
+                str(tmp_path / "b.pt"),
+                "--act-dim",
+                "256",
+            ]
+        )

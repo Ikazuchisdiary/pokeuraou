@@ -33,6 +33,11 @@ each batch into a pinned buffer, one copy, one graph replay) and the policy batc
 replays; `--no-cuda-graph` runs every step eager. Each step is the value loss's backward, then
 the policy's, one clipping of every gradient and one optimiser step, in both loops.
 
+`--mon-dim`, `--side-dim`, `--head-dim`, `--head-layers` (the trunk's `ValueConfig`) and
+`--act-dim`, `--policy-hidden` (the policy branch's `VPQConfig`) size a fresh net; unset, each is
+its config's default (or the warm start's). A size a warm start fixes (the trunk's under
+`--init-value`, every size under `--init-vpq`) must agree with the file's or the run stops.
+
 `--average ema|swa` (with `--keep last`) writes averaged weights in place of the last epoch's, by
 `value.train`'s rules: an EMA of the parameters after every optimiser step (`--ema-decay`), or the
 mean of the end-of-epoch parameters from epoch ``ceil(swa_from * epochs)`` (`--swa-from`). Both
@@ -60,6 +65,10 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 ENCODED = ("species", "ability", "item", "moves", "mon", "mask", "side", "field")
+
+#: The capacity flags: the trunk's (`value.ValueConfig`) and the policy branch's (`vpq.VPQConfig`).
+TRUNK_DIMS = ("mon_dim", "side_dim", "head_dim", "head_layers")
+POLICY_DIMS = ("act_dim", "policy_hidden")
 
 
 def log(*parts: Any) -> None:  # noqa: ANN401
@@ -410,6 +419,16 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         help="the dex's move properties and the port's features (qfeatures)",
     )
     ap.add_argument("--freeze-trunk", action="store_true", help="train the policy branch alone")
+    ap.add_argument("--mon-dim", type=int, default=None, help="the trunk's Pokemon width (default 160)")
+    ap.add_argument("--side-dim", type=int, default=None, help="the trunk's side width (default 192)")
+    ap.add_argument("--head-dim", type=int, default=None, help="the value head's width (default 256)")
+    ap.add_argument(
+        "--head-layers", type=int, default=None, help="the value head's hidden layers (default 2)"
+    )
+    ap.add_argument("--act-dim", type=int, default=None, help="the policy's action width (default 128)")
+    ap.add_argument(
+        "--policy-hidden", type=int, default=None, help="the policy head's hidden width (default 128)"
+    )
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -499,7 +518,27 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         ap.error(f"--swa-from {args.swa_from}: in (0, 1]")
     if args.dropout is not None and not 0.0 <= args.dropout < 1.0:
         ap.error(f"--dropout {args.dropout}: in [0, 1)")
+    for name in TRUNK_DIMS + POLICY_DIMS:
+        value = getattr(args, name)
+        if value is not None and value < 1:
+            ap.error(f"--{name.replace('_', '-')} {value}: at least 1")
+    if args.head_layers is not None and args.head_layers < 2:
+        ap.error(f"--head-layers {args.head_layers}: the value head has at least 2")
     return args
+
+
+def dims_given(args: argparse.Namespace, names: tuple[str, ...]) -> dict[str, int]:
+    """The capacity flags among `names` that were set."""
+    return {name: getattr(args, name) for name in names if getattr(args, name) is not None}
+
+
+def dim_conflicts(given: dict[str, int], config: Any, source: Path) -> list[str]:  # noqa: ANN401
+    """Each set flag whose size differs from `config`'s (a warm start's, read from `source`)."""
+    return [
+        f"--{name.replace('_', '-')} {value} (but {source} has {getattr(config, name)})"
+        for name, value in given.items()
+        if getattr(config, name) != value
+    ]
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
@@ -526,7 +565,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     reg = load_regulation(args.regulation)
     register_mega_stones(reg)
     encoder = Encoder(reg)
-    config = vpq.VPQConfig(properties=args.properties)
+    trunk_dims = dims_given(args, TRUNK_DIMS)
+    policy_dims = dims_given(args, POLICY_DIMS)
+    config = vpq.VPQConfig(properties=args.properties, **policy_dims)
 
     # ---- the net
     if args.init_vpq is not None:
@@ -535,15 +576,32 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
             raise SystemExit(
                 f"{args.init_vpq} has properties {net.config.properties}; --properties says otherwise"
             )
+        conflicts = dim_conflicts(trunk_dims, net.value_config, args.init_vpq) + dim_conflicts(
+            policy_dims, net.config, args.init_vpq
+        )
     else:
         net = vpq.bootstrap(
             encoder,
             config,
             value=args.init_value,
             q=args.init_q,
-            value_config=ValueConfig(state_inputs=True, bind_inputs=True),
+            value_config=ValueConfig(state_inputs=True, bind_inputs=True, **trunk_dims),
             seed=args.seed,
         )
+        # A warm trunk keeps its own sizes (`vpq.bootstrap` builds it from the value net's).
+        conflicts = (
+            dim_conflicts(trunk_dims, net.value_config, args.init_value)
+            if args.init_value is not None
+            else []
+        )
+    if conflicts:
+        raise SystemExit("the warm start fixes these sizes: " + "; ".join(conflicts))
+    tc = net.value_config
+    log(
+        f"net: mon {tc.mon_dim} side {tc.side_dim} head {tc.head_dim} x{tc.head_layers}, "
+        f"act {net.config.act_dim} policy_hidden {net.config.policy_hidden}, "
+        f"{sum(p.numel() for p in net.parameters())} parameters"
+    )
     if args.dropout is not None:
         # The trunk's record and its head's Dropout modules (built from the record) alike; a
         # trunk regrown below for the aux heads is built from the same record.

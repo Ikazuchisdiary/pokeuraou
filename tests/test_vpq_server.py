@@ -8,6 +8,12 @@ pass). Both are held to torch (`vpq.vp_outputs`, `VPQNet.forward_value`) on the 
 on real positions of the roster and on the same positions fuzzed array by array. Controls: the
 other net's answers are far from this one's, and the graph road gives the eager road's bits.
 
+VPQ-Large (every width 256, a value head of 3 hidden layers) is held to torch the same way, on
+its vp road, its value road, an ensemble of two and its trunk alone saved as a value net and
+served as a value arm. Controls: the same file with a header that says 2 layers answers far
+from torch (the third layer is read), and a 2-layer file whose header has no ``head_layers``
+(written before the field) gives the bits of the one that says 2.
+
 Needs a CUDA card and CUDA 12's DLLs (the `.venv`'s torch has them), so it skips without a
 card, with the reason `tools/ci_skip_audit.py` counts as `cuda`.
 """
@@ -41,6 +47,16 @@ pytestmark = pytest.mark.skipif(
 FORMAT_ID = "gen9championsvgc2026regmc"
 #: float32 on the card against float32 in torch: the products' order differs, nothing else.
 TOLERANCE = 1e-4
+#: VPQ-Large's sizes (VPQ-Base is VPQConfig's and ValueConfig's defaults).
+LARGE = {
+    "mon_dim": 256,
+    "side_dim": 256,
+    "head_dim": 256,
+    "head_layers": 3,
+    "act_dim": 256,
+    "policy_hidden": 256,
+}
+POLICY_DIMS = ("act_dim", "policy_hidden")
 
 
 def _positions(regulation, count: int):
@@ -62,16 +78,19 @@ def _positions(regulation, count: int):
     return out
 
 
-def _net(encoder, reg, properties: bool, seed: int):
+def _net(encoder, reg, properties: bool, seed: int, large: bool = False):
     torch.manual_seed(seed)
     table = qhead.move_table(reg, encoder.vocab) if properties else None
     if table is not None and table.shape[0] < encoder.vocab.sizes["move"]:
         table = np.concatenate(
             [table, np.zeros((encoder.vocab.sizes["move"] - table.shape[0], table.shape[1]), np.float32)]
         )
-    net = vpq.build_vpq(
-        encoder, vpq.VPQConfig(properties=properties), ValueConfig(state_inputs=True, bind_inputs=True), table
-    ).eval()
+    sizes = LARGE if large else {}
+    config = vpq.VPQConfig(properties=properties, **{k: sizes[k] for k in sizes if k in POLICY_DIMS})
+    trunk = ValueConfig(
+        state_inputs=True, bind_inputs=True, **{k: sizes[k] for k in sizes if k not in POLICY_DIMS}
+    )
+    net = vpq.build_vpq(encoder, config, trunk, table).eval()
     with torch.no_grad():
         # Layer norms start as the identity and the attention's biases at zero: move them, or a
         # kernel that ignored one would still agree with torch.
@@ -88,7 +107,11 @@ def _net(encoder, reg, properties: bool, seed: int):
 
 class VpServer:
     def __init__(
-        self, vpq_arms: dict[str, list[Path]], tmp_path: Path, env: dict[str, str] | None = None
+        self,
+        vpq_arms: dict[str, list[Path]],
+        tmp_path: Path,
+        env: dict[str, str] | None = None,
+        arms: dict[str, list[Path]] | None = None,
     ) -> None:
         exe = engine_client.binary_path()
         assert exe.exists(), f"{exe} is not built: cd rust && cargo build --release"
@@ -107,6 +130,8 @@ class VpServer:
         ]
         for name, files in vpq_arms.items():
             command += ["--vpq-arm", name, *map(str, files)]
+        for name, files in (arms or {}).items():
+            command += ["--arm", name, *map(str, files)]
         self.log_path = tmp_path / "server.log"
         self.log = self.log_path.open("w")
         self.process = subprocess.Popen(  # noqa: S603
@@ -312,3 +337,171 @@ def test_describe_vp_and_a_missing_arm(served, encoder):
     missing = ask({"op": "vp_batch", "model": "nope", "shm": "x", "items": []})
     assert missing["ok"] is False and "no VPQ arm" in missing["error"]
     assert "vp" in ask({"op": "ping"})["models"]
+
+
+# ---------------------------------------------------------------------------------------
+# VPQ-Large: a value head of 3 hidden layers
+
+
+def _patched_header(path: Path, out: Path, old: bytes, new: bytes) -> Path:
+    """`path` with `old` replaced by `new` (of the same length) in its header, once."""
+    blob = path.read_bytes()
+    assert len(old) == len(new) and blob.count(old) == 1, old
+    out.write_bytes(blob.replace(old, new))
+    return out
+
+
+@pytest.fixture(scope="module")
+def large_served(reg, encoder, tmp_path_factory):
+    from pokeuraou.rustnet import read_header, write_net
+    from pokeuraou.value import load_model, save_model
+
+    tmp = tmp_path_factory.mktemp("rust-vpq-large")
+    nets = {
+        "large": _net(encoder, reg, True, 31, large=True),
+        "large2": _net(encoder, reg, True, 32, large=True),
+    }
+    files = {}
+    for name, net in nets.items():
+        files[name] = tmp / f"{name}.rnet"
+        write_vpq(net, encoder, files[name], source=f"{name}.pt", sha256=name * 8)
+    assert read_header(files["large"])["head_layers"] == 3
+    # The trunk alone, through the value net's own file and reader, as a value arm.
+    trunk = nets["large"].trunk
+    save_model(tmp / "trunk.pt", trunk, trunk.state_dict(), encoder.vocab, nets["large"].value_config, {})
+    leaf, _meta = load_model(tmp / "trunk.pt", encoder)
+    leaf.eval()
+    assert leaf.config.head_layers == 3
+    write_net(leaf, encoder, tmp / "trunk.rnet", source="trunk.pt")
+    # Controls: the large file told it has 2 layers; a 2-layer file with and without the field.
+    files["told2"] = _patched_header(
+        files["large"], tmp / "told2.rnet", b'"head_layers": 3', b'"head_layers": 2'
+    )
+    base = _net(encoder, reg, True, 21)
+    write_vpq(base, encoder, tmp / "base.rnet", source="base.pt", sha256="b" * 8)
+    files["base"] = tmp / "base.rnet"
+    blank = b" " * len(b'"head_layers": 2, ')
+    files["old"] = _patched_header(files["base"], tmp / "old.rnet", b'"head_layers": 2, ', blank)
+    assert "head_layers" not in read_header(files["old"])
+    arms = {name: [files[name]] for name in ("large", "large2", "told2", "base", "old")}
+    arms["lpair"] = [files["large"], files["large2"]]
+    server = VpServer(arms, tmp, arms={"trunk": [tmp / "trunk.rnet"]})
+    yield server, {**nets, "trunk": leaf, "base": base}, files
+    server.close()
+
+
+@pytest.mark.parametrize("batch", [1, 16])
+def test_a_large_vp_batch_answers_what_torch_answers(large_served, encoder, asks, batch):
+    server, nets, _ = large_served
+    arrays = [a for _pos, a in asks]
+    with contextlib.closing(vpq.RemoteVP(server.address, "large", encoder)) as remote:
+        got = []
+        for lo in range(0, len(arrays), batch):
+            got += remote.outputs(arrays[lo : lo + batch])
+    want = _torch_vp(nets["large"], arrays)
+    worst, mean, count = _compare(got, want)
+    spread = float(np.std([w[0] for w in want]))
+    print(f"vp large batch {batch}: max |rust - torch| {worst:.3e}, mean {mean:.3e} over {count} numbers")
+    assert spread > 1e-3, spread
+    assert worst < TOLERANCE, worst
+
+
+def test_a_large_vp_batch_on_fuzzed_positions(large_served, encoder, asks):
+    server, nets, _ = large_served
+    arrays = _fuzzed(asks, nets["large"], encoder, 90)
+    with contextlib.closing(vpq.RemoteVP(server.address, "large", encoder)) as remote:
+        got = remote.outputs(arrays)
+    worst, mean, count = _compare(got, _torch_vp(nets["large"], arrays))
+    print(f"vp large fuzzed: max |rust - torch| {worst:.3e}, mean {mean:.3e} over {count} numbers")
+    assert worst < TOLERANCE, worst
+
+
+@pytest.mark.parametrize("rows", [1, 16])
+def test_the_large_value_roads_are_the_trunk(large_served, encoder, asks, rows):
+    """`score` on the VPQ arm and on the trunk's own value arm are torch's trunk, at 1 and 16 rows."""
+    server, nets, _ = large_served
+    encoded = encoder.encode_positions([pos for pos, _ in asks][:rows])
+    device = torch.device("cuda")
+    leaf = nets["trunk"].to(device)
+    try:
+        with torch.no_grad():
+            batch = {name: torch.from_numpy(np.asarray(getattr(encoded, name))).to(device) for name in ARRAYS}
+            want = torch.sigmoid(leaf(batch)).double().cpu().numpy()
+    finally:
+        leaf.cpu()
+    for arm in ("large", "trunk"):
+        with contextlib.closing(RemoteValue(server.address, arm, encoder)) as remote:
+            got = remote.from_encoded(encoded)
+        worst = float(np.abs(got - want).max())
+        print(f"value road {arm} rows {rows}: max |rust - torch| {worst:.3e}")
+        assert got.shape == (rows,) and worst < TOLERANCE, (arm, worst)
+    assert rows == 1 or want.std() > 1e-3
+
+
+def test_a_large_ensemble_averages_v_and_reads_the_first_policy(large_served, encoder, asks):
+    server, nets, _ = large_served
+    arrays = [a for _p, a in asks]
+    with contextlib.closing(vpq.RemoteVP(server.address, "lpair", encoder)) as remote:
+        got = remote.outputs(arrays)
+    first, second = _torch_vp(nets["large"], arrays), _torch_vp(nets["large2"], arrays)
+
+    def logit(p: float) -> float:
+        return float(np.log(p / (1 - p)))
+
+    worst = 0.0
+    for (v, l0, l1), (v1, w0, w1), (v2, _x0, _x1) in zip(got, first, second, strict=True):
+        mean = 1.0 / (1.0 + np.exp(-0.5 * (logit(v1) + logit(v2))))
+        worst = max(worst, abs(v - mean), float(np.abs(l0 - w0).max()), float(np.abs(l1 - w1).max()))
+    print(f"vp large ensemble of 2: max |rust - torch| {worst:.3e}")
+    assert worst < TOLERANCE, worst
+
+
+def test_the_third_head_layer_is_read(large_served, encoder, asks):
+    """The large file told it has 2 layers answers V far from torch (and the policy as before)."""
+    server, nets, _ = large_served
+    arrays = [a for _p, a in asks]
+    want = _torch_vp(nets["large"], arrays)
+    with contextlib.closing(vpq.RemoteVP(server.address, "told2", encoder)) as remote:
+        got = remote.outputs(arrays)
+    v_gap = max(abs(v - w[0]) for (v, _l0, _l1), w in zip(got, want, strict=True))
+    policy_gap = max(float(np.abs(l0 - w[1]).max()) for (_v, l0, _l1), w in zip(got, want, strict=True))
+    print(f"told 2 layers: max |V - torch V| {v_gap:.3e}; policy {policy_gap:.3e}")
+    assert v_gap > 1e-2 and policy_gap < TOLERANCE
+
+
+def test_a_header_without_head_layers_reads_as_two(large_served, encoder, asks):
+    """A 2-layer file from before the field gives the bits of the same net's file with it."""
+    server, nets, _ = large_served
+    arrays = [a for _p, a in asks]
+    answers = {}
+    for arm in ("base", "old"):
+        with contextlib.closing(vpq.RemoteVP(server.address, arm, encoder)) as remote:
+            answers[arm] = remote.outputs(arrays)
+    for (a, b0, b1), (c, d0, d1) in zip(answers["base"], answers["old"], strict=True):
+        assert a == c and np.array_equal(b0, d0) and np.array_equal(b1, d1)
+    assert _compare(answers["base"], _torch_vp(nets["base"], arrays))[0] < TOLERANCE
+
+
+def test_a_head_of_one_layer_stops_the_server(large_served, tmp_path):
+    _server, _nets, files = large_served
+    one = _patched_header(files["large"], tmp_path / "one.rnet", b'"head_layers": 3', b'"head_layers": 1')
+    exe = engine_client.binary_path()
+    dlls = Path(torch.__file__).parent / "lib"
+    command = [
+        str(exe),
+        "inference-server",
+        "--regulation",
+        str(regulation_dir() / f"{FORMAT_ID}.json"),
+        "--dll-dir",
+        str(dlls),
+        "--slots",
+        "1",
+        "--report-every",
+        "0",
+        "--vpq-arm",
+        "one",
+        str(one),
+    ]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)  # noqa: S603
+    assert done.returncode != 0 and done.stdout.strip() == "", (done.returncode, done.stdout)
+    assert "head_layers 1" in done.stderr, done.stderr[-2000:]
