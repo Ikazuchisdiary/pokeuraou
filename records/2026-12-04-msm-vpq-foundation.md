@@ -2,7 +2,7 @@
 
 ## 1. 概要
 
-同時手番・不完全情報ゲームとしての強さの上限を引き上げるため、以下の基盤を `t3/strength-growth-points` ブランチで実装・検証した。本番採用設定（`configs/shipped.json`）は変更せず、既定経路への回帰がないことを確認したうえでコード基盤を `master` へ統合する。
+同時手番・不完全情報ゲームとしての強さの上限を引き上げるため、以下の基盤を `t3/strength-growth-points` ブランチで実装・検証した。本番採用設定（`configs/shipped.json`）および既定経路の挙動は変更せず、テストと統合前差分レビューを通過したうえでコード基盤を `master` へ統合する。
 
 - **Value 学習高速化:** CUDA Graph 化（`value_graph.py`, `train_value.py`）で 3.9 倍高速化。蒸留ターゲット生成ツール（`tools/make_distill_targets.py`）を追加。
 - **同時手番 MCTS（M-SM）:** Rust エンジンにノード内 RM+ 付き M-SM（`rust/src/smnode.rs`, `rust/src/smmcts.rs`, `search=sm`）を実装。並列バッチ処理、`anchorQ`、`Position::structural_hash` に対応。

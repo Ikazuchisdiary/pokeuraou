@@ -110,8 +110,8 @@ def _generation_worker(monkeypatch, pool_file: str, tmp_path: Path, extra: list[
     tool = load_tool("selfplay")
     called: dict = {}
 
-    def fake_config(args, pool_arg, evaluate, leaf_label, q_record, pairs, store):  # noqa: ANN001, ANN202, PLR0913
-        called.update(rank_fill=args.rank_fill, q_record=q_record)
+    def fake_config(args, pool_arg, evaluate, leaf_label, q_record, pairs, store, *, vp=None):  # noqa: ANN001, ANN202, PLR0913
+        called.update(rank_fill=args.rank_fill, q_record=q_record, vp=vp)
         return {}
 
     pool = load_pool(pool_file)
@@ -166,7 +166,7 @@ def _launcher(tool: str, monkeypatch, tmp_path: Path, argv: list[str]):  # noqa:
     driver = load_tool(tool)
     seen: dict[str, dict] = {}
 
-    def fake_server(regulation, arms, qs, out_dir, *rest):  # noqa: ANN001, ANN002, ANN202
+    def fake_server(regulation, arms, qs, out_dir, *rest, vpq_arms=None):  # noqa: ANN001, ANN002, ANN202, ARG001
         seen["qs"] = qs
         raise SystemExit(0)
 

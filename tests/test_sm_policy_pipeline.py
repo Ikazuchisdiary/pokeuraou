@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytest.importorskip("torch", reason="the dataset and the VPQ need the optional learn group")
+pytest.importorskip("torch", reason="this module needs the optional learn group")
 
 from pokeuraou import vpq  # noqa: E402
 from pokeuraou.actions import side_actions  # noqa: E402
