@@ -814,6 +814,10 @@ fn answer<R: BufRead, W: Write>(
         Ok(value) if value["kind"].as_str() == Some("playGame") => {
             crate::playgame::play_game(reg, encoder, &value)
         }
+        // Phase S1: selection cells, each turn-1 position read by M-SM on the vp prior.
+        Ok(value) if value["kind"].as_str() == Some("selectionSm") => {
+            crate::playgame::selection_sm(reg, encoder, &value)
+        }
         // IKA-469: a turn drawn along one path against its branches (a diagnostic for the tests).
         Ok(value) if value["kind"].as_str() == Some("sampleCheck") => crate::drawcheck::sample_check(reg, &value),
         // Phase 2-B: the AIVAT chance term on one turn, exact against sampled (a diagnostic for the tests).

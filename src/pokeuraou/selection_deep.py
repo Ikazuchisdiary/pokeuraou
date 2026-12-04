@@ -31,6 +31,15 @@ is not known); reading it hidden costs 3-4 times as much (`records/IKA-392.md`).
 
 `read_cell` is the one reading of a cell; `SerialReader` reads them here, `PoolReader` on
 worker processes (each with the leaf and the Q, one port thread), for a person's 90 s.
+
+**Phase S1: a cell read by M-SM** (``stage=sm``; ``d1``, the depth-1 node, stays the default).
+Each turn-1 position of the cell is read as M-SM self-play reads an open turn (the port's
+`selectionSm`, `rust/src/selsm.rs`): both root menus by the served VPQ arm's policy logits
+(``width`` a side, 16 unless named), then one M-SM read of side 0 for ``sims`` simulations
+(``sm_batch`` descents a batch, ``sm_k0`` actions to start widening from, the prior's softmax at
+``vp_temp``), its tree seeded by ``seed`` and the cell's (i, j) and branch (`branch_seed`), so a
+repeat is the same read. It needs the leaf and the VPQ arm on the inference server
+(`vpq.install`), and no Q.
 """
 
 from __future__ import annotations
@@ -56,6 +65,17 @@ SHIFTS = ("none", "const", "add")
 #: which is what a person's game played (IKA-440). IKA-464 removed the ladder and the deeper
 #: stages a spec could name (``d2r4b3k8``, the reading ``default`` was before).
 DEPTH1_STAGES = ("L6@0", "d1")
+#: Phase S1: a cell read by M-SM on the VPQ arm (the module's docstring).
+SM_STAGE = "sm"
+STAGES = (*DEPTH1_STAGES, SM_STAGE)
+#: ``stage=sm``'s defaults: the menus' width a side (``d1``'s is 64) and the read's settings.
+SM_WIDTH = 16
+SM_SIMS = 512
+SM_BATCH = 64
+SM_K0 = 6
+SM_VP_TEMP = 0.5
+#: The keys only ``stage=sm`` reads.
+SM_KEYS = ("sims", "sm_batch", "sm_k0", "vp_temp", "seed")
 
 #: The reader a person's game reads its selection on (`humanplay.play`; None: this process,
 #: `SerialReader`). A tool that has worker processes sets it (`use_reader`).
@@ -76,6 +96,9 @@ class Reading:
     rectangle's side of each stage, ``confirm``: confirmation passes after each stage,
     ``shift``: how the unread cells are priced (module docstring), ``width``: the menus'
     width at each cell, ``fill``: with a deadline, keep widening (by 8) after ``rects``.
+    ``stage``: ``d1`` (the depth-1 node, the default) or ``sm`` (an M-SM read on the VPQ arm,
+    with ``sims``, ``sm_batch``, ``sm_k0``, ``vp_temp`` and ``seed``; `parse_reading` makes its
+    ``width`` `SM_WIDTH` unless named).
     """
 
     rects: tuple[int, ...] = (8, 11)
@@ -85,11 +108,29 @@ class Reading:
     fill: bool = True
     #: The ridge weight of the additive shift, in cells.
     ridge: float = 2.0
+    stage: str = "d1"
+    sims: int = SM_SIMS
+    sm_batch: int = SM_BATCH
+    sm_k0: int = SM_K0
+    vp_temp: float = SM_VP_TEMP
+    seed: int = 0
 
     @property
     def label(self) -> str:
-        return (f"rects={'-'.join(str(r) for r in self.rects)},"
-                f"confirm={self.confirm},shift={self.shift},width={self.width}")
+        out = (f"rects={'-'.join(str(r) for r in self.rects)},"
+               f"confirm={self.confirm},shift={self.shift},width={self.width}")
+        if self.stage == SM_STAGE:
+            out += (f",stage=sm,sims={self.sims},sm_batch={self.sm_batch},sm_k0={self.sm_k0},"
+                    f"vp_temp={self.vp_temp:g},seed={self.seed}")
+        return out
+
+    @property
+    def cell_key(self) -> tuple:
+        """What a cell's read depends on besides the leaf and the two fours (`MemoReader`):
+        the width for a depth-1 read, the width and every M-SM setting for an M-SM read."""
+        if self.stage == SM_STAGE:
+            return (SM_STAGE, self.width, self.sims, self.sm_batch, self.sm_k0, self.vp_temp, self.seed)
+        return (self.width,)
 
 
 def parse_reading(spec: str) -> Reading:
@@ -104,15 +145,19 @@ def parse_reading(spec: str) -> Reading:
     for part in spec.replace(";", ",").split(","):
         key, _sep, value = part.partition("=")
         if key == "stage":
-            if value not in DEPTH1_STAGES:
+            if value not in STAGES:
                 raise ValueError(
-                    f"a selection cell is read at depth 1 ({' or '.join(DEPTH1_STAGES)}); the "
-                    f"ladder's stages are gone (IKA-464), not {value!r}"
+                    f"a selection cell is read at depth 1 ({' or '.join(DEPTH1_STAGES)}) or by "
+                    f"M-SM ({SM_STAGE}); the ladder's stages are gone (IKA-464), not {value!r}"
                 )
+            if value == SM_STAGE:
+                given["stage"] = SM_STAGE
         elif key == "rects":
             given["rects"] = tuple(int(v) for v in value.split("-"))
-        elif key in ("confirm", "width"):
+        elif key in ("confirm", "width", "sims", "sm_batch", "sm_k0", "seed"):
             given[key] = int(value)
+        elif key == "vp_temp":
+            given[key] = float(value)
         elif key == "ridge":
             given["ridge"] = float(value)
         elif key == "shift":
@@ -123,6 +168,19 @@ def parse_reading(spec: str) -> Reading:
             given["fill"] = value not in ("0", "off", "no")
         else:
             raise ValueError(f"unknown selection reading key {key!r} in {spec!r}")
+    if given.get("stage") == SM_STAGE:
+        given.setdefault("width", SM_WIDTH)
+        for key in ("sims", "sm_batch", "sm_k0", "width"):
+            if given.get(key, 1) < 1:
+                raise ValueError(f"{key} is a positive count, not {given[key]!r} in {spec!r}")
+        if not (np.isfinite(given.get("vp_temp", 1.0)) and given.get("vp_temp", 1.0) > 0.0):
+            raise ValueError(f"vp_temp is a positive number in {spec!r}")
+        if given.get("seed", 0) < 0:
+            raise ValueError(f"seed is not negative in {spec!r}")
+    else:
+        extra = [k for k in SM_KEYS if k in given]
+        if extra:
+            raise ValueError(f"{', '.join(extra)} read only with stage=sm, in {spec!r}")
     return replace(base, **given)
 
 
@@ -138,13 +196,17 @@ def read_cell(  # noqa: PLR0913 - a cell and how it is read
     *,
     rank_fill: str | None = "q-nocover",
     rank_by_leaf: bool = True,
+    cell: tuple[int, int] = (0, 0),
 ) -> tuple[float, dict[str, Any]]:
     """Side 0's value of the turn-1 position of two ordered fours: the depth-1 node of that
-    position, both benches open (`humanplay.solve_move`, the port's `beliefNode`).
+    position, both benches open (`humanplay.solve_move`, the port's `beliefNode`), or with
+    ``stage=sm`` its M-SM read (`read_cells_sm`; ``cell`` names its trees' seeds).
 
     A draw among the leads' switch-ins (`selfplay.lead_branches_from_sets`) is every outcome
     read at its weight, the value their mean, as `solve_selection` treats it (IKA-352).
     """
+    if reading.stage == SM_STAGE:
+        return read_cells_sm(reg, [(our_sets, their_sets, cell)], leaf, reading)[0]
     from . import humanplay
     from .selfplay import _menus, lead_branches_from_sets
 
@@ -164,6 +226,57 @@ def read_cell(  # noqa: PLR0913 - a cell and how it is read
     return total / weight, {"branches": len(branches)}
 
 
+def branch_seed(seed: int, cell: tuple[int, int], branch: int) -> int:
+    """The M-SM tree seed of branch ``branch`` of cell ``cell`` under a reading's ``seed``: a
+    64-bit draw of numpy's `SeedSequence` of the four, so every cell and branch has its own."""
+    state = np.random.SeedSequence([int(seed), int(cell[0]), int(cell[1]), int(branch)]).generate_state(
+        1, dtype=np.uint64)
+    return int(state[0])
+
+
+def read_cells_sm(
+    reg: Any,  # noqa: ANN401
+    cells: Sequence[tuple[Sequence[SampledSet], Sequence[SampledSet], tuple[int, int]]],
+    leaf: Any,  # noqa: ANN401 - an inference.RemoteValue (or its bound method)
+    reading: Reading,
+) -> list[tuple[float, dict[str, Any]]]:
+    """Each cell's value (side 0's win probability) read by M-SM, in one port request
+    (`selectionSm`): ``cells`` are (our four, their four, (i, j)), the last naming the seeds.
+    The leaf and the installed VPQ arm (`vpq.installed`) are the inference server's; no Q."""
+    from . import engine, engine_deepen, engine_lp, vpq
+    from .beliefnode import served_leaf
+    from .encode import rules_of
+    from .rustworker import static_node
+    from .selfplay import lead_branches_from_sets
+
+    if not cells:
+        return []
+    served = served_leaf(leaf, "a selection cell's M-SM read")
+    vp = vpq.installed()
+    width = int(reading.width)
+    menus = {"widths": [width, width], "properties": bool(vp.properties),
+             "megaFromSlots": bool(vp.encoder.rules.mega_from_slots)}
+    node = static_node(menus, served, served.encoder, rules_of(served), ChanceConfig.matrix())
+    sm = engine_deepen.sm_settings(batch=reading.sm_batch, k0=reading.sm_k0, prior="vp",
+                                   vp_temp=reading.vp_temp, info_set=False)
+    sm["vpServer"] = vp.server_json()
+    sm["vpProperties"] = bool(vp.properties)
+    branches = lead_branches_from_sets(reg, [(list(ours), list(theirs)) for ours, theirs, _ in cells])
+    request = {
+        "kind": "selectionSm", "node": node, "sm": sm, "sims": int(reading.sims),
+        "cells": [
+            [{"weight": float(w), "position": pos.to_json(), "seed": branch_seed(reading.seed, at, k)}
+             for k, (w, pos) in enumerate(led)]
+            for (_ours, _theirs, at), led in zip(cells, branches, strict=True)
+        ],
+    }
+    got = engine.ask(reg, lambda port: port._exchange(request))  # noqa: SLF001
+    if "fault" in got or "serverError" in got or "invalid" in got:
+        raise engine_lp.EngineFault("selectionSm", str(got))
+    return [(float(c["value"]), {"branches": len(c["branches"]), "reads": c["branches"]})
+            for c in got["cells"]]
+
+
 # --------------------------------------------------------------------------- readers
 
 
@@ -178,6 +291,8 @@ class SerialReader:
         #: Cells read, and the seconds they took (a positive control that the path ran).
         self.cells = 0
         self.seconds = 0.0
+        #: Each M-SM cell's read (its branches' counts), for a measurement.
+        self.infos: list[dict[str, Any]] = []
 
     def read(
         self, reading: Reading, our_six: Sequence[SampledSet], their_six: Sequence[SampledSet],
@@ -185,14 +300,26 @@ class SerialReader:
         deadline: float | None = None,
     ) -> dict[tuple[int, int], float]:
         out: dict[tuple[int, int], float] = {}
+        if reading.stage == SM_STAGE and deadline is None and cells:
+            # Every cell in one port request (no deadline to look at between two).
+            began = time.perf_counter()
+            got = read_cells_sm(self.reg, [([our_six[k] for k in selections[i]],
+                                            [their_six[k] for k in selections[j]], (i, j))
+                                           for i, j in cells], self.leaf, reading)
+            self.seconds += time.perf_counter() - began
+            self.cells += len(got)
+            self.infos.extend(info for _value, info in got)
+            return {c: value for c, (value, _info) in zip(cells, got, strict=True)}
         for i, j in cells:
             if deadline is not None and time.perf_counter() >= deadline:
                 break
             began = time.perf_counter()
-            value, _info = read_cell(
+            value, info = read_cell(
                 self.reg, [our_six[k] for k in selections[i]],
                 [their_six[k] for k in selections[j]], self.leaf, reading,
-                rank_fill=self.rank_fill, rank_by_leaf=self.rank_by_leaf)
+                rank_fill=self.rank_fill, rank_by_leaf=self.rank_by_leaf, cell=(i, j))
+            if reading.stage == SM_STAGE:
+                self.infos.append(info)
             self.seconds += time.perf_counter() - began
             self.cells += 1
             out[(i, j)] = value
@@ -231,7 +358,7 @@ def _worker(format_id: str, spec: tuple, rank_fill: str | None, rank_by_leaf: bo
             continue
         try:
             value, _info = read_cell(reg, ours, theirs, leaf, reading, rank_fill=rank_fill,
-                                     rank_by_leaf=rank_by_leaf)
+                                     rank_by_leaf=rank_by_leaf, cell=(i, j))
             results.put((generation, i, j, value, None))
         except Exception:  # noqa: BLE001 - said to the parent, which stops
             results.put((generation, i, j, None, traceback.format_exc()))
@@ -365,8 +492,9 @@ class MemoReader:
     (two conditions of a match) read a cell once. A cell is named by what its read depends on
     -- ``tag`` (the leaf and the menus, the caller's), the reading's width and the two ordered
     fours -- so a hit is the value the reader would give again (a cell's read is the depth-1
-    node of one position: the same every time). The answer keeps the
-    order of ``cells``, as the reader's does."""
+    node of one position: the same every time). An M-SM read's settings and seed are part of
+    the name (`Reading.cell_key`), so it never shares a cell with a depth-1 read or another
+    M-SM read. The answer keeps the order of ``cells``, as the reader's does."""
 
     def __init__(self, reader: Any, memo: dict, tag: Any = None) -> None:  # noqa: ANN401
         self.reader, self.memo, self.tag = reader, memo, tag
@@ -380,7 +508,7 @@ class MemoReader:
         selections: Sequence[tuple[int, ...]], cells: Sequence[tuple[int, int]],
         deadline: float | None = None,
     ) -> dict[tuple[int, int], float]:
-        head = (self.tag, reading.width)
+        head = (self.tag, *reading.cell_key)
 
         def name(cell: tuple[int, int]) -> tuple:
             return (head, tuple(selections[cell[0]]), tuple(selections[cell[1]]))
@@ -593,6 +721,6 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
 
 
 __all__ = [
-    "DeepReport", "LazyPoolReader", "MemoReader", "PoolReader", "Reading", "SerialReader", "fit_shift",
-    "parse_reading", "prices", "read_cell", "solve_selection_deep",
+    "DeepReport", "LazyPoolReader", "MemoReader", "PoolReader", "Reading", "SerialReader", "branch_seed",
+    "fit_shift", "parse_reading", "prices", "read_cell", "read_cells_sm", "solve_selection_deep",
 ]

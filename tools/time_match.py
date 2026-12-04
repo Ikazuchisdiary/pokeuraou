@@ -435,8 +435,11 @@ def worker(args: argparse.Namespace) -> None:
         from pokeuraou import selection_deep
 
         readers = os.cpu_count() or 2
+        # Phase S1: a stage=sm reading's workers ask the VPQ arm where this process does.
+        vp_address = None if args.vpq_model is None else (args.q_inference or args.inference)
         selection_deep.use_reader(selection_deep.LazyPoolReader(
-            reg, readers, humanplay.worker_spec(address=args.inference, q_path=q_path),
+            reg, readers, humanplay.worker_spec(address=args.inference, q_path=q_path,
+                                                vp_address=vp_address),
             rank_fill=Q_FILL))
         print(f"selection pool: {readers} worker process(es)", file=sys.stderr, flush=True)
     halt = humanplay.MemoryBrake()  # the move's own growth, IKA-355

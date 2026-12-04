@@ -695,25 +695,32 @@ def served_q(address: str, q_path: Path, encoder: Any, *, arm: str = "q") -> Any
 def worker_leaf(reg: Regulation, kind: str, *args: Any) -> Any:  # noqa: ANN401
     """A worker process's leaf (the selection reading's, `selection_deep.PoolReader`), with
     the Q its menus are ranked by installed (IKA-364). ``kind`` is ``served`` (address, arm,
-    Q path or None, Q arm): the machine's inference server's arms; the worker imports no
-    torch."""
+    Q path or None, Q arm, and optionally the VPQ arm's address): the machine's inference
+    server's arms; the worker imports no torch. With the VPQ arm's address (Phase S1) the
+    arm ``vpq`` there is installed too (`vpq.install`), for a ``stage=sm`` reading."""
     from . import qrank
     from .encode import Encoder
     from .inference import RemoteValue
 
     if kind != "served":
         raise ValueError(f"a worker's leaf is the server's, not {kind!r}")
-    address, arm, q_path, q_arm = args
+    address, arm, q_path, q_arm, *more = args
     encoder = Encoder(reg)
     leaf = RemoteValue(address, arm, encoder)
     if q_path is not None:
         qrank.install(qrank.RemoteQ(address, q_arm, encoder))
+    if more and more[0] is not None:
+        from . import vpq
+
+        vpq.install(vpq.RemoteVP(more[0], "vpq", encoder))
     return leaf
 
 
-def worker_spec(*, address: str, q_path: Any) -> tuple[Any, ...]:  # noqa: ANN401
-    """`worker_leaf`'s arguments for the server's arms and a Q path (None: no Q)."""
-    return ("served", address, "value", None if q_path is None else str(q_path), "q")
+def worker_spec(*, address: str, q_path: Any, vp_address: str | None = None) -> tuple[Any, ...]:  # noqa: ANN401
+    """`worker_leaf`'s arguments for the server's arms and a Q path (None: no Q), and the VPQ
+    arm's server (None: none, the spec as it was)."""
+    spec = ("served", address, "value", None if q_path is None else str(q_path), "q")
+    return spec if vp_address is None else (*spec, vp_address)
 
 
 def use_threads(threads: int) -> None:
