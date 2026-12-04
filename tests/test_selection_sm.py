@@ -506,6 +506,10 @@ def test_time_match_refuses_a_pool_for_the_other_leaf(tmp_path) -> None:  # noqa
     assert conditions(*other, "--other-value", "x.pt")[1].selection == "rects=8"
     bare = conditions("--arm", "b:seconds=1", "--selection-pool", "--other-value", "x.pt")
     assert bare[1].selection is None
+    with pytest.raises(SystemExit, match="vpq-model"):
+        conditions("--arm", "b:seconds=1,selection=stage=sm;sims=64;rects=8")
+    assert conditions("--arm", "b:seconds=1,selection=stage=sm;sims=64;rects=8",
+                      "--vpq-model", "v.pt")[1].selection == "stage=sm;sims=64;rects=8"
 
 
 def test_play_human_reads_an_sm_selection_only_with_a_vpq_model(tmp_path) -> None:  # noqa: ANN001

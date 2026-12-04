@@ -284,6 +284,12 @@ def conditions(args: argparse.Namespace) -> tuple[timematch.Condition, timematch
             "--selection-pool reads every cell on the tested condition's leaf (--inference): the "
             "other condition's selection= reads its own --other-value leaf. Drop --selection-pool "
             "(each game's process then reads the other's cells on its own leaf)")
+    if getattr(args, "vpq_model", None) is None:
+        from pokeuraou import selection_deep
+
+        for c in (tested, other):
+            if c.selection is not None and selection_deep.parse_reading(c.selection).stage == "sm":
+                raise SystemExit(f"{c.name}: selection=stage=sm needs --vpq-model")
     if args.probe and args.starts is None:
         raise SystemExit("--probe reads the first move of a start: it needs --starts")
     if args.starts is not None:
