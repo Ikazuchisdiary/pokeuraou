@@ -277,6 +277,13 @@ def conditions(args: argparse.Namespace) -> tuple[timematch.Condition, timematch
         raise SystemExit(f"--arm: {problem}") from problem
     if tested.name == other.name:
         raise SystemExit("the two conditions need different names")
+    if (getattr(args, "selection_pool", False) and getattr(args, "other_value", None) is not None
+            and other.selection is not None):
+        # Phase S3: the pool's workers read one leaf, the tested condition's (--inference).
+        raise SystemExit(
+            "--selection-pool reads every cell on the tested condition's leaf (--inference): the "
+            "other condition's selection= reads its own --other-value leaf. Drop --selection-pool "
+            "(each game's process then reads the other's cells on its own leaf)")
     if args.probe and args.starts is None:
         raise SystemExit("--probe reads the first move of a start: it needs --starts")
     if args.starts is not None:

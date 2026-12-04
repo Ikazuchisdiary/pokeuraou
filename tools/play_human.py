@@ -218,7 +218,10 @@ def resolve_selection(args: argparse.Namespace, evaluate: Any) -> tuple[str | No
     if given is not None and evaluate is None:
         raise SystemExit("--selection-reading reads cells by a leaf: it needs one")
     reading = humanplay.PLAY_SELECTION_READING if given is None else given
-    selection_deep.parse_reading(reading)
+    if (selection_deep.parse_reading(reading).stage == selection_deep.SM_STAGE
+            and getattr(args, "vpq_model", None) is None):
+        raise SystemExit("--selection-reading stage=sm reads its cells by M-SM on a VPQ arm: "
+                         "it needs --vpq-model")
     seconds = args.selection_seconds
     if seconds is None and args.clock == "wall":
         seconds = humanplay.PLAY_SELECTION_SECONDS
@@ -380,6 +383,10 @@ def main(argv: list[str] | None = None) -> None:
                     help=f"how the agent's menus are ranked. Default: {Q_FILL} when a Q is there, "
                     f"else {NO_Q_FILL} with a note")
     ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {DEFAULT_Q}")
+    ap.add_argument("--vpq-model", type=Path, default=None,
+                    help="Phase S3: a VPQ file (`vpq.save_vpq`), served as arm 'vpq' and read by a "
+                    "`stage=sm` --selection-reading (its cells read by M-SM). With --inference "
+                    "that server must hold it as arm 'vpq'. Default: none (no stage=sm)")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
     ap.add_argument("--person", default="terminal")
     ap.add_argument("--seed", type=int, default=0)
@@ -446,9 +453,10 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(f"no {DEFAULT_VALUE[0]} here: --value names the agent's leaf")
         values = found
     address = humanplay.inference_address_or_start(
-        args.inference, reg, values, args.q_model or (repo_root() / DEFAULT_Q), say)
+        args.inference, reg, values, args.q_model or (repo_root() / DEFAULT_Q), say,
+        vpq_path=args.vpq_model)
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
-    evaluate, encoder = humanplay.served_leaf(reg, address, values)
+    evaluate, encoder = humanplay.served_leaf(reg, address, values, vpq_path=args.vpq_model)
     name = leaf_name(values)
     say(f"leaf on the inference server {address}")
 
@@ -469,7 +477,8 @@ def main(argv: list[str] | None = None) -> None:
             selection_deep.use_reader(selection_deep.LazyPoolReader(
                 reg, readers,
                 humanplay.worker_spec(
-                    address=address, q_path=q_path if qrank.is_q(fill) else None),
+                    address=address, q_path=q_path if qrank.is_q(fill) else None,
+                    vp_address=address if args.vpq_model is not None else None),
                 rank_fill=fill))
         say(f"selection read {selection_reading} on {max(readers, 1)} process(es)"
             + (f" for {selection_seconds:g} s" if selection_seconds else " (its stages)"))

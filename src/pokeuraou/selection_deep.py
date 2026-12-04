@@ -40,6 +40,16 @@ Each turn-1 position of the cell is read as M-SM self-play reads an open turn (t
 ``vp_temp``), its tree seeded by ``seed`` and the cell's (i, j) and branch (`branch_seed`), so a
 repeat is the same read. It needs the leaf and the VPQ arm on the inference server
 (`vpq.install`), and no Q.
+
+**Phase S3: an anytime budget.** With a deadline and ``fill``, the rectangle widens by ``step``
+(8 unless named) up to ``max_rect`` (90 unless named) after ``rects``. A ``stage=sm`` reading
+may name several sim tiers (``sims=512-1024-2048``): the first is every cell's read as before;
+once the widening is done, each higher tier reads again the ``refine_rect`` x ``refine_rect``
+core of the current answer (16 unless named, never wider than the last side), then its
+confirmation passes upgrade the support and best replies not yet read at that tier. A tier
+counts only when the whole core completes before the deadline: else it is dropped and the
+answer is the last one completed. A tier's cells are named by its own sims (`Reading.cell_key`
+of the tier's reading), so a memo never hands a shallower read for a deeper one.
 """
 
 from __future__ import annotations
@@ -75,7 +85,12 @@ SM_BATCH = 64
 SM_K0 = 6
 SM_VP_TEMP = 0.5
 #: The keys only ``stage=sm`` reads.
-SM_KEYS = ("sims", "sm_batch", "sm_k0", "vp_temp", "seed")
+SM_KEYS = ("sims", "sm_batch", "sm_k0", "vp_temp", "seed", "refine_rect")
+#: Phase S3's defaults: the widening's step and cap, and the side of the core a higher sim tier
+#: reads again.
+FILL_STEP = 8
+MAX_RECT = 90
+REFINE_RECT = 16
 
 #: The reader a person's game reads its selection on (`humanplay.play`; None: this process,
 #: `SerialReader`). A tool that has worker processes sets it (`use_reader`).
@@ -95,10 +110,13 @@ class Reading:
     Each cell is the depth-1 node of its turn-1 position (`DEPTH1_STAGES`). ``rects``: the
     rectangle's side of each stage, ``confirm``: confirmation passes after each stage,
     ``shift``: how the unread cells are priced (module docstring), ``width``: the menus'
-    width at each cell, ``fill``: with a deadline, keep widening (by 8) after ``rects``.
+    width at each cell, ``fill``: with a deadline, keep widening (by ``step``, up to
+    ``max_rect``) after ``rects``.
     ``stage``: ``d1`` (the depth-1 node, the default) or ``sm`` (an M-SM read on the VPQ arm,
     with ``sims``, ``sm_batch``, ``sm_k0``, ``vp_temp`` and ``seed``; `parse_reading` makes its
-    ``width`` `SM_WIDTH` unless named).
+    ``width`` `SM_WIDTH` unless named). ``sims`` is the first tier; ``refine_sims`` the higher
+    ones (``sims=512-1024`` in a spec) and ``refine_rect`` the core they read again (Phase S3,
+    the module's docstring).
     """
 
     rects: tuple[int, ...] = (8, 11)
@@ -114,15 +132,30 @@ class Reading:
     sm_k0: int = SM_K0
     vp_temp: float = SM_VP_TEMP
     seed: int = 0
+    step: int = FILL_STEP
+    max_rect: int = MAX_RECT
+    refine_sims: tuple[int, ...] = ()
+    refine_rect: int = REFINE_RECT
 
     @property
     def label(self) -> str:
         out = (f"rects={'-'.join(str(r) for r in self.rects)},"
                f"confirm={self.confirm},shift={self.shift},width={self.width}")
         if self.stage == SM_STAGE:
-            out += (f",stage=sm,sims={self.sims},sm_batch={self.sm_batch},sm_k0={self.sm_k0},"
+            sims = "-".join(str(s) for s in (self.sims, *self.refine_sims))
+            out += (f",stage=sm,sims={sims},sm_batch={self.sm_batch},sm_k0={self.sm_k0},"
                     f"vp_temp={self.vp_temp:g},seed={self.seed}")
+            if self.refine_rect != REFINE_RECT:
+                out += f",refine_rect={self.refine_rect}"
+        if self.step != FILL_STEP:
+            out += f",step={self.step}"
+        if self.max_rect != MAX_RECT:
+            out += f",max_rect={self.max_rect}"
         return out
+
+    def tier(self, sims: int) -> Reading:
+        """This reading at one sim tier alone: how a tier's cells are read and named."""
+        return replace(self, sims=sims, refine_sims=())
 
     @property
     def cell_key(self) -> tuple:
@@ -154,7 +187,15 @@ def parse_reading(spec: str) -> Reading:
                 given["stage"] = SM_STAGE
         elif key == "rects":
             given["rects"] = tuple(int(v) for v in value.split("-"))
-        elif key in ("confirm", "width", "sims", "sm_batch", "sm_k0", "seed"):
+        elif key == "sims":
+            tiers = [int(v) for v in value.split("-")]
+            if any(b <= a for a, b in zip(tiers, tiers[1:], strict=False)):
+                raise ValueError(f"sim tiers rise strictly, not {value!r} in {spec!r}")
+            given["sims"] = tiers[0]
+            if len(tiers) > 1:
+                given["refine_sims"] = tuple(tiers[1:])
+        elif key in ("confirm", "width", "sm_batch", "sm_k0", "seed", "step", "max_rect",
+                     "refine_rect"):
             given[key] = int(value)
         elif key == "vp_temp":
             given[key] = float(value)
@@ -168,9 +209,13 @@ def parse_reading(spec: str) -> Reading:
             given["fill"] = value not in ("0", "off", "no")
         else:
             raise ValueError(f"unknown selection reading key {key!r} in {spec!r}")
+    if given.get("step", 1) < 1:
+        raise ValueError(f"step is a positive count, not {given['step']!r} in {spec!r}")
+    if not 1 <= given.get("max_rect", 1) <= MAX_RECT:
+        raise ValueError(f"max_rect is 1..{MAX_RECT}, not {given['max_rect']!r} in {spec!r}")
     if given.get("stage") == SM_STAGE:
         given.setdefault("width", SM_WIDTH)
-        for key in ("sims", "sm_batch", "sm_k0", "width"):
+        for key in ("sims", "sm_batch", "sm_k0", "width", "refine_rect"):
             if given.get(key, 1) < 1:
                 raise ValueError(f"{key} is a positive count, not {given[key]!r} in {spec!r}")
         if not (np.isfinite(given.get("vp_temp", 1.0)) and given.get("vp_temp", 1.0) > 0.0):
@@ -612,6 +657,8 @@ class DeepReport:
     leaf_col: np.ndarray | None = None
     read: dict[tuple[int, int], float] = field(default_factory=dict)
     leaf_matrix: np.ndarray | None = None
+    #: Phase S3: each read cell's sim tier, when a reading refined by tiers (else empty).
+    read_sims: dict[tuple[int, int], int] = field(default_factory=dict)
 
 
 def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages, the clock, the record
@@ -662,22 +709,27 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
         read.update(got)
         return len(got) == len(fresh)
 
-    def record(label: str, eq: BayesianEquilibrium) -> None:
+    def record(label: str, eq: BayesianEquilibrium, sims: int | None = None) -> None:
         report.steps.append({
             "step": label, "cells": len(read), "seconds": round(time.perf_counter() - started, 2),
             "value": float(eq.value),
             "support": [int((np.asarray(eq.row_strategy) > 1e-6).sum()),
                         int((np.asarray(eq.col_strategies[0]) > 1e-6).sum())],
+            # Phase S3: the sim tier a step read at (an M-SM reading's only).
+            **({"sims": reading.sims if sims is None else sims} if reading.stage == SM_STAGE else {}),
         })
 
     sides = list(reading.rects)
+    widest = min(len(selections), reading.max_rect)
     stage = 0
     stopped = False
+    finished = False
     while not stopped:
         if stage >= len(sides):
-            if not (reading.fill and deadline is not None) or sides[-1] >= len(selections):
+            if not (reading.fill and deadline is not None) or sides[-1] >= widest:
+                finished = True
                 break
-            sides.append(min(len(selections), sides[-1] + 8))
+            sides.append(min(widest, sides[-1] + reading.step))
         if past():
             break
         p, eq = resolve()
@@ -702,6 +754,52 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
             answer, completed = (x, y, p, eq), f"stage {stage + 1} confirm {k + 1}"
             record(completed, eq)
         stage += 1
+
+    if finished and reading.stage == SM_STAGE and reading.refine_sims:
+        # Phase S3: each higher sim tier reads the answer's core again, all of it or nothing.
+        read_sims = dict.fromkeys(read, reading.sims)
+        refine_side = max(1, min(sides[-1], reading.max_rect, reading.refine_rect, len(selections)))
+
+        def deepen(tier: Reading, cells: list[tuple[int, int]]) -> bool:
+            """Read ``cells`` at ``tier``; commit them only when every one completed."""
+            fresh = [c for c in cells if read_sims.get(c, 0) < tier.sims]
+            if not fresh:
+                return True
+            got = reader.read(tier, our_six, their_six, selections, fresh, deadline)
+            if len(got) < len(fresh) or any(c not in got for c in fresh):
+                return False
+            read.update(got)
+            read_sims.update(dict.fromkeys(got, tier.sims))
+            return True
+
+        for sims in reading.refine_sims:
+            if past():
+                break
+            tier = reading.tier(sims)
+            x, y, p, _eq = answer
+            rows, cols = _rectangle(p, x, y, refine_side)
+            if not deepen(tier, [(i, j) for i in rows for j in cols]):
+                break
+            p, eq = resolve()
+            x, y = np.asarray(eq.row_strategy), np.asarray(eq.col_strategies[0])
+            answer, completed = (x, y, p, eq), f"refine sims={sims} (rect {refine_side})"
+            record(completed, eq, sims)
+            done = True
+            for k in range(reading.confirm):
+                rows, cols = _replies(p, x, y, 2)
+                cells = [(i, j) for i in rows for j in cols if read_sims.get((i, j), 0) < sims]
+                if not cells:
+                    break
+                if not deepen(tier, cells):
+                    done = False
+                    break
+                p, eq = resolve()
+                x, y = np.asarray(eq.row_strategy), np.asarray(eq.col_strategies[0])
+                answer, completed = (x, y, p, eq), f"refine sims={sims} confirm {k + 1}"
+                record(completed, eq, sims)
+            if not done:
+                break
+        report.read_sims = read_sims
 
     x, y, p, eq = answer
     seconds = time.perf_counter() - started

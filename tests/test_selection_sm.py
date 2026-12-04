@@ -17,6 +17,8 @@ What these hold:
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -201,3 +203,330 @@ def test_the_selection_game_is_read_by_m_sm(pool, served) -> None:  # noqa: ANN0
                                      deadline=float("inf"))
     shared = set(again.read) & set(report.read)
     assert shared and all(again.read[c] == report.read[c] for c in shared)
+
+
+# ------------------------------------------------------------------------ Phase S3: the spec
+
+
+def test_the_anytime_keys_are_written_and_refused_as_written() -> None:
+    # the defaults keep every label as it was
+    assert parse_reading("rects=8-11,confirm=2,shift=add").label == Reading().label
+    assert (Reading().step, Reading().max_rect, Reading().refine_sims, Reading().refine_rect) == (
+        8, 90, (), 16)
+    assert parse_reading("step=8,max_rect=90") == Reading()
+    got = parse_reading("rects=2,step=2,max_rect=6")
+    assert (got.step, got.max_rect, got.stage) == (2, 6, "d1")
+    assert got.label == "rects=2,confirm=2,shift=add,width=64,step=2,max_rect=6"
+    assert parse_reading(got.label) == got
+    tiers = parse_reading("stage=sm,sims=512-1024-2048,refine_rect=12,rects=8-11-16,step=2,max_rect=20")
+    assert (tiers.sims, tiers.refine_sims, tiers.refine_rect) == (512, (1024, 2048), 12)
+    assert tiers.label == ("rects=8-11-16,confirm=2,shift=add,width=16,stage=sm,sims=512-1024-2048,"
+                           "sm_batch=64,sm_k0=6,vp_temp=0.5,seed=0,refine_rect=12,step=2,max_rect=20")
+    assert parse_reading(tiers.label) == tiers
+    # a tier's reading is the reading at that sims alone, and its cells are named by it
+    assert tiers.tier(1024) == replace(tiers, sims=1024, refine_sims=())
+    assert tiers.tier(1024).cell_key != tiers.cell_key == tiers.tier(512).cell_key
+    # one tier: the reading of S1, to the field
+    assert parse_reading("stage=sm,sims=16-32").refine_sims == (32,)
+    assert parse_reading("stage=sm,sims=16") == replace(parse_reading("stage=sm"), sims=16)
+    for bad in ("step=0", "max_rect=0", "max_rect=91", "step=x", "sims=16-32", "stage=d1,sims=16-32",
+                "refine_rect=8", "stage=sm,sims=32-16", "stage=sm,sims=16-16", "stage=sm,sims=0-16",
+                "stage=sm,sims=16-", "stage=sm,refine_rect=0"):
+        with pytest.raises(ValueError):
+            parse_reading(bad)
+
+
+def test_the_play_and_condition_defaults_are_untouched() -> None:
+    from pokeuraou import humanplay
+
+    assert humanplay.PLAY_SELECTION_READING == "rects=8-11,confirm=2,shift=add"
+    assert parse_reading(humanplay.PLAY_SELECTION_READING) == Reading()
+    got = parse_condition("x:seconds=1,selection=stage=sm;sims=8-16;step=2;max_rect=6")
+    assert parse_reading(got.selection).refine_sims == (16,)
+
+
+# ------------------------------------------------------------------------ Phase S3: the loop
+
+
+class FakeClock:
+    """`time` for `selection_deep`: a clock that only a reader moves (a cell a second)."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def perf_counter(self) -> float:
+        return self.now
+
+
+def _value(i: int, j: int, sims: int) -> float:
+    """A cell's read: its own number, a little higher at a deeper tier."""
+    return float(np.clip(0.5 + 0.3 * np.sin(1.7 * i + 0.9 * j) + 1e-4 * sims, 0.0, 1.0))
+
+
+class ClockReader:
+    """Reads a cell a second on ``clock`` and stops at the deadline as a real reader does;
+    keeps every call's (sims, cells)."""
+
+    workers = 1
+
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+        self.calls: list[tuple[int, list[tuple[int, int]]]] = []
+
+    def read(self, reading, our, their, selections, cells, deadline=None):  # noqa: ANN001, ANN201
+        self.calls.append((reading.sims, list(cells)))
+        out = {}
+        for i, j in cells:
+            if deadline is not None and self.clock.now >= deadline:
+                break
+            self.clock.now += 1.0
+            out[(i, j)] = _value(i, j, reading.sims)
+        return out
+
+
+@pytest.fixture
+def clock(monkeypatch):  # noqa: ANN001, ANN201
+    fake = FakeClock()
+    monkeypatch.setattr(selection_deep, "time", fake)
+    return fake
+
+
+def _base(reg):  # noqa: ANN001, ANN202
+    """A selection analysis of a synthetic 90 x 90 leaf (no server)."""
+    from pokeuraou import engine_lp
+    from pokeuraou.selection import SelectionAnalysis
+
+    sels = tuple(all_selections(6, 4))
+    n = len(sels)
+    leaf = np.array([[0.5 + 0.25 * np.sin(1.7 * i + 0.9 * j + 0.3) for j in range(n)] for i in range(n)])
+    eq = engine_lp.solve_bayesian_many(reg, [([leaf], np.ones(1))])[0]
+    return SelectionAnalysis(reg=reg, our_six=(), their_six=(), ours=sels, theirs=sels, matrices=(leaf,),
+                             classes=(SpreadClass(weight=1.0, sets=(), label="sheet"),), equilibrium=eq)
+
+
+def _deep(reg, reader, spec, deadline):  # noqa: ANN001, ANN202
+    return solve_selection_deep(reg, (), (), None, reader, parse_reading(spec), base=_base(reg),
+                                deadline=deadline)
+
+
+def test_the_default_widening_is_the_old_schedule(pool, clock) -> None:  # noqa: ANN001, ARG001
+    reader = ClockReader(clock)
+    _a, report = _deep(pool.reg, reader, "rects=8-11,confirm=0", float("inf"))
+    sides = [int(s["step"].split("rect ")[1].rstrip(")")) for s in report.steps]
+    # by 8 from the last named side, capped at 90: what `+ 8` read before S3
+    assert sides == [8, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 90]
+    assert report.cells == 90 * 90 and not report.read_sims
+    assert all("sims" not in s for s in report.steps)
+
+
+def test_widening_by_step_stops_at_max_rect_and_at_the_deadline(pool, clock) -> None:  # noqa: ANN001
+    reader = ClockReader(clock)
+    _a, report = _deep(pool.reg, reader, "rects=2,step=2,max_rect=6,confirm=0", float("inf"))
+    assert [s["step"] for s in report.steps] == ["stage 1 (rect 2)", "stage 2 (rect 4)", "stage 3 (rect 6)"]
+    assert report.completed == "stage 3 (rect 6)"
+    # each stage reads the cells of its rectangle not read yet (it follows the answer, so it
+    # need not hold the last one)
+    assert [len(c) for _s, c in reader.calls] == [
+        b["cells"] - a for a, b in zip([0] + [s["cells"] for s in report.steps], report.steps, strict=False)]
+    assert all(len(c) <= side * side for (_s, c), side in zip(reader.calls, (2, 4, 6), strict=True))
+    full = report.steps
+    # the clock runs out half way into stage 3: stage 2 is the answer, as it was read
+    clock.now = 0.0
+    cut = ClockReader(clock)
+    deadline = float((full[1]["cells"] + full[2]["cells"]) // 2)
+    assert full[1]["cells"] < deadline < full[2]["cells"]
+    analysis, report = _deep(pool.reg, cut, "rects=2,step=2,max_rect=6,confirm=0", deadline)
+    assert report.completed == "stage 2 (rect 4)"
+    assert [(s["step"], s["cells"]) for s in report.steps] == [(s["step"], s["cells"]) for s in full[:2]]
+    assert clock.now == deadline
+    # the control: without fill the named stages only, however far the deadline
+    clock.now = 0.0
+    _a, named = _deep(pool.reg, ClockReader(clock), "rects=2,step=2,max_rect=6,confirm=0,fill=off",
+                      float("inf"))
+    assert [s["step"] for s in named.steps] == ["stage 1 (rect 2)"]
+    assert analysis.matrices[0].shape == (90, 90)
+
+
+TIERED = "stage=sm,sims=8-16,width=4,rects=2,step=2,max_rect=4,refine_rect=2,confirm={confirm}"
+
+
+def test_a_higher_tier_reads_the_core_again_and_its_confirms_upgrade(pool, clock) -> None:  # noqa: ANN001
+    reader = ClockReader(clock)
+    _a, report = _deep(pool.reg, reader, TIERED.format(confirm=2), float("inf"))
+    labels = [s["step"] for s in report.steps]
+    assert "refine sims=16 (rect 2)" in labels
+    at = labels.index("refine sims=16 (rect 2)")
+    assert all(not s["step"].startswith("refine") for s in report.steps[:at])
+    assert [s["sims"] for s in report.steps] == [8] * at + [16] * (len(labels) - at)
+    # the tier's first call reads the 2 x 2 core, every cell of it read before at 8
+    core = next(c for s, c in reader.calls if s == 16)
+    assert len(core) == 4 and all(report.read_sims[c] == 16 for c in core)
+    deep = [c for c, s in report.read_sims.items() if s == 16]
+    # each deeper cell's price is its deeper read, the rest their first tier's
+    assert all(report.read[c] == _value(*c, 16) for c in deep)
+    assert all(report.read[c] == _value(*c, 8) for c, s in report.read_sims.items() if s == 8)
+    # a confirmation read at 16 the support and best replies the core did not hold, some of
+    # which were read at 8 before (an upgrade), and never a cell twice at one tier
+    confirms = [c for s, c in reader.calls if s == 16][1:]
+    assert "refine sims=16 confirm 1" in labels
+    upgraded = {c for cells in confirms for c in cells}
+    assert upgraded and not upgraded & set(core)
+    assert any(c in {cc for s, cs in reader.calls if s == 8 for cc in cs} for c in upgraded)
+    for tier in (8, 16):
+        seen = [c for s, cs in reader.calls if s == tier for c in cs]
+        assert len(seen) == len(set(seen))
+    # the control: one tier reads no refine at all
+    clock.now = 0.0
+    _a, flat = _deep(pool.reg, ClockReader(clock), TIERED.format(confirm=2).replace("8-16", "8"),
+                     float("inf"))
+    assert not any(s["step"].startswith("refine") for s in flat.steps) and not flat.read_sims
+
+
+def test_a_tier_cut_by_the_deadline_is_dropped_whole(pool, clock) -> None:  # noqa: ANN001
+    spec = TIERED.format(confirm=0)
+    full = ClockReader(clock)
+    _a, whole = _deep(pool.reg, full, spec, float("inf"))
+    widen = sum(len(c) for s, c in full.calls if s == 8)
+    assert whole.completed == "refine sims=16 (rect 2)"
+    # the clock ends two cells into the tier's four: the tier is dropped, the widening stands
+    clock.now = 0.0
+    cut = ClockReader(clock)
+    analysis, report = _deep(pool.reg, cut, spec, widen + 2.0)
+    assert [len(c) for s, c in cut.calls if s == 16] == [4] and clock.now == widen + 2.0
+    assert report.completed == "stage 2 (rect 4)"
+    assert not any(s["step"].startswith("refine") for s in report.steps)
+    assert set(report.read_sims.values()) == {8}
+    assert all(report.read[c] == _value(*c, 8) for c in report.read)
+    # the answer is stage 2's, priced by its own reads
+    prices = selection_deep.prices(_base(pool.reg).matrices[0], report.read, "add", 2.0)
+    assert np.array_equal(analysis.matrices[0], prices)
+
+
+def test_the_memo_names_each_tier_apart() -> None:
+    sels = all_selections(6, 4)
+    memo: dict = {}
+    inner = CountingReader()
+    reading = parse_reading("stage=sm,sims=8-16")
+    got8 = selection_deep.MemoReader(inner, memo).read(reading.tier(8), (), (), sels, [(0, 0), (1, 1)])
+    got16 = selection_deep.MemoReader(inner, memo).read(reading.tier(16), (), (), sels, [(0, 0)])
+    assert len(inner.asked) == 3 and got8[(0, 0)] != got16[(0, 0)] == 0.5 + 16e-6
+    # the reading named with its tiers is its first tier's cells: a hit
+    again = selection_deep.MemoReader(inner, memo)
+    assert again.read(reading, (), (), sels, [(0, 0), (1, 1)]) == got8 and again.hits == 2
+
+
+def test_the_tiers_run_on_the_vpq_stand_in(pool, served) -> None:  # noqa: ANN001
+    reg = pool.reg
+    ours, theirs = pool.teams[0].sets, pool.teams[1 % len(pool.teams)].sets
+    base = solve_selection(reg, ours, [SpreadClass(weight=1.0, sets=tuple(theirs), label="sheet")], served)
+    spec = "stage=sm;width=4;sims=8-16;sm_batch=4;sm_k0=2;seed=5;rects=2;confirm=1;fill=off;refine_rect=2"
+    reading = parse_reading(spec)
+    reader = selection_deep.SerialReader(reg, served)
+    _a, report = solve_selection_deep(reg, ours, theirs, served, reader, reading, base=base)
+    assert report.completed.startswith("refine sims=16")
+    deep = sorted(c for c, s in report.read_sims.items() if s == 16)
+    assert len(deep) >= 4
+    # each deeper cell holds the tier's own read of it (the same seed: the same tree)
+    alone = read_cells_sm(reg, [([ours[k] for k in base.ours[i]], [theirs[k] for k in base.ours[j]], (i, j))
+                                for i, j in deep], served, reading.tier(16))
+    assert [v for v, _ in alone] == [report.read[c] for c in deep]
+    # the control: the first tier read them otherwise (a deeper tree moves some cell)
+    shallow = read_cells_sm(reg, [([ours[k] for k in base.ours[i]], [theirs[k] for k in base.ours[j]],
+                                   (i, j)) for i, j in deep], served, reading.tier(8))
+    assert [v for v, _ in shallow] != [v for v, _ in alone]
+    # a deeper cell was read twice, unless the tier was the first to read it
+    assert len(report.read) < reader.cells <= len(report.read) + len(deep)
+
+
+# ------------------------------------------------------------------------ Phase S3: the pool
+
+
+class _Stop(Exception):  # noqa: N818
+    pass
+
+
+def test_a_pool_reader_never_reads_the_other_leaf(monkeypatch, pool) -> None:  # noqa: ANN001
+    from pokeuraou import humanplay, timematch
+    from pokeuraou.hidden import DEFAULT_BENCH_DROP
+
+    class Pool:
+        def release(self) -> None:
+            return None
+
+    shared = Pool()
+    monkeypatch.setattr(selection_deep, "READER", shared)
+
+    def run(other_evaluate):  # noqa: ANN001, ANN202
+        readers = []
+        monkeypatch.setattr(humanplay, "solve_entry",
+                            lambda reg, teams, evaluate, model, **kw: readers.append(  # noqa: ARG005
+                                (evaluate, kw["reader"].reader)))
+
+        def play(*args, **kw):  # noqa: ANN002, ANN003, ANN202, ARG001
+            raise _Stop
+
+        monkeypatch.setattr(humanplay, "play", play)
+        cond = [timematch.Condition(name=n, seconds=1.0, threads=1, clock="count", selection="rects=8")
+                for n in ("A", "B")]
+        match = timematch.Match(
+            reg=pool.reg, evaluate="leaf-A", leaf_name="A-name", rank_fill="refs2",
+            bench_drop=DEFAULT_BENCH_DROP, tested=cond[0], other=cond[1], seed=3, max_turns=3,
+            rank_by_leaf=False, other_evaluate=other_evaluate,
+            other_leaf_name=None if other_evaluate is None else "B-name")
+        with pytest.raises(_Stop):
+            timematch.play_pair(match, 0, (pool.teams[0], pool.teams[1 % len(pool.teams)]))
+        return readers
+
+    # one leaf: both conditions' cells on the pool (one solve, the shared reading)
+    assert run(None) == [("leaf-A", shared)]
+    # the other's own leaf: refused, never read on the tested leaf's workers
+    with pytest.raises(ValueError, match="own leaf"):
+        run("leaf-B")
+    # the control: no pool, each leaf reads in the process on its own leaf
+    monkeypatch.setattr(selection_deep, "READER", None)
+    got = run("leaf-B")
+    assert [e for e, _ in got] == ["leaf-A", "leaf-B"]
+    assert [r.leaf for _, r in got] == ["leaf-A", "leaf-B"]
+
+
+def test_time_match_refuses_a_pool_for_the_other_leaf(tmp_path) -> None:  # noqa: ANN001
+    from ._harness import load_tool
+
+    time_match = load_tool("time_match")
+
+    def conditions(*extra: str):  # noqa: ANN202
+        return time_match.conditions(time_match.parse_args([
+            "--arm", "a:seconds=1,selection=rects=8", "--out", str(tmp_path), "--pairs", "1", *extra]))
+
+    other = ["--arm", "b:seconds=1,selection=rects=8"]
+    with pytest.raises(SystemExit, match="selection-pool"):
+        conditions(*other, "--selection-pool", "--other-value", "x.pt")
+    # the controls: no other leaf, no pool, or no selection for the other condition
+    assert conditions(*other, "--selection-pool")[1].selection == "rects=8"
+    assert conditions(*other, "--other-value", "x.pt")[1].selection == "rects=8"
+    bare = conditions("--arm", "b:seconds=1", "--selection-pool", "--other-value", "x.pt")
+    assert bare[1].selection is None
+
+
+def test_play_human_reads_an_sm_selection_only_with_a_vpq_model(tmp_path) -> None:  # noqa: ANN001
+    from types import SimpleNamespace
+
+    from pokeuraou import humanplay
+
+    from ._harness import load_tool
+
+    tool = load_tool("play_human")
+    spec = "stage=sm,sims=512-1024,width=16,rects=8-11-16,step=2,max_rect=20,confirm=2,shift=add"
+
+    def args(**kw):  # noqa: ANN003, ANN202
+        return SimpleNamespace(**{"selection_reading": None, "selection_seconds": None, "clock": "wall",
+                                  "vpq_model": None, **kw})
+
+    assert tool.resolve_selection(args(selection_reading=spec, vpq_model=tmp_path / "v.pt"), "leaf") == (
+        spec, humanplay.PLAY_SELECTION_SECONDS)
+    with pytest.raises(SystemExit, match="vpq-model"):
+        tool.resolve_selection(args(selection_reading=spec), "leaf")
+    # the default is the same with or without a VPQ, and the flag is off unless named
+    assert tool.resolve_selection(args(), "leaf") == tool.resolve_selection(
+        args(vpq_model=tmp_path / "v.pt"), "leaf") == (humanplay.PLAY_SELECTION_READING,
+                                                       humanplay.PLAY_SELECTION_SECONDS)

@@ -717,6 +717,13 @@ def play_pair(match: Match, pair: int, teams: tuple[Any, Any],  # noqa: ANN401
         elif key not in entries:
             reports[key] = []
             if condition.selection is not None:
+                own_leaf = match.other_evaluate is not None and condition is match.other
+                if selection_deep.READER is not None and own_leaf:
+                    # Phase S3: the reader's workers read the tested condition's leaf; a cell of
+                    # the other's own leaf read there would be priced by the wrong one.
+                    raise ValueError(
+                        "selection_deep.READER reads the tested condition's leaf: the other "
+                        "condition's selection reads its own leaf (IKA-398) and cannot share it")
                 memos[key] = selection_deep.MemoReader(
                     selection_deep.READER or selection_deep.SerialReader(
                         reg, evaluate, rank_fill=match.rank_fill, rank_by_leaf=match.rank_by_leaf),
