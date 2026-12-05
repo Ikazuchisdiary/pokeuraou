@@ -23,7 +23,10 @@ module is that net:
   acts1)``, and ``V(mirror s) = 1 - V(s)``.
 
 The file (`save_vpq` / `load_vpq`) holds ``kind`` "vpq", the regulation, the vocabulary's
-fingerprint, both configs, the move table (with properties) and the weights. `bootstrap`
+fingerprint and table sizes, both configs, the move table (with properties) and the weights.
+`load_vpq` grows the trunk's embedding tables onto a vocabulary that only appended ids, in the
+file's own regulation or in one whose order extends it (an M-C file onto M-D), as
+`value.load_model` does. `bootstrap`
 builds one warm: the trunk from a value net (``value-mc*.pt``) and the action layers from a Q
 (``q-mc*.pt``) where their shapes agree. `RemoteVP` asks a served `vpq` arm (op ``vp_batch``).
 """
@@ -280,6 +283,9 @@ def save_vpq(path: str | Path, net: Any, encoder: Any, *, meta: dict[str, Any] |
         "kind": KIND,
         "regulation": encoder.vocab.format_id,
         "vocab_fingerprint": encoder.vocab.fingerprint(),
+        # Rows per table, index 0 included: what `load_vpq` cuts a grown vocabulary back to
+        # before comparing fingerprints. A file from before this key is read off its tables.
+        "vocab_sizes": dict(encoder.vocab.sizes),
         "config": asdict(net.config),
         "value_config": vc,
         "active_feature": int(net.trunk._active_feature),  # noqa: SLF001
@@ -294,8 +300,90 @@ def save_vpq(path: str | Path, net: Any, encoder: Any, *, meta: dict[str, Any] |
     tmp.replace(out)
 
 
-def load_vpq(path: str | Path, device: str = "cpu") -> Any:  # noqa: ANN401
-    """A saved VPQ in eval mode on `device`; stops on another vocabulary than its regulation's."""
+#: The trunk's embedding table of each vocabulary (`value._EMBEDDINGS` under "trunk.").
+_TRUNK_EMBEDDINGS = {
+    "species": "trunk.species", "ability": "trunk.ability", "item": "trunk.item", "move": "trunk.move",
+}
+
+
+def vocab_sizes(blob: dict[str, Any]) -> dict[str, int]:
+    """Rows per table (index 0 included) a `save_vpq` file was trained with: stored, or read
+    off the trunk's embedding tables for a file from before `vocab_sizes` was written."""
+    stored = blob.get("vocab_sizes")
+    if stored:
+        return {k: int(v) for k, v in stored.items()}
+    state = blob["state"]
+    return {kind: int(state[f"{name}.weight"].shape[0]) for kind, name in _TRUNK_EMBEDDINGS.items()}
+
+
+def _padded_move_table(encoder: Any) -> np.ndarray:  # noqa: ANN401
+    """`qhead.move_table` of `encoder`'s dex with a row for every move the vocabulary has."""
+    from . import qhead
+
+    table = qhead.move_table(encoder.reg, encoder.vocab)
+    rows = encoder.vocab.sizes["move"]
+    if table.shape[0] < rows:
+        table = np.concatenate([table, np.zeros((rows - table.shape[0], table.shape[1]), np.float32)])
+    return table
+
+
+def _grown_onto(
+    blob: dict[str, Any], encoder: Any, path: str | Path  # noqa: ANN401
+) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+    """(state, move table, meta) of `blob` for `encoder`'s vocabulary, which extends the file's.
+
+    The vocabulary cut back to the file's table sizes and named the file's regulation must be
+    the one the file was trained on (its fingerprint), as `value.load_model` checks: the order
+    is append-only (`configs/vocab/`), within one regulation and across one that extends
+    another (M-D begins with M-C's order). Then the four trunk tables get zero rows for the
+    appended ids (`value._grown`: a new id reads as the unknown id did) and every other weight
+    loads as it is. The move properties are the target dex's, every row of them: they are
+    what the dex says each move does now (Showdown changes accuracies and chances between
+    versions), and the appended moves are not blank. A table that shrank, or an id that moved,
+    is refused.
+    """
+    torch = _torch()
+    have, want = vocab_sizes(blob), encoder.vocab.sizes
+    shrank = [k for k in want if have[k] > want[k]]
+    prefix = None if shrank else encoder.vocab.prefix(have, blob["regulation"]).fingerprint()
+    if prefix != blob["vocab_fingerprint"]:
+        detail = (
+            f"its tables are larger ({', '.join(shrank)})"
+            if shrank
+            else f"the encoder's cut back to its sizes is {prefix}, so it is not a prefix: an "
+            "existing id changed its integer"
+        )
+        raise ValueError(
+            f"{path} was trained on {blob['regulation']} (vocabulary {blob['vocab_fingerprint']}); "
+            f"the encoder is for {encoder.vocab.format_id} ({encoder.vocab.fingerprint()}) and "
+            f"{detail}; the same integer would mean a different Pokemon"
+        )
+    state = dict(blob["state"])
+    for kind, name in _TRUNK_EMBEDDINGS.items():
+        extra = want[kind] - have[kind]
+        if extra:
+            table = state[f"{name}.weight"]
+            state[f"{name}.weight"] = torch.cat([table, table.new_zeros(extra, table.shape[1])])
+    move_table = _padded_move_table(encoder) if blob["config"].get("properties", True) else None
+    meta = {
+        **(blob.get("meta") or {}),
+        "vocab_grown_from": {k: have[k] for k in want if have[k] != want[k]},
+    }
+    if blob["regulation"] != encoder.vocab.format_id:
+        meta["vocab_extended_from"] = blob["regulation"]
+    return state, move_table, meta
+
+
+def load_vpq(path: str | Path, device: str = "cpu", *, encoder: Any = None) -> Any:  # noqa: ANN401
+    """A saved VPQ in eval mode on `device`, for `encoder`'s vocabulary (the file's own
+    regulation's when omitted).
+
+    The same vocabulary loads as saved, the move table the file carries included. A
+    vocabulary that only appended ids -- the file's regulation re-dumped, or a regulation whose
+    order extends the file's (`encoder` for M-D, an M-C file) -- loads grown (`_grown_onto`)
+    with `meta["vocab_grown_from"]` (and `["vocab_extended_from"]` across regulations). Any
+    other vocabulary is refused. ``net.vocab_fingerprint`` is the encoder's.
+    """
     torch = _torch()
     from .encode import Encoder
     from .regulation import load_regulation
@@ -304,19 +392,21 @@ def load_vpq(path: str | Path, device: str = "cpu") -> Any:  # noqa: ANN401
     blob = torch.load(Path(path), map_location="cpu", weights_only=False)
     if blob.get("kind") != KIND:
         raise ValueError(f"{path} is not a VPQ file (kind {blob.get('kind')!r})")
-    encoder = Encoder(load_regulation(blob["regulation"]))
+    if encoder is None:
+        encoder = Encoder(load_regulation(blob["regulation"]))
+    state, move_table, meta = blob["state"], blob.get("move_table"), blob.get("meta", {})
     if blob["vocab_fingerprint"] != encoder.vocab.fingerprint():
-        raise ValueError(f"{path} was trained on another vocabulary than its regulation's")
+        state, move_table, meta = _grown_onto(blob, encoder, path)
     net = build_vpq(
-        encoder, VPQConfig(**blob["config"]), ValueConfig(**blob["value_config"]), blob.get("move_table")
+        encoder, VPQConfig(**blob["config"]), ValueConfig(**blob["value_config"]), move_table
     )
     net.trunk._active_feature = int(blob["active_feature"])  # noqa: SLF001
-    missing, unexpected = net.load_state_dict(blob["state"], strict=False)
+    missing, unexpected = net.load_state_dict(state, strict=False)
     allowed = {"move_props"}
     if unexpected or any(k not in allowed for k in missing):
         raise ValueError(f"{path}: weights do not fit the net (missing {missing}, unexpected {unexpected})")
-    net.vocab_fingerprint = blob["vocab_fingerprint"]
-    net.meta = blob.get("meta", {})
+    net.vocab_fingerprint = encoder.vocab.fingerprint()
+    net.meta = meta
     return net.to(device).eval()
 
 

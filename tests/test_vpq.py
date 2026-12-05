@@ -655,3 +655,199 @@ def test_a_warm_start_refuses_capacity_flags_it_contradicts(reg, encoder, tmp_pa
                 "256",
             ]
         )
+
+
+# ---- the vocabulary: append-only growth, within a regulation and onto one that extends it
+
+MD = "gen9championsvgc2026regmd"
+TRUNK_TABLES = {
+    "species": "trunk.species", "ability": "trunk.ability", "item": "trunk.item", "move": "trunk.move",
+}
+
+
+@pytest.fixture(scope="module")
+def md_encoder():
+    from pokeuraou.regulation import load_regulation
+
+    md = load_regulation(MD)
+    register_mega_stones(md)
+    return Encoder(md)
+
+
+def _md_requests(md_encoder, count: int = 5):
+    """The same roster positions as `requests`, in M-D's dex and vocabulary."""
+    md = md_encoder.reg
+    out = []
+    for pos in _positions(md, count):
+        pools = (qhead.legal_pool(md, pos, 0), qhead.legal_pool(md, pos, 1))
+        out.append(qrank._pool_arrays(md, md_encoder, pos, pools, True))  # noqa: SLF001
+    return out
+
+
+def test_the_md_vocabulary_extends_mcs(encoder, md_encoder):
+    """The premise: M-D's order begins with M-C's, so M-D cut back to M-C's sizes and named
+    M-C is M-C's vocabulary, and M-D adds Pokemon, items and an ability."""
+    have, want = encoder.vocab.sizes, md_encoder.vocab.sizes
+    assert all(have[k] <= want[k] for k in want) and have != want
+    assert md_encoder.vocab.prefix(have, encoder.vocab.format_id).fingerprint() == encoder.vocab.fingerprint()
+    assert {"heatran", "latios", "regieleki"} <= set(md_encoder.vocab.species) - set(encoder.vocab.species)
+
+
+def test_a_saved_vpq_records_its_table_sizes(reg, encoder, tmp_path):
+    net = _net(reg, encoder, True)
+    vpq.save_vpq(tmp_path / "v.pt", net, encoder)
+    blob = torch.load(tmp_path / "v.pt", map_location="cpu", weights_only=False)
+    assert blob["vocab_sizes"] == encoder.vocab.sizes == vpq.vocab_sizes(blob)
+    # A file from before the key: the sizes are read off the trunk's tables.
+    del blob["vocab_sizes"]
+    assert vpq.vocab_sizes(blob) == encoder.vocab.sizes
+
+
+def test_the_same_vocabulary_loads_as_saved(reg, encoder, requests, tmp_path):
+    net = _net(reg, encoder, True)
+    vpq.save_vpq(tmp_path / "v.pt", net, encoder, meta={"note": "x"})
+    for back in (vpq.load_vpq(tmp_path / "v.pt"), vpq.load_vpq(tmp_path / "v.pt", encoder=encoder)):
+        assert back.meta == {"note": "x"} and back.vocab_fingerprint == encoder.vocab.fingerprint()
+        assert torch.equal(back.move_props, net.move_props)
+        for (a, b0, b1), (c, d0, d1) in zip(
+            vpq.vp_outputs(net, requests, "cpu"), vpq.vp_outputs(back, requests, "cpu"), strict=True
+        ):
+            assert a == c and np.array_equal(b0, d0) and np.array_equal(b1, d1)
+
+
+def _old_file(reg, encoder, tmp_path, *, sizes_key: bool):
+    """An M-C file from before the last append (10 moves and an ability fewer), optionally
+    without `vocab_sizes` (as s51/s52 were written)."""
+    have = dict(encoder.vocab.sizes)
+    have["move"] -= 10
+    have["ability"] -= 1
+    old = Encoder(reg, vocab=encoder.vocab.prefix(have))
+    net = _net(reg, old, True)
+    path = tmp_path / "old.pt"
+    vpq.save_vpq(path, net, old)
+    if not sizes_key:
+        blob = torch.load(path, map_location="cpu", weights_only=False)
+        del blob["vocab_sizes"]
+        torch.save(blob, path)
+    return path, net, old
+
+
+@pytest.mark.parametrize("sizes_key", [True, False])
+def test_an_older_dump_of_the_regulation_loads_grown(reg, encoder, tmp_path, sizes_key):
+    path, old_net, old = _old_file(reg, encoder, tmp_path, sizes_key=sizes_key)
+    back = vpq.load_vpq(path)
+    assert back.vocab_fingerprint == encoder.vocab.fingerprint()
+    grown = {"ability": old.vocab.sizes["ability"], "move": old.vocab.sizes["move"]}
+    assert back.meta["vocab_grown_from"] == grown
+    assert "vocab_extended_from" not in back.meta
+    state, before = back.state_dict(), old_net.state_dict()
+    for kind, name in TRUNK_TABLES.items():
+        rows = old.vocab.sizes[kind]
+        grown = state[f"{name}.weight"]
+        assert grown.shape[0] == encoder.vocab.sizes[kind]
+        assert torch.equal(grown[:rows], before[f"{name}.weight"]) and not grown[rows:].any()
+    # Every other weight is the file's.
+    for key, value in before.items():
+        if key not in {f"{n}.weight" for n in TRUNK_TABLES.values()} | {"move_props"}:
+            assert torch.equal(state[key], value), key
+
+
+def test_an_mc_file_loads_onto_md_grown(reg, encoder, md_encoder, tmp_path):
+    net = _net(reg, encoder, True)
+    path = tmp_path / "mc.pt"
+    vpq.save_vpq(path, net, encoder)
+    back = vpq.load_vpq(path, encoder=md_encoder)
+    assert back.vocab_fingerprint == md_encoder.vocab.fingerprint()
+    assert back.meta["vocab_extended_from"] == encoder.vocab.format_id
+    have, want = encoder.vocab.sizes, md_encoder.vocab.sizes
+    assert back.meta["vocab_grown_from"] == {k: have[k] for k in want if have[k] != want[k]}
+    state, before = back.state_dict(), net.state_dict()
+    for kind, name in TRUNK_TABLES.items():
+        grown = state[f"{name}.weight"]
+        assert grown.shape[0] == want[kind]
+        assert torch.equal(grown[: have[kind]], before[f"{name}.weight"]) and not grown[have[kind] :].any()
+    # The move properties are M-D's dex's, every row.
+    assert np.array_equal(back.move_props.numpy(), vpq._padded_move_table(md_encoder))  # noqa: SLF001
+
+
+def test_an_mc_file_on_md_answers_mc_positions_as_on_mc(reg, encoder, md_encoder, requests, tmp_path):
+    """Parity: a position with only M-C's ids reads the same integers in both vocabularies, so
+    the grown net answers it bit for bit as the M-C net does (M-C and M-D share the dex's move
+    properties). The control that can fail: an M-D-only Pokemon in the position changes it."""
+    net = _net(reg, encoder, True)
+    path = tmp_path / "mc.pt"
+    vpq.save_vpq(path, net, encoder)
+    on_mc = vpq.load_vpq(path, encoder=encoder)
+    on_md = vpq.load_vpq(path, encoder=md_encoder)
+    md_requests = _md_requests(md_encoder)
+    for mc_arrays, md_arrays in zip(requests, md_requests, strict=True):
+        for key in mc_arrays:
+            assert np.array_equal(mc_arrays[key], md_arrays[key]), key
+    for (a, b0, b1), (c, d0, d1) in zip(
+        vpq.vp_outputs(on_mc, requests, "cpu"), vpq.vp_outputs(on_md, md_requests, "cpu"), strict=True
+    ):
+        assert a == c and np.array_equal(b0, d0) and np.array_equal(b1, d1)
+    # Control: Heatran's integer exists only in M-D, its row is zero, and the answer moves.
+    edited = {k: v.copy() for k, v in md_requests[0].items()}
+    edited["species"][0, 0, 0] = md_encoder.vocab.species["heatran"]
+    (v_edit, _p0, _p1), = vpq.vp_outputs(on_md, [edited], "cpu")
+    assert v_edit != vpq.vp_outputs(on_md, md_requests[:1], "cpu")[0][0]
+
+
+def test_a_shrunk_or_reordered_vocabulary_is_refused(reg, encoder, md_encoder, tmp_path):
+    from pokeuraou.encode import Vocabulary
+
+    # Shrunk: an M-D file onto M-C.
+    md_net = _net(md_encoder.reg, md_encoder, True)
+    vpq.save_vpq(tmp_path / "md.pt", md_net, md_encoder)
+    with pytest.raises(ValueError, match="larger"):
+        vpq.load_vpq(tmp_path / "md.pt", encoder=encoder)
+    # Reordered: an M-C file trained with two species exchanged.
+    species = dict(encoder.vocab.species)
+    a, b = sorted(species, key=species.get)[:2]
+    species[a], species[b] = species[b], species[a]
+    swapped = Vocabulary(
+        format_id=encoder.vocab.format_id, species=species, abilities=dict(encoder.vocab.abilities),
+        items=dict(encoder.vocab.items), moves=dict(encoder.vocab.moves), types=encoder.vocab.types,
+    )
+    other = Encoder(reg, vocab=swapped)
+    vpq.save_vpq(tmp_path / "swapped.pt", _net(reg, other, True), other)
+    for target in (encoder, md_encoder):
+        with pytest.raises(ValueError, match="not a prefix"):
+            vpq.load_vpq(tmp_path / "swapped.pt", encoder=target)
+
+
+def test_the_rnet_of_an_mc_file_is_per_target_vocabulary(reg, encoder, md_encoder, tmp_path):
+    from pokeuraou.rustnet import ensure_exported_vpq, read_header
+
+    net = _net(reg, encoder, True)
+    vpq.save_vpq(tmp_path / "mc.pt", net, encoder)
+    out = tmp_path / "rnet"
+    on_mc = ensure_exported_vpq(tmp_path / "mc.pt", out)
+    on_md = ensure_exported_vpq(tmp_path / "mc.pt", out, md_encoder)
+    assert on_mc != on_md and on_mc.exists() and on_md.exists()
+    assert encoder.vocab.fingerprint() in on_mc.name and md_encoder.vocab.fingerprint() in on_md.name
+    assert read_header(on_mc)["vocab_fingerprint"] == encoder.vocab.fingerprint()
+    head = read_header(on_md)
+    assert head["vocab_fingerprint"] == md_encoder.vocab.fingerprint() and head["format_id"] == MD
+    # Reused while the source is unchanged.
+    stamp = on_md.stat().st_mtime_ns
+    assert ensure_exported_vpq(tmp_path / "mc.pt", out, md_encoder) == on_md
+    assert on_md.stat().st_mtime_ns == stamp
+
+
+def test_train_vpq_warm_starts_md_from_an_mc_file(reg, encoder, md_encoder, tmp_path):
+    tool = _tool()
+    net = _net(reg, encoder, True)
+    vpq.save_vpq(tmp_path / "mc.pt", net, encoder)
+    shards = _shard(md_encoder.reg, md_encoder, tmp_path / "shards", views=6)
+    tool.main([
+        "--regulation", MD, "--shards", str(shards), "--epochs", "1", "--policy-batch", "3",
+        "--holdout", "0.34", "--device", "cpu", "--init-vpq", str(tmp_path / "mc.pt"),
+        "--out", str(tmp_path / "md.pt"),
+    ])
+    blob = torch.load(tmp_path / "md.pt", map_location="cpu", weights_only=False)
+    assert blob["regulation"] == MD and blob["vocab_fingerprint"] == md_encoder.vocab.fingerprint()
+    assert blob["vocab_sizes"] == md_encoder.vocab.sizes
+    back = vpq.load_vpq(tmp_path / "md.pt")
+    assert back.vocab_fingerprint == md_encoder.vocab.fingerprint()

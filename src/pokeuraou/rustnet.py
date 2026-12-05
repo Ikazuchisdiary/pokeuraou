@@ -223,26 +223,36 @@ def write_vpq(
     return header
 
 
-def ensure_exported_vpq(pt: str | Path, out_dir: str | Path) -> Path:
-    """The `.rnet` of the VPQ file `pt` in `out_dir`, written when missing or its source changed."""
+def ensure_exported_vpq(pt: str | Path, out_dir: str | Path, encoder: Any = None) -> Path:  # noqa: ANN401
+    """The `.rnet` of the VPQ file `pt` for `encoder`'s vocabulary in `out_dir`, written when
+    missing or its source changed.
+
+    `encoder` defaults to the file's own regulation's. A file loads onto a vocabulary that
+    extends its own (`vpq.load_vpq`: an M-C file for M-D grows its tables), so the same `.pt`
+    has one `.rnet` per target vocabulary: the name carries the target's fingerprint, and so
+    does the header, which the server checks against the regulation it serves.
+    """
     from . import vpq
     from .encode import Encoder
     from .regulation import load_regulation
 
     pt = Path(pt)
+    if encoder is None:
+        import torch
+
+        blob = torch.load(pt, map_location="cpu", weights_only=False)
+        encoder = Encoder(load_regulation(blob["regulation"]))
+    fingerprint = encoder.vocab.fingerprint()
     digest = file_sha256(pt)
-    out = Path(out_dir) / f"{pt.stem}.rnet"
+    out = Path(out_dir) / f"{pt.stem}.{fingerprint}.rnet"
     if out.exists():
         try:
-            if read_header(out).get("sha256") == digest:
+            header = read_header(out)
+            if header.get("sha256") == digest and header.get("vocab_fingerprint") == fingerprint:
                 return out
         except (ValueError, OSError):
             pass
-    import torch
-
-    net = vpq.load_vpq(pt, "cpu")
-    blob = torch.load(pt, map_location="cpu", weights_only=False)
-    encoder = Encoder(load_regulation(blob["regulation"]))
+    net = vpq.load_vpq(pt, "cpu", encoder=encoder)
     write_vpq(net, encoder, out, source=pt.name, sha256=digest)
     return out
 
@@ -315,8 +325,13 @@ def server_command(
             command += ["--arm", name, *map(str, rnets)]
         for name, file in q_arms.items():
             command += ["--q-arm", name, str(ensure_exported_q(file, Path(out_dir) / "rnet"))]
+        if vpq_arms:
+            from .encode import Encoder
+            from .regulation import load_regulation
+
+            target = Encoder(load_regulation(regulation))
         for name, files in (vpq_arms or {}).items():
-            rnets = [ensure_exported_vpq(f, Path(out_dir) / "rnet") for f in files]
+            rnets = [ensure_exported_vpq(f, Path(out_dir) / "rnet", target) for f in files]
             command += ["--vpq-arm", name, *map(str, rnets)]
     except ValueError as problem:
         raise SystemExit(

@@ -571,7 +571,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
 
     # ---- the net
     if args.init_vpq is not None:
-        net = vpq.load_vpq(args.init_vpq, "cpu")
+        # For this run's vocabulary: a file of a regulation this one extends (M-C under
+        # --regulation M-D) or of an older dump of this one loads grown (`vpq.load_vpq`).
+        net = vpq.load_vpq(args.init_vpq, "cpu", encoder=encoder)
+        if net.meta.get("vocab_grown_from"):
+            log(f"{args.init_vpq}: tables grown from {net.meta['vocab_grown_from']}"
+                + (f" ({net.meta['vocab_extended_from']} -> {args.regulation})"
+                   if net.meta.get("vocab_extended_from") else ""))
         if net.config.properties != args.properties:
             raise SystemExit(
                 f"{args.init_vpq} has properties {net.config.properties}; --properties says otherwise"
