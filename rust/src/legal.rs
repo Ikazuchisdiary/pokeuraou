@@ -174,6 +174,17 @@ fn disabled_once_moved(reg: &Reg, move_id: Id) -> bool {
         })
 }
 
+/// `_last_resort_disabled`: the champions `onDisableMove` of Last Resort (Showdown
+/// 7aa073fb2) leaves it off the menu until every other move slot has been used, and always
+/// with fewer than two slots.
+fn last_resort_disabled(reg: &Reg, move_id: Id, mon: &Pokemon) -> bool {
+    move_id.as_str() == "lastresort"
+        && reg.moves.get(move_id.as_str()).is_some_and(|m| {
+            m.raw["customHooks"].as_array().is_some_and(|h| h.iter().any(|v| v.as_str() == Some("onDisableMove")))
+        })
+        && (mon.moves.len() < 2 || mon.moves.iter().any(|s| !s.used && s.id.as_str() != "lastresort"))
+}
+
 /// `_usable_move_slots`: (1-based index, move id).
 fn usable_move_slots(reg: &Reg, mon: &Pokemon, imprisoned: &[Id]) -> Vec<(usize, Id)> {
     if let Some(locked) = text(&mon.locked_move) {
@@ -228,6 +239,9 @@ fn usable_move_slots(reg: &Reg, mon: &Pokemon, imprisoned: &[Id]) -> Vec<(usize,
             continue;
         }
         if disabled_after_itself(reg, m.id, mon) {
+            continue;
+        }
+        if last_resort_disabled(reg, m.id, mon) {
             continue;
         }
         if imprisoned.contains(&m.id) {
@@ -374,8 +388,15 @@ fn trapped_by_foe_ability(reg: &Reg, pos: &Position, side: usize, mon: &Pokemon)
 }
 
 /// `_escapes_traps`.
+///
+/// Ghost types escape by `Pokemon.runTrappingImmunity` (`gen >= 6 && hasType('Ghost')`),
+/// which Showdown 75b873fd9 moved out of the type chart: dumps from before it list Ghost
+/// under `effectImmunities.trapped`, later ones do not, and both are read the same way.
 fn escapes_traps(reg: &Reg, mon: &Pokemon) -> bool {
     let types = species_types(reg, mon);
+    if types.contains(&"Ghost") {
+        return true;
+    }
     if reg.effect_immunities.get("trapped").is_some_and(|immune| types.iter().any(|t| immune.contains(*t))) {
         return true;
     }

@@ -119,7 +119,7 @@ ESCALATING_MULTIHIT_BP: dict[str, int] = {
 IMPLEMENTED_VARIABLE_BP = frozenset(
     {
         "lowkick", "grassknot", "heavyslam", "heatcrash", "electroball", "gyroball",
-        "lastrespects", "ragefist", "eruption", "waterspout", "acrobatics", "assurance",
+        "lastrespects", "ragefist", "eruption", "waterspout", "dragonenergy", "acrobatics", "assurance",
         "avalanche", "storedpower", "powertrip", "weatherball", "terrainpulse",
         "risingvoltage", "expandingforce", "hardpress", "flail", "reversal",
     }
@@ -309,7 +309,7 @@ def base_power(
     if move_id == "ragefist":
         return const(min(350, 50 + 50 * ctx.times_attacked))
 
-    if move_id in ("eruption", "waterspout"):
+    if move_id in ("eruption", "waterspout", "dragonenergy"):
         # trunc(declared * hp / maxhp), and Showdown clamps to at least 1.
         bp = np.trunc(declared * attacker.hp / np.maximum(attacker.maxhp, 1)).astype(np.int64)
         return np.maximum(bp, 1)

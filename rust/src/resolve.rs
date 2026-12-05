@@ -520,8 +520,8 @@ impl<'a> Turn<'a> {
         mon.volatiles.clear();
         // `faintMessages` calls `clearVolatile`, which puts the species' types back.
         restore_types(reg, mon);
-        mon.status = Some(Id::new("fnt"));
-        mon.status_counter = None;
+        // The status stays: Showdown writes `fnt` in `checkFainted`, at the end of the
+        // queue, and only on a side that can switch (`finished_branch`).
         #[cfg(not(feature = "ika215-control"))]
         log_event!(self, "{} fainted", Name(side, slot));
         let wiped = self.pos.sides[side].pokemon.iter().all(|m| m.fainted);
@@ -1068,14 +1068,17 @@ fn item_handled(item: &str) -> bool {
     }
     matches!(
         item,
+        // Not Choice Band, Choice Specs, Assault Vest or Mirror Herb: listed here before Reg
+        // M-D made them legal, with no multiplier or copy in `effects.rs`, so a holder was
+        // resolved as if it held nothing. They stay refused until they are implemented.
         "lifeorb" | "expertbelt" | "muscleband" | "wiseglasses" | "normalgem" | "lightball"
-            | "choicescarf" | "choiceband" | "choicespecs" | "ironball" | "widelens"
+            | "choicescarf" | "ironball" | "widelens"
             | "zoomlens" | "brightpowder" | "scopelens" | "leek" | "focussash" | "sitrusberry"
             | "oranberry" | "leftovers" | "lumberry" | "rockyhelmet" | "airballoon"
             | "safetygoggles" | "utilityumbrella" | "shellbell" | "lightclay"
             | "terrainextender" | "damprock" | "heatrock" | "icyrock" | "smoothrock"
-            | "assaultvest" | "clearamulet" | "covertcloak" | "loadeddice" | "protectivepads"
-            | "ejectpack" | "boosterenergy" | "abilityshield" | "mirrorherb" | "punchingglove"
+            | "clearamulet" | "covertcloak" | "loadeddice" | "protectivepads"
+            | "ejectpack" | "boosterenergy" | "abilityshield" | "punchingglove"
             // `check_white_herb` and its four call sites landed with the port and this
             // list was never told, so every position a holder could be involved in was
             // refused for an effect that was already here -- 63% of the cells generation
@@ -2909,6 +2912,25 @@ fn residual_forks<'a>(reg: &'a Reg, mut turn: Turn<'a>) -> Result<Vec<(f64, Turn
     Ok(out)
 }
 
+/// `Battle.checkFainted`, run when the queue is empty: a fainted active Pokemon's status
+/// becomes `fnt`, on a side that can switch only (`if (!this.canSwitch(side)) continue;`,
+/// Showdown 7aa073fb2). A side with nobody left to send in keeps the status it fainted with.
+fn check_fainted(turn: &mut Turn) {
+    for side in turn.pos.sides.iter_mut() {
+        let can_switch = side.pokemon.iter().any(|m| !m.fainted && !m.is_active());
+        if !can_switch {
+            continue;
+        }
+        for &index in side.active.iter().flatten() {
+            if side.pokemon[index].fainted {
+                let mon = std::rc::Rc::make_mut(&mut side.pokemon[index]);
+                mon.status = Some(Id::new("fnt"));
+                mon.status_counter = None;
+            }
+        }
+    }
+}
+
 /// A finished branch once its residual phase has run: `endTurn`'s bookkeeping.
 fn finished_branch<'a>(
     mut turn: Turn<'a>,
@@ -2932,6 +2954,7 @@ fn finished_branch<'a>(
             }
         }
     }
+    check_fainted(&mut turn);
     turn.pos.turn += 1;
     unmodelled.extend(turn.unmodelled.iter().cloned());
     Branch { probability, position: turn.pos, log: turn.log }

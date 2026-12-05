@@ -321,7 +321,9 @@ pub fn ability_modifiers(ability: &str) -> &'static [ModDef] {
             m("hustle", Slot::Accuracy, 0.8, 1.0, 0, false, is_physical),
         ],
         "guts" => table![m("guts", Slot::Atk, 1.5, 1.0, 5, false, guts)],
-        "toxicboost" => table![m("toxicboost", Slot::Atk, 1.5, 1.0, 5, false, toxicboost)],
+        // The champions mod's `onBasePower` (Showdown 7aa073fb2): `chainModify(2)` at the base
+        // game's `onBasePowerPriority: 19`. It was an Attack 1.5 here.
+        "toxicboost" => table![m("toxicboost", Slot::BasePower, 2.0, 1.0, 19, false, toxicboost)],
         "flareboost" => table![m("flareboost", Slot::Atk, 1.5, 1.0, 5, false, flareboost)],
         "solarpower" => table![m("solarpower", Slot::Atk, 1.5, 1.0, 5, false, solarpower)],
         "defeatist" => table![m("defeatist", Slot::Atk, 0.5, 1.0, 5, false, defeatist)],

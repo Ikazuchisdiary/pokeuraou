@@ -13,15 +13,21 @@ The port refused it ("item-swapping or history move"); Python has the rule. `dat
     },
 
 `moveSlot.used` is set by `moveUsed` and cleared on a switch. The positive control is the
-exe before this change, which refuses these turns; the control is a Last Resort with one
-move still unused, which fails.
+exe before this change, which refuses these turns.
+
+Since Showdown 7aa073fb2 the champions mod also gives it an `onDisableMove` with the same
+test, so before every other move has been used the request leaves it off the menu and the
+choice is refused ("Last Resort is disabled") instead of failing in `onTry`. The menus here
+(`actions.side_actions` and the port's legal pools) leave it off too; the control is the
+same moveset once every other move has been used, where all three offer it.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from pokeuraou import engine_client
+from pokeuraou import engine_candidates, engine_client
+from pokeuraou.actions import side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Position
 
@@ -55,9 +61,9 @@ SETUP = [
 #: name -> (setup turns, a Showdown log line that shows the case).
 CASES = {
     "last-resort-after-every-other-move": (SETUP, "|move|p1a: Kangaskhan|Last Resort|p2a: Garchomp"),
-    "control-last-resort-with-one-move-unused": (SETUP[:2], "|-fail|p1a: Kangaskhan"),
-    "control-last-resort-first": ([], "|-fail|p1a: Kangaskhan"),
 }
+#: How many of the three other moves have been used: Last Resort is on offer only at 3.
+USED = [0, 1, 2, 3]
 
 
 def _play(oracle: Oracle, name: str) -> tuple[Position, dict]:
@@ -90,3 +96,28 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     assert picked is not None and picked.position is not None
     rust_now = _state(picked.position)
     assert rust_now == theirs, f"{name}: showdown {theirs} != rust {rust_now}"
+
+
+def _offers_last_resort(choices: list[str]) -> bool:
+    return any(c.startswith("move 1 ") for c in choices)
+
+
+@pytest.mark.parametrize("used", USED)
+def test_the_menu_offers_last_resort_once_every_other_move_is_used(
+    reg, oracle: Oracle, bridged: None, used: int  # noqa: ANN001, F811
+) -> None:
+    handle = oracle.create(FORMAT_ID, *TEAMS, policy=RandomnessPolicy())
+    handle.step(["team 12", "team 12"])
+    for turn in SETUP[:used]:
+        handle.step(turn)
+        assert handle.choice_errors == [], handle.choice_errors
+    before = Position.from_json(handle.position)
+    request = handle.requests[0]["active"][0]
+    showdown = not next(m for m in request["moves"] if m["id"] == "lastresort").get("disabled")
+    handle.close()
+    ours = [a.to_choice().split(",")[0] for a in side_actions(reg, before, 0)]
+    pools = engine_client.require_node(reg).port_lists("legal", [before], each={"raw": True})["pools"][0]
+    port = [engine_candidates._action(a).to_choice().split(",")[0] for a in pools[0]]  # noqa: SLF001
+    assert showdown is (used == 3), request
+    assert _offers_last_resort(ours) is showdown, ours
+    assert _offers_last_resort(port) is showdown, port

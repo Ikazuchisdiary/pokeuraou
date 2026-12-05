@@ -36,7 +36,7 @@ from ._port import ChanceConfig, EngineRefused, resolve_turn
 from .test_actions import _synthetic_position
 
 ROOT = Path(__file__).resolve().parents[1]
-REGULATIONS = ["gen9championsvgc2026regmb", "gen9championsvgc2026regmc"]
+REGULATIONS = ["gen9championsvgc2026regmb", "gen9championsvgc2026regmc", "gen9championsvgc2026regmd"]
 
 #: Gate fields that are functions: the dump lists them in `customHooks`, not as a key.
 HOOK_FIELDS = frozenset({"damageCallback", "onHitField"})
@@ -142,7 +142,8 @@ def test_every_move_the_dex_gives_a_gate_field_carries_it_in_the_dump(regulation
     assert wrong == [], wrong
     # 7 damageCallback, 2 multiaccuracy, 6 selfdestruct, 1 mindBlownRecoil, 1 smartTarget,
     # 2 sleepUsable, 4 onHitField, 3 willCrit: a count that fell would mean the dex was not read.
-    assert checked >= 26, checked
+    # M-B has one fewer since Showdown 7aa073fb2 gave it its own mod without Court Change.
+    assert checked >= (25 if regulation.endswith("regmb") else 26), checked
 
 
 @pytest.mark.parametrize("regulation", REGULATIONS)

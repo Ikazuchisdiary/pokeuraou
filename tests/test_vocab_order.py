@@ -328,7 +328,9 @@ def test_an_mb_model_loads_onto_mc_and_scores_mb_positions_bit_for_bit(saved) ->
     assert meta["vocab_extended_from"] == FORMAT
     have, want = mb_encoder.vocab.sizes, encoder.vocab.sizes
     assert meta["vocab_grown_from"] == {k: have[k] for k in want if have[k] != want[k]}
-    assert set(meta["vocab_grown_from"]) == {"species", "item"}
+    # Every table: M-C adds species and items, and since Showdown 7aa073fb2 Aura Guard and
+    # the ten moves of M-D's Pokemon, which the champions dex no longer calls nonstandard.
+    assert set(meta["vocab_grown_from"]) == {"species", "item", "ability", "move"}
     for table in ("species", "item"):
         rows = getattr(net, table).weight[have[table]:]
         assert rows.shape[0] == want[table] - have[table] and torch.count_nonzero(rows) == 0

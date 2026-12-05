@@ -158,6 +158,10 @@ def rust_predicate(name: str, values: list[str], doc: str) -> str:
     return f"{doc}\npub fn {name}(id: &str) -> bool {{\n    matches!(\n        id,\n{body}\n    )\n}}\n"
 
 
+#: The regulation the generated lists are read from (see `main`).
+DEFAULT_REGULATION = "gen9championsvgc2026regmd"
+
+
 def regulation_dump(regulation: str) -> dict:
     path = ROOT / "configs" / "regulations" / f"{regulation}.json"
     return json.loads(path.read_text(encoding="utf-8"))
@@ -443,7 +447,10 @@ def check(regulation: str, engine: str | None = None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--regulation", default="gen9championsvgc2026regmc")
+    # M-D: its dump holds every ability, item and move M-C's and M-B's do (one dex, M-C bans
+    # what M-D adds), so the lists cover all three; generated from M-C, Regieleki's Transistor
+    # and the M-D items would be neither inert nor modelled.
+    ap.add_argument("--regulation", default=DEFAULT_REGULATION)
     ap.add_argument("--rust", action="store_true", help="write rust/src/inert.rs")
     ap.add_argument("--rust-modelled", action="store_true", help="write rust/src/modelled.rs")
     ap.add_argument(

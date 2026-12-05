@@ -6,13 +6,15 @@ scripts.ts `hitStepMoveHitLoop`) and data/items.ts for Red Card:
 * Eject Button, `onAfterMoveSecondary`: a damaging move from another Pokemon that reached
   the holder, the holder still standing, its side able to switch, no forced switch on it
   and no active Pokemon's `switchFlag === true` -- then the item is used and the holder's
-  `switchFlag` is set. Sheer Force skips `afterMoveSecondaryEvent`, so a move it stripped
-  of its secondaries ejects nobody.
+  `switchFlag` is set. Sheer Force skipped `afterMoveSecondaryEvent` until Showdown
+  7aa073fb2; the champions `hitStepMoveHitLoop` now runs it under Sheer Force as well ("Sheer
+  Force doesn't suppress AfterMoveSecondary events: Berserk, Pickpocket, Emergency Exit,
+  Eject Button, etc."), so a move it stripped of its secondaries ejects too.
 * Red Card, `onAfterMoveSecondary` (priority 0, after Eject Button's 2): the attacker still
   standing and able to switch; the card is used and the attacker is dragged out at random
   at the end of the action (`dragIn`), with no request.
 * Emergency Exit (and Wimp Out, the same handler): the holder's HP crossing half -- on a
-  target after `afterMoveSecondaryEvent` (not under Sheer Force), on the user after
+  target after `afterMoveSecondaryEvent` (under Sheer Force too since 7aa073fb2), on the user after
   `DamagingHit`, recoil and Life Orb, and on anyone after the residual phase.
 
 Neither engine did any of it. A `switchFlag` mid-turn is what U-turn leaves, so the
@@ -21,8 +23,7 @@ with the faint replacements, which is the one request Showdown makes there. Red 
 is a random replacement, which is recorded the way Dragon Tail's is -- a forced switch the
 resolver does not draw -- and the port refuses it as it refuses Dragon Tail.
 
-Each case is played by Showdown first; the controls are the hits that do not cross half
-and the Sheer Force move with secondaries.
+Each case is played by Showdown first; the controls are the hits that do not cross half.
 
 A hit that a Substitute takes (IKA-180) sets none of them off: `spreadMoveHit` turns the
 target it met into `null` (`HIT_SUBSTITUTE`), `afterMoveSecondaryEvent` is given only the
@@ -127,10 +128,12 @@ CASES: dict[str, tuple] = {
     "control-first-hit-stays-above-half": (
         [RILLABOOM, INCINEROAR, *BENCH], _team_b(GOLISOPOD), [], KNOCK_OFF, None,
     ),
-    "control-sheer-force-crunch-into-eject-button": (
+    # Sheer Force's Crunch ejects all the same since Showdown 7aa073fb2 (a control until then).
+    "sheer-force-crunch-into-eject-button": (
         [FERALIGATR, INCINEROAR, *BENCH], _team_b(EJECT), [], ["move 1 1, move 1", "move 2, move 1"],
-        None,
+        "eject",
     ),
+    # Under Sheer Force too, Golisopod stays above half after the Crunch.
     "control-sheer-force-crunch-into-emergency-exit": (
         [FERALIGATR, INCINEROAR, *BENCH], _team_b(GOLISOPOD), [], ["move 1 1, move 1", "move 2, move 1"],
         None,

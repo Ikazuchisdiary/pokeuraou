@@ -2318,7 +2318,7 @@ fn hit_target<'a>(
                 let weight = acc_weight * crit_weight * roll_weight * hit_weight * stop_weight;
                 for (extra, mut expanded) in spread_secondaries(state, action, hits > 1)? {
                     if reached {
-                        thaw_on_hit(&mut expanded, action, mv, target);
+                        thaw_on_hit(&mut expanded, mv, target);
                     }
                     outcomes.push((weight * extra, expanded));
                 }
@@ -3455,8 +3455,8 @@ fn by_speed_noting(turn: &mut Turn, slots: Vec<Slot>, tie: &str) -> Result<Vec<S
 }
 
 /// Python's `_after_move_secondary_switches`: the user's Emergency Exit from `DamagingHit`
-/// and recoil, then (not under Sheer Force) Eject Button, Red Card and the targets'
-/// Emergency Exit.
+/// and recoil, then Eject Button, Red Card and the targets' Emergency Exit -- under Sheer
+/// Force too since Showdown 7aa073fb2.
 ///
 /// Everything between a damaging move's recoil and its Life Orb that switches a Pokemon out
 /// (vendor/pokemon-showdown/data/mods/champions/scripts.ts `hitStepMoveHitLoop`,
@@ -3464,12 +3464,14 @@ fn by_speed_noting(turn: &mut Turn, slots: Vec<Slot>, tie: &str) -> Result<Vec<S
 ///
 /// 1. The user's Emergency Exit, for Rough Skin, Rocky Helmet (`DamagingHit`) or recoil
 ///    taking it across half. A U-turn user's flag is already up, so it never fires.
-/// 2. `afterMoveSecondaryEvent`, which Sheer Force skips: Eject Button (priority 2) on a
+/// 2. `afterMoveSecondaryEvent`, which the champions mod runs under Sheer Force as well
+///    (its `hitStepMoveHitLoop`: "Sheer Force doesn't suppress AfterMoveSecondary events:
+///    Berserk, Pickpocket, Emergency Exit, Eject Button, etc."): Eject Button (priority 2) on a
 ///    target the move reached, unless any active Pokemon's `switchFlag === true` --
 ///    U-turn's is the move id, so a U-turn does not stop it, and the champions mod no
 ///    longer clears the attacker's flag (aa6d5f085). Then Red Card (priority 0), which drags
 ///    the attacker out at random: the forced-switch mark Dragon Tail leaves (IKA-191).
-/// 3. Each target's Emergency Exit, also skipped by Sheer Force.
+/// 3. Each target's Emergency Exit, also run under Sheer Force.
 ///
 /// Holders act in the order `runEvent` sorts their handlers (`by_speed`). The user's
 /// Emergency Exit after `AfterMoveSecondarySelf` (Life Orb) is checked again by
@@ -3481,7 +3483,7 @@ fn after_move_secondary_switches(turn: &mut Turn, action: &QueuedAction, mv: &Mo
     let me = (action.side, action.slot);
     let flagged = user_self_switches(turn, mv);
     exits_if_crossed(turn, me, flagged);
-    if mv.category == "Status" || sheer_forced(turn, me, mv) {
+    if mv.category == "Status" {
         return Ok(());
     }
     let mut hit: Vec<Slot> = Vec::new();
@@ -3633,16 +3635,15 @@ fn sheer_forced(turn: &Turn, me: Slot, mv: &Move) -> bool {
 }
 
 /// Python's `_thaw_on_hit`: the `frz` condition's `onDamagingHit` (a damaging Fire move
-/// other than Polar Flare) and `onAfterMoveSecondary` (`thawsTarget`, skipped by Sheer
-/// Force), after the move's secondaries (IKA-171).
-fn thaw_on_hit(turn: &mut Turn, action: &QueuedAction, mv: &Move, target: Slot) {
+/// other than Polar Flare) and `onAfterMoveSecondary` (`thawsTarget`; the champions mod runs
+/// it under Sheer Force since Showdown 7aa073fb2), after the move's secondaries (IKA-171).
+fn thaw_on_hit(turn: &mut Turn, mv: &Move, target: Slot) {
     let frozen = matches!(turn.mon_at(target.0, target.1), Some(m) if !m.fainted && is(m.status, "frz"));
     if !frozen {
         return;
     }
     let fire = mv.mtype == "Fire" && mv.category != "Status" && mv.id != "polarflare";
-    let thaws = mv.raw.get("thawsTarget").and_then(Value::as_bool).unwrap_or(false)
-        && !sheer_forced(turn, (action.side, action.slot), mv);
+    let thaws = mv.raw.get("thawsTarget").and_then(Value::as_bool).unwrap_or(false);
     if fire || thaws {
         if let Some(mon) = turn.mon_at_mut(target.0, target.1) {
             mon.status = None;
@@ -4188,7 +4189,9 @@ fn magician(turn: &mut Turn, action: &QueuedAction, mv: &Move) -> Result<(), Str
 /// of the attacker's own base species; a holder that has fainted cannot `setItem`.
 fn pickpocket(turn: &mut Turn, action: &QueuedAction, mv: &Move) -> Result<(), String> {
     let me = (action.side, action.slot);
-    if !mv.has_flag(F_CONTACT) || sheer_forced(turn, me, mv) {
+    // `onAfterMoveSecondary`, which the champions mod runs under Sheer Force since Showdown
+    // 7aa073fb2.
+    if !mv.has_flag(F_CONTACT) {
         return Ok(());
     }
     let hit: Vec<Slot> = hit_targets(turn, me, false)
@@ -4810,6 +4813,13 @@ fn apply_status_move(
     if mv.id == "healingwish" && !can_switch(turn, me.0) {
         return Ok(());
     }
+    // No Retreat's `onTry`: `if (source.volatiles['noretreat']) return false;` -- a second
+    // one fails before its boosts.
+    if mv.id == "noretreat" && turn.mon_at(me.0, me.1).is_some_and(|m| m.has_volatile("noretreat")) {
+        log_event!(turn, "{} failed (already used)", Label(reg, action));
+        turn.move_failed[me.0][me.1] = true;
+        return Ok(());
+    }
 
     if let Some(condition) = mv.side_condition.as_deref() {
         let condition = condition.to_string();
@@ -4956,6 +4966,15 @@ fn apply_status_move(
             turn.add_volatile(target.0, target.1, &vid, duration);
             if vid == "taunt" && !already {
                 taunt_lasts_longer(turn, target.0, target.1);
+            }
+            // No Retreat traps through its condition's `onStart`:
+            // `if (!pokemon.addVolatile('trapped')) return;` (data/mods/champions/moves.ts at
+            // Showdown 7aa073fb2; before it the condition had its own `onTrapPokemon`). The
+            // `trapped` volatile is what `legal.rs` reads, and a Ghost escapes it there.
+            if vid == "noretreat" && !already {
+                if turn.mon_at(target.0, target.1).is_some_and(|m| !m.has_volatile("trapped")) {
+                    turn.add_volatile(target.0, target.1, "trapped", None);
+                }
             }
             // A second Imprison: `addVolatile` returns false, the move's only effect, so
             // the move fails (IKA-256).

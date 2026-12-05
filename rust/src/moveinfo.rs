@@ -254,7 +254,7 @@ pub fn base_power(
         }
         "lastrespects" => return Some(50 + 50 * ctx.side_total_fainted),
         "ragefist" => return Some((50 + 50 * ctx.times_attacked).min(350)),
-        "eruption" | "waterspout" => {
+        "eruption" | "waterspout" | "dragonenergy" => {
             let bp = (declared as f64 * attacker.hp as f64 / attacker.maxhp.max(1) as f64).trunc();
             return Some((bp as i64).max(1));
         }

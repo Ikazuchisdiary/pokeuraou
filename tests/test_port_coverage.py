@@ -26,7 +26,8 @@ import pytest
 
 from ._harness import load_tool
 
-REGULATION = "gen9championsvgc2026regmc"
+#: The regulation the files are generated from: M-D, whose dump holds M-C's and M-B's ids.
+REGULATION = "gen9championsvgc2026regmd"
 
 tool = load_tool("engine_coverage")
 
@@ -168,21 +169,23 @@ def test_a_handler_in_the_dex_decides_modelled_rs(capsys, monkeypatch):
     assert "ability_is_modelled: the tool would list, the file does not: aftermath" in out
 
 
-def test_the_files_generated_from_m_c_cover_m_b():
-    """IKA-187: the recorded games are M-B, and the files are generated from M-C only.
+@pytest.mark.parametrize("other", ["gen9championsvgc2026regmb", "gen9championsvgc2026regmc"])
+def test_the_files_generated_from_m_d_cover_m_b_and_m_c(other):
+    """IKA-187: the recorded games are M-B and M-C, and the files are generated from M-D only.
 
     Whether an id is inert depends on the port's text alone, and modelled.rs on the dump's
-    handlers and M-C's stones -- so the M-C files answer every M-B id exactly as M-B's own
-    would, as long as M-B has no id M-C lacks. Today its abilities and moves
-    are M-C's and its items a subset. An M-B-only id would be missing from both files:
-    refused by the gate (a bill), or reported by the port and not by Python (a note).
+    handlers and M-D's stones -- so the M-D files answer every M-B or M-C id exactly as that
+    regulation's own would, as long as it has no id M-D lacks. Today M-C's abilities, items
+    and moves are M-D's less what M-C bans, and M-B's a subset. An id M-D lacked would be
+    missing from both files: refused by the gate (a bill), or reported by the port and not
+    by Python (a note).
     """
-    mb = tool.regulation_dump("gen9championsvgc2026regmb")
-    mc = tool.regulation_dump(REGULATION)
+    theirs = tool.regulation_dump(other)
+    md = tool.regulation_dump(REGULATION)
     for kind in ("abilities", "items", "moves"):
-        extra = {e["id"] for e in mb[kind]} - {e["id"] for e in mc[kind]}
-        assert not extra, f"M-B {kind} that M-C lacks: {sorted(extra)}"
-    assert set(mb["megaMap"]) <= set(mc["megaMap"])
+        extra = {e["id"] for e in theirs[kind]} - {e["id"] for e in md[kind]}
+        assert not extra, f"{other} {kind} that M-D lacks: {sorted(extra)}"
+    assert set(theirs["megaMap"]) <= set(md["megaMap"])
 
 
 def test_a_custom_code_move_the_port_stops_naming_is_reported(capsys):

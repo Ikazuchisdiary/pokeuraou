@@ -78,9 +78,9 @@ def target_names(pos: Position, side_index: int) -> TargetNames:
 #: The two trapping volatiles that are conditions in Showdown's `data/conditions.ts`
 #: rather than a move's own condition, so the dump does not carry their hooks: Mean Look's
 #: `trapped` and the binding moves' `partiallytrapped`. Each `onTrapPokemon` calls
-#: `pokemon.tryTrap()`. The traps a move's condition sets -- Octolock, Ingrain, No Retreat,
-#: Fairy Lock -- are read from the dump (`Regulation.trapping_volatiles` and
-#: `trapping_pseudo_weather`, IKA-169).
+#: `pokemon.tryTrap()`. The traps a move's condition sets -- Octolock, Ingrain, Fairy Lock
+#: -- are read from the dump (`Regulation.trapping_volatiles` and `trapping_pseudo_weather`,
+#: IKA-169). No Retreat's condition adds `trapped` since Showdown 7aa073fb2.
 TRAPPING_CONDITIONS = frozenset({"partiallytrapped", "trapped"})
 
 #: The volatiles Showdown's `LockMove` event reads (`getLockedMove`), besides the recharge
@@ -618,10 +618,37 @@ def _usable_move_slots(
             continue
         if _disabled_after_itself(move, mon):
             continue
+        if _last_resort_disabled(move, mon):
+            continue
         if m.id in imprisoned:
             continue
         out.append((i, m.id))
     return out
+
+
+def _last_resort_disabled(move, mon) -> bool:  # noqa: ANN001
+    """Last Resort before every other move has been used (Showdown 7aa073fb2).
+
+    The champions mod gives it an `onDisableMove` (data/mods/champions/moves.ts)::
+
+        onDisableMove(pokemon) {
+            let disable = false;
+            if (pokemon.moveSlots.length < 2) {
+                disable = true;
+            } else {
+                for (const moveSlot of pokemon.moveSlots) {
+                    if (!moveSlot.used && moveSlot.id !== 'lastresort') { disable = true; break; }
+                }
+            }
+            if (disable) pokemon.disableMove('lastresort');
+        },
+
+    so the request leaves it off the menu rather than letting it fail in `onTry`. The dump's
+    `customHooks` decides, so a dex without the hook keeps offering it.
+    """
+    if move is None or move.id != "lastresort" or "onDisableMove" not in move.custom_hooks:
+        return False
+    return len(mon.moves) < 2 or any(not s.used and s.id != "lastresort" for s in mon.moves)
 
 
 def _disabled_after_itself(move, mon) -> bool:  # noqa: ANN001
@@ -1011,8 +1038,10 @@ def _escapes_traps(reg: Regulation, mon) -> bool:  # noqa: ANN001
     than a list written here:
 
     - **Ghost types** (IKA-163). `tryTrap` begins
-      `if (!this.runStatusImmunity('trapped')) return false;`, which is the type chart's
-      `ghost: { damageTaken: { trapped: 3 } }` -- the dump's `effectImmunities.trapped`.
+      `if (!this.runTrappingImmunity()) return false;`, which is
+      `gen >= 6 && hasType('Ghost')` in sim/pokemon.ts. Before Showdown 75b873fd9 it was
+      `runStatusImmunity('trapped')` and the type chart's `ghost: { damageTaken: { trapped:
+      3 } }`, so an older dump lists Ghost under `effectImmunities.trapped`; both are read.
       Mean Look and Octolock never land on a Ghost, but Infestation and the other binding
       moves do: `partiallytrapped` has no immunity of its own, only its trap does.
     - **Shed Shell** (IKA-163). `onTrapPokemonPriority: -10` sets `pokemon.trapped = false`
@@ -1026,7 +1055,7 @@ def _escapes_traps(reg: Regulation, mon) -> bool:  # noqa: ANN001
     this.
     """
     types = mon.types or _species_types(reg, mon.species)
-    if reg.immune_to_effect("trapped", types):
+    if "Ghost" in types or reg.immune_to_effect("trapped", types):
         return True
     if mon.item == "shedshell" and _frees_holder(reg.items.get("shedshell")):
         return True

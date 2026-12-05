@@ -4,12 +4,13 @@ Every volatile in `TRAPPING_VOLATILES` below traps through `pokemon.tryTrap()`
 (`trapped.onTrapPokemon`, `partiallytrapped.onTrapPokemon`, `octolock`'s condition), and
 `tryTrap` begins
 
-    if (!this.runStatusImmunity('trapped')) return false;
+    if (!this.runTrappingImmunity()) return false;
 
-which is the type chart's `ghost: { damageTaken: { trapped: 3 } }` -- the dump's
-`effectImmunities.trapped`. Shed Shell has `onTrapPokemonPriority: -10` and sets
-`pokemon.trapped = false` after every trapper has run, the same shape as the champions
-mod's Run Away (IKA-136).
+which is `gen >= 6 && hasType('Ghost')` in sim/pokemon.ts. Before Showdown 75b873fd9 it was
+`runStatusImmunity('trapped')`, the type chart's `ghost: { damageTaken: { trapped: 3 } }`
+and the dump's `effectImmunities.trapped`; the type chart no longer says it. Shed Shell has
+`onTrapPokemonPriority: -10` and sets `pokemon.trapped = false` after every trapper has run,
+the same shape as the champions mod's Run Away (IKA-136).
 
 A position straight from Showdown carries Showdown's own verdict in `trapped`. A position
 our resolver builds carries the trapper's volatile and a `trapped` flag nobody computes,
@@ -18,8 +19,8 @@ anything holding Shed Shell under Mean Look, was never offered a switch. Generat
 its games in that resolver (`selfplay.play_game` starts from `position_from_sets`), so
 there it was every such decision, the root of the search included, not only its children.
 
-Mean Look, Block and Octolock do not land on a Ghost at all (`addVolatile` runs the same
-immunity, Octolock's `onTryImmunity` asks for it by name), so the Ghost cases that reach a
+Mean Look, Block and Octolock do not land on a Ghost at all (each one's `onTryImmunity`
+returns `target.runTrappingImmunity()`), so the Ghost cases that reach a
 child are the binding moves. The oracle tests pin that too.
 """
 
@@ -29,15 +30,17 @@ import dataclasses
 
 import pytest
 
+from pokeuraou import engine_candidates, engine_client
 from pokeuraou.actions import TRAPPING_CONDITIONS, SwitchAction, side_actions
 from pokeuraou.oracle import Oracle, RandomnessPolicy, TeamSet
 from pokeuraou.position import Effect, Position
 
 from .conftest import FORMAT_ID
 
-#: Every trapping volatile: the two conditions, and the three a move's condition sets
-#: (IKA-169; `test_trap_sources.test_the_trap_sources_come_from_the_dump` pins them).
-TRAPPING_VOLATILES = TRAPPING_CONDITIONS | {"ingrain", "noretreat", "octolock"}
+#: Every trapping volatile: the two conditions, and the two a move's condition sets
+#: (IKA-169; `test_trap_sources.test_the_trap_sources_come_from_the_dump` pins them). No
+#: Retreat was the third until Showdown 7aa073fb2: its condition now adds `trapped` instead.
+TRAPPING_VOLATILES = TRAPPING_CONDITIONS | {"ingrain", "octolock"}
 
 SP = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
 
@@ -188,15 +191,35 @@ def test_shed_shell_escapes_every_trapping_volatile(reg, volatile: str) -> None:
     assert not _switches_for_slot0(reg, pos), "without Shed Shell the volatile traps"
 
 
-def test_the_immunities_come_from_the_dump(reg, monkeypatch) -> None:  # noqa: ANN001
-    """Both escapes follow the regulation's data, not a list written here."""
+@pytest.mark.parametrize("volatile", sorted(TRAPPING_VOLATILES))
+def test_the_port_lets_a_ghost_switch(reg, volatile: str) -> None:  # noqa: ANN001
+    """The Rust engine's legal pools agree: a Ghost under every trapping volatile is offered
+    its switches, and the same Pokemon without the Ghost type is not."""
+    node = engine_client.require_node(reg)
+    pos, mon = _hand_built(reg, "ghost")
+    mon.volatiles.append(Effect(id=volatile))
+    control = Position.from_json(pos.to_json())
+    control.sides[0].pokemon[control.sides[0].active[0]].types = ("Water",)
+    pools = node.port_lists("legal", [pos, control], each={"raw": True})["pools"]
+    for position, raw in zip((pos, control), pools, strict=True):
+        assert [engine_candidates._action(a) for a in raw[0]] == side_actions(reg, position, 0)
+    assert _switches_for_slot0(reg, pos), "a Ghost must be offered its switches"
+    assert not _switches_for_slot0(reg, control), "without the Ghost type the volatile traps"
+
+
+def test_the_ghost_escape_is_not_the_type_chart(reg, monkeypatch) -> None:  # noqa: ANN001
+    """The Ghost escape is `runTrappingImmunity`, not a type-chart entry: the dump no longer
+    lists `trapped` (Showdown 75b873fd9), and a Ghost escapes all the same."""
+    assert "Ghost" not in reg.effect_immunities.get("trapped", frozenset())
     pos, ghost = _hand_built(reg, "ghost")
     ghost.volatiles.append(Effect(id="partiallytrapped"))
-    assert _switches_for_slot0(reg, pos)
     monkeypatch.setattr(reg, "effect_immunities", {})
-    assert not _switches_for_slot0(reg, pos), "no `trapped` immunity in the dump, no escape"
+    assert _switches_for_slot0(reg, pos), "a Ghost escapes with no `trapped` immunity in the dump"
     monkeypatch.undo()
 
+
+def test_the_shed_shell_escape_comes_from_the_dump(reg, monkeypatch) -> None:  # noqa: ANN001
+    """Shed Shell frees its holder through its own `onTrapPokemon` hook in the dump."""
     pos, holder = _hand_built(reg, "shedshell")
     holder.volatiles.append(Effect(id="partiallytrapped"))
     assert _switches_for_slot0(reg, pos)

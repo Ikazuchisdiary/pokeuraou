@@ -466,10 +466,10 @@ def where(sources: dict[str, str], identifier: str) -> str:
 
 
 #: What `--regulation` defaults to: M-B, which every recorded game (w12, gen11L) is played
-#: in, and M-C. Until IKA-187 only M-C was checked. The two dumps have the same moves and
-#: abilities today and M-B's items are a subset, but the gates are asked about each
-#: regulation's own ids, so both are asked.
-REGULATIONS = ("gen9championsvgc2026regmb", "gen9championsvgc2026regmc")
+#: in, M-C and M-D. Until IKA-187 only M-C was checked. M-D's dump holds every id of the
+#: other two (M-C bans what M-D adds), but the gates are asked about each regulation's own
+#: ids, so all three are asked.
+REGULATIONS = ("gen9championsvgc2026regmb", "gen9championsvgc2026regmc", "gen9championsvgc2026regmd")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -37,7 +37,15 @@ from pokeuraou.teams import load_roster, teams_dir
 
 pytestmark = pytest.mark.oracle
 
-FORMATS = ("gen9championsvgc2026regmc", "gen9championsvgc2026regmb")
+FORMATS = ("gen9championsvgc2026regmd", "gen9championsvgc2026regmc", "gen9championsvgc2026regmb")
+#: How many moves the formula moves off the dex's `pp`, per regulation. At Showdown a5df827
+#: both had 515 moves and 382 moved; 7aa073fb2 puts M-B in its own mod without 13 of them
+#: (371 of 502) and gives M-C and M-D 10 more (390 of 525).
+MOVED = {
+    "gen9championsvgc2026regmd": 390,
+    "gen9championsvgc2026regmc": 390,
+    "gen9championsvgc2026regmb": 371,
+}
 #: A carrier for the moves: Showdown does not validate an oracle team, so any species can
 #: hold any move, and the slots only read the move.
 CARRIER = "kangaskhan"
@@ -112,9 +120,10 @@ def test_every_move_starts_at_showdowns_pp(
     # The controls inside the sweep: moves the formula leaves alone are there and agree.
     same = [m for m in ids if showdown[m][1] == reg.moves[m].pp]
     moved = [m for m in ids if showdown[m][1] != reg.moves[m].pp]
-    assert "struggle" in same and "revivalblessing" in same  # noPPBoosts
+    assert "struggle" in same  # noPPBoosts
+    assert "revivalblessing" in same or "revivalblessing" not in ids  # noPPBoosts, not in M-B
     assert "protect" in moved and showdown["protect"] == (8, 8)
-    assert len(moved) == 382
+    assert len(moved) == MOVED[fmt]
 
 
 def test_rosters_start_at_showdowns_pp(oracle: Oracle) -> None:

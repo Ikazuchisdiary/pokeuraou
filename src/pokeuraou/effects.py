@@ -253,9 +253,10 @@ ABILITY_MODIFIERS: dict[str, tuple[Modifier, ...]] = {
             when=lambda c: _is_physical(c) and c.attacker_status is not None,
         ),
     ),
+    # The champions mod's `onBasePower` doubles (Showdown 7aa073fb2), at priority 19.
     "toxicboost": (
         Modifier(
-            "toxicboost", "atk", 1.5, priority=5,
+            "toxicboost", "base_power", 2.0, priority=19,
             when=lambda c: _is_physical(c) and c.attacker_status in ("psn", "tox"),
         ),
     ),

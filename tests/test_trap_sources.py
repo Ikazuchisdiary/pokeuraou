@@ -25,9 +25,12 @@ more sources, every one of them in the champions dex:
   Electro Shot, Meteor Beam, Fly...), `lockedmove` (Outrage) and `mustrecharge`. It runs
   after the `TrapPokemon` event, so no escape undoes it, and the request then offers the
   one move and no Mega (`if (!lockedMove) { if (this.canMegaEvo) ... }`).
-- **Ingrain, No Retreat, Fairy Lock**: each condition's `onTrapPokemon` calls
-  `pokemon.tryTrap()`. Fairy Lock is a pseudo-weather, so it traps every active Pokemon on
-  both sides for the one turn after it is used.
+- **Ingrain, Fairy Lock**: each condition's `onTrapPokemon` calls `pokemon.tryTrap()`.
+  Fairy Lock is a pseudo-weather, so it traps every active Pokemon on both sides for the
+  one turn after it is used.
+- **No Retreat**: since Showdown 7aa073fb2 its condition's `onStart` adds the `trapped`
+  volatile (`if (!pokemon.addVolatile('trapped')) return;`), which traps as Mean Look's
+  does; before it the condition had an `onTrapPokemon` of its own.
 
 Each case is checked three ways: Showdown's own verdict; Showdown's position with that
 verdict cleared, as the searched children carry it; and the position *our resolver* builds
@@ -404,7 +407,7 @@ def test_the_trap_sources_come_from_the_dump(reg) -> None:  # noqa: ANN001
             volatiles.add(move.raw["volatileStatus"])
         if move.raw.get("pseudoWeather"):
             pseudo.add(move.raw["pseudoWeather"])
-    assert volatiles == {"ingrain", "noretreat", "octolock"}
+    assert volatiles == {"ingrain", "octolock"}
     assert pseudo == {"fairylock"}
     assert reg.trapping_volatiles == volatiles
     assert reg.trapping_pseudo_weather == pseudo
