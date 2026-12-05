@@ -540,11 +540,92 @@ def config_dict(config: QConfig) -> dict[str, Any]:
     return asdict(config)
 
 
-def load_q(path: str | Path, device: str = "cpu") -> Any:  # noqa: ANN401
-    """A trained Q (`tools/q_train.py`'s file) in eval mode on `device`.
+#: The trunk's embedding table of each vocabulary (`value._EMBEDDINGS` under "trunk."), in a
+#: Q's or a VPQ's state.
+TRUNK_EMBEDDINGS = {
+    "species": "trunk.species", "ability": "trunk.ability", "item": "trunk.item", "move": "trunk.move",
+}
 
-    Stops when the file was trained on another vocabulary than its regulation's today:
-    the action encoding indexes the same move table the trunk embeds.
+
+def vocab_sizes(blob: dict[str, Any]) -> dict[str, int]:
+    """Rows per table (index 0 included) a Q or VPQ file was trained with: stored, or read off
+    the trunk's embedding tables for a file from before `vocab_sizes` was written."""
+    stored = blob.get("vocab_sizes")
+    if stored:
+        return {k: int(v) for k, v in stored.items()}
+    state = blob["state"]
+    return {kind: int(state[f"{name}.weight"].shape[0]) for kind, name in TRUNK_EMBEDDINGS.items()}
+
+
+def padded_move_table(encoder: Any) -> np.ndarray:  # noqa: ANN401
+    """`move_table` of `encoder`'s dex with a row for every move the vocabulary has."""
+    table = move_table(encoder.reg, encoder.vocab)
+    rows = encoder.vocab.sizes["move"]
+    if table.shape[0] < rows:
+        table = np.concatenate([table, np.zeros((rows - table.shape[0], table.shape[1]), np.float32)])
+    return table
+
+
+def grown_onto(
+    blob: dict[str, Any], encoder: Any, path: str | Path  # noqa: ANN401
+) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+    """(state, move table, meta) of a Q or VPQ file for `encoder`'s vocabulary, which extends
+    the file's.
+
+    The vocabulary cut back to the file's table sizes and named the file's regulation must be
+    the one the file was trained on (its fingerprint), as `value.load_model` checks: the order
+    is append-only (`configs/vocab/`), within one regulation and across one that extends
+    another (M-D begins with M-C's order). Then the four trunk tables get zero rows for the
+    appended ids (`value._grown`: a new id reads as the unknown id did) and every other weight
+    loads as it is. The move properties are the target dex's, every row of them: they are
+    what the dex says each move does now (Showdown changes accuracies and chances between
+    versions), and the appended moves are not blank. A state that carries the `move_props`
+    buffer (a Q's) gets the same table. A table that shrank, or an id that moved, is refused.
+    """
+    import torch
+
+    have, want = vocab_sizes(blob), encoder.vocab.sizes
+    shrank = [k for k in want if have[k] > want[k]]
+    prefix = None if shrank else encoder.vocab.prefix(have, blob["regulation"]).fingerprint()
+    if prefix != blob["vocab_fingerprint"]:
+        detail = (
+            f"its tables are larger ({', '.join(shrank)})"
+            if shrank
+            else f"the encoder's cut back to its sizes is {prefix}, so it is not a prefix: an "
+            "existing id changed its integer"
+        )
+        raise ValueError(
+            f"{path} was trained on {blob['regulation']} (vocabulary {blob['vocab_fingerprint']}); "
+            f"the encoder is for {encoder.vocab.format_id} ({encoder.vocab.fingerprint()}) and "
+            f"{detail}; the same integer would mean a different Pokemon"
+        )
+    state = dict(blob["state"])
+    for kind, name in TRUNK_EMBEDDINGS.items():
+        extra = want[kind] - have[kind]
+        if extra:
+            table = state[f"{name}.weight"]
+            state[f"{name}.weight"] = torch.cat([table, table.new_zeros(extra, table.shape[1])])
+    table = padded_move_table(encoder) if blob["config"].get("properties", True) else None
+    if table is not None and "move_props" in state:
+        state["move_props"] = torch.from_numpy(table)
+    meta = {
+        **(blob.get("meta") or {}),
+        "vocab_grown_from": {k: have[k] for k in want if have[k] != want[k]},
+    }
+    if blob["regulation"] != encoder.vocab.format_id:
+        meta["vocab_extended_from"] = blob["regulation"]
+    return state, table, meta
+
+
+def load_q(path: str | Path, device: str = "cpu", *, encoder: Any = None) -> Any:  # noqa: ANN401
+    """A trained Q (`tools/q_train.py`'s file) in eval mode on `device`, for `encoder`'s
+    vocabulary (the file's own regulation's when omitted).
+
+    The same vocabulary loads as saved. One that only appended ids -- the file's regulation
+    re-dumped (M-C's at Showdown 7aa073fb2), or a regulation whose order extends it -- loads
+    grown (`grown_onto`, the action encoding indexing the same grown move table) with
+    ``net.meta["vocab_grown_from"]``. Any other vocabulary is refused: the action encoding
+    indexes the same move table the trunk embeds. ``net.vocab_fingerprint`` is the encoder's.
     """
     import torch
 
@@ -552,12 +633,15 @@ def load_q(path: str | Path, device: str = "cpu") -> Any:  # noqa: ANN401
     from .regulation import load_regulation
 
     blob = torch.load(path, map_location=device, weights_only=False)
-    encoder = Encoder(load_regulation(blob["regulation"]))
+    if encoder is None:
+        encoder = Encoder(load_regulation(blob["regulation"]))
+    state, table, meta = blob["state"], blob.get("move_table"), {}
     if blob.get("vocab_fingerprint") != encoder.vocab.fingerprint():
-        raise ValueError(f"{path} was trained on another vocabulary than this regulation's")
-    net = build_net(encoder, QConfig(**blob["config"]), blob.get("move_table"))
-    net.load_state_dict(blob["state"])
-    net.vocab_fingerprint = blob["vocab_fingerprint"]
+        state, table, meta = grown_onto(blob, encoder, path)
+    net = build_net(encoder, QConfig(**blob["config"]), table)
+    net.load_state_dict(state)
+    net.vocab_fingerprint = encoder.vocab.fingerprint()
+    net.meta = meta
     return net.to(device).eval()
 
 

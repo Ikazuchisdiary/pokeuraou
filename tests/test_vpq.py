@@ -851,3 +851,69 @@ def test_train_vpq_warm_starts_md_from_an_mc_file(reg, encoder, md_encoder, tmp_
     assert blob["vocab_sizes"] == md_encoder.vocab.sizes
     back = vpq.load_vpq(tmp_path / "md.pt")
     assert back.vocab_fingerprint == md_encoder.vocab.fingerprint()
+
+
+# ---- a Q loads by the same growth (`qhead.load_q`, `qhead.grown_onto`)
+
+
+def _q_file(reg, encoder, path: Path, *, sizes_key: bool = True) -> Path:
+    """A Q of random weights saved as `tools/q_train.py` saves one."""
+    torch.manual_seed(13)
+    config = qhead.QConfig(properties=True, attend=True, state_inputs=True, bind_inputs=True)
+    net = qhead.build_net(encoder, config, _table(reg, encoder)).eval()
+    with torch.no_grad():
+        for p in net.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    blob = {
+        "state": net.state_dict(), "config": qhead.config_dict(config),
+        "vocab_fingerprint": encoder.vocab.fingerprint(), "regulation": encoder.vocab.format_id,
+        "move_table": _table(reg, encoder),
+    }
+    if sizes_key:
+        blob["vocab_sizes"] = encoder.vocab.sizes
+    torch.save(blob, path)
+    return path
+
+
+@pytest.mark.parametrize("sizes_key", [True, False])
+def test_a_q_of_an_older_dump_loads_grown(reg, encoder, tmp_path, sizes_key):
+    """The shipped Q (q-mc6) is an M-C file of 516 moves and 317 abilities; M-C appended ten
+    moves and Aura Guard at Showdown 7aa073fb2. A file of the shorter vocabulary loads on
+    today's M-C with zero rows appended and today's move table, every other weight its own."""
+    have = dict(encoder.vocab.sizes)
+    have["move"] -= 10
+    have["ability"] -= 1
+    old = Encoder(reg, vocab=encoder.vocab.prefix(have))
+    path = _q_file(reg, old, tmp_path / "q.pt", sizes_key=sizes_key)
+    before = torch.load(path, weights_only=False)["state"]
+    net = qhead.load_q(path)
+    assert net.vocab_fingerprint == encoder.vocab.fingerprint()
+    assert net.meta["vocab_grown_from"] == {"ability": have["ability"], "move": have["move"]}
+    state = net.state_dict()
+    for kind, name in TRUNK_TABLES.items():
+        rows = have[kind]
+        assert state[f"{name}.weight"].shape[0] == encoder.vocab.sizes[kind]
+        assert torch.equal(state[f"{name}.weight"][:rows], before[f"{name}.weight"])
+        assert not state[f"{name}.weight"][rows:].any()
+    assert np.array_equal(net.move_props.numpy(), vpq._padded_move_table(encoder))  # noqa: SLF001
+    for key, value in before.items():
+        if key not in {f"{n}.weight" for n in TRUNK_TABLES.values()} | {"move_props"}:
+            assert torch.equal(state[key], value), key
+    # The same file loads exactly where the vocabulary is its own.
+    exact = qhead.load_q(path, encoder=old)
+    assert exact.meta == {} and torch.equal(exact.move_props, before["move_props"])
+
+
+def test_an_mc_q_loads_onto_md_and_refuses_a_shrunk_vocabulary(reg, encoder, md_encoder, tmp_path):
+    from pokeuraou.rustnet import ensure_exported_q, read_header
+
+    path = _q_file(reg, encoder, tmp_path / "q.pt")
+    net = qhead.load_q(path, encoder=md_encoder)
+    assert net.vocab_fingerprint == md_encoder.vocab.fingerprint()
+    assert net.meta["vocab_extended_from"] == encoder.vocab.format_id
+    rnet = ensure_exported_q(path, tmp_path / "rnet", md_encoder)
+    assert md_encoder.vocab.fingerprint() in rnet.name
+    assert read_header(rnet)["vocab_fingerprint"] == md_encoder.vocab.fingerprint()
+    md_path = _q_file(md_encoder.reg, md_encoder, tmp_path / "q-md.pt")
+    with pytest.raises(ValueError, match="larger"):
+        qhead.load_q(md_path, encoder=encoder)

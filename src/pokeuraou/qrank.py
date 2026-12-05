@@ -155,7 +155,14 @@ class LocalQ:
 
         from . import qhead
 
-        self.net = qhead.load_q(self.path, self.device)
+        # For the encoder's vocabulary: a Q of a vocabulary it only extends loads grown
+        # (`qhead.load_q`); any other is refused there.
+        try:
+            self.net = qhead.load_q(self.path, self.device, encoder=self.encoder)
+        except ValueError as problem:
+            raise QVocabularyError(
+                f"{self.path} reads another vocabulary than this encoder's ({problem})"
+            ) from None
         if self.net.vocab_fingerprint != self.encoder.vocab.fingerprint():
             raise QVocabularyError(f"{self.path} reads another vocabulary than this encoder's")
         self._device = torch.device(self.device)
