@@ -570,6 +570,39 @@ def test_eta_with_time_to_spare_is_the_reading_without_it(pool, clock) -> None: 
     assert none.steps[:1] == off.steps[:1] and not none.eta
 
 
+def test_eta_ignores_memo_hits_when_estimating_rate(pool, clock) -> None:  # noqa: ANN001
+    _a, full = _deep(pool.reg, SimsReader(clock), ETA, float("inf"))
+    widened = next(s for s in full.steps if s["step"] == "stage 2 (rect 12)")
+    stage1_cells = full.steps[0]["cells"]
+    stage2_only = widened["cells"] - stage1_cells  # 1 s a cell at 8 sims
+    low = min(12, max(*widened["support"], selection_deep.ETA_MIN_RECT))
+    assert low < 12
+
+    # warm the memo with stage 1 only: stage 1 hits in 0 s, stage 2 misses at 1 s a cell
+    memo: dict = {}
+    clock.now = 0.0
+    _deep(pool.reg, selection_deep.MemoReader(SimsReader(clock), memo),
+          "stage=sm,sims=8,width=4,rects=8,confirm=0,fill=off", float("inf"))
+    assert len(memo) == stage1_cells
+
+    def cost(side: int) -> float:
+        return side * side * 2.0 * selection_deep.ETA_MARGIN
+
+    deadline = stage2_only + (cost(low) + cost(low + 1)) / 2
+    clock.now = 0.0
+    inner = SimsReader(clock)
+    memo_reader = selection_deep.MemoReader(inner, memo)
+    _a, on = _deep(pool.reg, memo_reader, ETA + ",eta=on", deadline)
+    # stage 1 was served from the memo without polluting the rate, so stage 2 alone taught
+    # the true 2 s/cell rate at 16 sims and shrunk the core to `low` (instead of overshooting)
+    assert memo_reader.hits == stage1_cells
+    assert [len(c) for s, c in inner.calls if s == 16] == [low * low]
+    assert on.completed == f"refine sims=16 (rect {low})"
+    assert clock.now == stage2_only + low * low * 2.0 < deadline
+    assert [(e["phase"], e["sims"], e["wanted"], e["side"], e["action"]) for e in on.eta] == [
+        ("refine", 16, 12, low, "shrink")]
+
+
 # ------------------------------------------------------------------------ Phase S3: the pool
 
 

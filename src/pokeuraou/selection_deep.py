@@ -760,10 +760,11 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
         fresh = [c for c in cells if c not in read]
         if not fresh:
             return True
+        hits_before = getattr(reader, "hits", 0)
         began = time.perf_counter()
         got = reader.read(reading, our_six, their_six, selections, fresh, deadline)
         read.update(got)
-        if eta is not None and len(got) == len(fresh):
+        if eta is not None and len(got) == len(fresh) and getattr(reader, "hits", 0) == hits_before:
             eta.observe(len(fresh), reading.sims, time.perf_counter() - began)
         return len(got) == len(fresh)
 
@@ -868,11 +869,12 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
             fresh = [c for c in cells if read_sims.get(c, 0) < tier.sims]
             if not fresh:
                 return True
+            hits_before = getattr(reader, "hits", 0)
             began = time.perf_counter()
             got = reader.read(tier, our_six, their_six, selections, fresh, deadline)
             if len(got) < len(fresh) or any(c not in got for c in fresh):
                 return False
-            if eta is not None:
+            if eta is not None and getattr(reader, "hits", 0) == hits_before:
                 eta.observe(len(fresh), tier.sims, time.perf_counter() - began)
             read.update(got)
             read_sims.update(dict.fromkeys(got, tier.sims))
