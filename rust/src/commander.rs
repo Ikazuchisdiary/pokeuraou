@@ -25,18 +25,21 @@ use std::rc::Rc;
 const CRIT_VOLATILES: [&str; 4] = ["dragoncheer", "focusenergy", "gmaxchistrike", "laserfocus"];
 
 /// Tatsugiri inside Dondozo (`commanding`): out of every move's reach, no choice of its own.
+#[inline]
 pub(crate) fn is_commanding(mon: &Pokemon) -> bool {
-    mon.has_volatile("commanding")
+    !mon.volatiles.is_empty() && mon.has_volatile("commanding")
 }
 
 /// The Dondozo Tatsugiri commands (`commanded`): trapped, never dragged out, no self-switch.
+#[inline]
 pub(crate) fn is_commanded(mon: &Pokemon) -> bool {
-    mon.has_volatile("commanded")
+    !mon.volatiles.is_empty() && mon.has_volatile("commanded")
 }
 
 /// `commanding.onDragOut` / `commanded.onDragOut`: `return false`.
+#[inline]
 pub(crate) fn stays_in(mon: &Pokemon) -> bool {
-    is_commanding(mon) || is_commanded(mon)
+    !mon.volatiles.is_empty() && (mon.has_volatile("commanding") || mon.has_volatile("commanded"))
 }
 
 /// `pokemon.baseSpecies.baseSpecies === 'Tatsugiri'` (Curly, Droopy, Stretchy).
@@ -79,7 +82,22 @@ fn is_dondozo(mon: &Pokemon) -> bool {
 /// switch and its switch-in effects; the port runs those together, so it never meets one.
 /// `cancelAction` is the slot marked acted (what a drag-in does too) -- `execute` skips the
 /// mega and switch of a commanding Pokemon besides.
+#[inline]
 pub(crate) fn update(turn: &mut Turn) {
+    let any = turn.pos.sides.iter().any(|s| {
+        s.active.iter().any(|slot| {
+            slot.and_then(|i| s.pokemon.get(i))
+                .is_some_and(|m| !m.fainted && m.ability.as_str() == "commander")
+        })
+    });
+    if !any {
+        return;
+    }
+    update_all(turn);
+}
+
+#[inline(never)]
+fn update_all(turn: &mut Turn) {
     for side in 0..turn.pos.sides.len() {
         for slot in 0..turn.pos.sides[side].active.len() {
             update_one(turn, side, slot);
@@ -301,7 +319,7 @@ pub(crate) fn slow_start_residual(turn: &mut Turn, side: usize, slot: usize) {
 /// queued for this slot (`Turn::will_move`, written from the queue before each action) and
 /// its Pokemon has not been replaced since (`acted`, which a drag-in marks).
 pub(crate) fn will_move(turn: &Turn, side: usize, slot: usize) -> bool {
-    turn.will_move[side][slot] && !turn.acted[side][slot]
+    (turn.will_move & (1u8 << (side * 2 + slot))) != 0 && !turn.acted[side][slot]
 }
 
 /// Analytic's `onBasePower` (priority 21, 5325/4096):

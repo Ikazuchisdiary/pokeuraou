@@ -478,6 +478,9 @@ fn mon_words(words: &mut Words, mon: &Pokemon) {
     if ability == "supremeoverlord" {
         words.int(mon.ability_state.get("fallen").and_then(|v| v.as_i64()).unwrap_or(0));
     }
+    if ability == "slowstart" {
+        words.int(i64::from(crate::commander::slow_start_active(mon)));
+    }
     // The moves and what decides which are usable.
     let mut reads = [false; 3];
     for slot in mon.moves.iter() {
@@ -946,4 +949,29 @@ fn fake_out_stops(
         return false;
     }
     !matches!(target.item, Some(i) if i.as_str() == "covertcloak")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::position::Pokemon;
+
+    #[test]
+    fn mon_words_separates_slow_start_active_and_ended() {
+        let active = Pokemon::from_json(&serde_json::json!({
+            "species": "regigigas",
+            "ability": "slowstart",
+            "abilityState": {"counter": 5},
+        }));
+        let ended = Pokemon::from_json(&serde_json::json!({
+            "species": "regigigas",
+            "ability": "slowstart",
+        }));
+
+        let mut wa = Words::default();
+        let mut we = Words::default();
+        mon_words(&mut wa, &active);
+        mon_words(&mut we, &ended);
+        assert_ne!(wa.0, we.0, "BindCache must distinguish active vs ended Slow Start");
+    }
 }

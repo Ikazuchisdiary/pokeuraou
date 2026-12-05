@@ -293,7 +293,7 @@ pub struct Turn<'a> {
     /// written from the queue before each action (`run_queue`, `sample_turn`): what
     /// Analytic's `onBasePower` reads (`commander::analytic_boosted`). Paired with `acted`,
     /// which a drag-in or Commander's `cancelAction` marks.
-    pub(crate) will_move: [[bool; 2]; 2],
+    pub(crate) will_move: u8,
     /// How many actions are still queued behind the one resolving. Protect (and the
     /// guards) fail when this is zero: Showdown gates them on `queue.willAct()`.
     pub(crate) actions_remaining: usize,
@@ -367,7 +367,7 @@ impl<'a> Turn<'a> {
             move_damage_total: 0,
             move_connected: false,
             acted: [[false; 2]; 2],
-            will_move: [[false; 2]; 2],
+            will_move: 0,
             actions_remaining: 0,
             self_switch_pending: false,
             pending_secondaries: Vec::new(),
@@ -2398,12 +2398,13 @@ fn merge_suspended<'a>(items: Vec<Suspended<'a>>) -> Vec<Suspended<'a>> {
 /// away, which costs the time anyway. It is pruned as it is built, not after: building it in
 /// full first would peak at the cap times the branching factor -- a quarter of a million
 /// copied positions for an exact budget.
-/// The slots with a move action among `rest` (`Turn::will_move`).
-fn moves_queued(rest: &[QueuedAction]) -> [[bool; 2]; 2] {
-    let mut out = [[false; 2]; 2];
+/// The slots with a move action among `rest` (`Turn::will_move`, bit `side * 2 + slot`).
+#[inline]
+fn moves_queued(rest: &[QueuedAction]) -> u8 {
+    let mut out = 0u8;
     for action in rest {
         if action.kind == ActionKind::Move && action.side < 2 && action.slot < 2 {
-            out[action.side][action.slot] = true;
+            out |= 1u8 << (action.side * 2 + action.slot);
         }
     }
     out
@@ -2729,9 +2730,7 @@ pub mod fill_cache {
         for row in &turn.acted {
             eat(row[0] as u64 | (row[1] as u64) << 1);
         }
-        for row in &turn.will_move {
-            eat(row[0] as u64 | (row[1] as u64) << 1);
-        }
+        eat(turn.will_move as u64);
         // IKA-471's positive control leaves out Sucker Punch's read, so that a state is
         // answered with the outcomes of one that differs in it.
         if !cfg!(feature = "ika471-cache-control") {
