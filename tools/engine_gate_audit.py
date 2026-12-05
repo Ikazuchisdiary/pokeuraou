@@ -92,23 +92,9 @@ GATES = (
 #: first edit to `resolve.rs`, and a reason that points at the wrong line is a reason
 #: nobody can check.
 ACKNOWLEDGED: dict[str, str] = {
-    "slowstart": (
-        "the only mention is the refusal itself: check_position_supported refuses it by "
-        "name, so a turn can never get half-way through it"
-    ),
-    # Unimplemented Reg M-D abilities refused explicitly in `check_position_supported`
-    # until a later phase implements them (prevents silent resolution via the `inert.rs`
-    # fallback). Phase D2-a struck off its eight items and Special Order (and Unaware, which
-    # was never refused here): the gate lists them now.
-    **dict.fromkeys(
-        (
-            "commander",
-            "battlebond",
-            "costar",
-            "download",
-        ),
-        "refused explicitly in check_position_supported until Phase D2 implements it",
-    ),
+    # `slowstart` and the Reg M-D abilities `commander`, `battlebond`, `costar` and `download`
+    # were here, refused by name in `check_position_supported`, until Phase D2-b implemented
+    # them (`commander.rs`): the gate lists them now, with `analytic`.
     # `trick` and `switcheroo` were here until IKA-208 ported them (`moves::swap_items`).
     # Moved here from KNOWN_UNGATED on 2026-09-23 (IKA-71). The damage layer names them too,
     # which is why they are findings at all; the refusal is what keeps that half-port unused.

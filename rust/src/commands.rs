@@ -192,6 +192,8 @@ fn turn_state_json(turn: &Turn) -> Result<Value, String> {
         move_damage_total,
         move_connected,
         acted,
+        // Written from the queue before each action, so a resumed turn writes it again.
+        will_move: _,
         actions_remaining,
         self_switch_pending,
         pending_secondaries,

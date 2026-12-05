@@ -289,6 +289,11 @@ pub struct Turn<'a> {
     /// target that has already moved, which is the difference between a read that worked
     /// and one that did not.
     pub(crate) acted: [[bool; 2]; 2],
+    /// Slots with a move action still queued behind the one resolving (`queue.willMove`),
+    /// written from the queue before each action (`run_queue`, `sample_turn`): what
+    /// Analytic's `onBasePower` reads (`commander::analytic_boosted`). Paired with `acted`,
+    /// which a drag-in or Commander's `cancelAction` marks.
+    pub(crate) will_move: [[bool; 2]; 2],
     /// How many actions are still queued behind the one resolving. Protect (and the
     /// guards) fail when this is zero: Showdown gates them on `queue.willAct()`.
     pub(crate) actions_remaining: usize,
@@ -362,6 +367,7 @@ impl<'a> Turn<'a> {
             move_damage_total: 0,
             move_connected: false,
             acted: [[false; 2]; 2],
+            will_move: [[false; 2]; 2],
             actions_remaining: 0,
             self_switch_pending: false,
             pending_secondaries: Vec::new(),
@@ -405,7 +411,14 @@ impl<'a> Turn<'a> {
         match self.mon_at(side, slot) {
             None => Ok(None),
             Some(mon) if mon.fainted => Ok(None),
-            Some(mon) => Ok(Some(Battler::from_pokemon(self.reg, mon)?)),
+            Some(mon) => {
+                let mut battler = Battler::from_pokemon(self.reg, mon)?;
+                // Analytic's `onBasePower` reads the queue, which the Pokemon cannot carry.
+                if mon.ability.as_str() == "analytic" && crate::commander::analytic_boosted(self, side, slot) {
+                    battler.volatiles.set(crate::battler::V_ANALYTIC);
+                }
+                Ok(Some(battler))
+            }
         }
     }
 
@@ -1134,6 +1147,11 @@ fn ability_handled(ability: &str) -> bool {
             // (the damage and both accuracy paths), Special Order's +1 SpA in
             // `switch_in_ability` (switch-in and mega).
             | "unaware" | "specialorder"
+            // Reg M-D (Phase D2-b), in `commander.rs`: Commander (`update`, and the
+            // volatiles it adds read across the port), Battle Bond, Costar, Download, Slow
+            // Start (its counter; the halved Atk and Speed are `battler::V_SLOW_START`), and
+            // Analytic (`analytic_boosted`, through `battler::V_ANALYTIC`).
+            | "commander" | "battlebond" | "costar" | "download" | "slowstart" | "analytic"
     ) || crate::inert::ability_is_inert(ability)
 }
 
@@ -1385,15 +1403,6 @@ fn check_position_supported(
             }
             if mon.fainted != (mon.hp == 0) {
                 return Err(format!("fainted={} disagrees with hp={}", mon.fainted, mon.hp));
-            }
-            // Abilities this port does not implement yet (Slow Start, plus the newly legal
-            // Reg M-D effects queued for a later phase) are refused here before the inert
-            // fallback, so a turn can never resolve silently without them.
-            if matches!(
-                mon.ability.as_str(),
-                "slowstart" | "commander" | "battlebond" | "costar" | "download"
-            ) {
-                return Err(format!("ability: {}", mon.ability));
             }
         }
     }
@@ -1812,6 +1821,7 @@ fn sample_turn_inner<'a>(
         let action = ordered[0].clone();
         let rest: Vec<QueuedAction> = ordered[1..].to_vec();
         turn.actions_remaining = rest.len();
+        turn.will_move = moves_queued(&rest);
         let started = phase_start();
         let mut variants = encore_override(reg, &turn, &action);
         phase_end(4, started);
@@ -2233,6 +2243,7 @@ fn same_turn(a: &Turn, b: &Turn) -> bool {
         move_damage_total,
         move_connected,
         acted,
+        will_move,
         actions_remaining,
         self_switch_pending,
         pending_secondaries,
@@ -2261,6 +2272,7 @@ fn same_turn(a: &Turn, b: &Turn) -> bool {
         && *current_actor == b.current_actor
         && *wipe_order == b.wipe_order
         && *acted == b.acted
+        && *will_move == b.will_move
         && *hurt_this_turn == b.hurt_this_turn
         && *move_failed == b.move_failed
         && *attacks == b.attacks
@@ -2386,6 +2398,17 @@ fn merge_suspended<'a>(items: Vec<Suspended<'a>>) -> Vec<Suspended<'a>> {
 /// away, which costs the time anyway. It is pruned as it is built, not after: building it in
 /// full first would peak at the cap times the branching factor -- a quarter of a million
 /// copied positions for an exact budget.
+/// The slots with a move action among `rest` (`Turn::will_move`).
+fn moves_queued(rest: &[QueuedAction]) -> [[bool; 2]; 2] {
+    let mut out = [[false; 2]; 2];
+    for action in rest {
+        if action.kind == ActionKind::Move && action.side < 2 && action.slot < 2 {
+            out[action.side][action.slot] = true;
+        }
+    }
+    out
+}
+
 fn run_queue<'a>(
     reg: &'a Reg,
     start: Vec<Live<'a>>,
@@ -2428,6 +2451,7 @@ fn run_queue<'a>(
             phase_end(5, started);
             let action = rest.remove(0);
             item.turn.actions_remaining = rest.len();
+            item.turn.will_move = moves_queued(&rest);
             // `step_budget` goes to `execute` and nowhere else: `turn.budget` stays the
             // budget the turn was asked for, as `_Turn.budget` does in Python. A turn that
             // pauses for a mid-turn replacement is resumed by `resume_turn` on
@@ -2705,6 +2729,9 @@ pub mod fill_cache {
         for row in &turn.acted {
             eat(row[0] as u64 | (row[1] as u64) << 1);
         }
+        for row in &turn.will_move {
+            eat(row[0] as u64 | (row[1] as u64) << 1);
+        }
         // IKA-471's positive control leaves out Sucker Punch's read, so that a state is
         // answered with the outcomes of one that differs in it.
         if !cfg!(feature = "ika471-cache-control") {
@@ -2731,6 +2758,7 @@ pub mod fill_cache {
             move_damage_total,
             move_connected,
             acted,
+            will_move,
             actions_remaining,
             self_switch_pending,
             pending_secondaries,
@@ -2756,6 +2784,7 @@ pub mod fill_cache {
             && *current_actor == b.current_actor
             && *wipe_order == b.wipe_order
             && *acted == b.acted
+            && *will_move == b.will_move
             && *hurt_this_turn == b.hurt_this_turn
             && *move_failed == b.move_failed
             && (cfg!(feature = "ika471-cache-control") || *attacks == b.attacks)
@@ -3268,6 +3297,25 @@ fn resort(
 pub(crate) type Outcome<'a> = (f64, Turn<'a>);
 
 fn execute<'a>(
+    reg: &'a Reg,
+    turn: Turn<'a>,
+    action: &QueuedAction,
+    budget: Budget,
+) -> Result<Vec<Outcome<'a>>, String> {
+    // Commander's `cancelAction` (and `commanding.onBeforeTurn`): a Pokemon that went into
+    // its Dondozo earlier this turn has nothing left to do -- no switch, mega or move.
+    if matches!(turn.mon_at(action.side, action.slot), Some(m) if crate::commander::is_commanding(m)) {
+        return Ok(vec![(1.0, turn)]);
+    }
+    let mut outcomes = execute_action(reg, turn, action, budget)?;
+    // `eachEvent('Update')` after the action: Commander's `onUpdate`.
+    for (_weight, state) in outcomes.iter_mut() {
+        crate::commander::update(state);
+    }
+    Ok(outcomes)
+}
+
+fn execute_action<'a>(
     reg: &'a Reg,
     turn: Turn<'a>,
     action: &QueuedAction,
@@ -4079,6 +4127,9 @@ fn switched_in(reg: &Reg, turn: &mut Turn, side: usize, slot: usize) -> Result<(
     switch_in_ability(turn, side, slot);
     // A Seed's `onStart`, under a terrain already up (IKA-201).
     crate::terrain::use_terrain_seed(turn, side, slot);
+    // Commander's `onStart` / `onAnySwitchIn` (priority -2): a Tatsugiri coming in beside a
+    // Dondozo, or a Dondozo beside a Tatsugiri.
+    crate::commander::update(turn);
     check_white_herb(turn);
     check_mirror_herb(turn);
     Ok(())
@@ -4205,6 +4256,15 @@ pub(crate) fn switch_in_ability(turn: &mut Turn, side: usize, slot: usize) {
         }
     }
 
+    // Download's `onStart` (`commander::download`).
+    if ability == "download" {
+        crate::commander::download(turn, side, slot);
+    }
+    // Slow Start's `onStart`: the five-turn counter, in `abilityState`.
+    if ability == "slowstart" {
+        crate::commander::slow_start_start(turn, side, slot);
+    }
+
     if ability == "hospitality" {
         let ally_slot = 1 - slot;
         let amount = match turn.mon_at(side, ally_slot) {
@@ -4214,6 +4274,11 @@ pub(crate) fn switch_in_ability(turn: &mut Turn, side: usize, slot: usize) {
         if amount > 0 {
             turn.heal(side, ally_slot, amount, "hospitality");
         }
+    }
+
+    // Costar's `onStart` (`onSwitchInPriority: -2`, after the abilities above).
+    if ability == "costar" {
+        crate::commander::costar(turn, side, slot);
     }
 }
 

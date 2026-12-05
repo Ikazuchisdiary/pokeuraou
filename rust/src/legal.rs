@@ -285,6 +285,15 @@ fn targets_for(
                 options.push(Some(i as i64 + 1));
             }
         }
+        // `_targets_for`: a commanding Tatsugiri's slot only repeats its Dondozo's (the
+        // champions `getTarget` sends the move there), unless it is the only one.
+        let commanding = |t: &Option<i64>| {
+            t.and_then(|t| foe.active.get(t as usize - 1).copied().flatten())
+                .is_some_and(|p| foe.pokemon[p].has_volatile("commanding"))
+        };
+        if options.iter().any(|t| !commanding(t)) {
+            options.retain(|t| !commanding(t));
+        }
         if target == "any" {
             for i in 0..active_per_side {
                 if i != slot {
@@ -420,6 +429,10 @@ fn is_trapped(reg: &Reg, pos: &Position, side: usize, mon: &Pokemon) -> bool {
     if locked_move(reg, mon).is_some() {
         return true;
     }
+    // Commander's `onTrapPokemonPriority: -11`: after every escape.
+    if mon.has_volatile("commanding") || mon.has_volatile("commanded") {
+        return true;
+    }
     if escapes_traps(reg, mon) {
         return false;
     }
@@ -444,6 +457,10 @@ fn slot_actions(reg: &Reg, pos: &Position, side_index: usize, slot: usize) -> Ve
     };
     let mon = &side.pokemon[party_slot];
     if mon.fainted {
+        return vec![Act::Pass { slot }];
+    }
+    // Tatsugiri inside its Dondozo: auto-passed (`getChoiceIndex`).
+    if mon.has_volatile("commanding") {
         return vec![Act::Pass { slot }];
     }
     if mon.has_volatile("mustrecharge") {

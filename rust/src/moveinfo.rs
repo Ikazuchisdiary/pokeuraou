@@ -208,7 +208,6 @@ pub fn is_approximate(move_id: &str) -> bool {
             | "punishment"
             | "trumpcard"
             | "wringout"
-            | "crushgrip"
             | "spitup"
             | "naturalgift"
             | "fling"
@@ -261,6 +260,14 @@ pub fn base_power(
         "hardpress" => {
             let bp = (100.0 * defender.hp as f64 / defender.maxhp.max(1) as f64).trunc();
             return Some((bp as i64).max(1));
+        }
+        // Crush Grip's `basePowerCallback` (Reg M-D, Phase D2-b), in Showdown's integers:
+        // `floor(floor((120 * (100 * floor(hp * 4096 / maxHP)) + 2048 - 1) / 4096) / 100) || 1`.
+        "crushgrip" => {
+            let maxhp = defender.maxhp.max(1);
+            let scaled = defender.hp * 4096 / maxhp;
+            let bp = (120 * (100 * scaled) + 2048 - 1) / 4096 / 100;
+            return Some(bp.max(1));
         }
         "flail" | "reversal" => {
             let ratio =

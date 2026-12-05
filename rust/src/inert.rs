@@ -12,7 +12,6 @@ pub fn ability_is_inert(id: &str) -> bool {
     matches!(
         id,
         "aftermath"
-            | "analytic"
             | "anticipation"
             | "asoneglastrier"
             | "asonespectrier"

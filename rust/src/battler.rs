@@ -41,6 +41,13 @@ pub const V_DRAGON_CHEER: u16 = 1 << 7;
 pub const V_UNBURDEN: u16 = 1 << 8;
 /// Flash Fire's absorb: the holder's Fire moves are 1.5x (`effects::FLASH_FIRE_BOOST`).
 pub const V_FLASH_FIRE: u16 = 1 << 9;
+/// Slow Start's counter is running (`abilityState.counter`, `commander::slow_start_active`):
+/// Atk and Speed are halved. An ability state, not a volatile, carried here because the
+/// damage and speed layers read only the Battler.
+pub const V_SLOW_START: u16 = 1 << 10;
+/// Analytic's `onBasePower` applies: nobody else on the field moves later this turn
+/// (`commander::analytic_boosted`). Set by `Turn::battler_at`, which can see the queue.
+pub const V_ANALYTIC: u16 = 1 << 11;
 
 impl VolatileFlags {
     pub fn add(&mut self, name: &str) {
@@ -57,6 +64,11 @@ impl VolatileFlags {
             "flashfire" => V_FLASH_FIRE,
             _ => 0,
         };
+    }
+
+    #[inline]
+    pub fn set(&mut self, bit: u16) {
+        self.0 |= bit;
     }
 
     #[inline]
@@ -123,6 +135,9 @@ impl Battler {
         let mut volatiles = VolatileFlags::default();
         for effect in &mon.volatiles {
             volatiles.add(effect.id.as_str());
+        }
+        if crate::commander::slow_start_active(mon) {
+            volatiles.set(V_SLOW_START);
         }
         Ok(Battler {
             species: mon.species,

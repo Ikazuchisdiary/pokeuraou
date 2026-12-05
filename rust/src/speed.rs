@@ -4,7 +4,7 @@
 //! works on a fully-known position, so there is one Speed per Pokemon rather than one per
 //! belief particle.
 
-use crate::battler::{Battler, FieldState, V_UNBURDEN};
+use crate::battler::{Battler, FieldState, V_SLOW_START, V_UNBURDEN};
 use crate::fixedpoint::Chain;
 use crate::id::Id;
 use crate::reg::Reg;
@@ -100,8 +100,10 @@ pub fn effective_speed(
     if mon.ability == "unburden" && mon.item.is_none() && mon.volatiles.has(V_UNBURDEN) {
         chain.add(2.0, 1.0, "unburden");
     }
-    // Slow Start's counter lives in `abilityState`, which this port does not carry into
-    // the Battler; a holder is refused by the resolver instead of being sped up wrongly.
+    // Slow Start's `onModifySpe` while its counter runs (`battler::V_SLOW_START`).
+    if mon.volatiles.has(V_SLOW_START) {
+        chain.add(0.5, 1.0, "slowstart");
+    }
     if let Some(item) = mon.item {
         if let Some((num, den)) = speed_item_ratio(item.as_str()) {
             chain.add(num, den, "speeditem");

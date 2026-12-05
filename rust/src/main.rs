@@ -70,6 +70,7 @@ mod replacephase;
 mod resolve;
 mod resolvebench;
 mod candidate_exe;
+mod commander;
 mod match_worker;
 mod qfeatures;
 mod qmenus;

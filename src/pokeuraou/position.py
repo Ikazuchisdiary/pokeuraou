@@ -157,6 +157,9 @@ class Pokemon:
     #: while `transformed` (IKA-219); passed through, never read here.
     base_ability: str | None = None
     base_moves: list[MoveSlot] | None = None
+    #: Battle Bond has fired (Showdown's `Pokemon.bondTriggered`): once per battle, so it
+    #: outlives a switch out. Written to JSON only when true.
+    bond_triggered: bool = False
 
     @property
     def is_active(self) -> bool:
@@ -240,6 +243,7 @@ class Pokemon:
             transformed=self.transformed,
             base_ability=self.base_ability,
             base_moves=None if self.base_moves is None else [m.copy() for m in self.base_moves],
+            bond_triggered=self.bond_triggered,
         )
 
     @staticmethod
@@ -282,6 +286,7 @@ class Pokemon:
             base_moves=(
                 [MoveSlot.from_json(m) for m in d["baseMoves"]] if d.get("baseMoves") is not None else None
             ),
+            bond_triggered=bool(d.get("bondTriggered")),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -327,6 +332,8 @@ class Pokemon:
             out["statusDuration"] = self.status_duration
         if self.status_counter is not None:
             out["statusCounter"] = self.status_counter
+        if self.bond_triggered:
+            out["bondTriggered"] = True
         return out
 
 

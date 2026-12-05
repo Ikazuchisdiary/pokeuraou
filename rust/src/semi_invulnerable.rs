@@ -74,6 +74,12 @@ pub(crate) fn dodges(turn: &Turn, source: Slot, mv: &Move, target: Slot) -> bool
         return false;
     }
     let Some(mon) = turn.mon_at(target.0, target.1) else { return false };
+    // `hitStepInvulnerabilityEvent` misses a commanding Tatsugiri before any other check
+    // (No Guard and Toxic included), and `commanding.onInvulnerability` answers the moves
+    // that run the event themselves (Perish Song).
+    if crate::commander::is_commanding(mon) {
+        return true;
+    }
     let Some(hidden) = hidden_by(mon) else { return false };
     let reach = OUT_OF_REACH.iter().find(|(id, _)| *id == hidden).map(|(_, r)| *r).unwrap_or(&[]);
     if reach.contains(&mv.id.as_str()) {

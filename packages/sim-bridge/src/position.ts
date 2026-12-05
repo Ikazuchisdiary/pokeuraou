@@ -134,6 +134,11 @@ export interface PokemonSnapshot {
 	 */
 	baseAbility?: string;
 	baseMoves?: MoveSlotSnapshot[];
+	/**
+	 * Battle Bond has fired (`Pokemon#bondTriggered`): once per battle, so it outlives a
+	 * switch out. Present only when true.
+	 */
+	bondTriggered?: boolean;
 }
 
 export interface SideSnapshot {
@@ -197,6 +202,8 @@ export const MODELLED_VOLATILES = new Set([
 	// Unburden's doubled Speed lives on a volatile added when the item is lost, so the
 	// ability alone does not say whether it is active.
 	'unburden',
+	// Commander (data/conditions.ts): Tatsugiri inside Dondozo and the Dondozo it commands.
+	'commanding', 'commanded',
 ]);
 
 function snapshotEffect(state: Record<string, unknown>): EffectSnapshot {
@@ -348,6 +355,7 @@ export function positionFromBattle(battle: AnyBattle, megaUsedBySide: boolean[])
 					used: !!m.used,
 				}));
 			}
+			if (p.bondTriggered) snap.bondTriggered = true;
 			if (typeof p.statusState?.duration === 'number') snap.statusDuration = p.statusState.duration;
 			if (typeof p.statusState?.time === 'number') snap.statusCounter = p.statusState.time;
 			else if (typeof p.statusState?.stage === 'number') snap.statusCounter = p.statusState.stage;

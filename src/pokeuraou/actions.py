@@ -754,6 +754,11 @@ def _targets_for(
             mon = foe.pokemon[foe.active[i]] if foe.active[i] is not None else None
             if mon is not None and not mon.fainted:
                 options.append(i + 1)
+        # A commanding Tatsugiri takes no move: the champions `getTarget` sends one aimed at
+        # it to the other foe, so its slot only repeats the Dondozo's (Reg M-D, Phase D2-b).
+        live = [i for i in options if not foe.pokemon[foe.active[i - 1]].has_volatile("commanding")]
+        if live:
+            options = live
         if target == "any":
             # `any` also reaches the ally slot (but not self).
             for i in range(active_per_side):
@@ -833,6 +838,11 @@ def slot_actions(
     # probability on choices Showdown rejects, and offering a switch would let the search
     # escape a downside the move is priced on. Before this, Hyper Beam was a 150-power
     # move with no cost at all, and 569 of them were played in one worker's 500 games.
+    # Tatsugiri inside its Dondozo has no choice: Showdown auto-passes it (`side.ts`
+    # `getChoiceIndex`, and `commanding` in the request), so the slot's one action is a pass.
+    if mon.has_volatile("commanding"):
+        return [PassAction(slot=slot)]
+
     if mon.has_volatile("mustrecharge"):
         return [MoveAction(slot=slot, move_index=1, move_id=RECHARGE, target=None)]
 
@@ -954,6 +964,10 @@ def _is_trapped(reg: Regulation, pos: Position, side_index: int, mon) -> bool:  
         return True
     if locked_move(reg, mon) is not None:
         # `getMoveRequestData` traps after every escape has run (IKA-169).
+        return True
+    # Commander's `onTrapPokemonPriority: -11` traps after Shed Shell's and the Ghost type's
+    # escapes (`commanding` and `commanded`, data/conditions.ts).
+    if mon.has_volatile("commanding") or mon.has_volatile("commanded"):
         return True
     if _escapes_traps(reg, mon):
         return False

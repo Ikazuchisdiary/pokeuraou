@@ -72,6 +72,7 @@ PORT_ENGINE_FILES = [
     "semi_invulnerable.rs",
     "steel_beam.rs",
     "residual.rs",
+    "commander.rs",
 ]
 
 #: What is left of Python's engine -- the damage calculator, speed, the menus -- read by

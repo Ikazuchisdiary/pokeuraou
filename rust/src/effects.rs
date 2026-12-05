@@ -4,7 +4,7 @@
 //! why each one is where it is; this one keeps the shape so the two can be read side by
 //! side -- a table of `ModDef` per ability id, with the predicate as a plain function.
 
-use crate::battler::VolatileFlags;
+use crate::battler::{VolatileFlags, V_ANALYTIC, V_SLOW_START};
 use crate::id::Id;
 use crate::position::Types;
 use crate::reg::{MoveFlags, F_BITE, F_CONTACT, F_PULSE, F_PUNCH, F_SLICING, F_SOUND};
@@ -137,6 +137,16 @@ fn has_punch(c: &Ctx) -> bool {
 }
 fn has_sound(c: &Ctx) -> bool {
     c.move_flags.has(F_SOUND)
+}
+/// Slow Start's `onModifyAtk` (priority 5) while its counter runs: the physical attacking
+/// event, Body Press's Def and Foul Play's borrowed Atk included (`getDamage` runs
+/// `ModifyAtk` on the user for every physical move).
+fn slow_started(c: &Ctx) -> bool {
+    c.move_category == "Physical" && c.attacker_volatiles.has(V_SLOW_START)
+}
+/// Analytic's `onBasePower` (priority 21): nobody else on the field moves later this turn.
+fn analytic(c: &Ctx) -> bool {
+    c.attacker_volatiles.has(V_ANALYTIC)
 }
 
 fn technician(c: &Ctx) -> bool {
@@ -283,6 +293,7 @@ pub fn ability_modifiers(ability: &str) -> &'static [ModDef] {
         "sheerforce" => {
             table![m("sheerforce", Slot::BasePower, 5325.0, 4096.0, 21, false, has_secondary)]
         }
+        "analytic" => table![m("analytic", Slot::BasePower, 5325.0, 4096.0, 21, false, analytic)],
         "sharpness" => table![m("sharpness", Slot::BasePower, 1.5, 1.0, 19, false, has_slicing)],
         "strongjaw" => table![m("strongjaw", Slot::BasePower, 1.5, 1.0, 19, false, has_bite)],
         "megalauncher" => table![m("megalauncher", Slot::BasePower, 1.5, 1.0, 19, false, has_pulse)],
@@ -321,6 +332,7 @@ pub fn ability_modifiers(ability: &str) -> &'static [ModDef] {
         "darkaura" => table![m("darkaura", Slot::BasePower, 5448.0, 4096.0, 20, false, always)],
         // -- Atk / SpA ---------------------------------------------------
         "hugepower" => table![m("hugepower", Slot::Atk, 2.0, 1.0, 5, false, is_physical)],
+        "slowstart" => table![m("slowstart", Slot::Atk, 0.5, 1.0, 5, false, slow_started)],
         "purepower" => table![m("purepower", Slot::Atk, 2.0, 1.0, 5, false, is_physical)],
         "hustle" => table![
             m("hustle", Slot::Atk, 1.5, 1.0, 5, false, is_physical),

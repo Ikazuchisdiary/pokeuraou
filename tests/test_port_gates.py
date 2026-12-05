@@ -129,39 +129,56 @@ def test_check_runs_both_regulations(capsys):
     assert "== gen9championsvgc2026regmd" in out
 
 
-@pytest.mark.parametrize(
-    ("species", "ability", "moves", "item", "reason"),
-    [
-        ("tatsugiri", "commander", ["protect", "muddywater", "dracometeor", "icywind"],
-         None, "ability: commander"),
-        ("greninja", "battlebond", ["protect", "surf", "darkpulse", "icebeam"],
-         None, "ability: battlebond"),
-        ("flamigo", "costar", ["protect", "bravebird", "closecombat", "uturn"],
-         None, "ability: costar"),
-        ("porygonz", "download", ["protect", "triattack", "icebeam", "thunderbolt"],
-         None, "ability: download"),
-        ("regigigas", "slowstart", ["protect", "bodyslam", "knockoff", "drainpunch"],
-         None, "ability: slowstart"),
-    ],
-)
-def test_unimplemented_regmd_items_and_abilities_are_refused(species, ability, moves, item, reason):
-    """Unimplemented Reg M-D abilities must raise EngineRefused, never slip through
-    `inert.rs` and resolve silently. Phase D2-a's eight items, Special Order and Unaware left
-    this list for `test_regmd_items_oracle.py` / `test_regmd_abilities_oracle.py`."""
-    from pokeuraou import engine
+def _regmd_opening(species: str, ability: str, moves: list[str], partner: str = "incineroar"):  # noqa: ANN202
     from pokeuraou.actions import side_actions
-    from pokeuraou.chance import ChanceConfig
     from pokeuraou.oracle import TeamSet
     from pokeuraou.regulation import load_regulation
     from pokeuraou.selfplay import _opening
 
     reg = load_regulation("gen9championsvgc2026regmd")
     sp = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
-    plain = TeamSet(species="incineroar", ability="intimidate", nature="serious",
+    plain = TeamSet(species="incineroar", ability="intimidate", nature="Serious",
                     moves=["protect", "flareblitz", "knockoff", "partingshot"], sp=sp)
-    subject = TeamSet(species=species, ability=ability, nature="serious",
-                      moves=moves, sp=sp, item=item)
-    pos = _opening(reg, [subject, plain], [plain, plain])
-    actions = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
-    with pytest.raises(engine.EngineRefused, match=reason):
+    beside = plain if partner == "incineroar" else TeamSet(
+        species=partner, ability="oblivious", nature="Serious",
+        moves=["protect", "wavecrash", "orderup", "earthquake"], sp=sp)
+    subject = TeamSet(species=species, ability=ability, nature="Serious", moves=moves, sp=sp)
+    pos = _opening(reg, [subject, beside], [plain, plain])
+    return reg, pos, [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
+
+
+def test_ice_face_is_still_refused():
+    """Ice Face is the one ability `check_position_supported` still refuses by name: the
+    damage layer zeroes the hit and nothing turns `eiscue` into `eiscuenoice`."""
+    from pokeuraou import engine
+    from pokeuraou.chance import ChanceConfig
+
+    reg, pos, actions = _regmd_opening(
+        "incineroar", "iceface", ["protect", "flareblitz", "knockoff", "partingshot"]
+    )
+    with pytest.raises(engine.EngineRefused, match="ability: iceface"):
         engine.turn(reg, pos, actions, ChanceConfig())
+
+
+@pytest.mark.parametrize(
+    ("species", "ability", "moves", "partner"),
+    [
+        ("tatsugiri", "commander", ["protect", "muddywater", "dracometeor", "icywind"], "dondozo"),
+        ("tatsugiri", "commander", ["protect", "muddywater", "dracometeor", "icywind"], "incineroar"),
+        ("greninjabond", "battlebond", ["protect", "surf", "darkpulse", "icebeam"], "incineroar"),
+        ("flamigo", "costar", ["protect", "bravebird", "closecombat", "uturn"], "incineroar"),
+        ("porygonz", "download", ["protect", "triattack", "icebeam", "thunderbolt"], "incineroar"),
+        ("porygonz", "analytic", ["protect", "triattack", "icebeam", "thunderbolt"], "incineroar"),
+        ("regigigas", "slowstart", ["protect", "bodyslam", "crushgrip", "drainpunch"], "incineroar"),
+    ],
+)
+def test_phase_d2b_abilities_are_answered(species, ability, moves, partner):
+    """Phase D2-b took Commander, Battle Bond, Costar, Download and Slow Start off the
+    refusal (and Analytic out of `inert.rs`): the port answers their positions, which
+    `test_regmd_commander_oracle.py` holds to Showdown. Before it, every one of these raised
+    EngineRefused -- or, for Analytic, resolved without the boost."""
+    from pokeuraou import engine
+    from pokeuraou.chance import ChanceConfig
+
+    reg, pos, actions = _regmd_opening(species, ability, moves, partner)
+    assert engine.turn(reg, pos, actions, ChanceConfig()) is not None

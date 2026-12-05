@@ -121,7 +121,7 @@ IMPLEMENTED_VARIABLE_BP = frozenset(
         "lowkick", "grassknot", "heavyslam", "heatcrash", "electroball", "gyroball",
         "lastrespects", "ragefist", "eruption", "waterspout", "dragonenergy", "acrobatics", "assurance",
         "avalanche", "storedpower", "powertrip", "weatherball", "terrainpulse",
-        "risingvoltage", "expandingforce", "hardpress", "flail", "reversal",
+        "risingvoltage", "expandingforce", "hardpress", "flail", "reversal", "crushgrip",
     }
 )
 
@@ -138,7 +138,7 @@ HANDLED_VARIABLE_BP = (
 KNOWN_UNIMPLEMENTED_VARIABLE_BP = frozenset(
     {
         "beatup", "ficklebeam", "lashout", "mistyexplosion", "gravapple", "shellsidearm",
-        "boltbeak", "fishiousrend", "punishment", "trumpcard", "wringout", "crushgrip",
+        "boltbeak", "fishiousrend", "punishment", "trumpcard", "wringout",
         "spitup", "naturalgift", "fling", "brine", "retaliate", "smellingsalts",
         "wakeupslap", "watershuriken",
     }
@@ -316,6 +316,13 @@ def base_power(
 
     if move_id == "hardpress":
         bp = np.trunc(100 * defender.hp / np.maximum(defender.maxhp, 1)).astype(np.int64)
+        return np.maximum(bp, 1)
+
+    if move_id == "crushgrip":
+        # Showdown's integers: floor(floor((120 * (100 * floor(hp * 4096 / maxHP)) + 2047)
+        # / 4096) / 100) || 1 (Reg M-D, Phase D2-b).
+        scaled = (np.asarray(defender.hp, dtype=np.int64) * 4096) // np.maximum(defender.maxhp, 1)
+        bp = (120 * (100 * scaled) + 2047) // 4096 // 100
         return np.maximum(bp, 1)
 
     if move_id in ("flail", "reversal"):

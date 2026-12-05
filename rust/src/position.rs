@@ -299,6 +299,9 @@ pub struct Pokemon {
     /// Showdown's `baseAbility` and `baseMoveSlots`. Boxed, and only while `transformed`,
     /// so the Pokemon every branch copies grows by one pointer.
     pub transform_base: Option<Box<TransformBase>>,
+    /// Battle Bond has fired (Showdown's `Pokemon.bondTriggered`): once per battle, so it
+    /// outlives a switch out. `bondTriggered` on the wire, written only when true.
+    pub bond_triggered: bool,
 }
 
 /// `clearVolatile`'s `ability = baseAbility` and `moveSlots = baseMoveSlots.slice()`.
@@ -416,6 +419,7 @@ impl Pokemon {
             stats_override: read_stats(value.get("statsOverride")),
             transformed: value.get("transformed").and_then(Value::as_bool).unwrap_or(false),
             transform_base: transform_base_from(value),
+            bond_triggered: value.get("bondTriggered").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 
@@ -487,6 +491,9 @@ impl Pokemon {
         }
         if let Some(v) = self.status_counter {
             out.insert("statusCounter".into(), json!(v));
+        }
+        if self.bond_triggered {
+            out.insert("bondTriggered".into(), json!(true));
         }
         Value::Object(out)
     }
@@ -876,6 +883,7 @@ impl Pokemon {
             stats_override: self.stats_override,
             transformed: self.transformed,
             transform_base: self.transform_base.clone(),
+            bond_triggered: self.bond_triggered,
         }
     }
 }
@@ -1060,7 +1068,8 @@ fn hash_pokemon_unslotted(h: &mut Words, p: &Pokemon) {
         | (p.trapped as u64) << 2
         | (p.newly_switched as u64) << 3
         | (p.move_last_turn_failed as u64) << 4
-        | (p.transformed as u64) << 5;
+        | (p.transformed as u64) << 5
+        | (p.bond_triggered as u64) << 6;
     std::hash::Hasher::write_u64(h, flags);
     std::hash::Hasher::write_u64(h, p.active_index.map_or(u64::MAX, |i| i as u64));
     hash_opt_id(h, p.last_move);
@@ -1411,6 +1420,7 @@ mod structural_tests {
             ("times attacked", |p| mon_mut(p, 1, 1).times_attacked += 1),
             ("stats override", |p| mon_mut(p, 1, 1).stats_override = Some([1, 2, 3, 4, 5, 6])),
             ("transformed", |p| mon_mut(p, 1, 1).transformed = true),
+            ("bond triggered", |p| mon_mut(p, 1, 1).bond_triggered = true),
             ("slot", |p| mon_mut(p, 1, 2).slot = 5),
             ("mega used", |p| p.sides[1].mega_used = true),
             ("mega capable slots", |p| p.sides[1].mega_capable_slots.push(2)),

@@ -223,8 +223,10 @@ fn draw_random_target<'a>(
     }
     let mut turn = turn;
     let foe_side = 1 - action.side;
+    // The champions `getRandomTarget` leaves a commanding Tatsugiri out.
     let mut standing: Vec<usize> = (0..turn.pos.sides[foe_side].active.len())
-        .filter(|s| matches!(turn.mon_at(foe_side, *s), Some(mon) if !mon.fainted))
+        .filter(|s| matches!(turn.mon_at(foe_side, *s), Some(mon)
+            if !mon.fainted && !crate::commander::is_commanding(mon)))
         .collect();
     if standing.len() > 1 && !(budget.enumerate_secondary && !budget.pinned_policy) {
         if !budget.pinned_policy {
@@ -506,7 +508,9 @@ fn smart_hits(
     let [first] = targets else { return ordinary() };
     let first = *first;
     let second = (first.0, 1 - first.1);
-    let standing = |at: Slot| matches!(turn.mon_at(at.0, at.1), Some(m) if !m.fainted && m.hp > 0);
+    // The champions `getSmartTargets`: a commanding Tatsugiri is no second target.
+    let standing = |at: Slot| matches!(turn.mon_at(at.0, at.1), Some(m)
+        if !m.fainted && m.hp > 0 && !crate::commander::is_commanding(m));
     if second == (action.side, action.slot) || !standing(second) || !standing(first) {
         return ordinary();
     }
@@ -1563,7 +1567,9 @@ fn spend_pp(turn: &mut Turn, action: &QueuedAction) {
 fn move_hits_multiple(reg: &Reg, move_id: &str, live_targets: usize) -> bool {
     match reg.moves.get(move_id).map(|m| m.target.as_str()) {
         Some("allAdjacentFoes") => live_targets > 1,
-        Some("allAdjacent") => live_targets >= 1,
+        // `trySpreadMoveHit`: `if (targets.length > 1 && !move.smartTarget) move.spreadHit =
+        // true` -- the ally counts among the targets, and one target alone is not spread.
+        Some("allAdjacent") => live_targets > 1,
         _ => false,
     }
 }
@@ -1581,8 +1587,12 @@ fn resolve_targets(
     let foe_side = 1 - action.side;
     let slots = 0..turn.pos.sides[foe_side].active.len();
 
+    // The champions `getTarget` / `getRandomTarget` / `getMoveTargets` treat a commanding
+    // Tatsugiri as a fainted one: a spread move leaves it out (so a lone Dondozo takes no
+    // spread reduction), a move aimed at it goes to the other foe, and one aimed at it from
+    // its own side has no target.
     let live = |turn: &Turn, side: usize, slot: usize| -> bool {
-        matches!(turn.mon_at(side, slot), Some(mon) if !mon.fainted)
+        matches!(turn.mon_at(side, slot), Some(mon) if !mon.fainted && !crate::commander::is_commanding(mon))
     };
 
     match crate::airborne::move_target(turn, action, mv) {
@@ -1664,7 +1674,8 @@ fn reply_targets(
     mv: &Move,
     recorded: Slot,
 ) -> Result<Vec<Slot>, String> {
-    let live = |turn: &Turn, slot: Slot| matches!(turn.mon_at(slot.0, slot.1), Some(mon) if !mon.fainted);
+    let live = |turn: &Turn, slot: Slot| matches!(turn.mon_at(slot.0, slot.1), Some(mon)
+        if !mon.fainted && !crate::commander::is_commanding(mon));
     let mut chosen = recorded;
     if !live(turn, chosen) {
         if let Some(slot) =
@@ -3200,9 +3211,14 @@ fn mark_self_switch(turn: &mut Turn, action: &QueuedAction, mv: &Move) {
     // Baton Pass's `onHit`: `if (!this.canSwitch(target.side) || target.volatiles['commanded'])
     // { this.add('-fail', target); return this.NOT_FAIL; }`. `NOT_FAIL` leaves
     // `moveThisTurnResult` null, not false, so nothing is marked failed: no one to pass to
-    // is no switch, as for any self-switch below (Commander is in neither regulation).
-    // Its `self.onHit` sets `skipBeforeSwitchOutEventFlag`, which only Pursuit reads.
+    // is no switch, as for any self-switch below. Its `self.onHit` sets
+    // `skipBeforeSwitchOutEventFlag`, which only Pursuit reads.
     if mv.id == "batonpass" && !can_switch(turn, action.side) {
+        return;
+    }
+    // `runMoveEffects` and `spreadMoveHit`: `move.selfSwitch && source.hp &&
+    // !source.volatiles['commanded']` -- a commanded Dondozo's U-turn hits and stays.
+    if matches!(turn.mon_at(action.side, action.slot), Some(mon) if crate::commander::is_commanded(mon)) {
         return;
     }
     // Red Card's drag runs first and takes the U-turn's flag with it (IKA-191).
@@ -3372,7 +3388,8 @@ fn crossed_half(hp: i64, maxhp: i64, before: i64) -> bool {
 /// and Ingrain's volatile answer `null` -- the Pokemon stays, and nothing fails (IKA-208).
 fn drag_out_stopped(turn: &Turn, at: Slot, source: Option<Slot>) -> bool {
     let Some(mon) = turn.mon_at(at.0, at.1) else { return true };
-    if mon.has_volatile("ingrain") {
+    // `commanding.onDragOut` / `commanded.onDragOut` (priority 2): `return false`.
+    if mon.has_volatile("ingrain") || crate::commander::stays_in(mon) {
         return true;
     }
     matches!(mon.ability.as_str(), "guarddog" | "suctioncups") && !ability_broken_by(turn, mon, source)
@@ -3543,6 +3560,11 @@ fn after_move_secondary_switches(turn: &mut Turn, action: &QueuedAction, mv: &Mo
         }
         let forced = matches!(turn.mon_at(target.0, target.1), Some(mon) if mon.has_volatile("pendingforceswitch"));
         if !can_switch(turn, target.0) || forced {
+            continue;
+        }
+        // The champions Eject Button: `if (target.volatiles['commanding'] ||
+        // target.volatiles['commanded']) return;`, before the item is used.
+        if matches!(turn.mon_at(target.0, target.1), Some(mon) if crate::commander::stays_in(mon)) {
             continue;
         }
         turn.consume_item(target.0, target.1, "ejectbutton");
@@ -4049,6 +4071,19 @@ fn after_move(turn: &mut Turn, action: &QueuedAction, mv: &Move) -> Result<(), S
     let me = (action.side, action.slot);
     let total = turn.move_damage_total;
 
+    // `resolveFaints` at the end of the hit loop, before recoil: Battle Bond's
+    // `onSourceAfterFaint` for anyone this move knocked out.
+    let knocked_out = turn.move_start_hp.is_some_and(|start| {
+        (0..2).any(|side| {
+            (0..2).any(|slot| {
+                (side, slot) != me
+                    && start[side][slot] > 0
+                    && matches!(turn.mon_at(side, slot), Some(m) if m.fainted)
+            })
+        })
+    });
+    crate::commander::battle_bond(turn, me.0, me.1, knocked_out);
+
     // Drain is in `after_hit`, per target (IKA-161).
     let rockhead = matches!(turn.mon_at(me.0, me.1), Some(m) if m.ability == "rockhead");
     if let Some(recoil) = mv.recoil.as_ref() {
@@ -4128,6 +4163,10 @@ fn after_move(turn: &mut Turn, action: &QueuedAction, mv: &Move) -> Result<(), S
                 .map(|(stat, value)| (stat.as_str(), value.as_i64().unwrap_or(0)))
                 .collect();
             turn.apply_boosts(me.0, me.1, &table, false, mv.id.as_str());
+        }
+        // Order Up's `onAfterMoveSecondarySelf` (`commander::order_up`), Sheer Force or not.
+        if mv.id == "orderup" {
+            crate::commander::order_up(turn, me.0, me.1);
         }
     }
 
@@ -5103,6 +5142,21 @@ fn apply_status_move(
     if mv.id == "psychup" {
         psych_up(turn, me, targets);
     }
+    // Haze's `onHitField`: `for (const pokemon of this.getAllActive()) pokemon.clearBoosts();`
+    // -- every Pokemon on the field with HP, a commanding Tatsugiri and a protected one
+    // included (Reg M-D, Phase D2-b).
+    if mv.id == "haze" {
+        for side in 0..2 {
+            for slot in 0..turn.pos.sides[side].active.len() {
+                if let Some(mon) = turn.mon_at_mut(side, slot) {
+                    if !mon.fainted && mon.boosts != [0; 7] {
+                        mon.boosts = [0; 7];
+                    }
+                }
+            }
+        }
+        log_event!(turn, "every stat change cleared (haze)");
+    }
     // Transform's `onHit: return pokemon.transformInto(target)` (IKA-219).
     if mv.id == "transform" {
         transform_move(turn, me, targets)?;
@@ -5770,6 +5824,10 @@ fn residuals_in(reg: &Reg, turn: &mut Turn, given: Option<&[Slot]>) -> Result<()
             turn.apply_boosts(side, slot, &[("spe", 1)], false, "speedboost");
         }
     }
+    // Residual order 28, sub-order 2: Slow Start's counter (`commander::slow_start_residual`).
+    for (side, slot) in order.iter().copied() {
+        crate::commander::slow_start_residual(turn, side, slot);
+    }
 
     // Residual order 28, sub-order 2: Moody's +2 and -1 to two stats drawn at random. Not
     // applied, and said so here, where it fires: the note on a hit (`damage::
@@ -5931,6 +5989,9 @@ fn residuals_in(reg: &Reg, turn: &mut Turn, given: Option<&[Slot]>) -> Result<()
     }
     rampage_residual(turn, &order);
     choice_lock_ends(reg, turn, &order);
+    // The `Update` after the residual action: a Dondozo the phase knocked out lets its
+    // Tatsugiri go (Commander's `onUpdate`).
+    crate::commander::update(turn);
 
     settle_outcome(&mut turn.pos, &turn.wipe_order);
     Ok(())
