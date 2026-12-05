@@ -8,10 +8,9 @@ common refusal: `throatchop`, the charging move's own volatile (`electroshot`, `
 
 * drops the charging move's own volatile, which `twoturnmove` already carries
   (test_charge_target's "showdown position" case);
-* moves `flashfire` into `volatiles`, where the port's own `absorb` puts it. Flash Fire's
-  `onModifyAtk`/`onModifySpA` 1.5x for the holder's Fire moves (data/abilities.ts) is in
-  neither engine's damage -- both add the volatile and never read it -- so that HP is a
-  strict expected failure here, not this issue's to fix;
+* moves `flashfire` into `volatiles`, where the port's own `absorb` puts it. The champions
+  mod's `onModifyAtk`/`onModifySpA` 1.5x for the holder's Fire moves is the damage layer's
+  since Reg M-D's Phase D2-a (`effects::FLASH_FIRE_BOOST`), so the HP agrees too;
 * drops the volatile of an item the port ignores (Metronome adds `metronome` in `onStart`);
 * keeps anything else and names it (`volatile not modelled: throatchop`).
 
@@ -118,15 +117,6 @@ def _resolve(reg, pos: Position, choices: list[str]):  # noqa: ANN001, ANN202
     return picked
 
 
-def _unboosted(name: str):  # noqa: ANN202
-    if name != "flash-fire-boosts-the-next-fire-move":
-        return name
-    return pytest.param(
-        name,
-        marks=pytest.mark.xfail(strict=True, reason="Flash Fire's 1.5x is in neither engine's damage"),
-    )
-
-
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_the_port_answers_and_names(reg, oracle: Oracle, bridged: None, name: str) -> None:  # noqa: ANN001, F811
     """Answered, with the note for what it does not model and none for the rest; Flash Fire
@@ -143,7 +133,7 @@ def test_the_port_answers_and_names(reg, oracle: Oracle, bridged: None, name: st
                 assert mon.has_volatile("flashfire") and "flashfire" not in mon.unmodelled_volatiles
 
 
-@pytest.mark.parametrize("name", [_unboosted(n) for n in sorted(CASES)])
+@pytest.mark.parametrize("name", sorted(CASES))
 def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str) -> None:  # noqa: ANN001, F811
     before, choices, theirs = _play(oracle, name)
     picked = _resolve(reg, before, choices)

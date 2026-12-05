@@ -191,6 +191,9 @@ pub(crate) fn do_move<'a>(
                     crate::resolve::phase_end(8, started);
                     for (weight, mut sub_state) in produced {
                         rampage_after_move(&mut sub_state, &drawn_action);
+                        // `runMove`'s `runEvent('AfterMove')` after any move that ran, status
+                        // moves included: Mirror Herb's `onAnyAfterMove`.
+                        crate::resolve::check_mirror_herb(&mut sub_state);
                         outcomes.push((probability * drawn * weight, sub_state));
                     }
                 }
@@ -2483,8 +2486,11 @@ fn showdown_accuracy(
     accuracy: i64,
 ) -> i64 {
     let accuracy = accuracy_modifiers(turn, mv, attacker, defender).apply(accuracy);
-    let mut boost = attacker.boost("accuracy").clamp(-6, 6);
-    if !mv.ignore_evasion {
+    // Unaware's `onAnyModifyBoost`: the target's zeroes the user's accuracy, the user's
+    // zeroes the target's evasion (`damage::unaware_sides`).
+    let (unaware_user, unaware_target) = crate::damage::unaware_sides(attacker, defender);
+    let mut boost = if unaware_target { 0 } else { attacker.boost("accuracy").clamp(-6, 6) };
+    if !mv.ignore_evasion && !unaware_user {
         boost = (boost - defender.boost("evasion")).clamp(-6, 6);
     }
     if boost > 0 {
@@ -2578,13 +2584,15 @@ fn later_hit_chance(
     }
     const BOOST_TABLE: [f64; 7] = [1.0, 4.0 / 3.0, 5.0 / 3.0, 2.0, 7.0 / 3.0, 8.0 / 3.0, 3.0];
     let mut accuracy = base as f64;
-    let boost = attacker.boost("accuracy").clamp(-6, 6);
+    // Both `ModifyBoost` events meet Unaware here too (`damage::unaware_sides`).
+    let (unaware_user, unaware_target) = crate::damage::unaware_sides(&attacker, &defender);
+    let boost = if unaware_target { 0 } else { attacker.boost("accuracy").clamp(-6, 6) };
     if boost > 0 {
         accuracy *= BOOST_TABLE[boost as usize];
     } else {
         accuracy /= BOOST_TABLE[(-boost) as usize];
     }
-    if !mv.ignore_evasion {
+    if !mv.ignore_evasion && !unaware_user {
         let boost = defender.boost("evasion").clamp(-6, 6);
         if boost > 0 {
             accuracy /= BOOST_TABLE[boost as usize];
@@ -2920,7 +2928,7 @@ fn after_hit(
         let _ = raise_force_switch(turn, (action.side, action.slot), target);
     }
 
-    on_being_hit(turn, mv, target, action.side)?;
+    on_being_hit(turn, mv, target, action.side, type_mod)?;
     lay_hazard_after_hit(turn, action, mv, dealt > 0);
     Ok(())
 }
@@ -3109,6 +3117,7 @@ fn on_being_hit(
     mv: &Move,
     target: Slot,
     _attacker_side: usize,
+    type_mod: i64,
 ) -> Result<(), String> {
     let (ability, fainted) = match turn.mon_at(target.0, target.1) {
         None => return Ok(()),
@@ -3142,6 +3151,24 @@ fn on_being_hit(
         if types.is_empty() || types.contains(&mv.mtype.as_str()) {
             turn.apply_boosts(target.0, target.1, boosts, false, ability.as_str());
         }
+    }
+    // Weakness Policy's `onDamagingHit`, after the holder's ability (`DamagingHit` runs
+    // left to right, the ability's handler before the item's): `if (!move.damage &&
+    // !move.damageCallback && target.getMoveHitData(move).typeMod > 0) target.useItem()`,
+    // whose `boosts` are +2 Atk and +2 SpA. Per hit, so a multi-hit move spends it on the
+    // first super-effective one; Sheer Force does not touch `DamagingHit`; a Substitute's
+    // hit never reaches here, and a fainted holder cannot `useItem`.
+    let fixed = mv.raw.get("damage").is_some_and(|v| !v.is_null())
+        || mv
+            .raw
+            .get("customHooks")
+            .and_then(Value::as_array)
+            .is_some_and(|hooks| hooks.iter().any(|h| h.as_str() == Some("damageCallback")));
+    let policy = matches!(turn.mon_at(target.0, target.1), Some(m)
+        if !m.fainted && m.hp > 0 && is(m.item, "weaknesspolicy"));
+    if policy && type_mod > 0 && !fixed {
+        turn.apply_boosts(target.0, target.1, &[("atk", 2), ("spa", 2)], false, "weaknesspolicy");
+        turn.consume_item(target.0, target.1, "weaknesspolicy");
     }
     // Cursed Body stays on this list even though the Disable is branched: Python reports
     // it here regardless, and the report is part of what a turn returns.
@@ -5753,12 +5780,25 @@ fn residuals_in(reg: &Reg, turn: &mut Turn, given: Option<&[Slot]>) -> Result<()
         }
     }
 
+    // Residual order 28, sub-order 3: Flame Orb and Toxic Orb, `pokemon.trySetStatus(status,
+    // pokemon)`. Order 28 sorts by Speed before sub-order, so in Showdown each Pokemon's Speed
+    // Boost and Orb run together; nothing in one reads the other, so the separate loops agree.
+    for (side, slot) in order.iter().copied() {
+        let status = match turn.mon_at(side, slot) {
+            Some(mon) if !mon.fainted && is(mon.item, "flameorb") => "brn",
+            Some(mon) if !mon.fainted && is(mon.item, "toxicorb") => "tox",
+            _ => continue,
+        };
+        turn.orb_status(side, slot, status)?;
+    }
+
     // Residual order 28 and 29: the other end-of-turn abilities the port does not apply,
     // noted as Moody is (IKA-317).
     crate::ability_notes::late_residual(turn, &order, weather_seen);
 
-    // Residual order 29: the last of White Herb's four chances to fire.
+    // Residual order 29: the last of White Herb's four chances to fire, and Mirror Herb's.
     check_white_herb(turn);
+    crate::resolve::check_mirror_herb(turn);
 
     for side in 0..2 {
         // Rewritten only when something in it counts down: the list is shared with the other

@@ -206,7 +206,12 @@ fn turn_state_json(turn: &Turn) -> Result<Value, String> {
         log,
         damaged_by,
         sampler,
+        mirror_herb,
     } = turn;
+    // Mirror Herb spends what it saw at the move's end, before any pause.
+    if mirror_herb.iter().flatten().flatten().any(|v| *v != 0) {
+        return Err("a pause with a Mirror Herb's copy not yet spent".into());
+    }
     // IKA-469: a drawn turn's pause leaves `sample_turn` without its sampler.
     if sampler.is_some() {
         return Err("a pause that still draws along one path".into());

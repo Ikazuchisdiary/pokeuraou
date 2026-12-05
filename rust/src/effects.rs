@@ -52,6 +52,9 @@ pub struct Ctx<'a> {
     pub defender_status: Option<Id>,
     pub defender_volatiles: VolatileFlags,
     pub defender_gender: Id,
+    /// The stat the defending event reads (`defenseStat`): Psyshock's Def is not SpD, so
+    /// Assault Vest's `onModifySpD` never meets it.
+    pub def_stat: &'a str,
 
     pub defender_at_full_hp: bool,
     pub attacker_in_pinch: bool,
@@ -254,6 +257,9 @@ fn fallen_4(c: &Ctx) -> bool {
 fn fallen_5(c: &Ctx) -> bool {
     c.attacker_fallen >= 5
 }
+fn reads_spd(c: &Ctx) -> bool {
+    c.def_stat == "spd"
+}
 
 // -- tables ----------------------------------------------------------------
 
@@ -387,6 +393,14 @@ pub fn item_modifiers(item: &str) -> &'static [ModDef] {
             table![m("normalgem", Slot::BasePower, 5325.0, 4096.0, 0, false, type_normal)]
         }
         "lightball" => table![m("lightball", Slot::Atk, 2.0, 1.0, 5, false, is_pikachu)],
+        // `onModifyAtkPriority: 1` / `onModifySpAPriority: 1`. The attacking event is the
+        // category's (`getDamage` resets `attackStat`), so Body Press's Def is boosted by the
+        // Band and Foul Play's borrowed Atk by the user's own.
+        "choiceband" => table![m("choiceband", Slot::Atk, 1.5, 1.0, 1, false, is_physical)],
+        "choicespecs" => table![m("choicespecs", Slot::Atk, 1.5, 1.0, 1, false, is_special)],
+        // `onModifySpDPriority: 1`, on the holder's own defending event (the Def slot's
+        // `from_defender: false` side), and only when that event is SpD.
+        "assaultvest" => table![m("assaultvest", Slot::Def, 1.5, 1.0, 1, false, reads_spd)],
         "choicescarf" => table![m("choicescarf", Slot::Speed, 1.5, 1.0, 0, false, always)],
         "ironball" => table![m("ironball", Slot::Speed, 0.5, 1.0, 0, false, always)],
         "widelens" => table![m("widelens", Slot::Accuracy, 4505.0, 4096.0, 0, false, always)],
@@ -397,6 +411,13 @@ pub fn item_modifiers(item: &str) -> &'static [ModDef] {
         _ => table![],
     }
 }
+
+/// The `flashfire` volatile's `onModifyAtk` / `onModifySpA` (`Priority: 5`): 1.5x for a Fire
+/// move. The champions mod drops the base game's `attacker.hasAbility('flashfire')` check and
+/// the ability's `onEnd`, so the boost stays with the volatile whatever the ability becomes
+/// (a mega's). A volatile's handlers sort ahead of the ability's and item's at one priority
+/// (`effectTypeOrder` Condition 2), so `damage::collect` takes it first.
+pub static FLASH_FIRE_BOOST: ModDef = m("flashfire", Slot::Atk, 1.5, 1.0, 5, false, type_fire);
 
 pub fn type_changing_ability(ability: &str) -> Option<&'static str> {
     match ability {

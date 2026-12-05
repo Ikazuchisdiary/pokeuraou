@@ -201,6 +201,9 @@ fn usable_move_slots(reg: &Reg, mon: &Pokemon, imprisoned: &[Id]) -> Vec<(usize,
         }
     }
     let taunted = mon.has_volatile("taunt");
+    // Assault Vest's `onDisableMove`: every Status move but Me First. Read when the request
+    // is built, so a Vest Tricked on mid-turn does not stop a move already chosen.
+    let vested = mon.item.is_some_and(|i| i.as_str() == "assaultvest");
     let tormented = mon.has_volatile("torment");
     let throat_chopped = mon.has_volatile("throatchop");
     let disabled_move = mon.volatile("disable").and_then(|e| e.move_id);
@@ -218,6 +221,9 @@ fn usable_move_slots(reg: &Reg, mon: &Pokemon, imprisoned: &[Id]) -> Vec<(usize,
         }
         let entry = reg.moves.get(m.id.as_str());
         if taunted && entry.is_some_and(|e| e.category == Category::Status) {
+            continue;
+        }
+        if vested && m.id.as_str() != "mefirst" && entry.is_some_and(|e| e.category == Category::Status) {
             continue;
         }
         if throat_chopped && entry.is_some_and(|e| e.flags.has(F_SOUND)) {

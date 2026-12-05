@@ -224,6 +224,7 @@ pub fn ability_is_modelled(id: &str) -> bool {
             | "transistor"
             | "triage"
             | "turboblaze"
+            | "unaware"
             | "unburden"
             | "unnerve"
             | "vesselofruin"

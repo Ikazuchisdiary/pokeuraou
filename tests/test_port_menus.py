@@ -53,6 +53,7 @@ def _variants(pos: Position) -> list[Position]:
         lambda d: (_active(d, 0)["volatiles"].append(_volatile("choicelock", move=first)),
                    _active(d, 0).update(item="choicescarf")),
         lambda d: _active(d, 0)["volatiles"].append(_volatile("throatchop")),
+        lambda d: _active(d, 0).update(item="assaultvest"),
         lambda d: _active(d, 1)["volatiles"].append(_volatile("imprison")),
         lambda d: _active(d, 0)["volatiles"].append(_volatile("partiallytrapped")),
         lambda d: _active(d, 0).update(trapped=True),

@@ -34,6 +34,7 @@ from .effects import (
     AURA_BREAK_ABILITY,
     AURA_BROKEN_FP,
     AURA_FP,
+    FLASH_FIRE_BOOST,
     GHOST_PIERCING_ABILITIES,
     ITEM_MODIFIERS,
     MOLD_BREAKER_ABILITIES,
@@ -169,6 +170,8 @@ def _collect(
 ) -> Chain:
     """Builds one event's modifier chain, in Showdown's handler order."""
     mods: list[Modifier] = []
+    if slot == "atk" and "flashfire" in attacker.volatiles and FLASH_FIRE_BOOST.when(ctx):
+        mods.append(FLASH_FIRE_BOOST)
 
     def consider(source_ability: str, from_defender: bool) -> None:
         for mod in ABILITY_MODIFIERS.get(source_ability, ()):
@@ -413,6 +416,8 @@ def calculate(
         defender_ally_abilities=ally_abilities,
         field_abilities=_field_abilities(field_state),
         active_per_half=field_state.active_per_half,
+        def_stat=move.raw.get("overrideDefensiveStat")
+        or ("def" if move.category == "Physical" else "spd"),
     )
 
     applied: dict[str, tuple[tuple[str, int], ...]] = {}
@@ -445,8 +450,20 @@ def calculate(
     # defensive ones.
     atk_stage = stat_owner_atk.boosts.get(atk_key, 0)
     def_stage = stat_owner_def.boosts.get(def_key, 0)
-    ignore_atk_boost = bool(move.raw.get("ignoreOffensive")) or (crit and atk_stage < 0)
-    ignore_def_boost = bool(move.raw.get("ignoreDefensive")) or (crit and def_stage > 0)
+    # Unaware's `onAnyModifyBoost`: the user's zeroes the target's def/spd; the target's
+    # (`breakable`, unless an Ability Shield holds) zeroes the user's atk/def/spa -- Body
+    # Press's Def and Foul Play's borrowed Atk included.
+    unaware_user = attacker.ability == "unaware"
+    unaware_target = defender.ability == "unaware" and not (
+        attacker.ability in ("moldbreaker", "teravolt", "turboblaze")
+        and defender.item != "abilityshield"
+    )
+    ignore_atk_boost = (
+        bool(move.raw.get("ignoreOffensive")) or (crit and atk_stage < 0) or unaware_target
+    )
+    ignore_def_boost = (
+        bool(move.raw.get("ignoreDefensive")) or (crit and def_stage > 0) or unaware_user
+    )
 
     attack = stat_owner_atk.stat(atk_key, ignore_boost=ignore_atk_boost)
     defence = stat_owner_def.stat(def_key, ignore_boost=ignore_def_boost)

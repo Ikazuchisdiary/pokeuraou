@@ -570,6 +570,9 @@ def _usable_move_slots(
         # A lock naming a move that is gone leaves the normal set available.
 
     taunted = mon.has_volatile("taunt")
+    # Assault Vest's `onDisableMove`: every Status move but Me First. Read when the request is
+    # built, so a Vest Tricked on mid-turn does not stop a move already chosen.
+    vested = mon.item == "assaultvest"
     tormented = mon.has_volatile("torment")
     # Throat Chop's `onDisableMove` disables every sound move on the target for two turns,
     # so they never reach the request in the first place.
@@ -603,6 +606,8 @@ def _usable_move_slots(
             continue
         move = reg.moves.get(m.id)
         if taunted and move is not None and move.category == "Status":
+            continue
+        if vested and m.id != "mefirst" and move is not None and move.category == "Status":
             continue
         if throat_chopped and move is not None and "sound" in move.flags:
             continue

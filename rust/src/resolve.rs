@@ -342,6 +342,12 @@ pub struct Turn<'a> {
     /// that `collapse` meets is then drawn down to one. Never compared, and cleared on a
     /// pause before it leaves `sample_turn`.
     pub(crate) sampler: Option<Sampler>,
+    /// Mirror Herb's `effectState.boosts`, per holder slot: the positive stages its foes
+    /// gained since it last looked (`onFoeAfterBoost`), copied and spent at the next
+    /// switch-in, mega, move's end or residual (`check_mirror_herb`). Empty again wherever
+    /// branches merge or pause (`commands::turn_state_json` refuses a pause holding one), and
+    /// compared anyway.
+    pub(crate) mirror_herb: [[[i8; 7]; 2]; 2],
 }
 
 impl<'a> Turn<'a> {
@@ -370,6 +376,7 @@ impl<'a> Turn<'a> {
             log: None,
             damaged_by: None,
             sampler: None,
+            mirror_herb: [[[0; 7]; 2]; 2],
         }
     }
 
@@ -644,6 +651,7 @@ impl<'a> Turn<'a> {
             "clearbody" | "whitesmoke" | "fullmetalbody"
         );
         let mut changed = false;
+        let mut raised = [0i8; 7];
         for (stat, raw_delta) in boosts {
             let delta = if contrary { -raw_delta } else { *raw_delta };
             let Some(index) = boost_index(stat) else {
@@ -671,12 +679,78 @@ impl<'a> Turn<'a> {
             }
             mon.boosts[index] = after as i8;
             changed = true;
+            if after > before {
+                raised[index] = raised[index].saturating_add((after - before) as i8);
+            }
             log_event!(self, "{} {} {:+} -> {} ({})", Name(side, slot), stat, delta, after, reason);
             if delta < 0 && from_foe {
                 self.on_stat_lowered_by_foe(side, slot);
             }
         }
+        if raised.iter().any(|v| *v > 0) {
+            self.foe_mirror_herbs_see(side, &raised, reason);
+        }
         changed
+    }
+
+    /// Mirror Herb's `onFoeAfterBoost`: every active foe holding one adds the positive
+    /// stages this boost applied (the table after the cap and `TryBoost`, which is what
+    /// moved) to what it will copy -- unless the boost is Opportunist's or a Mirror Herb's.
+    fn foe_mirror_herbs_see(&mut self, side: usize, raised: &[i8; 7], reason: &str) {
+        if matches!(reason, "opportunist" | "mirrorherb") {
+            return;
+        }
+        let foe = 1 - side;
+        for foe_slot in 0..self.pos.sides[foe].active.len().min(2) {
+            let holds = matches!(self.mon_at(foe, foe_slot), Some(m)
+                if !m.fainted && m.hp > 0 && is_item(m.item, "mirrorherb"));
+            if !holds {
+                continue;
+            }
+            let pending = &mut self.mirror_herb[foe][foe_slot];
+            for (index, value) in raised.iter().enumerate() {
+                pending[index] = pending[index].saturating_add(*value);
+            }
+        }
+    }
+
+    /// Flame Orb's and Toxic Orb's `pokemon.trySetStatus(status, pokemon)` at residual order
+    /// 28: the holder is its own source, so Safeguard's and Flower Veil's `target !== source`
+    /// guards let it through, and only the holder's own immunities and Misty Terrain stop it
+    /// (`setStatus`'s `runStatusImmunity` and the `onSetStatus` handlers). Per status, where
+    /// `apply_status` blocks every status for any of its abilities: Immunity does not stop a
+    /// burn. Leaf Guard, Pastel Veil, Shields Down and Corrosion are inert in this port
+    /// (`inert.rs`) and are not read here either.
+    pub(crate) fn orb_status(&mut self, side: usize, slot: usize, status: &str) -> Result<bool, String> {
+        // Misty Terrain's `onSetStatus` returns early for a semi-invulnerable Pokemon.
+        let (types, ability, sheltered) = {
+            let Some(mon) = self.mon_at(side, slot) else { return Ok(false) };
+            if mon.fainted || mon.hp <= 0 || mon.status.is_some() {
+                return Ok(false);
+            }
+            let sheltered = grounded(self, mon) && crate::semi_invulnerable::hidden_by(mon).is_none();
+            (self.types_of(mon), mon.ability, sheltered)
+        };
+        let (immune_types, immune_abilities): (&[&str], &[&str]) = match status {
+            "brn" => (&["Fire"], &["waterveil", "waterbubble", "thermalexchange"]),
+            "tox" => (&["Poison", "Steel"], &["immunity"]),
+            _ => return Err(format!("orb status: {status}")),
+        };
+        if immune_types.iter().any(|t| types.contains(t))
+            || immune_abilities.contains(&ability.as_str())
+            || matches!(ability.as_str(), "comatose" | "purifyingsalt")
+        {
+            return Ok(false);
+        }
+        if sheltered && matches!(self.pos.field.terrain, Some(t) if t.as_str() == "mistyterrain") {
+            return Ok(false);
+        }
+        let reason = if status == "brn" { "flameorb" } else { "toxicorb" };
+        let mon = self.mon_at_mut(side, slot).unwrap();
+        mon.status = Some(Id::new(status));
+        mon.status_counter = if status == "tox" { Some(0) } else { None };
+        log_event!(self, "{} -> {} ({})", Name(side, slot), status, reason);
+        Ok(true)
     }
 
     /// Defiant and Competitive react only to a drop the opponent caused.
@@ -1056,6 +1130,10 @@ fn ability_handled(ability: &str) -> bool {
             // has (`tests/test_berry_abilities_oracle.py` holds the dumps to that), so doing
             // nothing is its whole effect here.
             | "ripen" | "cheekpouch" | "gluttony"
+            // Reg M-D (Phase D2-a): Unaware's `onAnyModifyBoost` in `damage::unaware_sides`
+            // (the damage and both accuracy paths), Special Order's +1 SpA in
+            // `switch_in_ability` (switch-in and mega).
+            | "unaware" | "specialorder"
     ) || crate::inert::ability_is_inert(ability)
 }
 
@@ -1068,9 +1146,6 @@ fn item_handled(item: &str) -> bool {
     }
     matches!(
         item,
-        // Not Choice Band, Choice Specs, Assault Vest or Mirror Herb: listed here before Reg
-        // M-D made them legal, with no multiplier or copy in `effects.rs`, so a holder was
-        // resolved as if it held nothing. They stay refused until they are implemented.
         "lifeorb" | "expertbelt" | "muscleband" | "wiseglasses" | "normalgem" | "lightball"
             | "choicescarf" | "ironball" | "widelens"
             | "zoomlens" | "brightpowder" | "scopelens" | "leek" | "focussash" | "sitrusberry"
@@ -1102,6 +1177,14 @@ fn item_handled(item: &str) -> bool {
             | "ejectbutton" | "redcard"
             // `terrain::use_terrain_seed` (IKA-201).
             | "electricseed" | "grassyseed" | "mistyseed" | "psychicseed"
+            // Reg M-D (Phase D2-a). Choice Band, Choice Specs and Assault Vest are
+            // `effects::item_modifiers` (the Choice lock is `isChoice`'s, Assault Vest's menu
+            // is `legal.rs`); Weakness Policy is `moves::on_being_hit`; Flame Orb and Toxic
+            // Orb are the residual's order 28 (`Turn::orb_status`); Adrenaline Orb is in
+            // Intimidate (`switch_in_ability`); Mirror Herb is `Turn::apply_boosts_by`'s
+            // record and `check_mirror_herb`.
+            | "choiceband" | "choicespecs" | "assaultvest" | "weaknesspolicy" | "flameorb"
+            | "toxicorb" | "adrenalineorb" | "mirrorherb"
     ) || crate::inert::item_is_inert(item)
         // Mega stones carry no turn effect of their own; the mega action owns the forme
         // change, and `reg.mega_targets` is what says which stone belongs to whom.
@@ -1303,34 +1386,14 @@ fn check_position_supported(
             if mon.fainted != (mon.hp == 0) {
                 return Err(format!("fainted={} disagrees with hp={}", mon.fainted, mon.hp));
             }
-            // Abilities and items this port does not implement yet (Slow Start, plus the
-            // newly legal Reg M-D effects queued for Phase D2) are refused here before the
-            // inert fallback, so a turn can never resolve silently without them.
+            // Abilities this port does not implement yet (Slow Start, plus the newly legal
+            // Reg M-D effects queued for a later phase) are refused here before the inert
+            // fallback, so a turn can never resolve silently without them.
             if matches!(
                 mon.ability.as_str(),
-                "slowstart"
-                    | "specialorder"
-                    | "commander"
-                    | "battlebond"
-                    | "costar"
-                    | "download"
+                "slowstart" | "commander" | "battlebond" | "costar" | "download"
             ) {
                 return Err(format!("ability: {}", mon.ability));
-            }
-            if let Some(item) = mon.item {
-                if matches!(
-                    item.as_str(),
-                    "choiceband"
-                        | "choicespecs"
-                        | "assaultvest"
-                        | "mirrorherb"
-                        | "flameorb"
-                        | "toxicorb"
-                        | "weaknesspolicy"
-                        | "adrenalineorb"
-                ) {
-                    return Err(format!("item: {item}"));
-                }
             }
         }
     }
@@ -2188,6 +2251,7 @@ fn same_turn(a: &Turn, b: &Turn) -> bool {
         damaged_by,
         // Set only on the one path `sample_turn` draws, where nothing merges (IKA-469).
         sampler: _,
+        mirror_herb,
     } = a;
     std::ptr::eq(*reg, b.reg)
         && *self_switch_pending == b.self_switch_pending
@@ -2203,6 +2267,7 @@ fn same_turn(a: &Turn, b: &Turn) -> bool {
         && *budget == b.budget
         && *pending_secondaries == b.pending_secondaries
         && *damaged_by == b.damaged_by
+        && *mirror_herb == b.mirror_herb
         && same_position(pos, &b.pos)
 }
 
@@ -2680,8 +2745,10 @@ pub mod fill_cache {
             log: _,
             damaged_by,
             sampler: _,
+            mirror_herb,
         } = a;
         std::ptr::eq(*reg, b.reg)
+            && *mirror_herb == b.mirror_herb
             && *self_switch_pending == b.self_switch_pending
             && *actions_remaining == b.actions_remaining
             && *move_damage_total == b.move_damage_total
@@ -4013,6 +4080,7 @@ fn switched_in(reg: &Reg, turn: &mut Turn, side: usize, slot: usize) -> Result<(
     // A Seed's `onStart`, under a terrain already up (IKA-201).
     crate::terrain::use_terrain_seed(turn, side, slot);
     check_white_herb(turn);
+    check_mirror_herb(turn);
     Ok(())
 }
 
@@ -4094,34 +4162,46 @@ pub(crate) fn switch_in_ability(turn: &mut Turn, side: usize, slot: usize) {
 
     crate::terrain::surge(turn, side, slot);
 
+    // Special Order's `onStart`: `this.boost({ spa: 1 }, pokemon)` (Mega Tatsugiri), at a
+    // switch-in and at the mega's ability change alike.
+    if ability == "specialorder" {
+        turn.apply_boosts(side, slot, &[("spa", 1)], false, "specialorder");
+    }
+
     if ability == "intimidate" {
         for foe_slot in 0..turn.pos.sides[1 - side].active.len() {
-            let skip = match turn.mon_at(1 - side, foe_slot) {
-                None => true,
+            let (blocked, capped) = match turn.mon_at(1 - side, foe_slot) {
+                None => continue,
+                Some(foe) if foe.fainted => continue,
                 Some(foe) => {
-                    foe.fainted
-                        || matches!(
-                            foe.ability.as_str(),
-                            "innerfocus"
-                                | "oblivious"
-                                | "owntempo"
-                                | "scrappy"
-                                | "guarddog"
-                                | "clearbody"
-                                | "whitesmoke"
-                                | "fullmetalbody"
-                                | "hypercutter"
-                        )
+                    let blocked = matches!(
+                        foe.ability.as_str(),
+                        "innerfocus"
+                            | "oblivious"
+                            | "owntempo"
+                            | "scrappy"
+                            | "guarddog"
+                            | "clearbody"
+                            | "whitesmoke"
+                            | "fullmetalbody"
+                            | "hypercutter"
+                    );
+                    // `getCappedBoost` before `TryBoost`: at -6 (+6 under Contrary) the drop
+                    // is 0, which is what Adrenaline Orb's `boost.atk === 0` reads.
+                    let atk = foe.boosts[0];
+                    let capped = if foe.ability == "contrary" { atk >= 6 } else { atk <= -6 };
+                    (blocked, capped)
                 }
             };
-            if skip {
-                continue;
-            }
-            // Python's `_intimidate_meets_substitute` (IKA-180).
+            // Python's `_intimidate_meets_substitute` (IKA-180). No `boost` call at all,
+            // so no `AfterBoost` either.
             if crate::moves::intimidate_meets_substitute(turn, (1 - side, foe_slot)) {
                 continue;
             }
-            turn.apply_boosts(1 - side, foe_slot, &[("atk", -1)], true, "intimidate");
+            if !blocked {
+                turn.apply_boosts(1 - side, foe_slot, &[("atk", -1)], true, "intimidate");
+            }
+            adrenaline_orb(turn, 1 - side, foe_slot, capped);
         }
     }
 
@@ -4135,6 +4215,54 @@ pub(crate) fn switch_in_ability(turn: &mut Turn, side: usize, slot: usize) {
             turn.heal(side, ally_slot, amount, "hospitality");
         }
     }
+}
+
+fn is_item(item: Option<Id>, name: &str) -> bool {
+    matches!(item, Some(i) if i.as_str() == name)
+}
+
+/// Mirror Herb's `onAnySwitchIn` (priority -3, after White Herb's -2), `onAnyAfterMega`,
+/// `onAnyAfterMove` and `onResidual` (order 29): a holder that saw a foe's positive stages
+/// (`Turn::foe_mirror_herbs_see`) uses the item, and its `onUse` boosts it by what it saw.
+/// `useItem` asks only that the holder stands; the boost goes through `apply_boosts` with
+/// the item as its effect, so Contrary inverts it and no other Mirror Herb copies it.
+pub(crate) fn check_mirror_herb(turn: &mut Turn) {
+    for side in 0..2 {
+        for slot in 0..2 {
+            let pending = turn.mirror_herb[side][slot];
+            if pending.iter().all(|v| *v == 0) {
+                continue;
+            }
+            turn.mirror_herb[side][slot] = [0; 7];
+            let holds = matches!(turn.mon_at(side, slot), Some(m)
+                if !m.fainted && m.hp > 0 && is_item(m.item, "mirrorherb"));
+            if !holds {
+                continue;
+            }
+            let table: Vec<(&str, i64)> = BOOST_IDS
+                .iter()
+                .zip(pending.iter())
+                .filter(|(_, v)| **v > 0)
+                .map(|(stat, v)| (*stat, *v as i64))
+                .collect();
+            turn.apply_boosts(side, slot, &table, false, "mirrorherb");
+            turn.consume_item(side, slot, "mirrorherb");
+        }
+    }
+}
+
+/// Adrenaline Orb's `onAfterBoost` for an Intimidate that reached its holder: used unless
+/// the drop was capped to 0 or Speed is already +6 -- including when an ability's `TryBoost`
+/// deleted the drop (Inner Focus, Clear Body, Hyper Cutter, ...). `useItem` boosts Speed +1
+/// with the holder as its own source.
+fn adrenaline_orb(turn: &mut Turn, side: usize, slot: usize, capped: bool) {
+    let fires = matches!(turn.mon_at(side, slot), Some(m)
+        if !m.fainted && m.hp > 0 && is_item(m.item, "adrenalineorb") && m.boosts[4] != 6);
+    if !fires || capped {
+        return;
+    }
+    turn.apply_boosts(side, slot, &[("spe", 1)], false, "adrenalineorb");
+    turn.consume_item(side, slot, "adrenalineorb");
 }
 
 /// Consumes White Herb on any holder that currently has a lowered stat.
@@ -4278,6 +4406,7 @@ fn do_mega(reg: &Reg, turn: &mut Turn, action: &QueuedAction) -> Result<(), Stri
     // `onAnyAfterMega`: a drop the mega's own Intimidate just caused is undone at once.
     switch_in_ability(turn, action.side, action.slot);
     check_white_herb(turn);
+    check_mirror_herb(turn);
     Ok(())
 }
 

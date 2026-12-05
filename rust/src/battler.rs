@@ -39,6 +39,8 @@ pub const V_TELEKINESIS: u16 = 1 << 5;
 pub const V_FOCUS_ENERGY: u16 = 1 << 6;
 pub const V_DRAGON_CHEER: u16 = 1 << 7;
 pub const V_UNBURDEN: u16 = 1 << 8;
+/// Flash Fire's absorb: the holder's Fire moves are 1.5x (`effects::FLASH_FIRE_BOOST`).
+pub const V_FLASH_FIRE: u16 = 1 << 9;
 
 impl VolatileFlags {
     pub fn add(&mut self, name: &str) {
@@ -52,6 +54,7 @@ impl VolatileFlags {
             "focusenergy" => V_FOCUS_ENERGY,
             "dragoncheer" => V_DRAGON_CHEER,
             "unburden" => V_UNBURDEN,
+            "flashfire" => V_FLASH_FIRE,
             _ => 0,
         };
     }

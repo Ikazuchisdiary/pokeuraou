@@ -5,11 +5,11 @@
 //! Python's structure literally: same slots, same chain order, same truncations.
 
 use crate::battler::{Battler, DamageResult, FieldState, N_ROLLS, V_CHARGE, V_HELPING_HAND};
-use crate::battler::{V_INGRAIN, V_MAGNET_RISE, V_SMACK_DOWN, V_TELEKINESIS};
+use crate::battler::{V_FLASH_FIRE, V_INGRAIN, V_MAGNET_RISE, V_SMACK_DOWN, V_TELEKINESIS};
 use crate::effects::{
     ability_modifiers, any_ruin, breaks_for_damage, is_mold_breaker, is_retyping, item_modifiers, pierces_ghost,
     resist_berry, ruin_of, ruined, suppresses_weather, type_boost_item, type_boost_item_fp, type_changing_ability,
-    type_immunity_ability, Ctx, ModDef, Slot, AURA_ABILITIES, AURA_BREAK_ABILITY, AURA_BROKEN_FP,
+    type_immunity_ability, Ctx, ModDef, Slot, AURA_ABILITIES, FLASH_FIRE_BOOST, AURA_BREAK_ABILITY, AURA_BROKEN_FP,
     AURA_FP, SCREEN_CONDITIONS, SCREEN_FP_DOUBLES, SCREEN_FP_SINGLES, TYPE_CHANGE_BOOST_FP,
 };
 use crate::fixedpoint::{apply_fp, modify, trunc, trunc16, Chain};
@@ -196,6 +196,16 @@ fn immune_given(
     defender.types.contains("Grass") && mv.has_flag(F_POWDER)
 }
 
+/// Whether the user's Unaware ignores the target's stages, and whether the target's Unaware
+/// ignores the user's. The target's is `breakable`: a Mold Breaker's damaging move passes it
+/// (`suppressingAbility`), unless the target holds an Ability Shield.
+pub fn unaware_sides(attacker: &Battler, defender: &Battler) -> (bool, bool) {
+    let user = attacker.ability == "unaware";
+    let target = defender.ability == "unaware"
+        && !(breaks_for_damage(attacker.ability.as_str()) && !same(defender.item, "abilityshield"));
+    (user, target)
+}
+
 /// Fills `Small`'s unused slots in `collect`; never read, never pushed.
 static NO_MOD: ModDef = ModDef {
     id: "",
@@ -210,6 +220,10 @@ static NO_MOD: ModDef = ModDef {
 /// One event's modifier chain, in Showdown's handler order.
 fn collect(slot: Slot, ctx: &Ctx, a: &Battler, d: &Battler, field: &FieldState) -> Chain {
     let mut mods: Small<&'static ModDef, 8> = Small::new(&NO_MOD);
+    // The attacker's `flashfire` volatile: first among the priority-5 handlers.
+    if slot == Slot::Atk && a.volatiles.has(V_FLASH_FIRE) && (FLASH_FIRE_BOOST.when)(ctx) {
+        mods.push(&FLASH_FIRE_BOOST);
+    }
 
     let mut consider = |ability: &str, from_defender: bool, out: &mut Small<&'static ModDef, 8>| {
         for md in ability_modifiers(ability) {
@@ -579,6 +593,11 @@ pub fn calculate(
         field_abilities.push(*ability);
     }
     let weather = effective_weather(field, attacker, defender);
+    let is_physical = mv.category == Category::Physical;
+    let def_key = mv
+        .override_defensive_stat
+        .as_deref()
+        .unwrap_or(if is_physical { "def" } else { "spd" });
 
     let ctx = Ctx {
         move_id,
@@ -608,6 +627,7 @@ pub fn calculate(
         defender_status: defender.status,
         defender_volatiles: defender.volatiles,
         defender_gender: defender.gender,
+        def_stat: def_key,
         defender_at_full_hp: defender.at_full_hp(),
         attacker_in_pinch: attacker.hp * 3 <= attacker.maxhp,
         attacker_below_half: attacker.hp * 2 <= attacker.maxhp,
@@ -643,23 +663,24 @@ pub fn calculate(
     let base_power_final = bp_chain.apply(base_power_value).max(1);
 
     // -- attack and defence ------------------------------------------------
-    let is_physical = mv.category == Category::Physical;
     let atk_key = mv
         .override_offensive_stat
         .as_deref()
         .unwrap_or(if is_physical { "atk" } else { "spa" });
-    let def_key = mv
-        .override_defensive_stat
-        .as_deref()
-        .unwrap_or(if is_physical { "def" } else { "spd" });
 
     let stat_owner_atk = if mv.offensive_stat_from_target { defender } else { attacker };
     let stat_owner_def = if mv.defensive_stat_from_source { attacker } else { defender };
 
     let atk_stage = stat_owner_atk.boost(atk_key);
     let def_stage = stat_owner_def.boost(def_key);
-    let ignore_atk_boost = mv.ignore_offensive || (crit && atk_stage < 0);
-    let ignore_def_boost = mv.ignore_defensive || (crit && def_stage > 0);
+    // Unaware's `onAnyModifyBoost` (Reg M-D): `calculateStat` runs `ModifyBoost` for the
+    // user's stat (`statUser` = source, also for Foul Play's borrowed Atk) and the target's.
+    // A user with Unaware zeroes the target's def/spd; a target with Unaware zeroes the
+    // user's atk/def/spa -- Body Press's Def and Foul Play's Atk included -- unless the
+    // user's move breaks it (`breakable`) and no Ability Shield stops that.
+    let (unaware_user, unaware_target) = unaware_sides(attacker, defender);
+    let ignore_atk_boost = mv.ignore_offensive || (crit && atk_stage < 0) || unaware_target;
+    let ignore_def_boost = mv.ignore_defensive || (crit && def_stage > 0) || unaware_user;
 
     let attack = stat_owner_atk.stat(atk_key, ignore_atk_boost);
     let defence = stat_owner_def.stat(def_key, ignore_def_boost);

@@ -94,6 +94,9 @@ class Ctx:
     field_abilities: tuple[str, ...]
     #: Number of Pokemon on each half of the field (2 in doubles), for screen strength.
     active_per_half: int
+    #: The stat the defending event reads (`defenseStat`): Psyshock's Def is not SpD, so
+    #: Assault Vest's `onModifySpD` never meets it.
+    def_stat: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +434,12 @@ TYPE_IMMUNITY_ABILITIES: dict[str, str] = {
 #: Abilities that ignore the defender's ability-based damage reduction.
 MOLD_BREAKER_ABILITIES = frozenset({"moldbreaker", "teravolt", "turboblaze", "myceliummight"})
 
+#: The `flashfire` volatile's `onModifyAtk` / `onModifySpA` (priority 5): 1.5x for a Fire
+#: move. The champions mod drops the base game's `hasAbility('flashfire')` check and the
+#: ability's `onEnd`, so it stays with the volatile. A volatile's handler sorts ahead of the
+#: ability's and item's at one priority, so `damage._collect` takes it first.
+FLASH_FIRE_BOOST = Modifier("flashfire", "atk", 1.5, priority=5, when=_move_type("Fire"))
+
 #: Abilities that retype the user to the move's type before it lands, which makes every
 #: move a STAB move. In gen 9 this fires once per switch-in and Showdown records it with a
 #: volatile of the same name.
@@ -519,10 +528,15 @@ ITEM_MODIFIERS: dict[str, tuple[Modifier, ...]] = {
     "expertbelt": (
         Modifier("expertbelt", "damage", 4915, 4096, when=lambda c: c.type_mod > 0),
     ),
-    # Choice Band and Choice Specs are deliberately absent: neither is in this
-    # regulation's item pool, so a modifier for them could never fire and could never be
-    # tested. `tools/coverage.py` reports an unmodelled item that does exist; untestable
-    # code that guards against a hypothetical one is worse than that report.
+    # Reg M-D: `onModifyAtkPriority` / `onModifySpAPriority` / `onModifySpDPriority` 1. The
+    # attacking event is the category's (`getDamage` resets `attackStat`), so Body Press's
+    # Def is boosted by the Band; Assault Vest sits on the holder's own defending event
+    # (the "def" slot's non-defender side) and only when that event is SpD.
+    "choiceband": (Modifier("choiceband", "atk", 1.5, priority=1, when=_is_physical),),
+    "choicespecs": (Modifier("choicespecs", "atk", 1.5, priority=1, when=_is_special),),
+    "assaultvest": (
+        Modifier("assaultvest", "def", 1.5, priority=1, when=lambda c: c.def_stat == "spd"),
+    ),
     "muscleband": (Modifier("muscleband", "base_power", 4505, 4096, when=_is_physical),),
     "wiseglasses": (Modifier("wiseglasses", "base_power", 4505, 4096, when=_is_special),),
     "normalgem": (

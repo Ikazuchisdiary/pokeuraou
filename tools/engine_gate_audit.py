@@ -96,24 +96,16 @@ ACKNOWLEDGED: dict[str, str] = {
         "the only mention is the refusal itself: check_position_supported refuses it by "
         "name, so a turn can never get half-way through it"
     ),
-    # Unimplemented Reg M-D abilities and items refused explicitly in
-    # `check_position_supported` until Phase D2 implements them (prevents silent
-    # resolution via the `inert.rs` fallback).
+    # Unimplemented Reg M-D abilities refused explicitly in `check_position_supported`
+    # until a later phase implements them (prevents silent resolution via the `inert.rs`
+    # fallback). Phase D2-a struck off its eight items and Special Order (and Unaware, which
+    # was never refused here): the gate lists them now.
     **dict.fromkeys(
         (
-            "specialorder",
             "commander",
             "battlebond",
             "costar",
             "download",
-            "choiceband",
-            "choicespecs",
-            "assaultvest",
-            "mirrorherb",
-            "flameorb",
-            "toxicorb",
-            "weaknesspolicy",
-            "adrenalineorb",
         ),
         "refused explicitly in check_position_supported until Phase D2 implements it",
     ),

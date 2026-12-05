@@ -132,19 +132,22 @@ def test_check_runs_both_regulations(capsys):
 @pytest.mark.parametrize(
     ("species", "ability", "moves", "item", "reason"),
     [
-        ("garchomp", "roughskin", ["protect", "earthquake", "dragonclaw", "rockslide"],
-         "choiceband", "item: choiceband"),
-        ("garchomp", "roughskin", ["protect", "earthquake", "dragonclaw", "rockslide"],
-         "flameorb", "item: flameorb"),
         ("tatsugiri", "commander", ["protect", "muddywater", "dracometeor", "icywind"],
          None, "ability: commander"),
-        ("tatsugiricurlymega", "specialorder", ["protect", "muddywater", "dracometeor", "icywind"],
-         None, "ability: specialorder"),
+        ("greninja", "battlebond", ["protect", "surf", "darkpulse", "icebeam"],
+         None, "ability: battlebond"),
+        ("flamigo", "costar", ["protect", "bravebird", "closecombat", "uturn"],
+         None, "ability: costar"),
+        ("porygonz", "download", ["protect", "triattack", "icebeam", "thunderbolt"],
+         None, "ability: download"),
+        ("regigigas", "slowstart", ["protect", "bodyslam", "knockoff", "drainpunch"],
+         None, "ability: slowstart"),
     ],
 )
 def test_unimplemented_regmd_items_and_abilities_are_refused(species, ability, moves, item, reason):
-    """Unimplemented Reg M-D items and abilities must raise EngineRefused, never slip
-    through `inert.rs` and resolve silently."""
+    """Unimplemented Reg M-D abilities must raise EngineRefused, never slip through
+    `inert.rs` and resolve silently. Phase D2-a's eight items, Special Order and Unaware left
+    this list for `test_regmd_items_oracle.py` / `test_regmd_abilities_oracle.py`."""
     from pokeuraou import engine
     from pokeuraou.actions import side_actions
     from pokeuraou.chance import ChanceConfig
