@@ -96,6 +96,28 @@ ACKNOWLEDGED: dict[str, str] = {
         "the only mention is the refusal itself: check_position_supported refuses it by "
         "name, so a turn can never get half-way through it"
     ),
+    # Unimplemented Reg M-D abilities and items refused explicitly in
+    # `check_position_supported` until Phase D2 implements them (prevents silent
+    # resolution via the `inert.rs` fallback).
+    **dict.fromkeys(
+        (
+            "specialorder",
+            "commander",
+            "battlebond",
+            "costar",
+            "download",
+            "unaware",
+            "choiceband",
+            "choicespecs",
+            "assaultvest",
+            "mirrorherb",
+            "flameorb",
+            "toxicorb",
+            "weaknesspolicy",
+            "adrenalineorb",
+        ),
+        "refused explicitly in check_position_supported until Phase D2 implements it",
+    ),
     # `trick` and `switcheroo` were here until IKA-208 ported them (`moves::swap_items`).
     # Moved here from KNOWN_UNGATED on 2026-09-23 (IKA-71). The damage layer names them too,
     # which is why they are findings at all; the refusal is what keeps that half-port unused.
@@ -498,6 +520,8 @@ def run(regulation: str, check: bool) -> int:
         return 2
 
     ungated, unreferenced, explained = audit(regulation)
+    dump = json.loads((ROOT / "configs" / "regulations" / f"{regulation}.json").read_text(encoding="utf-8"))
+    in_dump = {entry["id"] for gate in GATES for entry in dump[gate.kind]}
 
     print("  the port names it, the gate refuses it -- the whiteherb shape")
     known = set(ACKNOWLEDGED) | KNOWN_UNGATED
@@ -511,7 +535,7 @@ def run(regulation: str, check: bool) -> int:
 
     print("\n  the gate passes it, Python acts on it, the port never names it")
     new = [f for f in unreferenced if f.identifier not in KNOWN_UNREFERENCED]
-    gone = sorted(KNOWN_UNREFERENCED - {f.identifier for f in unreferenced})
+    gone = sorted((KNOWN_UNREFERENCED & in_dump) - {f.identifier for f in unreferenced})
     if not unreferenced:
         print("    none")
     for finding in sorted(unreferenced, key=lambda f: (f.gate.fn, f.identifier)):
@@ -534,7 +558,7 @@ def run(regulation: str, check: bool) -> int:
             "  only in a refusal message, write the id and that reason into ACKNOWLEDGED,\n"
             "  or record it in KNOWN_UNGATED as a bill this project is choosing to pay."
         )
-    spent = sorted((set(ACKNOWLEDGED) | KNOWN_UNGATED) - {f.identifier for f in ungated})
+    spent = sorted(((set(ACKNOWLEDGED) | KNOWN_UNGATED) & in_dump) - {f.identifier for f in ungated})
     if spent:
         bad += len(spent)
         print(

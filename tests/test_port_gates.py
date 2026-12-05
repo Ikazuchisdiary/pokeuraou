@@ -126,3 +126,39 @@ def test_check_runs_both_regulations(capsys):
     assert audit_tool.main(["--check"]) == 0
     out = capsys.readouterr().out
     assert "== gen9championsvgc2026regmb" in out and "== gen9championsvgc2026regmc" in out
+    assert "== gen9championsvgc2026regmd" in out
+
+
+@pytest.mark.parametrize(
+    ("species", "ability", "moves", "item", "reason"),
+    [
+        ("garchomp", "roughskin", ["protect", "earthquake", "dragonclaw", "rockslide"],
+         "choiceband", "item: choiceband"),
+        ("garchomp", "roughskin", ["protect", "earthquake", "dragonclaw", "rockslide"],
+         "flameorb", "item: flameorb"),
+        ("tatsugiri", "commander", ["protect", "muddywater", "dracometeor", "icywind"],
+         None, "ability: commander"),
+        ("tatsugiricurlymega", "specialorder", ["protect", "muddywater", "dracometeor", "icywind"],
+         None, "ability: specialorder"),
+    ],
+)
+def test_unimplemented_regmd_items_and_abilities_are_refused(species, ability, moves, item, reason):
+    """Unimplemented Reg M-D items and abilities must raise EngineRefused, never slip
+    through `inert.rs` and resolve silently."""
+    from pokeuraou import engine
+    from pokeuraou.actions import side_actions
+    from pokeuraou.chance import ChanceConfig
+    from pokeuraou.oracle import TeamSet
+    from pokeuraou.regulation import load_regulation
+    from pokeuraou.selfplay import _opening
+
+    reg = load_regulation("gen9championsvgc2026regmd")
+    sp = {"hp": 20, "atk": 20, "def": 10, "spa": 20, "spd": 10, "spe": 20}
+    plain = TeamSet(species="incineroar", ability="intimidate", nature="serious",
+                    moves=["protect", "flareblitz", "knockoff", "partingshot"], sp=sp)
+    subject = TeamSet(species=species, ability=ability, nature="serious",
+                      moves=moves, sp=sp, item=item)
+    pos = _opening(reg, [subject, plain], [plain, plain])
+    actions = [side_actions(reg, pos, 0)[0], side_actions(reg, pos, 1)[0]]
+    with pytest.raises(engine.EngineRefused, match=reason):
+        engine.turn(reg, pos, actions, ChanceConfig())

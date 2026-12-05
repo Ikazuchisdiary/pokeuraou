@@ -19,9 +19,10 @@ anything holding Shed Shell under Mean Look, was never offered a switch. Generat
 its games in that resolver (`selfplay.play_game` starts from `position_from_sets`), so
 there it was every such decision, the root of the search included, not only its children.
 
-Mean Look, Block and Octolock do not land on a Ghost at all (each one's `onTryImmunity`
-returns `target.runTrappingImmunity()`), so the Ghost cases that reach a
-child are the binding moves. The oracle tests pin that too.
+In Showdown, Mean Look, Block and Octolock do not land on a Ghost at all (each one's
+`onTryImmunity` returns `target.runTrappingImmunity()`); the port still records the
+volatile and `escapes_traps` keeps switches legal, so the menus match. The oracle tests
+pin the binding-move and Shed Shell cases too.
 """
 
 from __future__ import annotations

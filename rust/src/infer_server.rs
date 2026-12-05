@@ -1079,11 +1079,19 @@ pub fn main(args: &[String]) {
     // Q arms (--q-arm NAME FILE.rnet): the net on the card, and slots of their own.
     let mut q_arms: Vec<QArm> = Vec::new();
     for (name, file) in &q_specs {
-        let net = rnet::read(file).and_then(|r| QNet::upload(&stream, &r)).unwrap_or_else(|e| {
+        let r = rnet::read(file).unwrap_or_else(|e| {
             eprintln!("Q arm {name}: {e}");
             std::process::exit(1);
         });
-        let shown = Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let shown = if !r.source.is_empty() {
+            r.source.clone()
+        } else {
+            Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        let net = QNet::upload(&stream, &r).unwrap_or_else(|e| {
+            eprintln!("Q arm {name}: {e}");
+            std::process::exit(1);
+        });
         q_arms.push(QArm { name: name.clone(), file: shown, net });
     }
     stream.synchronize().expect("Q weights uploaded");

@@ -1303,11 +1303,35 @@ fn check_position_supported(
             if mon.fainted != (mon.hp == 0) {
                 return Err(format!("fainted={} disagrees with hp={}", mon.fainted, mon.hp));
             }
-            // Slow Start changes the position in a way this port does not implement,
-            // and is refused here rather than at the point of use so a turn can never get
-            // half-way through it. Stance Change was the other one until `change_forme`.
-            if mon.ability.as_str() == "slowstart" {
+            // Abilities and items this port does not implement yet (Slow Start, plus the
+            // newly legal Reg M-D effects queued for Phase D2) are refused here before the
+            // inert fallback, so a turn can never resolve silently without them.
+            if matches!(
+                mon.ability.as_str(),
+                "slowstart"
+                    | "specialorder"
+                    | "commander"
+                    | "battlebond"
+                    | "costar"
+                    | "download"
+                    | "unaware"
+            ) {
                 return Err(format!("ability: {}", mon.ability));
+            }
+            if let Some(item) = mon.item {
+                if matches!(
+                    item.as_str(),
+                    "choiceband"
+                        | "choicespecs"
+                        | "assaultvest"
+                        | "mirrorherb"
+                        | "flameorb"
+                        | "toxicorb"
+                        | "weaknesspolicy"
+                        | "adrenalineorb"
+                ) {
+                    return Err(format!("item: {item}"));
+                }
             }
         }
     }

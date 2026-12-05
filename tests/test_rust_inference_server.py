@@ -535,13 +535,45 @@ def test_an_unknown_q_graphs_value_stops_the_server(encoder, tmp_path):
     assert "POKEURAOU_Q_GRAPHS" in (tmp_path / "server.log").read_text(encoding="utf-8")
 
 
-def test_describe_q_and_a_missing_q_arm(q_served):
+def test_describe_q_and_a_missing_q_arm(q_served, encoder, reg, tmp_path):
+    from pokeuraou import humanplay, qhead, rustnet
+
     server, _, _ = q_served
     about = _ask(server.address, {"op": "describe_q", "model": "q"})
-    assert about["ok"] and about["files"] == ["q.rnet"] and about["properties"] is True
+    assert about["ok"] and about["files"] == ["q-test.pt"] and about["properties"] is True
     assert about["sha256"] == ["abc"]
     missing = _ask(server.address, {"op": "describe_q", "model": "nope"})
     assert not missing["ok"] and "nope" in missing["error"]
+
+    # Roundtrip through `ensure_exported_q` (which names the cache `<stem>.<fingerprint>.rnet`),
+    # `server_command`, and `humanplay.served_q`, which matches `Path(f).stem == Path(q_path).stem`.
+    q_pt = tmp_path / "q-roundtrip.pt"
+    net = _q_net(encoder, reg, seed=13)
+    torch.save(
+        {
+            "state": net.state_dict(),
+            "config": qhead.config_dict(net.config),
+            "vocab_fingerprint": encoder.vocab.fingerprint(),
+            "vocab_sizes": encoder.vocab.sizes,
+            "regulation": encoder.vocab.format_id,
+            "move_table": qhead.padded_move_table(encoder),
+        },
+        q_pt,
+    )
+    exported = rustnet.ensure_exported_q(q_pt, tmp_path / "rnet", encoder=encoder)
+    assert exported.name == f"q-roundtrip.{encoder.vocab.fingerprint()}.rnet"
+    cmd = rustnet.server_command(reg.meta.format_id, {}, {"q": q_pt}, tmp_path,
+                                 hp_arms=("hp-share",))
+    assert str(exported) in cmd
+    srv = RustServer({}, tmp_path, hp_arms=("hp-share",), q_arms={"q": exported})
+    try:
+        remote = humanplay.served_q(srv.address, q_pt, encoder, arm="q")
+        try:
+            assert remote.describe() == ["q-roundtrip.pt"]
+        finally:
+            remote.close()
+    finally:
+        srv.close()
 
 
 # ------------------------------------------------------------------ the hp-share arm
