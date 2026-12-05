@@ -120,7 +120,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--vpq-model", type=Path, nargs="+", default=None,
                     help="Milestone 2A-1: VPQ files (`vpq.save_vpq`), served as arm 'vpq' beside the "
                     "Q and read by a condition with sm_prior=vp (M-SM's expansion by its policy "
-                    "logits; several: the first file's policy, the members' values averaged). "
+                    "logits; several: the members' value logits and policy logits both averaged). "
                     "With --served it joins the Q's server; with --inference that server must "
                     "hold it as arm 'vpq'")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)

@@ -404,3 +404,13 @@ extern "C" __global__ void row_logit(const float* h, int hd, const float* w, con
     s = block_sum(s, shared);
     if (threadIdx.x == 0) out[row] = (double)(s + bias[0]);
 }
+
+// An ensemble VPQ arm's policy: the mean over `members` of each action's logit, the members'
+// logits stacked `stride` apart in `stack`: out[i] = sum_k stack[k * stride + i] / members.
+extern "C" __global__ void logit_mean(int n, int members, int stride, const double* stack, double* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double s = stack[i];
+    for (int k = 1; k < members; ++k) s += stack[(size_t)k * stride + i];
+    out[i] = s / (double)members;
+}

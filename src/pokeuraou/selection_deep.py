@@ -50,6 +50,20 @@ confirmation passes upgrade the support and best replies not yet read at that ti
 counts only when the whole core completes before the deadline: else it is dropped and the
 answer is the last one completed. A tier's cells are named by its own sims (`Reading.cell_key`
 of the tier's reading), so a memo never hands a shallower read for a deeper one.
+
+**Step 3: an estimated finish** (``eta=on``, ``stage=sm`` only, off by default). With a deadline,
+every completed read of the selection times itself: the seconds per cell-simulation slot
+(`_Eta`: a read of ``n`` cells on ``W`` workers runs ``ceil(n / W)`` waves, ``ceil(n / W) * W``
+slots). Before a read is begun its time is estimated from the last one (``slots * sims *`` the
+rate, times `ETA_MARGIN`) and held against the time left:
+
+* a widening stage whose rectangle does not fit is shrunk to the widest side above the last
+  stage's that fits; none fits: the widening ends;
+* a tier's core that does not fit is shrunk to the widest side, at least the answer's support
+  and `ETA_MIN_RECT`, that fits; none fits: the tier and every higher one are not begun;
+* a confirmation pass that does not fit is not begun, and the reading ends at the step before.
+
+A read that still meets the deadline (the estimate is a guess) is dropped whole as before.
 """
 
 from __future__ import annotations
@@ -91,6 +105,10 @@ SM_KEYS = ("sims", "sm_batch", "sm_k0", "vp_temp", "seed", "refine_rect")
 FILL_STEP = 8
 MAX_RECT = 90
 REFINE_RECT = 16
+#: Step 3 (``eta=on``): the estimate's safety factor, and the narrowest core a tier is shrunk to
+#: (never below the answer's support).
+ETA_MARGIN = 1.15
+ETA_MIN_RECT = 8
 
 #: The reader a person's game reads its selection on (`humanplay.play`; None: this process,
 #: `SerialReader`). A tool that has worker processes sets it (`use_reader`).
@@ -136,6 +154,8 @@ class Reading:
     max_rect: int = MAX_RECT
     refine_sims: tuple[int, ...] = ()
     refine_rect: int = REFINE_RECT
+    #: Step 3: begin no read the time left cannot hold (the module's docstring); ``stage=sm`` only.
+    eta: bool = False
 
     @property
     def label(self) -> str:
@@ -151,6 +171,8 @@ class Reading:
             out += f",step={self.step}"
         if self.max_rect != MAX_RECT:
             out += f",max_rect={self.max_rect}"
+        if self.eta:
+            out += ",eta=on"
         return out
 
     def tier(self, sims: int) -> Reading:
@@ -207,6 +229,10 @@ def parse_reading(spec: str) -> Reading:
             given["shift"] = value
         elif key == "fill":
             given["fill"] = value not in ("0", "off", "no")
+        elif key == "eta":
+            if value not in ("on", "off"):
+                raise ValueError(f"eta is on or off, not {value!r} in {spec!r}")
+            given["eta"] = value == "on"
         else:
             raise ValueError(f"unknown selection reading key {key!r} in {spec!r}")
     if given.get("step", 1) < 1:
@@ -224,6 +250,8 @@ def parse_reading(spec: str) -> Reading:
             raise ValueError(f"seed is not negative in {spec!r}")
     else:
         extra = [k for k in SM_KEYS if k in given]
+        if given.get("eta"):
+            extra.append("eta=on")
         if extra:
             raise ValueError(f"{', '.join(extra)} read only with stage=sm, in {spec!r}")
     return replace(base, **given)
@@ -659,6 +687,30 @@ class DeepReport:
     leaf_matrix: np.ndarray | None = None
     #: Phase S3: each read cell's sim tier, when a reading refined by tiers (else empty).
     read_sims: dict[tuple[int, int], int] = field(default_factory=dict)
+    #: Step 3 (``eta=on``): each read shrunk or not begun for the time left (else empty).
+    eta: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _Eta:
+    """Step 3: the selection's reads timed, and a read's time estimated before it is begun."""
+
+    workers: int
+    #: Seconds per cell-simulation slot, from the last completed read (None: none yet).
+    rate: float | None = None
+
+    def slots(self, n: int) -> int:
+        """A read of ``n`` cells on the workers: whole waves of ``workers`` cells."""
+        w = max(1, self.workers)
+        return -(-n // w) * w
+
+    def observe(self, n: int, sims: int, seconds: float) -> None:
+        if n > 0 and sims > 0 and seconds > 0.0:
+            self.rate = seconds / (self.slots(n) * sims)
+
+    def seconds(self, n: int, sims: int) -> float:
+        """The estimated time of reading ``n`` cells at ``sims`` (0 before any read is timed)."""
+        return 0.0 if self.rate is None or n <= 0 else self.slots(n) * sims * self.rate * ETA_MARGIN
 
 
 def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages, the clock, the record
@@ -701,13 +753,50 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
             raise got
         return p, got
 
+    eta = (_Eta(int(getattr(reader, "workers", 1) or 1))
+           if reading.eta and reading.stage == SM_STAGE and deadline is not None else None)
+
     def fetch(cells: list[tuple[int, int]]) -> bool:
         fresh = [c for c in cells if c not in read]
         if not fresh:
             return True
+        began = time.perf_counter()
         got = reader.read(reading, our_six, their_six, selections, fresh, deadline)
         read.update(got)
+        if eta is not None and len(got) == len(fresh):
+            eta.observe(len(fresh), reading.sims, time.perf_counter() - began)
         return len(got) == len(fresh)
+
+    def left() -> float:
+        return float("inf") if deadline is None else deadline - time.perf_counter()
+
+    def fits(n: int, sims: int) -> bool:
+        return eta is None or eta.seconds(n, sims) <= left()
+
+    def fit_side(p: np.ndarray, x: np.ndarray, y: np.ndarray, hi: int, lo: int, sims: int,
+                 unread: Callable[[tuple[int, int]], bool], phase: str) -> int | None:
+        """The widest side from ``hi`` down to ``lo`` whose rectangle's unread cells fit the time
+        left (``hi`` itself without an estimate); None: none does. A shrink or a stop is noted."""
+        if eta is None or eta.rate is None:
+            return hi
+        for side in range(hi, max(1, lo) - 1, -1):
+            rows, cols = _rectangle(p, x, y, side)
+            n = sum(1 for i in rows for j in cols if unread((i, j)))
+            if fits(n, sims):
+                if side < hi:
+                    note(phase, sims, hi, side, n)
+                return side
+        rows, cols = _rectangle(p, x, y, max(1, min(hi, lo)))
+        note(phase, sims, hi, None, sum(1 for i in rows for j in cols if unread((i, j))))
+        return None
+
+    def note(phase: str, sims: int, wanted: int | None, side: int | None, n: int) -> None:
+        report.eta.append({
+            "phase": phase, "sims": sims, "wanted": wanted, "side": side, "cells": n,
+            "seconds": round(time.perf_counter() - started, 2),
+            "estimate": round(eta.seconds(n, sims), 2) if eta is not None else None,
+            "left": round(left(), 2), "action": "stop" if side is None else "shrink",
+        })
 
     def record(label: str, eq: BayesianEquilibrium, sims: int | None = None) -> None:
         report.steps.append({
@@ -734,6 +823,16 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
             break
         p, eq = resolve()
         x, y = np.asarray(eq.row_strategy), np.asarray(eq.col_strategies[0])
+        if eta is not None and stage > 0:
+            side = fit_side(p, x, y, sides[stage], sides[stage - 1] + 1, reading.sims,
+                            lambda c: c not in read, "widen")
+            if side is None:
+                # Not even the narrowest wider rectangle fits: the widening is done (at the
+                # last side read, which bounds a tier's core).
+                del sides[stage:]
+                finished = True
+                break
+            sides[stage] = side
         rows, cols = _rectangle(p, x, y, sides[stage])
         if not fetch([(i, j) for i in rows for j in cols]):
             break
@@ -745,6 +844,10 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
             rows, cols = _replies(p, x, y, 2)
             cells = [(i, j) for i in rows for j in cols if (i, j) not in read]
             if not cells:
+                break
+            if not fits(len(cells), reading.sims):
+                note("confirm", reading.sims, None, None, len(cells))
+                stopped = True
                 break
             if not fetch(cells):
                 stopped = True
@@ -765,9 +868,12 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
             fresh = [c for c in cells if read_sims.get(c, 0) < tier.sims]
             if not fresh:
                 return True
+            began = time.perf_counter()
             got = reader.read(tier, our_six, their_six, selections, fresh, deadline)
             if len(got) < len(fresh) or any(c not in got for c in fresh):
                 return False
+            if eta is not None:
+                eta.observe(len(fresh), tier.sims, time.perf_counter() - began)
             read.update(got)
             read_sims.update(dict.fromkeys(got, tier.sims))
             return True
@@ -777,18 +883,31 @@ def solve_selection_deep(  # noqa: PLR0913, PLR0912, PLR0915, C901 - the stages,
                 break
             tier = reading.tier(sims)
             x, y, p, _eq = answer
-            rows, cols = _rectangle(p, x, y, refine_side)
+            side = refine_side
+            if eta is not None:
+                support = max(int((x > 1e-6).sum()), int((y > 1e-6).sum()))
+                got_side = fit_side(p, x, y, refine_side, min(refine_side, max(support, ETA_MIN_RECT)),
+                                    sims, lambda c, s=sims: read_sims.get(c, 0) < s, "refine")
+                if got_side is None:
+                    # The narrowest core would not finish: neither this tier nor a higher one.
+                    break
+                side = got_side
+            rows, cols = _rectangle(p, x, y, side)
             if not deepen(tier, [(i, j) for i in rows for j in cols]):
                 break
             p, eq = resolve()
             x, y = np.asarray(eq.row_strategy), np.asarray(eq.col_strategies[0])
-            answer, completed = (x, y, p, eq), f"refine sims={sims} (rect {refine_side})"
+            answer, completed = (x, y, p, eq), f"refine sims={sims} (rect {side})"
             record(completed, eq, sims)
             done = True
             for k in range(reading.confirm):
                 rows, cols = _replies(p, x, y, 2)
                 cells = [(i, j) for i in rows for j in cols if read_sims.get((i, j), 0) < sims]
                 if not cells:
+                    break
+                if not fits(len(cells), sims):
+                    note("confirm", sims, None, None, len(cells))
+                    done = False
                     break
                 if not deepen(tier, cells):
                     done = False

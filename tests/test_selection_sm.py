@@ -12,7 +12,13 @@ What these hold:
   stand-in, no GPU) with no Q installed: each value is a probability, the read ran (its
   simulations and depth), the same seed reads the same values to the bit and another seed
   another tree, a 1 x 1 root reads, and `solve_selection_deep` reads the selection game with it
-  (on `SerialReader`, in one request or one cell at a time under a deadline).
+  (on `SerialReader`, in one request or one cell at a time under a deadline);
+- **Step 3's estimated finish** (``eta=on``): the key is read and refused as written and the
+  labels without it are what they were; on a fake clock whose cells cost their sims, a tier's
+  core that would not finish is shrunk to the widest one that does, a tier whose narrowest core
+  would not finish is not begun, a widening stage is shrunk the same way, and with time to spare
+  the reading is the one without it. Each against the control without it, which spends the
+  rest of the budget on the read the deadline drops.
 """
 
 from __future__ import annotations
@@ -436,6 +442,132 @@ def test_the_tiers_run_on_the_vpq_stand_in(pool, served) -> None:  # noqa: ANN00
     assert [v for v, _ in shallow] != [v for v, _ in alone]
     # a deeper cell was read twice, unless the tier was the first to read it
     assert len(report.read) < reader.cells <= len(report.read) + len(deep)
+
+
+# ------------------------------------------------------------------------ Step 3: eta=on
+
+
+def test_the_eta_key_is_written_and_refused_as_written() -> None:
+    assert Reading().eta is False
+    plain = parse_reading("stage=sm,sims=512-1024,refine_rect=20")
+    assert parse_reading("stage=sm,sims=512-1024,refine_rect=20,eta=off") == plain
+    assert ",eta" not in plain.label and parse_reading("rects=8-11,eta=off") == Reading()
+    on = parse_reading("stage=sm,sims=512-1024,refine_rect=20,eta=on")
+    assert on.eta is True and on == replace(plain, eta=True)
+    assert on.label == plain.label + ",eta=on" and parse_reading(on.label) == on
+    # a cell's read does not depend on it: the memo's names are the same
+    assert on.cell_key == plain.cell_key and on.tier(1024).cell_key == plain.tier(1024).cell_key
+    got = parse_condition("x:seconds=1,selection=stage=sm;sims=8-16;eta=on")
+    assert parse_reading(got.selection).eta is True
+    for bad in ("eta=on", "stage=d1,eta=on", "rects=8,eta=on", "stage=sm,eta=yes", "stage=sm,eta="):
+        with pytest.raises(ValueError):
+            parse_reading(bad)
+
+
+class SimsReader(ClockReader):
+    """`ClockReader` whose cell costs its sims / 8 seconds (a tier of 16 sims: 2 s a cell)."""
+
+    def read(self, reading, our, their, selections, cells, deadline=None):  # noqa: ANN001, ANN201
+        self.calls.append((reading.sims, list(cells)))
+        out = {}
+        for i, j in cells:
+            if deadline is not None and self.clock.now >= deadline:
+                break
+            self.clock.now += reading.sims / 8.0
+            out[(i, j)] = _value(i, j, reading.sims)
+        return out
+
+
+#: Widening to 12 at 8 sims (1 s a cell), then a 12 x 12 core at 16 sims (2 s a cell: 288 s).
+ETA = "stage=sm,sims=8-16,width=4,rects=8,step=4,max_rect=12,refine_rect=12,confirm=0"
+
+
+def _eta_runs(pool, clock, spec, deadline):  # noqa: ANN001, ANN202
+    """(report without eta, its reader, report with eta=on, its reader, clock at each end)."""
+    clock.now = 0.0
+    off_reader = SimsReader(clock)
+    _a, off = _deep(pool.reg, off_reader, spec, deadline)
+    off_end = clock.now
+    clock.now = 0.0
+    on_reader = SimsReader(clock)
+    _a, on = _deep(pool.reg, on_reader, spec + ",eta=on", deadline)
+    return off, off_reader, off_end, on, on_reader, clock.now
+
+
+def test_eta_shrinks_a_tiers_core_to_what_the_time_left_holds(pool, clock) -> None:  # noqa: ANN001
+    _a, full = _deep(pool.reg, SimsReader(clock), ETA, float("inf"))
+    widened = next(s for s in full.steps if s["step"] == "stage 2 (rect 12)")
+    assert full.completed == "refine sims=16 (rect 12)"
+    at = widened["seconds"]  # the widening's end: a second for each cell it read
+    low = min(12, max(*widened["support"], selection_deep.ETA_MIN_RECT))
+    assert low < 12, widened["support"]
+
+    def cost(side: int) -> float:  # the estimate: every core cell unread at 16, 2 s each, +15%
+        return side * side * 2.0 * selection_deep.ETA_MARGIN
+
+    # the time left after the widening holds the narrowest core and not one row more
+    deadline = at + (cost(low) + cost(low + 1)) / 2
+    off, off_reader, off_end, on, on_reader, on_end = _eta_runs(pool, clock, ETA, deadline)
+    # the control: the whole core is begun, cut at the deadline and dropped
+    assert [len(c) for s, c in off_reader.calls if s == 16] == [144]
+    assert off.completed == "stage 2 (rect 12)" and deadline <= off_end < deadline + 2.0 and not off.eta
+    # eta: the core shrunk to `low`, read whole, committed, done before the deadline
+    assert [len(c) for s, c in on_reader.calls if s == 16] == [low * low]
+    assert on.completed == f"refine sims=16 (rect {low})"
+    assert on_end == at + low * low * 2.0 < deadline
+    assert sum(1 for s in on.read_sims.values() if s == 16) == low * low
+    assert [(e["phase"], e["sims"], e["wanted"], e["side"], e["action"]) for e in on.eta] == [
+        ("refine", 16, 12, low, "shrink")]
+    # the widening was the same in both
+    assert [s for s in on.steps if not s["step"].startswith("refine")] == off.steps
+
+
+def test_eta_begins_no_tier_whose_narrowest_core_cannot_finish(pool, clock) -> None:  # noqa: ANN001
+    _a, full = _deep(pool.reg, SimsReader(clock), ETA, float("inf"))
+    widened = next(s for s in full.steps if s["step"] == "stage 2 (rect 12)")
+    low = min(12, max(*widened["support"], selection_deep.ETA_MIN_RECT))
+    at = widened["seconds"]
+    deadline = at + 0.9 * low * low * 2.0  # not even `low` x `low` at 16 sims
+    off, off_reader, off_end, on, on_reader, on_end = _eta_runs(pool, clock, ETA, deadline)
+    assert [len(c) for s, c in off_reader.calls if s == 16] == [144] and deadline <= off_end < deadline + 2.0
+    # eta: no read at 16 at all; the reading ends with the widening, the rest of the time unspent
+    assert not [c for s, c in on_reader.calls if s == 16]
+    assert on.completed == off.completed == "stage 2 (rect 12)" and on_end == at
+    assert on.steps == off.steps and on.read == off.read
+    assert [(e["phase"], e["sims"], e["side"], e["action"]) for e in on.eta] == [("refine", 16, None, "stop")]
+    assert on.eta[0]["estimate"] > on.eta[0]["left"] == round(deadline - at, 2)
+
+
+def test_eta_shrinks_a_widening_stage(pool, clock) -> None:  # noqa: ANN001
+    spec = "stage=sm,sims=8,width=4,rects=8,step=8,max_rect=24,confirm=0"
+    _a, full = _deep(pool.reg, SimsReader(clock), spec, float("inf"))
+    assert [s["step"] for s in full.steps] == ["stage 1 (rect 8)", "stage 2 (rect 16)", "stage 3 (rect 24)"]
+    at16 = full.steps[1]["seconds"]
+    third = full.steps[2]["cells"] - full.steps[1]["cells"]  # 1 s a cell at 8 sims
+    # (the answer moves between stages, so a wider rectangle holds few cells already read)
+    deadline = at16 + 0.8 * third * selection_deep.ETA_MARGIN
+    off, _r, off_end, on, on_reader, on_end = _eta_runs(pool, clock, spec, deadline)
+    assert off.completed == "stage 2 (rect 16)" and deadline <= off_end < deadline + 1.0
+    shrunk = on.eta[0]
+    assert (shrunk["phase"], shrunk["wanted"], shrunk["action"]) == ("widen", 24, "shrink")
+    side = shrunk["side"]
+    assert 16 < side < 24 and on.completed == f"stage 3 (rect {side})"
+    assert len(on_reader.calls) == 3 and len(on_reader.calls[2][1]) == shrunk["cells"]
+    assert shrunk["estimate"] <= shrunk["left"]
+    # the next wider stage would not finish either: the widening stops, inside the deadline
+    assert on.eta[-1]["phase"] == "widen" and on.eta[-1]["action"] == "stop"
+    assert on_end <= deadline and on.steps[:2] == off.steps[:2]
+
+
+def test_eta_with_time_to_spare_is_the_reading_without_it(pool, clock) -> None:  # noqa: ANN001
+    off, off_reader, off_end, on, on_reader, on_end = _eta_runs(pool, clock, ETA, 1e9)
+    assert on.steps == off.steps and on.read == off.read and on.read_sims == off.read_sims
+    assert on_reader.calls == off_reader.calls and on_end == off_end and not on.eta
+    assert on.completed == "refine sims=16 (rect 12)"
+    # and without a deadline eta has nothing to read against
+    clock.now = 0.0
+    _a, none = _deep(pool.reg, SimsReader(clock), ETA + ",eta=on", None)
+    assert none.steps[:1] == off.steps[:1] and not none.eta
 
 
 # ------------------------------------------------------------------------ Phase S3: the pool

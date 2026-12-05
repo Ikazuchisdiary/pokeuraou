@@ -1,7 +1,8 @@
 """Milestone 2A-1: a served VPQ arm answers what torch's `vpq.VPQNet` answers.
 
 A `pokeuraou-engine inference-server` is started with `--vpq-arm`s on VPQ nets of random
-weights (`rustnet.write_vpq`), with and without properties, and an ensemble arm of two. Each arm
+weights (`rustnet.write_vpq`), with and without properties, and an ensemble arm of two (V and
+every policy logit the members' mean). Each arm
 is asked both ways: as a value arm (`RemoteValue`, the leaf's own road and graphs) and as a
 policy arm (`vpq.RemoteVP`, op ``vp_batch``: each position's V and both pools' logits in one
 pass). Both are held to torch (`vpq.vp_outputs`, `VPQNet.forward_value`) on the card in float32,
@@ -273,20 +274,37 @@ def test_a_vp_batch_on_fuzzed_positions(served, encoder, asks, arm, properties):
     assert worst < TOLERANCE, worst
 
 
-def test_an_ensemble_arm_averages_v_and_reads_the_first_policy(served, encoder, asks):
+def _logit(p: float) -> float:
+    return float(np.log(p / (1 - p)))
+
+
+def _ensemble_gaps(got: list, first: list, second: list) -> tuple[float, float, float]:
+    """(max |rust - torch's ensemble| over V and logits, max |logits - first's|, max |first's
+    logits - second's|): the ensemble is the sigmoid of the mean value logit and the mean of the
+    members' policy logits."""
+    worst = from_first = members_apart = 0.0
+    for (v, l0, l1), (v1, a0, a1), (v2, b0, b1) in zip(got, first, second, strict=True):
+        mean = 1.0 / (1.0 + np.exp(-0.5 * (_logit(v1) + _logit(v2))))
+        p0, p1 = 0.5 * (a0 + b0), 0.5 * (a1 + b1)
+        worst = max(worst, abs(v - mean), float(np.abs(l0 - p0).max()), float(np.abs(l1 - p1).max()))
+        from_first = max(from_first, float(np.abs(l0 - a0).max()), float(np.abs(l1 - a1).max()))
+        members_apart = max(members_apart, float(np.abs(a0 - b0).max()), float(np.abs(a1 - b1).max()))
+    return worst, from_first, members_apart
+
+
+def test_an_ensemble_arm_averages_v_and_the_policy(served, encoder, asks):
+    """V is the sigmoid of the members' mean value logit, each logit the members' mean logit.
+    Control: the members' logits lie far apart, so the first member's alone would fail."""
     server, nets, _ = served
     arrays = [a for _p, a in asks[:6]]
     with contextlib.closing(vpq.RemoteVP(server.address, "pair", encoder)) as remote:
         got = remote.outputs(arrays)
     first, second = _torch_vp(nets["vp"], arrays), _torch_vp(nets["vp2"], arrays)
-
-    def logit(p: float) -> float:
-        return float(np.log(p / (1 - p)))
-
-    for (v, l0, l1), (v1, w0, w1), (v2, _x0, _x1) in zip(got, first, second, strict=True):
-        mean = 1.0 / (1.0 + np.exp(-0.5 * (logit(v1) + logit(v2))))
-        assert abs(v - mean) < TOLERANCE, (v, mean)
-        assert np.abs(l0 - w0).max() < TOLERANCE and np.abs(l1 - w1).max() < TOLERANCE
+    worst, from_first, apart = _ensemble_gaps(got, first, second)
+    print(f"vp ensemble of 2: max |rust - torch mean| {worst:.3e}; |rust - first| {from_first:.3e}; "
+          f"members apart {apart:.3e}")
+    assert worst < TOLERANCE, worst
+    assert apart > 1e-1 and from_first > 1e-2, (apart, from_first)
 
 
 def test_the_comparison_can_fail(served, encoder, asks):
@@ -438,22 +456,17 @@ def test_the_large_value_roads_are_the_trunk(large_served, encoder, asks, rows):
     assert rows == 1 or want.std() > 1e-3
 
 
-def test_a_large_ensemble_averages_v_and_reads_the_first_policy(large_served, encoder, asks):
+def test_a_large_ensemble_averages_v_and_the_policy(large_served, encoder, asks):
     server, nets, _ = large_served
     arrays = [a for _p, a in asks]
     with contextlib.closing(vpq.RemoteVP(server.address, "lpair", encoder)) as remote:
         got = remote.outputs(arrays)
     first, second = _torch_vp(nets["large"], arrays), _torch_vp(nets["large2"], arrays)
-
-    def logit(p: float) -> float:
-        return float(np.log(p / (1 - p)))
-
-    worst = 0.0
-    for (v, l0, l1), (v1, w0, w1), (v2, _x0, _x1) in zip(got, first, second, strict=True):
-        mean = 1.0 / (1.0 + np.exp(-0.5 * (logit(v1) + logit(v2))))
-        worst = max(worst, abs(v - mean), float(np.abs(l0 - w0).max()), float(np.abs(l1 - w1).max()))
-    print(f"vp large ensemble of 2: max |rust - torch| {worst:.3e}")
+    worst, from_first, apart = _ensemble_gaps(got, first, second)
+    print(f"vp large ensemble of 2: max |rust - torch mean| {worst:.3e}; |rust - first| {from_first:.3e}; "
+          f"members apart {apart:.3e}")
     assert worst < TOLERANCE, worst
+    assert apart > 1e-1 and from_first > 1e-2, (apart, from_first)
 
 
 def test_the_third_head_layer_is_read(large_served, encoder, asks):

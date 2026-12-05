@@ -207,6 +207,7 @@ pub struct Kernels {
     vp_slot_sum: CudaFunction,
     bias_gelu: CudaFunction,
     row_logit: CudaFunction,
+    logit_mean: CudaFunction,
 }
 
 /// The versions of the libraries this process loaded, for the start-up line.
@@ -276,6 +277,7 @@ impl Gpu {
             vp_slot_sum: f("vp_slot_sum")?,
             bias_gelu: f("bias_gelu")?,
             row_logit: f("row_logit")?,
+            logit_mean: f("logit_mean")?,
         };
         let stream = ctx.new_stream().map_err(|e| e.to_string())?;
         let blas = CudaBlas::new(stream).map_err(|e| format!("cuBLAS: {e}"))?;
@@ -1387,8 +1389,9 @@ impl QSlot {
 // position at once (each action names its position and side, `owner`).
 //
 // An ensemble arm of several VPQ files: V is the sigmoid of the mean of the members' value
-// logits (as a value arm's ensemble); the policy logits are the first member's alone (the other
-// members run their trunk and value head only).
+// logits (as a value arm's ensemble), and each action's policy logit is the mean of the
+// members' policy logits (each member runs its trunk, value head and policy branch). One member
+// writes its logits straight into the answer, as before the ensemble's policy was averaged.
 
 /// Most positions in one `vp_batch` request.
 pub const VP_ITEMS: usize = 128;
@@ -1429,7 +1432,7 @@ pub struct VpDims {
 }
 
 /// A VPQ arm on the card: its members (each a `Net`, the trunk under "trunk.") and the policy
-/// branch's sizes (the first member's layers are the ones read).
+/// branch's sizes (every member's policy branch has the same sizes and properties).
 pub struct VpNet {
     pub members: Vec<Net>,
     d: VpDims,
@@ -1464,11 +1467,27 @@ impl VpNet {
                 if Slot::widths_of(m0) != Slot::widths_of(&net) || m0.dims.mon != net.dims.mon || m0.dims.side != net.dims.side {
                     return Err(format!("{}: a trunk of another shape than the arm's first", rnet.source));
                 }
+                // The policy logits are averaged over the members: each member's policy branch
+                // must read the same actions the same way (properties, widths, heads).
+                if m0.dims.md != net.dims.md || m0.dims.head_in != net.dims.head_in {
+                    return Err(format!("{}: a trunk of another shape than the arm's first", rnet.source));
+                }
+                let v = &rnet.header["vpq"];
+                if v["properties"].as_bool().unwrap_or(false) != properties {
+                    return Err(format!("{}: properties unlike the arm's first file's", rnet.source));
+                }
+                for key in ["act_dim", "policy_hidden", "heads", "features"] {
+                    if v[key].as_u64() != h["vpq"][key].as_u64() {
+                        return Err(format!("{}: vpq.{key} unlike the arm's first file's", rnet.source));
+                    }
+                }
+                if properties && rnet.tensors.get("move_props").map(|t| t.0[1]) != first.tensors.get("move_props").map(|t| t.0[1]) {
+                    return Err(format!("{}: move properties unlike the arm's first file's", rnet.source));
+                }
             }
             sha256.push(rnet.header["sha256"].as_str().unwrap_or("").to_string());
             members.push(net);
         }
-        let net = &members[0];
         let mut needed = vec![
             "attend.in_proj_weight", "attend.in_proj_bias", "attend.out_proj.weight", "attend.out_proj.bias",
             "attend_norm.weight", "attend_norm.bias", "context.0.weight", "context.0.bias", "context.1.weight",
@@ -1481,11 +1500,14 @@ impl VpNet {
         if properties {
             needed.push("move_props");
         }
-        for name in needed {
-            if !net.ptr.contains_key(name) {
-                return Err(format!("the VPQ .rnet has no tensor {name}"));
+        for (net, rnet) in members.iter().zip(rnets) {
+            for name in &needed {
+                if !net.ptr.contains_key(*name) {
+                    return Err(format!("{}: the VPQ .rnet has no tensor {name}", rnet.source));
+                }
             }
         }
+        let net = &members[0];
         let d = VpDims {
             act: num("act_dim")?,
             hidden: num("policy_hidden")?,
@@ -1625,6 +1647,9 @@ pub struct VpSlot {
     a0: CudaSlice<f32>,
     u: CudaSlice<f32>,
     ph: CudaSlice<f32>,
+    /// An ensemble arm's members' policy logits, VP_ACTS apart, before their mean (one element
+    /// when no arm has more than one member).
+    plogits: CudaSlice<f64>,
     /// (arm's address, positions bucket, actions bucket) -> its graph.
     graphs: HashMap<(usize, usize, usize), CudaGraph>,
     failed: std::collections::HashSet<(usize, usize, usize)>,
@@ -1676,6 +1701,9 @@ impl VpSlot {
             a0: buf(a * sizes.act)?,
             u: buf(a * sizes.act)?,
             ph: buf(a * sizes.hidden)?,
+            plogits: stream
+                .alloc_zeros::<f64>(if sizes.members > 1 { sizes.members * a } else { 1 })
+                .map_err(e)?,
             graphs: HashMap::new(),
             failed: Default::default(),
             _workspace: workspace,
@@ -1792,10 +1820,11 @@ impl VpSlot {
         Ok(())
     }
 
-    /// The policy branch of `net` (the first member, its trunk just run) on `rows` positions
-    /// and `acts` actions: each action's logit into the output after the V's (`out[rows + n]`).
-    fn policy(&self, k: &Kernels, vp: &VpNet, rows: usize, acts: usize) -> Result<(), String> {
-        let net = &vp.members[0];
+    /// The policy branch of member `j` (its trunk just run) on `rows` positions and `acts`
+    /// actions: each action's logit into the output after the V's (`out[rows + n]`) when the arm
+    /// has one member, else into member `j`'s row of `plogits` (`plogits[j * VP_ACTS + n]`).
+    fn policy(&self, k: &Kernels, vp: &VpNet, j: usize, rows: usize, acts: usize) -> Result<(), String> {
+        let net = &vp.members[j];
         let (d, q) = (&net.dims, &vp.d);
         let g = self.geom;
         let s = &self.stream;
@@ -1866,7 +1895,11 @@ impl VpSlot {
             unsafe { l.launch(cfg((acts * q.hidden).div_ceil(256).max(1), 256)) }.map_err(|e| e.to_string())?;
         }
         {
-            let out = self.p(&self.out_dev) + (rows * 8) as u64;
+            let out = if vp.members.len() == 1 {
+                self.p(&self.out_dev) + (rows * 8) as u64
+            } else {
+                self.p(&self.plogits) + (j * VP_ACTS * 8) as u64
+            };
             let (hd, w, b) = (i(q.hidden), net.raw("policy_head.2.weight"), net.raw("policy_head.2.bias"));
             let mut l = s.launch_builder(&k.row_logit);
             l.arg(&ph).arg(&hd).arg(&w).arg(&b).arg(&out);
@@ -1875,13 +1908,19 @@ impl VpSlot {
         Ok(())
     }
 
-    /// Every member's trunk, the first's policy, and the V's: the whole answer on the card.
+    /// Every member's trunk and policy, the policy logits' mean and the V's: the whole answer
+    /// on the card.
     fn compute(&self, k: &Kernels, vp: &VpNet, rows: usize, acts: usize) -> Result<(), String> {
         for (j, net) in vp.members.iter().enumerate() {
             self.trunk(k, net, rows, j)?;
-            if j == 0 {
-                self.policy(k, vp, rows, acts)?;
-            }
+            self.policy(k, vp, j, rows, acts)?;
+        }
+        if vp.members.len() > 1 {
+            let (na, m, stride) = (acts as i32, vp.members.len() as i32, VP_ACTS as i32);
+            let (stack, out) = (self.p(&self.plogits), self.p(&self.out_dev) + (rows * 8) as u64);
+            let mut l = self.stream.launch_builder(&k.logit_mean);
+            l.arg(&na).arg(&m).arg(&stride).arg(&stack).arg(&out);
+            unsafe { l.launch(cfg(acts.div_ceil(256).max(1), 256)) }.map_err(|e| e.to_string())?;
         }
         let (r, n) = (rows as i32, vp.members.len() as i32);
         let (logits, out) = (self.p(&self.vlogits), self.p(&self.out_dev));

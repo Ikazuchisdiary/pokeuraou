@@ -1163,7 +1163,7 @@ pub fn main(args: &[String]) {
     }
     for arm in &server.vp_arms {
         eprintln!(
-            "  VPQ arm {}: {} ({}; V the members' mean logit, the policy the first member's){}",
+            "  VPQ arm {}: {} ({}; V and every action's policy logit the members' mean logits){}",
             arm.name,
             arm.files.join(", "),
             if arm.net.properties { "properties" } else { "no properties" },
