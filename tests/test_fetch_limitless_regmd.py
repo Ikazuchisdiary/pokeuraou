@@ -7,7 +7,9 @@ rules. They are not real teams and never reach a pool file.
 
 from __future__ import annotations
 
+import argparse
 from collections import Counter
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -291,6 +293,67 @@ def test_select_falls_back_to_the_next_sheet_of_a_refused_group() -> None:
     kept, refused = tool.select(groups, 5, build)
     assert [k["id"] for k in kept] == ["next"] and refused == Counter({"excluded move: sleeptalk": 1})
     assert kept[0]["source"]["groupEntries"] == 2
+
+
+def _group(rank: int, species: list[str]) -> dict[str, Any]:
+    sheet = SimpleNamespace(
+        cut=False,
+        wins=0,
+        losses=0,
+        ties=0,
+        placing=rank,
+        date="2026-12-04",
+        player=f"g{rank}",
+        species=species,
+    )
+    return {"species": frozenset(species), "cut": 0, "entries": 1, "wins": 0, "losses": 0, "sheets": [sheet]}
+
+
+def test_min_pair_promotes_the_best_real_groups_below_the_cut() -> None:
+    plain = ["garchomp", "incineroar", "rillaboom", "heatran", "charizard", "whimsicott"]
+    pair = ["dondozo", "tatsugiri", "garchomp", "incineroar", "heatran", "rillaboom"]
+    droopy = ["dondozo", "tatsugiridroopy", "garchomp", "incineroar", "heatran", "sinistcha"]
+    groups = [
+        _group(0, pair),
+        _group(1, plain),
+        _group(2, plain[:5] + ["kingambit"]),
+        _group(3, plain[:5] + ["amoonguss"]),
+        _group(4, pair[:5] + ["whimsicott"]),  # every sheet refused: skipped
+        _group(5, droopy),  # a forme counts as its base species
+        _group(6, pair[:5] + ["kingambit"]),
+        _group(7, plain[:5] + ["pelipper"]),  # below the cut, no pair: never built
+    ]
+    calls: list[str] = []
+
+    def build(sheet: Any) -> Any:  # noqa: ANN401
+        calls.append(sheet.player)
+        if sheet.player == "g4":
+            return "excluded move: sleeptalk"
+        return {"id": sheet.player, "team": [{"species": s} for s in sheet.species], "source": {}}
+
+    want = tool.parse_min_pair("Dondozo+Tatsugiri=3")
+    assert want == ("dondozo", "tatsugiri", 3)
+    base = {sid: tool.to_id(sp.base_species) for sid, sp in MD.species.items()}
+    kept, evals, refused = tool.select_pools(
+        groups,
+        4,
+        build,
+        min_pairs=[want],
+        eval_size=2,
+        eval_min_pairs=[("dondozo", "tatsugiri", 2)],
+        base=base,
+    )
+    # g3 and g2 (the lowest-ranked teams without the pair) give way to g5 and g6, in rank order.
+    assert [k["id"] for k in kept] == ["g0", "g1", "g5", "g6"]
+    promoted = [k["source"].get("promotedForPair") for k in kept]
+    assert promoted == [None, None, "dondozo+tatsugiri", "dondozo+tatsugiri"]
+    assert refused == Counter({"excluded move: sleeptalk": 1}) and "g7" not in calls
+    # The eval pool takes the pool's next pair team first: it stays inside the pool.
+    assert [k["id"] for k in evals] == ["g0", "g5"]
+    # No minimum: the plain cut, unchanged.
+    assert [k["id"] for k in tool.select(groups, 4, build)[0]] == ["g0", "g1", "g2", "g3"]
+    with pytest.raises(argparse.ArgumentTypeError):
+        tool.parse_min_pair("dondozo=8")
 
 
 def test_offline_cache_reads_what_is_cached_and_refuses_the_rest(tmp_path: Any, monkeypatch: Any) -> None:  # noqa: ANN401

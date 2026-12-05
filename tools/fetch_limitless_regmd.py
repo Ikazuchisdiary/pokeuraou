@@ -27,6 +27,13 @@ turns those sheets into a pool file the generation and match tools read
   with `EngineRefused` (Sleep Talk's ``sleepUsable`` at the time of writing): a sheet with
   one is refused with that reason and its group falls back to the next sheet, so the pool
   stays playable end to end. The pool file lists what was excluded.
+* **Pairs kept at their real share.** Six-species deduplication counts a popular core once
+  per distinct team, so a core whose players vary the other four (Dondozo + Tatsugiri:
+  106 of 1,561 sheets on 2026-12-06) lands far below its share of the sheets.
+  ``--min-pair dondozo+tatsugiri=8`` (repeatable; ``--eval-min-pair`` for the eval pool)
+  moves the best-ranked real groups holding both species from below the cut into the
+  pool, replacing its lowest-ranked teams that hold no requested pair. Nothing is made up:
+  a promoted team is a real sheet like any other, marked ``source.promotedForPair``.
 * **Mega abilities.** A sheet that records the mega forme's ability is normalised to the
   species' commonest pre-mega ability among the sheets (else its first ability), and the
   team says so.
@@ -517,24 +524,130 @@ def showdown_problems(oracle: Any, entry: dict[str, Any], format_id: str) -> lis
     return list(oracle.validate_team(format_id, team) or [])
 
 
+#: ``(species a, species b, minimum count)``; the species are ids or base-species ids.
+MinPair = tuple[str, str, int]
+
+
+def parse_min_pair(text: str) -> MinPair:
+    """``dondozo+tatsugiri=8`` -> ``("dondozo", "tatsugiri", 8)``."""
+    pair, sep, count = text.partition("=")
+    a, plus, b = pair.partition("+")
+    if not (sep and plus and a.strip() and b.strip() and count.strip().isdigit()):
+        raise argparse.ArgumentTypeError(f"expected speciesA+speciesB=N, got {text!r}")
+    return to_id(a), to_id(b), int(count)
+
+
+def has_pair(species: Iterable[str], pair: MinPair, base: dict[str, str]) -> bool:
+    """Whether a six holds both species of ``pair``, a forme matching its base species."""
+    names = {n for sid in species for n in (sid, base.get(sid, sid))}
+    return pair[0] in names and pair[1] in names
+
+
+def entry_species(entry: dict[str, Any]) -> frozenset[str]:
+    return frozenset(to_id(m["species"]) for m in entry["team"])
+
+
+def promote_pairs(
+    kept: list[dict[str, Any]],
+    candidates: Iterable[tuple[frozenset[str], Any]],
+    min_pairs: Iterable[MinPair],
+    base: dict[str, str],
+) -> list[dict[str, Any]]:
+    """``kept`` with each pair raised to its minimum count.
+
+    ``candidates`` are the groups below the cut in rank order, as ``(six species,
+    thunk)``; a thunk builds the group's entry or returns None when every sheet is refused,
+    and only a group holding a short pair is built. Each promoted entry replaces the
+    lowest-ranked kept team holding no requested pair and joins the bottom, in rank order;
+    when none is left to replace, promotion stops.
+    """
+    pairs = list(min_pairs)
+    out = list(kept)
+    candidates = list(candidates)
+
+    def protected(entry: dict[str, Any]) -> bool:
+        return any(has_pair(entry_species(entry), p, base) for p in pairs)
+
+    for pair in pairs:
+        need = pair[2] - sum(1 for e in out if has_pair(entry_species(e), pair, base))
+        taken = {entry_species(e) for e in out}
+        for species, thunk in candidates:
+            if need <= 0:
+                break
+            if species in taken or not has_pair(species, pair, base):
+                continue
+            victim = next((i for i in range(len(out) - 1, -1, -1) if not protected(out[i])), None)
+            if victim is None:
+                break
+            got = thunk()
+            if got is None:
+                continue
+            del out[victim]
+            got["source"]["promotedForPair"] = f"{pair[0]}+{pair[1]}"
+            out.append(got)
+            taken.add(species)
+            need -= 1
+    return out
+
+
+def _take(g: dict[str, Any], build: Any, refused: Counter[str]) -> dict[str, Any] | None:  # noqa: ANN401
+    for sheet in ranked_sheets(g):
+        got = build(sheet)
+        if isinstance(got, str):
+            refused[got] += 1
+            continue
+        got["source"].update(
+            groupCut=g["cut"], groupEntries=g["entries"], groupWins=g["wins"], groupLosses=g["losses"]
+        )
+        return got
+    return None
+
+
+def select_pools(
+    groups: list[dict[str, Any]],
+    reps: int,
+    build: Any,  # noqa: ANN401
+    *,
+    min_pairs: Iterable[MinPair] = (),
+    eval_size: int = 0,
+    eval_min_pairs: Iterable[MinPair] = (),
+    base: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Counter[str]]:
+    """The pool, the eval pool (empty when ``eval_size`` is 0) and the refusal counts.
+
+    The pool is the first ``reps`` groups whose best valid sheet builds, then
+    `promote_pairs`. The eval pool is the pool's first ``eval_size`` teams, raised to
+    ``eval_min_pairs`` from the rest of the pool and then the groups below it.
+    """
+    base = base or {}
+    refused: Counter[str] = Counter()
+    built: dict[int, dict[str, Any] | None] = {}
+
+    def take(i: int) -> dict[str, Any] | None:
+        if i not in built:
+            built[i] = _take(groups[i], build, refused)
+        return built[i]
+
+    head: list[dict[str, Any]] = []
+    i = 0
+    while len(head) < reps and i < len(groups):
+        got = take(i)
+        i += 1
+        if got is not None:
+            head.append(got)
+    below = [(frozenset(groups[j]["species"]), lambda j=j: take(j)) for j in range(i, len(groups))]
+    kept = promote_pairs(head, below, min_pairs, base)
+    evals: list[dict[str, Any]] = []
+    if eval_size > 0:
+        rest = [(entry_species(e), lambda e=e: e) for e in kept[eval_size:]]
+        evals = promote_pairs(kept[:eval_size], rest + below, eval_min_pairs, base)
+    return kept, evals, refused
+
+
 def select(groups: list[dict[str, Any]], reps: int, build: Any) -> tuple[list[dict[str, Any]], Counter[str]]:  # noqa: ANN401
     """The first ``reps`` groups whose best valid sheet builds; ``build(sheet)`` returns an
     entry or a refusal string. A refused sheet falls back to the group's next sheet."""
-    kept: list[dict[str, Any]] = []
-    refused: Counter[str] = Counter()
-    for g in groups:
-        if len(kept) >= reps:
-            break
-        for sheet in ranked_sheets(g):
-            got = build(sheet)
-            if isinstance(got, str):
-                refused[got] += 1
-                continue
-            got["source"].update(
-                groupCut=g["cut"], groupEntries=g["entries"], groupWins=g["wins"], groupLosses=g["losses"]
-            )
-            kept.append(got)
-            break
+    kept, _, refused = select_pools(groups, reps, build)
     return kept, refused
 
 
@@ -572,6 +685,7 @@ def pool_file(
     name: str,
     stats: dict[str, Any],
     tournaments: list[dict[str, Any]],
+    min_pairs: list[str] | None = None,
 ) -> dict[str, Any]:
     dump = reg.source if getattr(reg, "source", None) else None
     dump_bytes = Path(dump).read_bytes() if dump else b""
@@ -599,6 +713,7 @@ def pool_file(
             ],
         },
         "excludedMoves": stats.get("excludeMoves", []),
+        "minPairs": min_pairs or [],
         "stats": stats["pool"],
         "teams": kept,
     }
@@ -638,6 +753,22 @@ def main() -> int:
         nargs="*",
         default=[],
         help="refuse sheets carrying these move ids (moves the engine refuses)",
+    )
+    ap.add_argument(
+        "--min-pair",
+        action="append",
+        type=parse_min_pair,
+        default=[],
+        metavar="A+B=N",
+        help="keep at least N pool teams holding both species (repeatable; real groups below the cut)",
+    )
+    ap.add_argument(
+        "--eval-min-pair",
+        action="append",
+        type=parse_min_pair,
+        default=[],
+        metavar="A+B=N",
+        help="--min-pair for the eval pool",
     )
     ap.add_argument(
         "--no-showdown-validate",
@@ -735,19 +866,54 @@ def main() -> int:
                 return f"showdown: {problems[0][:100]}"
         return entry
 
+    base = {sid: to_id(sp.base_species) for sid, sp in reg.species.items()}
+    known = set(base) | set(base.values())
+    for a, b, _ in args.min_pair + args.eval_min_pair:
+        for sid in (a, b):
+            if sid not in known:
+                ap.error(f"--min-pair: unknown species {sid!r}")
     try:
-        kept, refused = select(groups, args.reps, build)
-        evals: list[dict[str, Any]] = []
-        if len(groups) > args.reps and args.eval_size > 0:
-            evals = kept[: args.eval_size]
+        kept, evals, refused = select_pools(
+            groups,
+            args.reps,
+            build,
+            min_pairs=args.min_pair,
+            eval_size=args.eval_size if len(groups) > args.reps else 0,
+            eval_min_pairs=args.eval_min_pair,
+            base=base,
+        )
     finally:
         if oracle is not None:
             oracle.close()
     if refused:
         print(f"refused sheets (fell back to the group's next): {dict(refused.most_common())}")
 
+    def pair_text(pairs: list[MinPair]) -> list[str]:
+        return [f"{a}+{b}={n}" for a, b, n in pairs]
+
+    pair_share: dict[str, dict[str, Any]] = {}
+    for a, b, n in args.min_pair + args.eval_min_pair:
+        pair = (a, b, n)
+        key = f"{a}+{b}"
+        if key in pair_share:
+            continue
+        pair_share[key] = {
+            "sheets": sum(1 for sh in sheets if has_pair(sh.species, pair, base)),
+            "groups": sum(1 for g in groups if has_pair(g["species"], pair, base)),
+            "pool": sum(1 for e in kept if has_pair(entry_species(e), pair, base)),
+            "eval": sum(1 for e in evals if has_pair(entry_species(e), pair, base)),
+        }
+        got = pair_share[key]
+        print(
+            f"pair {key}: {got['sheets']}/{len(sheets)} sheets, {got['groups']}/{len(groups)} groups, "
+            f"pool {got['pool']}/{len(kept)}, eval {got['eval']}/{len(evals)}"
+        )
+
     stats = summarise(sheets, kept, reg)
     stats.update(
+        minPairs=pair_text(args.min_pair),
+        evalMinPairs=pair_text(args.eval_min_pair),
+        pairShare=pair_share,
         excludeMoves=sorted(excluded),
         tournaments=len(used),
         entries=tally.entries,
@@ -769,6 +935,7 @@ def main() -> int:
             f"Reg M-D Limitless: top {len(kept)} of {len(groups)} six-species groups",
             stats,
             used,
+            pair_text(args.min_pair),
         ),
     )
     print(f"-> {out} ({len(kept)} teams)")
@@ -776,7 +943,13 @@ def main() -> int:
         write_json(
             eval_out,
             pool_file(
-                evals, reg, eval_out.stem, f"Reg M-D Limitless eval: top {len(evals)} groups", stats, used
+                evals,
+                reg,
+                eval_out.stem,
+                f"Reg M-D Limitless eval: top {len(evals)} groups",
+                stats,
+                used,
+                pair_text(args.eval_min_pair),
             ),
         )
         print(f"-> {eval_out} ({len(evals)} teams)")

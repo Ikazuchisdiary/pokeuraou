@@ -2939,7 +2939,7 @@ fn after_hit(
         let _ = raise_force_switch(turn, (action.side, action.slot), target);
     }
 
-    on_being_hit(turn, mv, target, action.side, type_mod)?;
+    on_being_hit(turn, mv, target, action.side, type_mod, hit_type)?;
     lay_hazard_after_hit(turn, action, mv, dealt > 0);
     Ok(())
 }
@@ -3123,12 +3123,18 @@ fn spread_secondaries<'a>(
 /// The attacker's side, or its foe's for a partner's hit: the side across from Glimmora
 /// either way, so the attacker's side is not read. `onDamagingHit` runs before the faint is
 /// processed, so a Glimmora knocked out by the hit lays them too.
+///
+/// The type-gated ones read `move.type`, the active move's after `ModifyType` -- Liquid
+/// Voice's Hyper Voice and Weather Ball in the rain are Water to Water Compaction -- so they
+/// take `hit_type`, not the declared `mv.mtype`. Weak Armor is
+/// `if (move.category === 'Physical')` (data/abilities.ts at Showdown 7aa073fb2).
 fn on_being_hit(
     turn: &mut Turn,
     mv: &Move,
     target: Slot,
     _attacker_side: usize,
     type_mod: i64,
+    hit_type: &str,
 ) -> Result<(), String> {
     let (ability, fainted) = match turn.mon_at(target.0, target.1) {
         None => return Ok(()),
@@ -3151,7 +3157,7 @@ fn on_being_hit(
     }
     let entry: Option<(&[(&str, i64)], &[&str])> = match ability.as_str() {
         "stamina" => Some((&[("def", 1)], &[])),
-        "weakarmor" => Some((&[("def", -1), ("spe", 2)], &[])),
+        "weakarmor" if mv.category == "Physical" => Some((&[("def", -1), ("spe", 2)], &[])),
         "justified" => Some((&[("atk", 1)], &["Dark"])),
         "rattled" => Some((&[("spe", 1)], &["Bug", "Dark", "Ghost"])),
         "steamengine" => Some((&[("spe", 6)], &["Fire", "Water"])),
@@ -3159,7 +3165,7 @@ fn on_being_hit(
         _ => None,
     };
     if let Some((boosts, types)) = entry {
-        if types.is_empty() || types.contains(&mv.mtype.as_str()) {
+        if types.is_empty() || types.contains(&hit_type) {
             turn.apply_boosts(target.0, target.1, boosts, false, ability.as_str());
         }
     }
@@ -4538,6 +4544,16 @@ fn immune_to_move(
     if good_as_gold_blocks(turn, action, mv, target) {
         return Some("goodasgold".into());
     }
+    // Oblivious's `onTryHit` answers Attract, Captivate and Taunt with `-immune` and
+    // `return null` (data/abilities.ts at Showdown 7aa073fb2) -- `breakable`, so a
+    // Mold Breaker's Taunt passes unless the holder has an Ability Shield. Only Taunt here:
+    // the engine does not model Attract's volatile and refuses that move when it lands.
+    if mv.id == "taunt"
+        && defender.ability == "oblivious"
+        && !ability_broken_by(turn, defender, Some((action.side, action.slot)))
+    {
+        return Some("oblivious".into());
+    }
     // Trick and Switcheroo: `onTryImmunity(target) { return !target.hasAbility('stickyhold'); }`
     // (data/moves.ts, IKA-208).
     if matches!(mv.id.as_str(), "trick" | "switcheroo") && defender.ability == "stickyhold" {
@@ -5035,6 +5051,16 @@ fn apply_status_move(
             turn.add_volatile(target.0, target.1, &vid, duration);
             if vid == "taunt" && !already {
                 taunt_lasts_longer(turn, target.0, target.1);
+            }
+            // A Mold Breaker's Taunt landed on Oblivious: its `onUpdate` takes it off at the
+            // `eachEvent('Update')` that ends the action, once `clearActiveMove` has lifted
+            // the suppression (sim/battle.ts `runAction`).
+            if vid == "taunt" {
+                if let Some(mon) = turn.mon_at_mut(target.0, target.1) {
+                    if mon.ability == "oblivious" {
+                        mon.volatiles.retain(|v| v.id.as_str() != "taunt");
+                    }
+                }
             }
             // No Retreat traps through its condition's `onStart`:
             // `if (!pokemon.addVolatile('trapped')) return;` (data/mods/champions/moves.ts at
