@@ -113,6 +113,7 @@ class VpServer:
         tmp_path: Path,
         env: dict[str, str] | None = None,
         arms: dict[str, list[Path]] | None = None,
+        regulation: str = FORMAT_ID,
     ) -> None:
         exe = engine_client.binary_path()
         assert exe.exists(), f"{exe} is not built: cd rust && cargo build --release"
@@ -121,7 +122,7 @@ class VpServer:
             str(exe),
             "inference-server",
             "--regulation",
-            str(regulation_dir() / f"{FORMAT_ID}.json"),
+            str(regulation_dir() / f"{regulation}.json"),
             "--dll-dir",
             str(dlls),
             "--slots",
@@ -518,3 +519,37 @@ def test_a_head_of_one_layer_stops_the_server(large_served, tmp_path):
     done = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)  # noqa: S603
     assert done.returncode != 0 and done.stdout.strip() == "", (done.returncode, done.stdout)
     assert "head_layers 1" in done.stderr, done.stderr[-2000:]
+
+
+def test_an_mc_vpq_grown_onto_md_is_served_as_torch_answers(reg, encoder, tmp_path):
+    """An M-C file loaded for Reg M-D (`vpq.load_vpq(encoder=...)`: grown tables, M-D's move
+    properties) and exported for it (`rustnet.ensure_exported_vpq`) is served by an M-D server
+    as torch answers it, on M-D roster positions and on one with Heatran (an M-D-only id, a
+    zero row) in it. Control: the M-D-only id moves the answer."""
+    from pokeuraou.regulation import load_regulation
+    from pokeuraou.rustnet import ensure_exported_vpq
+
+    md = load_regulation("gen9championsvgc2026regmd")
+    register_mega_stones(md)
+    md_encoder = Encoder(md)
+    vpq.save_vpq(tmp_path / "mc.pt", _net(encoder, reg, True, 31), encoder)
+    grown = vpq.load_vpq(tmp_path / "mc.pt", encoder=md_encoder)
+    rnet = ensure_exported_vpq(tmp_path / "mc.pt", tmp_path / "rnet", md_encoder)
+    arrays = []
+    for pos in _positions(md, 8):
+        pools = (qhead.legal_pool(md, pos, 0), qhead.legal_pool(md, pos, 1))
+        arrays.append(qrank._pool_arrays(md, md_encoder, pos, pools, True))  # noqa: SLF001
+    edited = {k: v.copy() for k, v in arrays[0].items()}
+    edited["species"][0, 0, 0] = md_encoder.vocab.species["heatran"]
+    arrays.append(edited)
+    server = VpServer({"vp": [rnet]}, tmp_path, regulation="gen9championsvgc2026regmd")
+    try:
+        with contextlib.closing(vpq.RemoteVP(server.address, "vp", md_encoder)) as remote:
+            got = remote.outputs(arrays)
+    finally:
+        server.close()
+    want = _torch_vp(grown, arrays)
+    worst, mean, count = _compare(got, want)
+    print(f"M-C grown onto M-D: max |rust - torch| {worst:.3e}, mean {mean:.3e} over {count} numbers")
+    assert worst < TOLERANCE, worst
+    assert abs(want[-1][0] - want[0][0]) > 1e-6, "the M-D-only id changed nothing"
