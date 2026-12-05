@@ -95,6 +95,7 @@ pub fn ability_is_inert(id: &str) -> bool {
             | "terashell"
             | "terashift"
             | "toxicchain"
+            | "unaware"
             | "unseenfist"
             | "victorystar"
             | "wanderingspirit"

@@ -1314,7 +1314,6 @@ fn check_position_supported(
                     | "battlebond"
                     | "costar"
                     | "download"
-                    | "unaware"
             ) {
                 return Err(format!("ability: {}", mon.ability));
             }

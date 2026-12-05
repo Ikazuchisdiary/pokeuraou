@@ -44,13 +44,13 @@ MINE = [
     ("incineroar", "Careful", {"hp": 32, "def": 20, "spd": 14},
      ["fakeout", "flareblitz", "knockoff", "partingshot"], "sitrusberry"),
     ("rillaboom", "Adamant", {"hp": 32, "atk": 32, "spe": 2},
-     ["grassyglide", "woodhammer", "fakeout", "uturn"], "assaultvest"),
+     ["grassyglide", "woodhammer", "fakeout", "uturn"], "miracleseed"),
     ("milotic", "Bold", {"hp": 32, "def": 32, "spd": 2}, ["scald", "icebeam", "recover", "protect"],
      "leftovers"),
     ("sneasler", "Jolly", {"hp": 2, "atk": 32, "spe": 32}, ["closecombat", "direclaw", "protect", "fakeout"],
      "focussash"),
     ("gholdengo", "Modest", {"hp": 32, "spa": 32, "spe": 2}, ["makeitrain", "shadowball", "protect", "trick"],
-     "choicespecs"),
+     "metalcoat"),
 ]
 OPP = ["tyranitar", "salamence", "talonflame", "ninetales", "kingambit", "sylveon"]
 OTHER_ITEMS = ["sitrusberry", "focussash", "lumberry", "scopelens", "mentalherb"]

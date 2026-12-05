@@ -106,7 +106,6 @@ ACKNOWLEDGED: dict[str, str] = {
             "battlebond",
             "costar",
             "download",
-            "unaware",
             "choiceband",
             "choicespecs",
             "assaultvest",
