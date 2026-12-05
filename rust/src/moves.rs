@@ -3158,17 +3158,20 @@ fn on_being_hit(
     // whose `boosts` are +2 Atk and +2 SpA. Per hit, so a multi-hit move spends it on the
     // first super-effective one; Sheer Force does not touch `DamagingHit`; a Substitute's
     // hit never reaches here, and a fainted holder cannot `useItem`.
-    let fixed = mv.raw.get("damage").is_some_and(|v| !v.is_null())
-        || mv
-            .raw
-            .get("customHooks")
-            .and_then(Value::as_array)
-            .is_some_and(|hooks| hooks.iter().any(|h| h.as_str() == Some("damageCallback")));
-    let policy = matches!(turn.mon_at(target.0, target.1), Some(m)
-        if !m.fainted && m.hp > 0 && is(m.item, "weaknesspolicy"));
-    if policy && type_mod > 0 && !fixed {
-        turn.apply_boosts(target.0, target.1, &[("atk", 2), ("spa", 2)], false, "weaknesspolicy");
-        turn.consume_item(target.0, target.1, "weaknesspolicy");
+    let policy = type_mod > 0
+        && matches!(turn.mon_at(target.0, target.1), Some(m)
+            if !m.fainted && m.hp > 0 && is(m.item, "weaknesspolicy"));
+    if policy {
+        let fixed = mv.raw.get("damage").is_some_and(|v| !v.is_null())
+            || mv
+                .raw
+                .get("customHooks")
+                .and_then(Value::as_array)
+                .is_some_and(|hooks| hooks.iter().any(|h| h.as_str() == Some("damageCallback")));
+        if !fixed {
+            turn.apply_boosts(target.0, target.1, &[("atk", 2), ("spa", 2)], false, "weaknesspolicy");
+            turn.consume_item(target.0, target.1, "weaknesspolicy");
+        }
     }
     // Cursed Body stays on this list even though the Disable is branched: Python reports
     // it here regardless, and the report is part of what a turn returns.
