@@ -17,6 +17,11 @@ the same 1,200 battles reach 14.6%, three times the sample for the same wall clo
     uv run python tools/diff_turn.py --battles 40 --roll 8
     uv run python tools/diff_turn.py --battles 400 --self-switch 0.8
     uv run python tools/diff_turn.py --battles 400 --exes old=C:/tmp/old.exe,new
+    uv run python tools/diff_turn.py --battles 60 --pool regmd-limitless
+
+``--pool`` draws both sixes from a pool file (`pokeuraou.pool`, two independent uniform
+draws per battle) instead of sampling usage, and plays the pool's regulation: real
+tournament teams where the usage sampler only knows the marginals.
 
 Until IKA-212 a Python column (Python's resolver) ran beside the port's; it went with the
 resolver. A mid-turn replacement is drawn from the port's own pause (`answer_port_pauses`),
@@ -1002,12 +1007,19 @@ def run(
     quiet: bool = True,
     self_switch: float = 0.0,
     exes: list[tuple[str, Path]] | None = None,
+    pool: str | None = None,
 ) -> Report:
-    reg = load_regulation(FORMAT_ID)
-    chaos = find_cached_chaos(FORMAT_ID)
-    if chaos is None:
-        raise SystemExit("no cached usage stats; run tools/fetch_priors.py first")
-    prior = hash_free_prior(reg, load_chaos(chaos, reg))
+    from pokeuraou.pool import load_pool
+
+    teams_from = load_pool(pool) if pool else None
+    format_id = teams_from.reg.meta.format_id if teams_from else FORMAT_ID
+    reg = teams_from.reg if teams_from else load_regulation(FORMAT_ID)
+    prior = None
+    if teams_from is None:
+        chaos = find_cached_chaos(FORMAT_ID)
+        if chaos is None:
+            raise SystemExit("no cached usage stats; run tools/fetch_priors.py first")
+        prior = hash_free_prior(reg, load_chaos(chaos, reg))
     register_mega_stones(reg)
     rng = np.random.default_rng(seed)
     py_rng = random.Random(seed)
@@ -1026,12 +1038,17 @@ def run(
     with Oracle() as oracle:
         for battle in range(battles):
             report.where = f"seed {seed} battle {battle}"
-            teams = [
-                [TeamSet.from_json(s.to_team_set_json(reg)) for s in sample_team(rng, reg, prior)]
-                for _ in range(2)
-            ]
+            drawn = (
+                [teams_from.teams[int(rng.integers(len(teams_from)))].sets for _ in range(2)]
+                if teams_from
+                else [sample_team(rng, reg, prior) for _ in range(2)]
+            )
+            if teams_from and not quiet:
+                print(f"{report.where}: " + " vs ".join(
+                    "/".join(s.species for s in side) for side in drawn))
+            teams = [[TeamSet.from_json(s.to_team_set_json(reg)) for s in side] for side in drawn]
             handle = oracle.create(
-                FORMAT_ID,
+                format_id,
                 teams[0],
                 teams[1],
                 seed=tuple(int(rng.integers(1, 60000)) for _ in range(4)),  # type: ignore[arg-type]
@@ -1110,6 +1127,11 @@ def main() -> None:
         help="several port columns in one run: `old=C:/tmp/old.exe,new` (a bare `new` is "
         "this tree's rust/target/release; POKEURAOU_RUST_NODE_BIN names the default one)",
     )
+    ap.add_argument(
+        "--pool",
+        help="draw both teams from this pool (a name under data/pool or a path) and play "
+        "its regulation, instead of sampling the M-C usage stats",
+    )
     args = ap.parse_args()
     # No PYTHONHASHSEED is needed: the hash-ordered ability tables that made the same seed
     # play other turns (IKA-207) are put in the dex's order by `hash_free_prior` (IKA-218).
@@ -1121,6 +1143,7 @@ def main() -> None:
         quiet=False,
         self_switch=args.self_switch,
         exes=parse_exes(args.exes) if args.exes else None,
+        pool=args.pool,
     )
     if args.port_json and report.ports:
         import json
