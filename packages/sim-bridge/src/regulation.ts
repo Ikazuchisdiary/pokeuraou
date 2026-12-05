@@ -514,24 +514,48 @@ export function buildRegulationConfig(formatId: string, showdownCommit: string):
 	// ---- species ---------------------------------------------------------------
 	// teamLegal = can be put on a team sheet. Mega formes are not team-legal but are
 	// reachable in battle, so they are included with teamLegal: false.
-	const teamLegalIds = new Set<string>();
-	const reachable = new Map<string, Species>();
+	//
+	// Legality is the format's banlist (`ruleTable`) as well as `isNonstandard`: the champions
+	// mod carries every Reg M-D Pokemon and item as standard, and Reg M-C leaves Heatran,
+	// Latios, Choice Band and the rest out by banning them in config/formats.ts. A banned
+	// species or item is not in the dump at all -- it cannot reach a battle in this format.
+	const itemLegal = (item: { exists: boolean; isNonstandard: unknown; id: string }) =>
+		item.exists && !item.isNonstandard && !ruleTable.isBanned(`item:${item.id}`);
 
+	const teamLegalIds = new Set<string>();
+	const candidates: Species[] = [];
 	for (const s of dex.species.all()) {
 		if (!s.exists || s.num <= 0 || s.isNonstandard) continue;
-		if (!s.isMega && !s.battleOnly && !ruleTable.isBannedSpecies(s)) teamLegalIds.add(s.id);
+		if (s.isMega || s.battleOnly) {
+			candidates.push(s);
+			continue;
+		}
+		if (ruleTable.isBannedSpecies(s)) continue;
+		teamLegalIds.add(s.id);
+	}
+
+	const reachable = new Map<string, Species>();
+	for (const id of teamLegalIds) reachable.set(id, dex.species.get(id));
+	// A battle-only forme stays in the dump unless every forme it changes from is standard
+	// and banned. The dump has always carried battle-only formes whose base is merely absent
+	// (Ogerpon's Tera formes, Cramorant's), and `isBannedSpecies` answers true for those too.
+	for (const s of candidates) {
+		if (s.isMega) continue;
+		const from = (Array.isArray(s.battleOnly) ? s.battleOnly : [s.battleOnly])
+			.map(n => dex.species.get(n as string));
+		if (from.every(b => b.exists && !b.isNonstandard && ruleTable.isBannedSpecies(b))) continue;
 		reachable.set(s.id, s);
 	}
 
-	// Pull in every mega forme reachable from a legal stone.
+	// Pull in every mega forme reachable from a legal stone held by a legal species.
 	const megaMap: Record<string, Record<string, string>> = {};
 	for (const item of dex.items.all()) {
-		if (!item.exists || item.isNonstandard || !item.megaStone) continue;
+		if (!item.megaStone || !itemLegal(item)) continue;
 		const entry: Record<string, string> = {};
 		for (const [fromName, toName] of Object.entries(item.megaStone)) {
 			const from = dex.species.get(fromName);
 			const to = dex.species.get(toName);
-			if (!from.exists || !to.exists) continue;
+			if (!from.exists || !to.exists || !teamLegalIds.has(from.id)) continue;
 			entry[from.id] = to.id;
 			reachable.set(to.id, to);
 		}
@@ -619,7 +643,7 @@ export function buildRegulationConfig(formatId: string, showdownCommit: string):
 	// ---- items -----------------------------------------------------------------
 	const items: ItemEntry[] = [];
 	for (const it of dex.items.all()) {
-		if (!it.exists || it.isNonstandard) continue;
+		if (!itemLegal(it)) continue;
 		const hooks = codeHooks(it as unknown as object);
 		items.push({
 			id: it.id,
@@ -640,8 +664,15 @@ export function buildRegulationConfig(formatId: string, showdownCommit: string):
 
 	// ---- abilities -------------------------------------------------------------
 	const abilities: AbilityEntry[] = [];
+	// An ability a reachable forme has is in the dump even when the dex calls it nonstandard:
+	// Mega Tatsugiri's Special Order is still flagged "Future" while the forme is legal in
+	// Reg M-D, and dropping it left a legal Pokemon with an ability the dump did not know.
+	const reachableAbilities = new Set(
+		species.flatMap(s => s.abilities.map(name => dex.abilities.get(name).id))
+	);
 	for (const ab of dex.abilities.all()) {
-		if (!ab.exists || ab.isNonstandard) continue;
+		if (!ab.exists) continue;
+		if (ab.isNonstandard && !reachableAbilities.has(ab.id)) continue;
 		const hooks = codeHooks(ab as unknown as object);
 		abilities.push({
 			id: ab.id,

@@ -711,7 +711,8 @@
     "wonderguard",
     "wonderskin",
     "zenmode",
-    "zerotohero"
+    "zerotohero",
+    "auraguard"
   ],
   "items": [
     "abomasite",
@@ -1396,6 +1397,16 @@
     "zapcannon",
     "zenheadbutt",
     "zingzap",
-    "meteorassault"
+    "meteorassault",
+    "conversion",
+    "conversion2",
+    "crushgrip",
+    "doodle",
+    "dragonenergy",
+    "lusterpurge",
+    "magmastorm",
+    "mistball",
+    "orderup",
+    "thundercage"
   ]
 }

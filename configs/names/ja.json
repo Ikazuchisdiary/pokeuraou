@@ -2,14 +2,14 @@
 	"meta": {
 		"locale": "ja",
 		"source": "vendor/pokemon-showdown/dist/data/text/ja",
-		"showdownCommit": "a5df8274e85b0889bf2a9b3422a08b39732374fc",
+		"showdownCommit": "7aa073fb2e466ad984fa24619312f87e42543a46",
 		"generatedBy": "packages/sim-bridge/src/cli/dump-names.ts",
 		"note": "Showdown が name: null と書いた項目は落としている。訳が無いことを 英語名で埋めると「訳せている」と見分けがつかなくなるため、Python 側で不足を数えて報告する。",
 		"untranslated": {
 			"speciesEntries": 398,
 			"moves": 19,
 			"items": 95,
-			"abilities": 5
+			"abilities": 6
 		}
 	},
 	"species": {

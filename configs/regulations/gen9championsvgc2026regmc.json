@@ -19,8 +19,8 @@
 		"maxMoveCount": 4,
 		"teraEnabled": false,
 		"megaPerSide": 1,
-		"showdownCommit": "a5df8274e85b0889bf2a9b3422a08b39732374fc",
-		"generatedAt": "2026-09-24T13:41:42.856Z"
+		"showdownCommit": "7aa073fb2e466ad984fa24619312f87e42543a46",
+		"generatedAt": "2026-12-05T15:06:55.356Z"
 	},
 	"natures": [
 		{
@@ -603,9 +603,6 @@
 		],
 		"brn": [
 			"Fire"
-		],
-		"trapped": [
-			"Ghost"
 		],
 		"powder": [
 			"Grass"
@@ -13160,7 +13157,6 @@
 				"onModifyMove",
 				"onTryHit"
 			],
-			"tracksTarget": true,
 			"ignoreImmunity": true
 		},
 		{
@@ -13360,7 +13356,6 @@
 			"customHooks": [
 				"condition.onDisableMove",
 				"condition.onEnd",
-				"condition.onOverrideAction",
 				"condition.onResidual",
 				"condition.onStart"
 			],
@@ -13480,6 +13475,28 @@
 			"customHooks": [
 				"onEffectiveness"
 			]
+		},
+		{
+			"id": "frostbreath",
+			"name": "Frost Breath",
+			"num": 524,
+			"type": "Ice",
+			"category": "Special",
+			"basePower": 60,
+			"accuracy": 100,
+			"pp": 10,
+			"startPP": 12,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1,
+				"mirror": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": false,
+			"customHooks": [],
+			"willCrit": true
 		},
 		{
 			"id": "gravapple",
@@ -13657,6 +13674,31 @@
 			"ignoreImmunity": true
 		},
 		{
+			"id": "lastresort",
+			"name": "Last Resort",
+			"num": 387,
+			"type": "Normal",
+			"category": "Physical",
+			"basePower": 140,
+			"accuracy": 100,
+			"pp": 5,
+			"startPP": 8,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"contact": 1,
+				"protect": 1,
+				"mirror": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": true,
+			"customHooks": [
+				"onDisableMove",
+				"onTry"
+			]
+		},
+		{
 			"id": "lightofruin",
 			"name": "Light of Ruin",
 			"num": 617,
@@ -13704,6 +13746,35 @@
 					"spa": -2
 				}
 			}
+		},
+		{
+			"id": "metalsound",
+			"name": "Metal Sound",
+			"num": 319,
+			"type": "Steel",
+			"category": "Status",
+			"basePower": 0,
+			"accuracy": 100,
+			"pp": 20,
+			"startPP": 20,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1,
+				"reflectable": 1,
+				"mirror": 1,
+				"sound": 1,
+				"bypasssub": 1,
+				"allyanim": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": false,
+			"customHooks": [],
+			"boosts": {
+				"spd": -2
+			},
+			"ignoreImmunity": true
 		},
 		{
 			"id": "meteorassault",
@@ -13865,6 +13936,38 @@
 			"customHooks": []
 		},
 		{
+			"id": "noretreat",
+			"name": "No Retreat",
+			"num": 748,
+			"type": "Fighting",
+			"category": "Status",
+			"basePower": 0,
+			"accuracy": true,
+			"pp": 5,
+			"startPP": 8,
+			"priority": 0,
+			"target": "self",
+			"critRatio": 1,
+			"flags": {
+				"snatch": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": true,
+			"customHooks": [
+				"condition.onStart",
+				"onTry"
+			],
+			"boosts": {
+				"atk": 1,
+				"def": 1,
+				"spa": 1,
+				"spd": 1,
+				"spe": 1
+			},
+			"volatileStatus": "noretreat",
+			"ignoreImmunity": true
+		},
+		{
 			"id": "octolock",
 			"name": "Octolock",
 			"num": 753,
@@ -13891,6 +13994,27 @@
 			],
 			"volatileStatus": "octolock",
 			"ignoreImmunity": true
+		},
+		{
+			"id": "orderup",
+			"name": "Order Up",
+			"num": 856,
+			"type": "Dragon",
+			"category": "Physical",
+			"basePower": 80,
+			"accuracy": 100,
+			"pp": 10,
+			"startPP": 12,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1
+			},
+			"hasCustomCode": true,
+			"customHooks": [
+				"onAfterMoveSecondarySelf"
+			]
 		},
 		{
 			"id": "powershift",
@@ -14008,6 +14132,33 @@
 			]
 		},
 		{
+			"id": "rockslide",
+			"name": "Rock Slide",
+			"num": 157,
+			"type": "Rock",
+			"category": "Physical",
+			"basePower": 75,
+			"accuracy": 95,
+			"pp": 10,
+			"startPP": 12,
+			"priority": 0,
+			"target": "allAdjacentFoes",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1,
+				"mirror": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": false,
+			"customHooks": [],
+			"secondaries": [
+				{
+					"chance": 20,
+					"volatileStatus": "flinch"
+				}
+			]
+		},
+		{
 			"id": "saltcure",
 			"name": "Salt Cure",
 			"num": 864,
@@ -14067,6 +14218,35 @@
 				}
 			},
 			"weather": "Sandstorm",
+			"ignoreImmunity": true
+		},
+		{
+			"id": "screech",
+			"name": "Screech",
+			"num": 103,
+			"type": "Normal",
+			"category": "Status",
+			"basePower": 0,
+			"accuracy": 100,
+			"pp": 20,
+			"startPP": 20,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1,
+				"reflectable": 1,
+				"mirror": 1,
+				"sound": 1,
+				"bypasssub": 1,
+				"allyanim": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": false,
+			"customHooks": [],
+			"boosts": {
+				"def": -2
+			},
 			"ignoreImmunity": true
 		},
 		{
@@ -14256,6 +14436,38 @@
 			"secondaries": [
 				{
 					"chance": 100
+				}
+			]
+		},
+		{
+			"id": "steelwing",
+			"name": "Steel Wing",
+			"num": 211,
+			"type": "Steel",
+			"category": "Physical",
+			"basePower": 70,
+			"accuracy": 100,
+			"pp": 20,
+			"startPP": 20,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"contact": 1,
+				"protect": 1,
+				"mirror": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": false,
+			"customHooks": [],
+			"secondaries": [
+				{
+					"chance": 10,
+					"self": {
+						"boosts": {
+							"def": 1
+						}
+					}
 				}
 			]
 		},
@@ -14475,6 +14687,7 @@
 			"customHooks": [
 				"condition.onEnd",
 				"condition.onResidual",
+				"condition.onRestart",
 				"condition.onStart"
 			],
 			"slotCondition": "Wish",
@@ -15572,7 +15785,8 @@
 			},
 			"hasCustomCode": true,
 			"customHooks": [
-				"onHit"
+				"onHit",
+				"onTryImmunity"
 			],
 			"ignoreImmunity": true
 		},
@@ -16396,6 +16610,52 @@
 			"ignoreImmunity": true
 		},
 		{
+			"id": "conversion",
+			"name": "Conversion",
+			"num": 160,
+			"type": "Normal",
+			"category": "Status",
+			"basePower": 0,
+			"accuracy": true,
+			"pp": 20,
+			"startPP": 20,
+			"priority": 0,
+			"target": "self",
+			"critRatio": 1,
+			"flags": {
+				"snatch": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": true,
+			"customHooks": [
+				"onHit"
+			],
+			"ignoreImmunity": true
+		},
+		{
+			"id": "conversion2",
+			"name": "Conversion 2",
+			"num": 176,
+			"type": "Normal",
+			"category": "Status",
+			"basePower": 0,
+			"accuracy": true,
+			"pp": 20,
+			"startPP": 20,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"bypasssub": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": true,
+			"customHooks": [
+				"onHit"
+			],
+			"ignoreImmunity": true
+		},
+		{
 			"id": "copycat",
 			"name": "Copycat",
 			"num": 383,
@@ -16662,6 +16922,30 @@
 						"def": -1
 					}
 				}
+			]
+		},
+		{
+			"id": "crushgrip",
+			"name": "Crush Grip",
+			"num": 462,
+			"type": "Normal",
+			"category": "Physical",
+			"basePower": 0,
+			"accuracy": 100,
+			"pp": 5,
+			"startPP": 8,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"contact": 1,
+				"protect": 1,
+				"mirror": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": true,
+			"customHooks": [
+				"basePowerCallback"
 			]
 		},
 		{
@@ -16951,6 +17235,26 @@
 			}
 		},
 		{
+			"id": "doodle",
+			"name": "Doodle",
+			"num": 867,
+			"type": "Normal",
+			"category": "Status",
+			"basePower": 0,
+			"accuracy": 100,
+			"pp": 10,
+			"startPP": 12,
+			"priority": 0,
+			"target": "adjacentFoe",
+			"critRatio": 1,
+			"flags": {},
+			"hasCustomCode": true,
+			"customHooks": [
+				"onHit"
+			],
+			"ignoreImmunity": true
+		},
+		{
 			"id": "doubleedge",
 			"name": "Double-Edge",
 			"num": 38,
@@ -17098,6 +17402,28 @@
 			"customHooks": [],
 			"multihit": 2,
 			"smartTarget": true
+		},
+		{
+			"id": "dragonenergy",
+			"name": "Dragon Energy",
+			"num": 820,
+			"type": "Dragon",
+			"category": "Special",
+			"basePower": 150,
+			"accuracy": 100,
+			"pp": 5,
+			"startPP": 8,
+			"priority": 0,
+			"target": "allAdjacentFoes",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1,
+				"mirror": 1
+			},
+			"hasCustomCode": true,
+			"customHooks": [
+				"basePowerCallback"
+			]
 		},
 		{
 			"id": "dragonpulse",
@@ -18701,28 +19027,6 @@
 			}
 		},
 		{
-			"id": "frostbreath",
-			"name": "Frost Breath",
-			"num": 524,
-			"type": "Ice",
-			"category": "Special",
-			"basePower": 60,
-			"accuracy": 90,
-			"pp": 10,
-			"startPP": 12,
-			"priority": 0,
-			"target": "normal",
-			"critRatio": 1,
-			"flags": {
-				"protect": 1,
-				"mirror": 1,
-				"metronome": 1
-			},
-			"hasCustomCode": false,
-			"customHooks": [],
-			"willCrit": true
-		},
-		{
 			"id": "futuresight",
 			"name": "Future Sight",
 			"num": 248,
@@ -20313,30 +20617,6 @@
 			]
 		},
 		{
-			"id": "lastresort",
-			"name": "Last Resort",
-			"num": 387,
-			"type": "Normal",
-			"category": "Physical",
-			"basePower": 140,
-			"accuracy": 100,
-			"pp": 5,
-			"startPP": 8,
-			"priority": 0,
-			"target": "normal",
-			"critRatio": 1,
-			"flags": {
-				"contact": 1,
-				"protect": 1,
-				"mirror": 1,
-				"metronome": 1
-			},
-			"hasCustomCode": true,
-			"customHooks": [
-				"onTry"
-			]
-		},
-		{
 			"id": "lastrespects",
 			"name": "Last Respects",
 			"num": 854,
@@ -20730,6 +21010,35 @@
 			]
 		},
 		{
+			"id": "lusterpurge",
+			"name": "Luster Purge",
+			"num": 295,
+			"type": "Psychic",
+			"category": "Special",
+			"basePower": 95,
+			"accuracy": 100,
+			"pp": 5,
+			"startPP": 8,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1,
+				"mirror": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": false,
+			"customHooks": [],
+			"secondaries": [
+				{
+					"chance": 50,
+					"boosts": {
+						"spd": -1
+					}
+				}
+			]
+		},
+		{
 			"id": "machpunch",
 			"name": "Mach Punch",
 			"num": 183,
@@ -20815,6 +21124,39 @@
 			},
 			"pseudoWeather": "magicroom",
 			"ignoreImmunity": true
+		},
+		{
+			"id": "magmastorm",
+			"name": "Magma Storm",
+			"num": 463,
+			"type": "Fire",
+			"category": "Special",
+			"basePower": 100,
+			"accuracy": 75,
+			"pp": 5,
+			"startPP": 8,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1,
+				"mirror": 1,
+				"metronome": 1
+			},
+			"hasCustomCode": false,
+			"customHooks": [],
+			"durations": {
+				"partiallytrapped": {
+					"duration": 5,
+					"durationCallback": true,
+					"base": 5,
+					"rolled": true,
+					"byItem": {
+						"gripclaw": 8
+					}
+				}
+			},
+			"volatileStatus": "partiallytrapped"
 		},
 		{
 			"id": "magneticflux",
@@ -20928,7 +21270,8 @@
 			},
 			"hasCustomCode": true,
 			"customHooks": [
-				"onHit"
+				"onHit",
+				"onTryImmunity"
 			],
 			"ignoreImmunity": true
 		},
@@ -21028,35 +21371,6 @@
 				"onModifyTarget",
 				"onTry"
 			]
-		},
-		{
-			"id": "metalsound",
-			"name": "Metal Sound",
-			"num": 319,
-			"type": "Steel",
-			"category": "Status",
-			"basePower": 0,
-			"accuracy": 85,
-			"pp": 20,
-			"startPP": 20,
-			"priority": 0,
-			"target": "normal",
-			"critRatio": 1,
-			"flags": {
-				"protect": 1,
-				"reflectable": 1,
-				"mirror": 1,
-				"sound": 1,
-				"bypasssub": 1,
-				"allyanim": 1,
-				"metronome": 1
-			},
-			"hasCustomCode": false,
-			"customHooks": [],
-			"boosts": {
-				"spd": -2
-			},
-			"ignoreImmunity": true
 		},
 		{
 			"id": "meteorbeam",
@@ -21176,6 +21490,36 @@
 					"duration": 1
 				}
 			}
+		},
+		{
+			"id": "mistball",
+			"name": "Mist Ball",
+			"num": 296,
+			"type": "Psychic",
+			"category": "Special",
+			"basePower": 95,
+			"accuracy": 100,
+			"pp": 5,
+			"startPP": 8,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1,
+				"mirror": 1,
+				"metronome": 1,
+				"bullet": 1
+			},
+			"hasCustomCode": false,
+			"customHooks": [],
+			"secondaries": [
+				{
+					"chance": 50,
+					"boosts": {
+						"spa": -1
+					}
+				}
+			]
 		},
 		{
 			"id": "mistyexplosion",
@@ -21509,39 +21853,6 @@
 				"atk": -1,
 				"spa": -1
 			},
-			"ignoreImmunity": true
-		},
-		{
-			"id": "noretreat",
-			"name": "No Retreat",
-			"num": 748,
-			"type": "Fighting",
-			"category": "Status",
-			"basePower": 0,
-			"accuracy": true,
-			"pp": 5,
-			"startPP": 8,
-			"priority": 0,
-			"target": "self",
-			"critRatio": 1,
-			"flags": {
-				"snatch": 1,
-				"metronome": 1
-			},
-			"hasCustomCode": true,
-			"customHooks": [
-				"condition.onStart",
-				"condition.onTrapPokemon",
-				"onTry"
-			],
-			"boosts": {
-				"atk": 1,
-				"def": 1,
-				"spa": 1,
-				"spd": 1,
-				"spe": 1
-			},
-			"volatileStatus": "noretreat",
 			"ignoreImmunity": true
 		},
 		{
@@ -23083,33 +23394,6 @@
 			"ignoreImmunity": true
 		},
 		{
-			"id": "rockslide",
-			"name": "Rock Slide",
-			"num": 157,
-			"type": "Rock",
-			"category": "Physical",
-			"basePower": 75,
-			"accuracy": 90,
-			"pp": 10,
-			"startPP": 12,
-			"priority": 0,
-			"target": "allAdjacentFoes",
-			"critRatio": 1,
-			"flags": {
-				"protect": 1,
-				"mirror": 1,
-				"metronome": 1
-			},
-			"hasCustomCode": false,
-			"customHooks": [],
-			"secondaries": [
-				{
-					"chance": 30,
-					"volatileStatus": "flinch"
-				}
-			]
-		},
-		{
 			"id": "rocktomb",
 			"name": "Rock Tomb",
 			"num": 317,
@@ -23463,35 +23747,6 @@
 					"status": "brn"
 				}
 			]
-		},
-		{
-			"id": "screech",
-			"name": "Screech",
-			"num": 103,
-			"type": "Normal",
-			"category": "Status",
-			"basePower": 0,
-			"accuracy": 85,
-			"pp": 20,
-			"startPP": 20,
-			"priority": 0,
-			"target": "normal",
-			"critRatio": 1,
-			"flags": {
-				"protect": 1,
-				"reflectable": 1,
-				"mirror": 1,
-				"sound": 1,
-				"bypasssub": 1,
-				"allyanim": 1,
-				"metronome": 1
-			},
-			"hasCustomCode": false,
-			"customHooks": [],
-			"boosts": {
-				"def": -2
-			},
-			"ignoreImmunity": true
 		},
 		{
 			"id": "seedbomb",
@@ -24577,38 +24832,6 @@
 			]
 		},
 		{
-			"id": "steelwing",
-			"name": "Steel Wing",
-			"num": 211,
-			"type": "Steel",
-			"category": "Physical",
-			"basePower": 70,
-			"accuracy": 90,
-			"pp": 20,
-			"startPP": 20,
-			"priority": 0,
-			"target": "normal",
-			"critRatio": 1,
-			"flags": {
-				"contact": 1,
-				"protect": 1,
-				"mirror": 1,
-				"metronome": 1
-			},
-			"hasCustomCode": false,
-			"customHooks": [],
-			"secondaries": [
-				{
-					"chance": 10,
-					"self": {
-						"boosts": {
-							"def": 1
-						}
-					}
-				}
-			]
-		},
-		{
 			"id": "stickyweb",
 			"name": "Sticky Web",
 			"num": 564,
@@ -25596,6 +25819,38 @@
 					"status": "par"
 				}
 			]
+		},
+		{
+			"id": "thundercage",
+			"name": "Thunder Cage",
+			"num": 819,
+			"type": "Electric",
+			"category": "Special",
+			"basePower": 80,
+			"accuracy": 90,
+			"pp": 15,
+			"startPP": 16,
+			"priority": 0,
+			"target": "normal",
+			"critRatio": 1,
+			"flags": {
+				"protect": 1,
+				"mirror": 1
+			},
+			"hasCustomCode": false,
+			"customHooks": [],
+			"durations": {
+				"partiallytrapped": {
+					"duration": 5,
+					"durationCallback": true,
+					"base": 5,
+					"rolled": true,
+					"byItem": {
+						"gripclaw": 8
+					}
+				}
+			},
+			"volatileStatus": "partiallytrapped"
 		},
 		{
 			"id": "thunderfang",
@@ -27695,7 +27950,8 @@
 				"basePower": 80
 			},
 			"megaStone": {
-				"Greninja": "Greninja-Mega"
+				"Greninja": "Greninja-Mega",
+				"Greninja-Bond": "Greninja-Mega"
 			},
 			"itemUser": [
 				"Greninja"
@@ -29691,6 +29947,19 @@
 			]
 		},
 		{
+			"id": "auraguard",
+			"name": "Aura Guard",
+			"num": 319,
+			"rating": 3.5,
+			"flags": {
+				"breakable": 1
+			},
+			"hasCustomCode": true,
+			"customHooks": [
+				"onSourceModifyDamage"
+			]
+		},
+		{
 			"id": "berserk",
 			"name": "Berserk",
 			"num": 201,
@@ -29749,6 +30018,23 @@
 			"customHooks": [
 				"onModifyAtk",
 				"onModifySpA"
+			]
+		},
+		{
+			"id": "flashfire",
+			"name": "Flash Fire",
+			"num": 18,
+			"rating": 3.5,
+			"flags": {
+				"breakable": 1
+			},
+			"hasCustomCode": true,
+			"customHooks": [
+				"condition.onEnd",
+				"condition.onModifyAtk",
+				"condition.onModifySpA",
+				"condition.onStart",
+				"onTryHit"
 			]
 		},
 		{
@@ -29827,6 +30113,28 @@
 			"hasCustomCode": true,
 			"customHooks": [
 				"onDamagingHit"
+			]
+		},
+		{
+			"id": "stalwart",
+			"name": "Stalwart",
+			"num": 242,
+			"rating": 0,
+			"flags": {},
+			"hasCustomCode": true,
+			"customHooks": [
+				"onModifyMove"
+			]
+		},
+		{
+			"id": "toxicboost",
+			"name": "Toxic Boost",
+			"num": 137,
+			"rating": 3,
+			"flags": {},
+			"hasCustomCode": true,
+			"customHooks": [
+				"onBasePower"
 			]
 		},
 		{
@@ -30731,24 +31039,6 @@
 			"hasCustomCode": true,
 			"customHooks": [
 				"onBasePower"
-			]
-		},
-		{
-			"id": "flashfire",
-			"name": "Flash Fire",
-			"num": 18,
-			"rating": 3.5,
-			"flags": {
-				"breakable": 1
-			},
-			"hasCustomCode": true,
-			"customHooks": [
-				"condition.onEnd",
-				"condition.onModifyAtk",
-				"condition.onModifySpA",
-				"condition.onStart",
-				"onEnd",
-				"onTryHit"
 			]
 		},
 		{
@@ -32862,17 +33152,6 @@
 			"customHooks": []
 		},
 		{
-			"id": "stalwart",
-			"name": "Stalwart",
-			"num": 242,
-			"rating": 0,
-			"flags": {},
-			"hasCustomCode": true,
-			"customHooks": [
-				"onModifyMove"
-			]
-		},
-		{
 			"id": "stamina",
 			"name": "Stamina",
 			"num": 192,
@@ -33331,17 +33610,6 @@
 			"name": "Tough Claws",
 			"num": 181,
 			"rating": 3.5,
-			"flags": {},
-			"hasCustomCode": true,
-			"customHooks": [
-				"onBasePower"
-			]
-		},
-		{
-			"id": "toxicboost",
-			"name": "Toxic Boost",
-			"num": 137,
-			"rating": 3,
 			"flags": {},
 			"hasCustomCode": true,
 			"customHooks": [

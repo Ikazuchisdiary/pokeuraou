@@ -8,7 +8,7 @@ import * as path from 'path';
 import { buildRegulationConfig, coverageSummary } from '../regulation';
 import { showdownCommit, showdownGitlink } from '../showdown-commit';
 
-const DEFAULT_FORMATS = ['gen9championsvgc2026regmc', 'gen9championsvgc2026regmb'];
+const DEFAULT_FORMATS = ['gen9championsvgc2026regmd', 'gen9championsvgc2026regmc', 'gen9championsvgc2026regmb'];
 
 function repoRoot(): string {
 	return path.resolve(__dirname, '..', '..', '..', '..');
