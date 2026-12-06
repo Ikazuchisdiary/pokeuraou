@@ -45,7 +45,7 @@ from pokeuraou.rankedentry import FieldPrior, load_learned_ids  # noqa: E402
 from pokeuraou.rankedweb import RankedApp, RankedServer  # noqa: E402
 from pokeuraou.regulation import load_regulation  # noqa: E402
 
-FORMAT_ID = "gen9championsvgc2026regmc"
+FORMAT_ID = shipped.REGULATION
 
 
 def _play_human() -> object:
@@ -91,16 +91,22 @@ def stub_solver(reg):  # noqa: ANN001, ANN201
 def real_solver(reg, args):  # noqa: ANN001, ANN201
     """The leaf, the menus and the reading a person's game reads its selection with."""
     ph = _play_human()
+    reg_shipped = shipped.for_regulation(reg.meta.format_id)
     values = args.value or [args.data_dir_root / shipped.data_relative(p)
-                            for p in shipped.DEFAULT_VALUE]
-    q_path = args.q_model or (args.data_dir_root / shipped.data_relative(shipped.DEFAULT_Q))
+                            for p in reg_shipped["value"]]
+    q_path = args.q_model or (args.data_dir_root / shipped.data_relative(reg_shipped["q"]))
+    vpq_models = getattr(args, "vpq_model", None)
+    if vpq_models is None and reg_shipped.get("vpq"):
+        cand_vpq = [args.data_dir_root / shipped.data_relative(p) for p in reg_shipped["vpq"]]
+        if all(p.exists() for p in cand_vpq):
+            vpq_models = cand_vpq
 
     def say(text: str) -> None:
         print(text, file=sys.stderr)
 
     # IKA-460: the leaf is the Rust inference server's (it needs a CUDA card).
-    address = humanplay.inference_address_or_start(None, reg, values, q_path, say)
-    evaluate, encoder = humanplay.served_leaf(reg, address, values)
+    address = humanplay.inference_address_or_start(None, reg, values, q_path, say, vpq_path=vpq_models)
+    evaluate, encoder = humanplay.served_leaf(reg, address, values, vpq_path=vpq_models)
     name = ph.leaf_name(list(values))
     fill, q_files = ph.install_menus(None, q_path, encoder, address, say)
     ph.install_deepening_q(q_path, encoder, address, say)
@@ -118,7 +124,8 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
         selection_deep.use_reader(selection_deep.LazyPoolReader(
             reg, readers,
             humanplay.worker_spec(address=address,
-                                  q_path=q_path if fill != ph.NO_Q_FILL else None),
+                                  q_path=q_path if fill != ph.NO_Q_FILL else None,
+                                  vp_address=address if vpq_models is not None else None),
             rank_fill=fill))
     say(f"leaf {name} / menus {fill} {q_files} / selection read {reading} for {seconds:g} s "
         f"on {max(readers, 1)} process(es)")
@@ -139,12 +146,14 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data-dir", type=Path, default=None, help="the data/ with standings, pool and models")
+    ap.add_argument("--regulation", default=FORMAT_ID, help=f"regulation id (default {FORMAT_ID})")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8338)
     ap.add_argument("--open-browser", action="store_true")
     ap.add_argument("--stub", action="store_true", help="a stand-in leaf, no model, no reading")
     ap.add_argument("--value", type=Path, nargs="+", default=None)
     ap.add_argument("--q-model", type=Path, default=None)
+    ap.add_argument("--vpq-model", type=Path, nargs="+", default=None)
     ap.add_argument("--selection-workers", type=int, default=None)
     ap.add_argument("--read-seconds", type=float, default=40.0,
                     help="how long the typed-in position is read for (a person's move: 30-45)")
@@ -159,7 +168,7 @@ def main(argv: list[str] | None = None) -> None:
 
     root = args.data_dir or data_dir()
     args.data_dir_root = root
-    reg = load_regulation(FORMAT_ID)
+    reg = load_regulation(args.regulation)
     register_mega_stones(reg)
     prior = FieldPrior.load(reg, root)
     learned = load_learned_ids(root)

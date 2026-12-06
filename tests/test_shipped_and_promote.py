@@ -50,11 +50,28 @@ def test_save_and_load_round_trip_as_lf(tmp_path: Path) -> None:
     assert [p.name for p in tmp_path.iterdir()] == ["shipped.json"], "a temporary file was left"
 
 
+def test_for_regulation_returns_regmd_override_and_falls_back_for_mc() -> None:
+    mc = shipped.for_regulation("gen9championsvgc2026regmc")
+    assert tuple(mc["value"]) == shipped.DEFAULT_VALUE
+    assert mc["q"] == shipped.DEFAULT_Q
+    assert mc["pool"] == shipped.DEFAULT_POOL
+
+    md = shipped.for_regulation("gen9championsvgc2026regmd")
+    assert md["regulation"] == "gen9championsvgc2026regmd"
+    assert md["value"] == ["data/models/value-md1.pt", "data/models/value-md1-s1.pt"]
+    assert md["vpq"] == ["data/models/vpq-md1.pt", "data/models/vpq-md1-s1.pt"]
+    assert md["pool"] == "regmd-eval"
+    assert md["expandedPool"] == "regmd-limitless"
+
+
 @pytest.mark.parametrize("broken", [
     {"value": []},
     {"q": ""},
     {"gates": {"value": {"elo0": 0.0, "elo1": 10.0, "alpha": 0.05}}},
     {"gates": {"value": {"elo0": 5.0, "elo1": 5.0, "alpha": 0.05, "beta": 0.05}}},
+    {"regulations": "bad"},
+    {"regulations": {"gen9championsvgc2026regmd": {"value": []}}},
+    {"regulations": {"gen9championsvgc2026regmd": {"vpq": []}}},
 ])
 def test_a_malformed_registry_is_refused(tmp_path: Path, broken: dict) -> None:
     data = {**shipped.load_shipped(), **broken}

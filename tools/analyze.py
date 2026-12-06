@@ -54,7 +54,7 @@ from play_human import (  # noqa: E402
     leaf_name,
 )
 
-from pokeuraou import analysis, humanplay, liveview  # noqa: E402
+from pokeuraou import analysis, humanplay, liveview, shipped  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.deepen import MAX_LEVELS  # noqa: E402
 from pokeuraou.hidden import DEFAULT_BENCH_DROP, parse_bench_drop  # noqa: E402
@@ -168,20 +168,23 @@ def main(argv: list[str] | None = None) -> None:
     if args.hp_share:
         raise SystemExit("--hp-share is stopped: the hp-share leaf returns as an arm of the Rust "
                          "inference server in IKA-460 step 4")
+    reg_shipped = shipped.for_regulation(reg.meta.format_id)
     values = args.value
     if values is None:
-        found = [repo_root() / p for p in DEFAULT_VALUE]
+        default_vals = reg_shipped["value"]
+        found = [repo_root() / p for p in default_vals]
         if not all(p.exists() for p in found):
-            raise SystemExit(f"no {DEFAULT_VALUE[0]} here: --value names the leaf")
+            raise SystemExit(f"no {default_vals[0]} here: --value names the leaf")
         values = found
+    q_default = repo_root() / reg_shipped["q"]
     address = humanplay.inference_address_or_start(
-        args.inference, reg, values, args.q_model or (repo_root() / DEFAULT_Q), say)
+        args.inference, reg, values, args.q_model or q_default, say)
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
     evaluate, encoder = humanplay.served_leaf(reg, address, values)
     name = leaf_name(values)
     say(f"leaf on the inference server {address}")
     # The menus, as play_human picks them (IKA-341: the same fallback, one function).
-    q_path = args.q_model or (repo_root() / DEFAULT_Q)
+    q_path = args.q_model or q_default
     fill, q_files = install_menus(args.rank_fill, q_path, encoder, address, say)
     install_deepening_q(q_path, encoder, address, say)
     humanplay.use_threads(args.threads)

@@ -595,10 +595,19 @@ def inference_address(given: str | None = None) -> str | None:
     return address
 
 
+def _vpq_paths(vpq_path: Path | str | Sequence[Path | str] | None) -> list[Path] | None:
+    if vpq_path is None:
+        return None
+    if isinstance(vpq_path, (str, Path)):
+        return [Path(vpq_path)]
+    paths = [Path(p) for p in vpq_path]
+    return paths or None
+
+
 def inference_address_or_start(
     given: str | None, reg: Regulation, values: Sequence[Path | str] | None,
     q_path: Path | None, say: Any,  # noqa: ANN401 - a callable
-    vpq_path: Path | None = None,
+    vpq_path: Path | str | Sequence[Path | str] | None = None,
 ) -> str:
     """`inference_address`, and where none is named, the Rust inference server started for
     this process (IKA-460): the value arm on ``values`` and the Q arm on ``q_path`` (when it
@@ -622,7 +631,8 @@ def inference_address_or_start(
     from .regulation import repo_root
 
     arms_q = {"q": q_path} if q_path is not None and Path(q_path).exists() else None
-    arms_vpq = {"vpq": [Path(vpq_path)]} if vpq_path is not None else None
+    vpq_list = _vpq_paths(vpq_path)
+    arms_vpq = {"vpq": vpq_list} if vpq_list is not None else None
     log = repo_root() / "data" / "human" / "server" / "inference.log"
     try:
         process, address = start_server(
@@ -642,7 +652,7 @@ def inference_address_or_start(
 def served_leaf(
     reg: Regulation, address: str, values: Sequence[Path | str], *,
     arm: str = "value", q_path: Path | None = None, q_arm: str = "q",
-    vpq_path: Path | None = None, vpq_arm: str = "vpq",
+    vpq_path: Path | str | Sequence[Path | str] | None = None, vpq_arm: str = "vpq",
 ) -> tuple[Any, Any]:
     """The agent's leaf on the machine's inference server (IKA-363): a `RemoteValue` on arm
     ``arm`` and its encoder, the server's Q arm installed when ``q_path`` is given, and its
@@ -668,13 +678,16 @@ def served_leaf(
         raise SystemExit(f"the inference server's arm {arm!r} holds {have}, not {wanted}")
     if q_path is not None:
         qrank.install(served_q(address, q_path, encoder, arm=q_arm))
-    if vpq_path is not None:
+    vpq_list = _vpq_paths(vpq_path)
+    if vpq_list is not None:
         from . import vpq
 
         remote = vpq.RemoteVP(address, vpq_arm, encoder)
-        if [Path(f).stem for f in remote.describe()] != [Path(vpq_path).stem]:
+        wanted_vpq = [p.stem for p in vpq_list]
+        have_vpq = [Path(f).stem for f in remote.describe()]
+        if have_vpq != wanted_vpq:
             raise SystemExit(f"the inference server's VPQ arm {vpq_arm!r} holds {remote.describe()}, "
-                             f"not {Path(vpq_path).name}")
+                             f"not {[p.name for p in vpq_list]}")
         vpq.install(remote)
     return leaf, encoder
 

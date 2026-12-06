@@ -51,6 +51,19 @@ def _check(data: dict[str, Any]) -> None:
             raise ValueError(f"gate {name!r} lacks {absent}")
         if not float(gate["elo1"]) > float(gate["elo0"]):
             raise ValueError(f"gate {name!r}: elo1 must exceed elo0")
+    regs = data.get("regulations")
+    if regs is not None:
+        if not isinstance(regs, dict):
+            raise ValueError("shipped 'regulations' must be a mapping")
+        for fmt, entry in regs.items():
+            if not isinstance(entry, dict):
+                raise ValueError(f"shipped regulations[{fmt!r}] must be a mapping")
+            if "value" in entry and (not isinstance(entry["value"], list) or not entry["value"]):
+                raise ValueError(f"shipped regulations[{fmt!r}]['value'] must be a non-empty list")
+            if "vpq" in entry and (not isinstance(entry["vpq"], list) or not entry["vpq"]):
+                raise ValueError(f"shipped regulations[{fmt!r}]['vpq'] must be a non-empty list")
+            if "q" in entry and (not isinstance(entry["q"], str) or not entry["q"]):
+                raise ValueError(f"shipped regulations[{fmt!r}]['q'] must be one model path")
 
 
 def data_relative(path: str) -> str:
@@ -83,6 +96,27 @@ def gate_params(name: str) -> tuple[float, float, float, float]:
     return gate["elo0"], gate["elo1"], gate["alpha"], gate["beta"]
 
 
+def for_regulation(format_id: str, path: Path | None = None) -> dict[str, Any]:
+    """Shipped models and pools for `format_id` (regulation override merged over defaults)."""
+    data = _SHIPPED if path is None else load_shipped(path)
+    base: dict[str, Any] = {
+        "regulation": format_id,
+        "value": list(data["value"]),
+        "q": data["q"],
+        "pool": data["pool"],
+        "expandedPool": data["expandedPool"],
+    }
+    if "vpq" in data:
+        base["vpq"] = list(data["vpq"])
+    override = (data.get("regulations") or {}).get(format_id)
+    if override:
+        base.update(override)
+        base["value"] = list(base["value"])
+        if "vpq" in base:
+            base["vpq"] = list(base["vpq"])
+    return base
+
+
 __all__ = [
     "DEFAULT_POOL",
     "DEFAULT_Q",
@@ -93,6 +127,7 @@ __all__ = [
     "REGULATION",
     "SHIPPED_PATH",
     "data_relative",
+    "for_regulation",
     "gate_params",
     "load_shipped",
     "save_shipped",

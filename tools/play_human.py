@@ -383,10 +383,11 @@ def main(argv: list[str] | None = None) -> None:
                     help=f"how the agent's menus are ranked. Default: {Q_FILL} when a Q is there, "
                     f"else {NO_Q_FILL} with a note")
     ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {DEFAULT_Q}")
-    ap.add_argument("--vpq-model", type=Path, default=None,
-                    help="Phase S3: a VPQ file (`vpq.save_vpq`), served as arm 'vpq' and read by a "
-                    "`stage=sm` --selection-reading (its cells read by M-SM). With --inference "
-                    "that server must hold it as arm 'vpq'. Default: none (no stage=sm)")
+    ap.add_argument("--vpq-model", type=Path, nargs="+", default=None,
+                    help="Phase S3: VPQ file(s) (`vpq.save_vpq`), served as arm 'vpq' and read by "
+                    "a `stage=sm` --selection-reading (its cells read by M-SM). With --inference "
+                    "that server must hold it as arm 'vpq'. Default: regulation's shipped VPQ "
+                    "when present, else none")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
     ap.add_argument("--person", default="terminal")
     ap.add_argument("--seed", type=int, default=0)
@@ -446,22 +447,31 @@ def main(argv: list[str] | None = None) -> None:
     if args.hp_share:
         raise SystemExit("--hp-share is stopped: the hp-share leaf returns as an arm of the Rust "
                          "inference server in IKA-460 step 4")
+    reg_shipped = shipped.for_regulation(reg.meta.format_id)
     values = args.value
     if values is None:
-        found = [repo_root() / p for p in DEFAULT_VALUE]
+        default_vals = reg_shipped["value"]
+        found = [repo_root() / p for p in default_vals]
         if not all(p.exists() for p in found):
-            raise SystemExit(f"no {DEFAULT_VALUE[0]} here: --value names the agent's leaf")
+            raise SystemExit(f"no {default_vals[0]} here: --value names the agent's leaf")
         values = found
+    vpq_models = args.vpq_model
+    if vpq_models is None and reg_shipped.get("vpq"):
+        cand_vpq = [repo_root() / p for p in reg_shipped["vpq"]]
+        if all(p.exists() for p in cand_vpq):
+            vpq_models = cand_vpq
+            args.vpq_model = cand_vpq
+    q_default = repo_root() / reg_shipped["q"]
     address = humanplay.inference_address_or_start(
-        args.inference, reg, values, args.q_model or (repo_root() / DEFAULT_Q), say,
-        vpq_path=args.vpq_model)
+        args.inference, reg, values, args.q_model or q_default, say,
+        vpq_path=vpq_models)
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
-    evaluate, encoder = humanplay.served_leaf(reg, address, values, vpq_path=args.vpq_model)
+    evaluate, encoder = humanplay.served_leaf(reg, address, values, vpq_path=vpq_models)
     name = leaf_name(values)
     say(f"leaf on the inference server {address}")
 
     # The menus.
-    q_path = args.q_model or (repo_root() / DEFAULT_Q)
+    q_path = args.q_model or q_default
     fill, q_files = install_menus(args.rank_fill, q_path, encoder, address, say)
 
     threads, cores = resolve_cores(args.threads, args.cores, args.clock)
