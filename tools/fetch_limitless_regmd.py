@@ -50,7 +50,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -67,6 +66,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from pokeuraou.regulation import STAT_IDS, Regulation, load_regulation, repo_root, to_id  # noqa: E402
+from pokeuraou.standings import (  # noqa: E402
+    LIMITLESS_MD_TITLE,
+    LIMITLESS_OTHER_TITLE,
+    classify_limitless_title,
+    parse_limitless_decklist,
+)
 
 API = "https://play.limitlesstcg.com/api"
 USER_AGENT = "pokeuraou/0.0 (Pokemon Champions doubles solver; personal research; manual fetch)"
@@ -74,15 +79,9 @@ REG_MD = "gen9championsvgc2026regmd"
 REG_MC = "gen9championsvgc2026regmc"
 SINCE = "2026-12-02"
 
-#: Titles that name Reg M-D. ``M-D``, ``MD``, ``M D`` after "reg"/"regulation"/"champions",
-#: or a bare ``M-D`` token.
-_MD_TITLE = re.compile(r"(?:\breg(?:ulation)?\.?\s*|champions[\s-]*|\b)m[\s-]?d\b", re.IGNORECASE)
-#: Titles that name another regulation: Reg M-A/B/C or a Scarlet/Violet regulation.
-_OTHER_TITLE = re.compile(
-    r"(?:\breg(?:ulation)?\.?\s*|champions[\s-]*)(?:m[\s-]?[abc]|[a-l])\b"
-    r"|\bm-[abc]\b|\breg\s*mc\b",
-    re.IGNORECASE,
-)
+#: The title rules live in `pokeuraou.standings` (the field prior reads the same cache).
+_MD_TITLE = LIMITLESS_MD_TITLE
+_OTHER_TITLE = LIMITLESS_OTHER_TITLE
 
 
 # ---------------------------------------------------------------------------------------
@@ -176,22 +175,8 @@ def list_tournaments(
 
 
 def classify_title(meta: dict[str, Any], since: str) -> tuple[str, str]:
-    """``("md" | "other" | "evidence", reason)`` from the listing alone.
-
-    ``evidence`` means the title does not decide it and the sheets have to.
-    """
-    date = str(meta.get("date", ""))[:10]
-    if date < since:
-        return "other", f"dated {date}, before {since}"
-    fmt = str(meta.get("format") or "")
-    if fmt.upper().startswith("SV"):
-        return "other", f"format {fmt} (Scarlet/Violet)"
-    name = str(meta.get("name") or "")
-    if _MD_TITLE.search(name):
-        return "md", "title names M-D"
-    if _OTHER_TITLE.search(name):
-        return "other", "title names another regulation"
-    return "evidence", f"format {fmt or '-'}, title silent"
+    """``("md" | "other" | "evidence", reason)`` from the listing alone (`classify_limitless_title`)."""
+    return classify_limitless_title(meta, since)
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,80 +220,21 @@ class Tally:
     tera_ignored: int = 0
 
 
-def _base_of_mega(reg: Regulation) -> dict[tuple[str, str], str]:
-    return {(mega, stone): base for (base, stone), mega in reg.mega_by_species.items()}
-
-
-def _sole_forme(reg: Regulation) -> dict[str, str]:
-    """Base-species id -> its one team-legal forme, where the base itself is not in the dump.
-
-    Champions has only Eternal Floette, and some sheets write it ``floette``: the reading is
-    the only species of that name the regulation has, not a guess.
-    """
-    by: dict[str, list[str]] = {}
-    for sid, sp in reg.species.items():
-        if sp.team_legal:
-            by.setdefault(to_id(sp.base_species), []).append(sid)
-    return {b: v[0] for b, v in by.items() if len(v) == 1 and b not in reg.species}
-
-
 def parse_sheet(raw: list[dict[str, Any]], reg: Regulation) -> tuple[tuple[Member, ...] | None, str]:
     """A Limitless ``decklist`` as six validated members, or ``(None, reason)``.
 
-    The checks are `standings.load_standings`'s: team size, team-legal species, moves and
-    items in the dump, a known nature, Species and Item Clause. A Tera type on the sheet is
-    ignored: Showdown's paste export writes one by default, Champions has none, and the
-    event was already judged M-D (`teraIgnored` counts them). Reasons start with a category
-    word (``species``, ``move``, ``item`` ...) for the tally.
+    The rules are `pokeuraou.standings.parse_limitless_decklist` (shared with the field
+    prior, so a pool sheet and a prior sheet are read alike).
     """
-    if not isinstance(raw, list) or len(raw) != reg.meta.team_size:
-        return None, f"size {len(raw) if isinstance(raw, list) else 0}"
-    back = _base_of_mega(reg)
-    sole = _sole_forme(reg)
-    members: list[Member] = []
-    for mon in raw:
-        item = to_id(str(mon.get("item") or ""))
-        item_id = None if item in ("", "noitem", "nothing", "none") else item
-        if item_id is not None and item_id not in reg.items:
-            return None, f"item {item_id}"
-        species_id = to_id(str(mon.get("id") or mon.get("name") or ""))
-        species_id = sole.get(species_id, species_id)
-        species = reg.species.get(species_id)
-        if species is not None and species.is_mega:
-            base = back.get((species_id, item_id or ""))
-            if base is None:
-                return None, f"mega forme {species_id} without its stone"
-            species_id, species = base, reg.species[base]
-        if species is None or not species.team_legal:
-            return None, f"species {species_id}"
-        moves = tuple(to_id(str(m)) for m in (mon.get("attacks") or []) if m)
-        if not moves or len(moves) > reg.meta.max_move_count:
-            return None, f"moves {species_id}: {len(moves)}"
-        bad = [m for m in moves if m not in reg.moves]
-        if bad:
-            return None, f"move {bad[0]}"
-        if len(set(moves)) != len(moves):
-            return None, f"moves {species_id}: a move repeats"
-        nature = str(mon.get("nature") or "")
-        if nature not in reg.natures:
-            return None, f"nature {nature or '-'}"
-        ability = to_id(str(mon.get("ability") or "")) or None
-        post_mega = False
-        if ability is None:
-            return None, f"ability {species_id}: none"
-        if ability not in {to_id(a) for a in species.abilities}:
-            if ability in reg.abilities and reg.mega_target(species_id, item_id):
-                post_mega, ability = True, None
-            else:
-                return None, f"ability {ability} on {species_id}"
-        members.append(Member(species_id, ability, item_id, nature, moves, post_mega))
-    bases = [reg.species[m.species].base_species for m in members]
-    if len(set(bases)) != len(bases):
-        return None, "clause species"
-    items = [m.item for m in members if m.item]
-    if reg.meta.item_clause is not None and len(set(items)) != len(items):
-        return None, "clause item"
-    return tuple(members), ""
+    members, problem = parse_limitless_decklist(raw, reg)
+    if members is None:
+        return None, problem
+    return (
+        tuple(
+            Member(m.species, m.ability, m.item, m.nature, m.moves, m.ability_is_post_mega) for m in members
+        ),
+        "",
+    )
 
 
 def md_only(members: Iterable[Member], md: Regulation, mc: Regulation) -> list[str]:

@@ -377,7 +377,7 @@ class RankedApp:
                 raise RankedError("読んでいる最中です")
             assert self.mine is not None
             sets = [o for o in self.opponent if o is not None]
-            roster = opponent_roster(self.reg, [o.set for o in sets])
+            roster = opponent_roster(self.reg, [o.set for o in sets], event=self.prior.event_file)
             self._job = {"state": "running", "startedAt": time.perf_counter(), "seconds": self.seconds}
             self._jobs.put((self.mine, roster, sets))
         return self.job()

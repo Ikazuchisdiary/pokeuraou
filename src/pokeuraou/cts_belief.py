@@ -6,12 +6,16 @@ every partial observation recorded up to turn ``t`` (revealed moves, items,
 abilities, Mega Evolution, and physical-vs-special move hints), and solves a
 true Harsanyi Bayesian zero-sum game (`equilibrium.solve_bayesian`) over the
 top weighted plausible opponent worlds when active opponent sets are uncertain.
+
+The per-species read is `SetBelief.posterior` (overlap-weighted, species-smoothed, with a
+factorised marginal component), so an opponent whose set no field team played still gets a
+set carrying everything seen. Observations exclude only what the rules guarantee: a status
+move rules out Assault Vest, two different moves in one stay rule out the Choice items.
 """
 
 from __future__ import annotations
 
 import itertools
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -21,7 +25,15 @@ import numpy as np
 from .equilibrium import BayesianEquilibrium, solve_bayesian
 from .position import MoveSlot, Position
 from .priors import SampledSet
-from .rankedentry import Candidate, FieldPrior, Observation, RankedError, UnknownSpecies, neutral_spread
+from .rankedentry import (
+    Candidate,
+    FieldPrior,
+    Observation,
+    RankedError,
+    Smoothing,
+    UnknownSpecies,
+    neutral_spread,
+)
 from .regulation import STAT_IDS, Regulation, to_id
 from .selfplay import _set_json
 from .stats import nature_multipliers, stats_from_sp
@@ -82,6 +94,52 @@ def _mega_stone_for(reg: Regulation, base_sid: str, mega_form: str | None = None
     return stones[0][0] if len(stones) == 1 else None
 
 
+#: Moves that move or remove a held item: after one, a Choice lock may have ended, so every
+#: opponent's per-stay move count restarts (the target is not always known).
+ITEM_MOVING_MOVES = frozenset(
+    {"trick", "switcheroo", "knockoff", "thief", "covet", "bestow", "fling", "corrosivegas"}
+)
+#: Moves that are not a choice of the user's (they do not show a Choice lock broken).
+UNCHOSEN_MOVES = frozenset({"struggle", "recharge"})
+
+
+def _source_reveal(reg: Regulation, raw: Any) -> tuple[str, str] | None:  # noqa: ANN401
+    """``("item" | "ability", id)`` from a ``from`` / ``source`` tag such as Showdown's
+    ``[from] item: Flame Orb`` or ``ability: Flash Fire``; None when it names neither."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if text.lower().startswith("[from]"):
+        text = text[len("[from]"):].strip()
+    kind, _sep, name = text.partition(":")
+    kind_id = to_id(kind)
+    if name and kind_id in ("item", "ability"):
+        found = to_id(name)
+        table = reg.items if kind_id == "item" else reg.abilities
+        return (kind_id, found) if found in table else None
+    found = to_id(text)
+    if found in reg.items:
+        return "item", found
+    if found in reg.abilities:
+        return "ability", found
+    return None
+
+
+def _new_entry() -> dict[str, Any]:
+    return {
+        "moves": [],
+        "ability": None,
+        "item": None,
+        "mega": False,
+        "megaForm": None,
+        "itemConsumed": False,
+        "usedStatusMove": False,
+        "distinctMovesInStay": 0,
+        "excludedItems": [],
+        "excludedAbilities": [],
+    }
+
+
 def extract_turn_observations(
     match: dict[str, Any],
     reg: Regulation,
@@ -92,22 +150,24 @@ def extract_turn_observations(
     Reads prior turns' timelines (`0 .. up_to_decision_idx - 1`) so turn 1 never
     peeks at moves revealed on turn 3. Also captures start-of-turn Mega / active
     status on ``up_to_decision_idx`` itself.
+
+    Besides what was shown, two rule-guaranteed facts are kept per species:
+    ``usedStatusMove`` (a Status-category move was selected, outside Magic Room) and
+    ``distinctMovesInStay``, the most different moves selected in one stay on the field.
+    A stay ends on the species' own switch-in, a switch-out or a faint; any item effect on it,
+    any item-moving move (`ITEM_MOVING_MOVES`) and Magic Room also restart the count, so a
+    Choice item is ruled out only when the lock had to hold. An effect tagged ``from`` /
+    ``source`` with an item or ability (``[from] item: Flame Orb``) reveals that item or
+    ability.
     """
     obs: dict[str, dict[str, Any]] = {}
+    #: Per species, the different moves selected in the current stay.
+    stay: dict[str, set[str]] = {}
+    magic_room = False
 
     def _entry(raw_sp: str) -> dict[str, Any]:
         sid = _base_species(reg, to_id(raw_sp))
-        ent = obs.setdefault(
-            sid,
-            {
-                "moves": [],
-                "ability": None,
-                "item": None,
-                "mega": False,
-                "megaForm": None,
-                "itemConsumed": False,
-            },
-        )
+        ent = obs.setdefault(sid, _new_entry())
         # A mega forme's id names the stone (Charizard X or Y): keep it.
         raw_id = to_id(raw_sp)
         if raw_id != sid and raw_id in reg.species and reg.species[raw_id].is_mega:
@@ -115,9 +175,39 @@ def extract_turn_observations(
             ent["megaForm"] = raw_id
         return ent
 
+    def _end_stay(raw_sp: str) -> None:
+        stay.pop(_base_species(reg, to_id(raw_sp)), None)
+
+    def _reveal(ent: dict[str, Any], kind: str, found: str, consumed: bool = False) -> None:
+        if kind == "ability":
+            ent["ability"] = found
+        else:
+            ent["item"] = found
+            if consumed:
+                ent["itemConsumed"] = True
+
+    def _active_at_start(d: dict[str, Any]) -> set[str] | None:
+        """The opponent's active species at the decision's start, when its position says."""
+        sides = (d.get("position") or {}).get("sides") or []
+        if len(sides) < 2 or "active" not in sides[1]:
+            return None
+        mons = sides[1].get("pokemon") or []
+        out = set()
+        for slot in sides[1].get("active") or []:
+            if isinstance(slot, int) and 0 <= slot < len(mons):
+                mon = mons[slot]
+                out.add(_base_species(reg, to_id(str(mon.get("baseSpecies") or mon.get("species") or ""))))
+        return out
+
     decisions = match.get("decisions") or []
     # 1. Events from strictly earlier turns (causal: already happened before this decision)
     for d in decisions[: max(0, up_to_decision_idx)]:
+        # A species not on the field at the turn's start has left it, even if the record
+        # missed the switch: its stay is over.
+        active = _active_at_start(d)
+        if active is not None:
+            for sid in [k for k in stay if k not in active]:
+                stay.pop(sid)
         for node in d.get("timeline") or []:
             side = node.get("side")
             kind = node.get("kind")
@@ -128,31 +218,55 @@ def extract_turn_observations(
                     mv = to_id(str(node["move"]))
                     if mv in reg.moves and mv not in ent["moves"]:
                         ent["moves"].append(mv)
+                    chosen = mv in reg.moves and mv not in UNCHOSEN_MOVES and not node.get("from")
+                    if chosen and not magic_room:
+                        sid = _base_species(reg, to_id(str(actor)))
+                        here = stay.setdefault(sid, set())
+                        here.add(mv)
+                        ent["distinctMovesInStay"] = max(ent["distinctMovesInStay"], len(here))
+                        if reg.moves[mv].category == "Status":
+                            ent["usedStatusMove"] = True
                 elif kind == "mega":
                     ent["mega"] = True
                     to = to_id(str(node.get("to") or ""))
                     if to in reg.species and reg.species[to].is_mega:
                         ent["megaForm"] = to
+                elif kind == "switch":
+                    _end_stay(str(actor))
+            if kind == "action" and to_id(str(node.get("move") or "")) in ITEM_MOVING_MOVES:
+                stay.clear()
             # An effect seen with no action open (an Intimidate on a switch-in, say) is a
             # top-level element of the timeline: read it as its own effect.
             effects = node.get("effects") if "effects" in node else [node]
             for eff in effects or []:
+                ek = eff.get("kind")
+                if ek == "field" and to_id(str(eff.get("effect") or "")) == "magicroom":
+                    magic_room = bool(eff.get("active", True))
+                    stay.clear()
+                    continue
                 if eff.get("side") != "opponent" or not eff.get("target"):
                     continue
                 ent = _entry(str(eff["target"]))
-                ek = eff.get("kind")
+                if ek in ("switch-out", "faint"):
+                    _end_stay(str(eff["target"]))
                 if ek == "ability" and eff.get("ability"):
                     ab = to_id(str(eff["ability"]))
                     if ab in reg.abilities:
                         ent["ability"] = ab
                 elif ek == "item" and eff.get("item"):
+                    _end_stay(str(eff["target"]))
                     it = to_id(str(eff["item"]))
                     if it in reg.items:
-                        ent["item"] = it
-                        if eff.get("consumed"):
-                            ent["itemConsumed"] = True
+                        _reveal(ent, "item", it, bool(eff.get("consumed")))
                 elif ek == "mega-done":
                     ent["mega"] = True
+                # ``[from] item: Flame Orb`` on a status, ``[from] ability: Download`` on a boost.
+                for tag in ("from", "source"):
+                    got = _source_reveal(reg, eff.get(tag))
+                    if got is not None:
+                        if got[0] == "item":
+                            _end_stay(str(eff["target"]))
+                        _reveal(ent, got[0], got[1], bool(eff.get("consumed")))
 
     # 2. Only merge match.observed.opponent when this is a single-turn live snapshot (no timeline)
     if up_to_decision_idx == 0 and len(decisions) == 1 and not any(d.get("timeline") for d in decisions):
@@ -170,6 +284,16 @@ def extract_turn_observations(
                 ent["item"] = to_id(str(info["item"]))
             if info.get("mega"):
                 ent["mega"] = True
+            if info.get("usedStatusMove"):
+                ent["usedStatusMove"] = True
+            ent["distinctMovesInStay"] = max(
+                ent["distinctMovesInStay"], int(info.get("distinctMovesInStay") or 0)
+            )
+            for key, table in (("excludedItems", reg.items), ("excludedAbilities", reg.abilities)):
+                for raw in info.get(key) or []:
+                    found = to_id(str(raw))
+                    if found in table and found not in ent[key]:
+                        ent[key].append(found)
 
     # 3. Check current turn's own board for already-Mega state
     if 0 <= up_to_decision_idx < len(decisions):
@@ -245,7 +369,10 @@ class CtsCandidateSet:
     prob: float
     count: int
     sampled: SampledSet
-    source: str  # "tournament" | "pool" | "override" | "fitted"
+    source: str  # "tournament" | "marginal" | "pool" | "override"
+    #: Plausible SP archetypes for this set (`FieldPrior.spread_archetypes`): label, spread,
+    #: weight. ``sampled.sp`` is the point estimate; these say how sure it is.
+    spreads: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -271,6 +398,10 @@ class SpeciesCtsBelief:
     #: on Mega Gengar): shown, but not used to read the sheet's ability.
     observed_mega_ability: str | None = None
     notes: list[str] = field(default_factory=list)
+    #: Items and abilities the rules exclude (a status move: Assault Vest; two moves in one
+    #: stay: the Choice items; and any named outright).
+    excluded_items: list[str] = field(default_factory=list)
+    excluded_abilities: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -283,6 +414,8 @@ class SpeciesCtsBelief:
             "observedItem": self.observed_item,
             "observedMega": self.observed_mega,
             "observedMegaAbility": self.observed_mega_ability,
+            "excludedItems": list(self.excluded_items),
+            "excludedAbilities": list(self.excluded_abilities),
             "otherProb": round(self.other_prob, 4),
             "notes": list(self.notes),
             "overrideActive": self.override_active,
@@ -297,6 +430,7 @@ class SpeciesCtsBelief:
                     "nature": c.sampled.nature,
                     "moves": list(c.sampled.moves),
                     "sp": dict(c.sampled.sp),
+                    "spreads": list(c.spreads),
                 }
                 for c in self.candidates
             ],
@@ -352,6 +486,7 @@ def _candidate_to_sampled(
     obs_item: str | None,
     obs_mega: bool,
     mega_form: str | None = None,
+    ruled_out_items: Sequence[str] = (),
 ) -> SampledSet:
     # ``obs_ability`` is a base-species ability here (`build_species_belief` keeps a mega
     # forme's apart), so it can go on the sheet.
@@ -361,6 +496,8 @@ def _candidate_to_sampled(
             prior._ability_mode(species_id) if prior is not None else None  # noqa: SLF001
         ) or (to_id(reg.species[species_id].abilities[0]) if reg.species[species_id].abilities else "")
     item = obs_item or cand.item
+    if item is not None and item in ruled_out_items and not obs_item:
+        item = None
     if obs_mega and (not item or not (reg.items.get(item) and reg.items[item].mega_stone)):
         stone = _mega_stone_for(reg, species_id, mega_form)
         if stone:
@@ -387,6 +524,37 @@ def _candidate_to_sampled(
     )
 
 
+def _cluster_sets(sets: Sequence[Any]) -> list[tuple[Candidate, float, str]]:
+    """The posterior's sets grouped into battle-distinct candidates, heaviest first.
+
+    A set joins the heaviest group before it with the same item and ability whose moves
+    differ from it by at most one: two Sitrus Berry Incineroar that differ only in the
+    fourth move are one candidate (its representative the heaviest set, its probability the
+    group's), so the top K span different items instead of one item's move variants. The
+    count is the group's field members."""
+    groups: list[list[Any]] = []
+    for one in sets:
+        cand = one.candidate
+        for group in groups:
+            rep = group[0].candidate
+            if (rep.item, rep.ability) != (cand.item, cand.ability):
+                continue
+            if len(set(rep.moves) ^ set(cand.moves)) <= 2:
+                group.append(one)
+                break
+        else:
+            groups.append([one])
+    out = []
+    for group in groups:
+        rep = group[0]
+        prob = sum(g.prob for g in group)
+        count = sum(g.candidate.count for g in group)
+        source = "tournament" if any(g.source == "field" for g in group) else "marginal"
+        out.append((replace(rep.candidate, count=count), prob, source))
+    out.sort(key=lambda kv: -kv[1])
+    return out
+
+
 def build_species_belief(
     reg: Regulation,
     prior: FieldPrior | None,
@@ -395,9 +563,15 @@ def build_species_belief(
     obs_dict: dict[str, Any] | None = None,
     override: dict[str, Any] | None = None,
     fallback_sheet_mon: dict[str, Any] | None = None,
-    max_candidates: int = 3,
+    max_candidates: int = 4,
+    smoothing: Smoothing | None = None,
 ) -> SpeciesCtsBelief:
-    """Build posterior CTS belief and top-K candidate sets for one opponent species."""
+    """Build posterior CTS belief and top-K candidate sets for one opponent species.
+
+    The candidates are `SetBelief.posterior`'s sets (``smoothing`` overrides the prior's):
+    field sets consistent with what was seen and, at a small share, sets built from the
+    species' marginals that carry every observation; their probabilities and ``other_prob``
+    sum to 1."""
     base_sid = _base_species(reg, to_id(species_id))
     obs_d = obs_dict or {}
     obs_moves = [to_id(str(m)) for m in (obs_d.get("moves") or []) if to_id(str(m)) in reg.moves]
@@ -419,84 +593,68 @@ def build_species_belief(
         obs_mega_ability, obs_ability = obs_ability, None
         notes.append(f"メガシンカ後の特性 {obs_mega_ability} は元の特性の推定に使っていない")
 
+    obs_obj = Observation(
+        moves=frozenset(obs_moves),
+        item=obs_item,
+        ability=obs_ability,
+        used_status_move=bool(obs_d.get("usedStatusMove")),
+        distinct_moves_in_stay=int(obs_d.get("distinctMovesInStay") or 0),
+        excluded_items=frozenset(
+            to_id(str(i)) for i in (obs_d.get("excludedItems") or []) if to_id(str(i)) in reg.items
+        ),
+        excluded_abilities=frozenset(
+            to_id(str(a)) for a in (obs_d.get("excludedAbilities") or [])
+            if to_id(str(a)) in reg.abilities
+        ),
+    )
+    ruled_out_items = sorted(obs_obj.ruled_out_items(obs_ability))
     overlap_tier = 1
     prior_count = 0
     consistent_count = 0
-    fitted = False
-    members: tuple[Any, ...] = ()
-    ranked: list[Candidate] = []
+    ranked: list[tuple[Candidate, float, str]] = []
+    posterior = None
 
     if prior is not None and base_sid in prior.entries:
         try:
-            sb = prior.belief(base_sid, [to_id(s) for s in foe_six])
+            sb = prior.belief(base_sid, [to_id(s) for s in foe_six], smoothing=smoothing)
             overlap_tier = sb.overlap
-            prior_count = len(sb.members)
-            # Filter strictly by observed facts; if composition-tier empties, widen to full species marginal
-            obs_obj = Observation(
-                moves=frozenset(obs_moves),
-                item=obs_item,
-                ability=obs_ability,
-            )
-            narrowed = sb.observe(obs_obj)
-            if not narrowed.members and prior_count > 0:
-                full_sb = prior.belief(base_sid, None)
-                narrowed = full_sb.observe(obs_obj)
-                if narrowed.members:
-                    overlap_tier = 1
-                    prior_count = len(full_sb.members)
-            if not narrowed.members and obs_moves:
-                # Partial fallback: relax item/ability first, or score by max move overlap
-                full_sb = prior.belief(base_sid, None)
-                narrowed = full_sb.observe(Observation(moves=frozenset(obs_moves)))
-                if narrowed.members:
-                    notes.append("持ち物・特性の観測と合う型が大会データに無いので、技だけで絞った")
-                else:
-                    # Nothing in the field fits what was seen: the sets below are the
-                    # unnarrowed field's, fitted to the observations, not consistent ones.
-                    narrowed = sb
-                    fitted = True
-                    notes.append("見た技と合う型が大会データに無いので、絞る前の型に観測を当てはめた")
-            members = narrowed.members
-            consistent_count = 0 if fitted else len(members)
-            ranked = narrowed.candidates()
+            prior_count = len(sb.field)
+            posterior = sb.observe(obs_obj).posterior()
+            consistent_count = posterior.consistent
+            ranked = _cluster_sets(posterior.sets)
+            if posterior.sets and posterior.field_mass <= 0.0:
+                notes.append("見たことと合う型が大会データに無いので、各部分の出現率から型を組み立てた")
         except (UnknownSpecies, RankedError):
-            members = ()
             ranked = []
     elif prior is None:
         notes.append("大会データが無いので、型は対戦の記録のシートから作った")
-
-    # Marginal posterior probabilities over moves / items / abilities from consistent members
-    total_m = max(len(members), 1)
-    mv_counter: Counter[str] = Counter()
-    it_counter: Counter[str] = Counter()
-    ab_counter: Counter[str] = Counter()
-    for mem in members:
-        for m in mem.moves:
-            mv_counter[m] += 1
-        if mem.item:
-            it_counter[mem.item] += 1
-        if mem.ability:
-            ab_counter[mem.ability] += 1
 
     # Build top-K distinct whole-set candidates
     candidates: list[CtsCandidateSet] = []
     other_prob = 0.0
     if ranked:
-        top_ranked = ranked[:max_candidates]
-        # The share of every set the members hold, not of the top K alone: 9, 1, 1 of 100
-        # is 0.09 for the first, and the rest is `other_prob`.
-        total_count = sum(c.count for c in ranked) or 1
-        for idx, cand in enumerate(top_ranked):
+        # The share of every consistent set, not of the top K alone: the rest is `other_prob`.
+        for idx, (cand, prob, source) in enumerate(ranked[:max_candidates]):
             sampled = _candidate_to_sampled(
                 reg, prior, base_sid, cand, obs_moves, obs_ability, obs_item, obs_mega, mega_form,
+                ruled_out_items=ruled_out_items,
+            )
+            spreads = (
+                [
+                    {"label": a.label, "sp": dict(a.sp), "weight": round(a.weight, 4), "count": a.count}
+                    for a in prior.spread_archetypes(base_sid, sampled.nature)
+                ]
+                if prior is not None
+                else []
             )
             candidates.append(
                 CtsCandidateSet(
                     index=idx,
-                    prob=cand.count / total_count,
+                    prob=prob,
                     count=cand.count,
                     sampled=sampled,
-                    source="fitted" if fitted else "tournament",
+                    source=source,
+                    spreads=spreads,
                 )
             )
         other_prob = max(0.0, 1.0 - sum(c.prob for c in candidates))
@@ -510,6 +668,9 @@ def build_species_belief(
             mvs = ["protect"] if "protect" in reg.moves else [next(iter(reg.moves))]
             notes.append("その時点で分かっている技が無いので、技は仮に入れた")
         fb_item = to_id(str(fallback_sheet_mon["item"])) if fallback_sheet_mon.get("item") else None
+        if fb_item in ruled_out_items:
+            notes.append(f"持ち物 {fb_item} は見た行動と両立しないので外した")
+            fb_item = None
         fb_ability = to_id(str(fallback_sheet_mon.get("ability") or ""))
         if fb_ability not in base_abilities:
             fb_ability = (
@@ -571,23 +732,26 @@ def build_species_belief(
                     count=c.count,
                     sampled=c.sampled,
                     source=c.source,
+                    spreads=c.spreads,
                 )
                 for i, c in enumerate(candidates)
             ],
         ]
 
-    # Build clean marginal probability lists (confirmed facts always 1.0 & tagged confirmed=True)
+    # Marginal probability lists (confirmed facts always 1.0 & tagged confirmed=True)
+    post_moves = posterior.move_probs() if posterior is not None else {}
+    post_items = posterior.item_probs() if posterior is not None else {}
+    post_abilities = posterior.ability_probs() if posterior is not None else {}
     move_probs: list[dict[str, Any]] = []
     seen_mv: set[str] = set()
     for mv in obs_moves:
         move_probs.append({"id": mv, "prob": 1.0, "confirmed": True})
         seen_mv.add(mv)
-    for mv, cnt in mv_counter.most_common(8):
+    for mv, p in list(post_moves.items())[:8]:
         if mv in seen_mv or mv not in reg.moves:
             continue
-        p = round(cnt / total_m, 3)
         if p >= 0.08:
-            move_probs.append({"id": mv, "prob": p, "confirmed": False})
+            move_probs.append({"id": mv, "prob": round(p, 3), "confirmed": False})
             seen_mv.add(mv)
     if not move_probs and candidates:
         for mv in candidates[0].sampled.moves:
@@ -597,19 +761,17 @@ def build_species_belief(
     if obs_item:
         item_probs.append({"id": obs_item, "prob": 1.0, "confirmed": True})
     else:
-        for it, cnt in it_counter.most_common(4):
-            p = round(cnt / total_m, 3)
-            if p >= 0.08:
-                item_probs.append({"id": it, "prob": p, "confirmed": False})
+        for it, p in list(post_items.items())[:5]:
+            if it and p >= 0.08:
+                item_probs.append({"id": it, "prob": round(p, 3), "confirmed": False})
 
     ability_probs: list[dict[str, Any]] = []
     if obs_ability:
         ability_probs.append({"id": obs_ability, "prob": 1.0, "confirmed": True})
     else:
-        for ab, cnt in ab_counter.most_common(3):
-            p = round(cnt / total_m, 3)
-            if p >= 0.08:
-                ability_probs.append({"id": ab, "prob": p, "confirmed": False})
+        for ab, p in list(post_abilities.items())[:4]:
+            if ab and p >= 0.08:
+                ability_probs.append({"id": ab, "prob": round(p, 3), "confirmed": False})
 
     return SpeciesCtsBelief(
         species=base_sid,
@@ -628,6 +790,8 @@ def build_species_belief(
         other_prob=0.0 if override_active else other_prob,
         observed_mega_ability=obs_mega_ability,
         notes=notes,
+        excluded_items=ruled_out_items,
+        excluded_abilities=sorted(obs_obj.excluded_abilities),
     )
 
 
@@ -759,13 +923,17 @@ def build_cts_worlds(
     beliefs: dict[str, SpeciesCtsBelief],
     *,
     loc: Any = None,
-    max_worlds: int = 3,
+    max_worlds: int = 4,
     certainty_threshold: float = 0.85,
+    min_candidate_prob: float = 0.05,
 ) -> list[CtsWorld]:
     """Enumerate up to ``max_worlds`` plausible opponent worlds over uncertain active sets.
 
     Each active opponent Pokemon whose top candidate is below ``certainty_threshold``
-    (and not manually overridden) contributes up to its top 2 distinct candidate sets.
+    (and not manually overridden) branches over its candidates holding at least
+    ``min_candidate_prob`` (at most ``max_worlds`` of them, and always its top 2), so one
+    uncertain species with four live item/move variants gives four worlds rather than two.
+    The joint combinations are kept by weight, top ``max_worlds``, renormalised to 1.
     Non-branching species use their highest-probability posterior set.
     """
     from .names import localiser
@@ -784,7 +952,11 @@ def build_cts_worlds(
         if b is None or b.override_active or len(b.candidates) < 2:
             continue
         if b.candidates[0].prob < certainty_threshold:
-            branch_dims.append((sid, b.candidates[:2]))
+            live = [
+                c for i, c in enumerate(b.candidates[: max(2, max_worlds)])
+                if i < 2 or c.prob >= min_candidate_prob
+            ]
+            branch_dims.append((sid, live))
 
     if not branch_dims:
         # Single best posterior world (still incorporates narrowed tournament beliefs & overrides!)
@@ -842,13 +1014,15 @@ def build_cts_worlds(
 
         # Build concise Japanese diff label for this world
         tags: list[str] = []
+        dims = dict(branch_dims)
         for sid, cand in mapping.items():
             sp_ja = loc_obj.species(sid)
             b = beliefs[sid]
             obs_set = set(b.observed_moves)
             # Highlight item if it varies across candidates, plus first unrevealed distinguishing move
-            all_items = {c.sampled.item for c in b.candidates[:2]}
-            all_moves_common = set(b.candidates[0].sampled.moves) & set(b.candidates[1].sampled.moves)
+            live = dims[sid]
+            all_items = {c.sampled.item for c in live}
+            all_moves_common = set.intersection(*(set(c.sampled.moves) for c in live))
             extra_mvs = [m for m in cand.sampled.moves if m not in all_moves_common and m not in obs_set]
             desc_parts: list[str] = []
             if len(all_items) > 1 and cand.sampled.item:

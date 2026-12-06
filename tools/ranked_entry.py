@@ -171,7 +171,7 @@ def main(argv: list[str] | None = None) -> None:
     reg = load_regulation(args.regulation)
     register_mega_stones(reg)
     prior = FieldPrior.load(reg, root)
-    learned = load_learned_ids(root)
+    learned = load_learned_ids(root, format_id=reg.meta.format_id)
     args.loc = localiser(reg, args.locale)
     if args.stub:
         solver, name, seconds = stub_solver(reg), "stub", 3.0

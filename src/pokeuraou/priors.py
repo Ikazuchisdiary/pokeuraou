@@ -308,20 +308,33 @@ def _merge_entries(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def find_cached_chaos(format_id: str, cutoff: int = 1760) -> Path | None:
-    """Newest locally cached chaos file for a format, preferring an exact match.
+#: Regulations allowed to read another regulation's usage when they have none of their own,
+#: in order. Named, not inferred: M-C has read M-B's ladder since it launched (the same
+#: species list bar the new megas), but M-D's field (new species, items and abilities) is
+#: not M-B's, and feeding it M-B usage would be a silent wrong-regulation prior.
+CHAOS_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "gen9championsvgc2026regmc": ("gen9championsvgc2026regmb",),
+}
 
-    Falls back to another Champions VGC regulation's file, since a newly launched
-    regulation has no usage data of its own for about a month.
+
+def find_cached_chaos(
+    format_id: str, cutoff: int = 1760, *, fallback: bool = True
+) -> Path | None:
+    """Newest locally cached chaos file for ``format_id``, else ``None``.
+
+    Only an exact match, or (with ``fallback``) a regulation `CHAOS_FALLBACKS` names for it;
+    never "any Champions file", so a regulation without usage data gets ``None`` rather than
+    another regulation's.
     """
     raw = priors_dir() / "raw"
     if not raw.exists():
         return None
-    exact = sorted(raw.glob(f"{format_id}-{cutoff}.json*"))
-    if exact:
-        return exact[-1]
-    fallback = sorted(raw.glob(f"*vgc2026reg*-{cutoff}.json*"))
-    return fallback[-1] if fallback else None
+    names = (format_id, *(CHAOS_FALLBACKS.get(format_id, ()) if fallback else ()))
+    for name in names:
+        found = sorted(raw.glob(f"{name}-{cutoff}.json*"))
+        if found:
+            return found[-1]
+    return None
 
 
 # ---------------------------------------------------------------------------

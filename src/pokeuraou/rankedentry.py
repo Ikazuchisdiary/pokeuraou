@@ -16,6 +16,18 @@ opponent's sets are *estimated* here and every estimate says where it came from:
 * **Any field can be overwritten**, and the three commonest whole sets are offered as one-tap
   alternatives. Nothing here mixes sets (a mixture is stage 2 of IKA-404).
 
+The field is per regulation (`FIELD_SOURCES`): M-C's is the Baltimore Regional (Reportworm),
+M-D's the cached Limitless open team sheets; a compact ``<format_id>-field.json.gz`` in
+Reportworm's shape overrides either. The spreads come from the regulation's own pools
+(``configs/shipped.json``) plus the shipped default pools as a reference.
+
+`SetBelief.posterior` is the smoothed read the CTS solver uses (`cts_belief`): every field
+team weighs by how much of the opponent's six it shares, decaying smoothly, blended with the
+species-wide sets and a small factorised component built from the species' item, ability
+and move marginals, so a ladder set the field never played keeps positive probability.
+`Observation` rules sets out only on rule-guaranteed contradictions (a status move rules
+out Assault Vest; two different moves in one stay rule out the Choice items).
+
 An id the value function never trained on (`LearnedIds`) is listed on the set: the leaf reads
 its row as noise, and the screen says so rather than hiding it. A species the field never
 shows is refused (`UnknownSpecies`), not guessed.
@@ -38,17 +50,27 @@ from typing import Any
 
 import numpy as np
 
-from .pool import Pool, load_pool
+from .pool import Pool
 from .priors import SampledSet
 from .regulation import STAT_IDS, Regulation, repo_root, to_id
 from .selection_cache import BookEntry
-from .standings import Standings, TeamMember, load_standings
+from .standings import Standings, TeamMember, load_limitless_standings, load_standings
 from .teams import Roster, TeamError, roster_from_data
 
-#: The one event the opponent's sets come from.
-EVENT_FILE = "2027-baltimore.json.gz"
-#: The pool the spreads come from (the only M-C data that has them).
-POOL_NAME = "regmc-matchupweb"
+REG_MB = "gen9championsvgc2026regmb"
+REG_MC = "gen9championsvgc2026regmc"
+REG_MD = "gen9championsvgc2026regmd"
+#: Where each regulation's tournament field is read from, under ``data/standings``:
+#: ``("reportworm", file)`` a `standings.load_standings` dump, ``("limitless", dir)`` the
+#: raw responses ``tools/fetch_limitless_regmd.py`` caches. A ``<format_id>-field.json.gz``
+#: (Reportworm's shape) in the same directory takes precedence over either.
+FIELD_SOURCES: dict[str, tuple[str, str]] = {
+    REG_MB: ("reportworm", "2026-worlds.json.gz"),
+    REG_MC: ("reportworm", "2027-baltimore.json.gz"),
+    REG_MD: ("limitless", "limitless-regmd"),
+}
+#: M-C's event (the default `opponent_roster` source tag).
+EVENT_FILE = FIELD_SOURCES[REG_MC][1]
 #: A whole set is used when at least this many members of the species hold it.
 WHOLE_MIN = 3
 #: A species' sets are read from the field teams sharing the most of the opponent's six, down
@@ -62,9 +84,20 @@ LEARNED_CACHE = "ranked/learned-ids-regmc.json"
 #: The encoded training sets the leaf learned from: the M-C games, and the M-B games its
 #: warm start came from (the latter by names, through M-B's own vocabulary).
 LEARNED_SOURCES = (
-    ("selfplay-mc0123-encoded.npz", "gen9championsvgc2026regmc"),
-    ("selfplay-gen11L-encoded.npz", "gen9championsvgc2026regmb"),
+    ("selfplay-mc0123-encoded.npz", REG_MC),
+    ("selfplay-gen11L-encoded.npz", REG_MB),
 )
+#: Other regulations' training sets: M-D's own games, then the M-C chain it was warm-started
+#: from (by names, through each set's own vocabulary).
+LEARNED_SOURCES_BY_FORMAT: dict[str, tuple[tuple[str, str], ...]] = {
+    REG_MD: (("selfplay-md1-encoded.npz", REG_MD), *LEARNED_SOURCES),
+}
+
+#: Items a rule-guaranteed observation can rule out (`Observation.ruled_out_items`).
+CHOICE_ITEMS = frozenset({"choiceband", "choicespecs", "choicescarf"})
+#: An ability that suppresses the holder's item, and with it the Choice lock and Assault
+#: Vest's ban on status moves: neither deduction holds for a holder that may have it.
+ITEM_SUPPRESSING_ABILITIES = frozenset({"klutz"})
 
 
 class RankedError(ValueError):
@@ -77,6 +110,9 @@ class UnknownSpecies(RankedError):
 
 def data_dir() -> Path:
     return repo_root() / "data"
+
+
+_default_data_dir = data_dir
 
 
 # ----------------------------------------------------------------------------- the paste
@@ -212,16 +248,32 @@ def _ids_in_npz(path: Path, format_id: str) -> dict[str, set[str]]:
     return out
 
 
-def build_learned_ids(root: Path | None = None) -> LearnedIds:
-    """The union of the ids in `LEARNED_SOURCES` (reads the big encoded files once)."""
+def learned_cache(format_id: str | None = None) -> str:
+    """The cache path (under ``data``) of one regulation's learned ids; M-C's by default."""
+    if format_id is None or format_id == REG_MC:
+        return LEARNED_CACHE
+    return f"ranked/learned-ids-{format_id}.json"
+
+
+def learned_sources(format_id: str | None = None) -> tuple[tuple[str, str], ...]:
+    """The encoded training sets behind one regulation's leaf; M-C's by default."""
+    if format_id is None or format_id == REG_MC:
+        return tuple(LEARNED_SOURCES)
+    if format_id not in LEARNED_SOURCES_BY_FORMAT:
+        raise RankedError(f"{format_id} の学習データの一覧がありません")
+    return LEARNED_SOURCES_BY_FORMAT[format_id]
+
+
+def build_learned_ids(root: Path | None = None, *, format_id: str | None = None) -> LearnedIds:
+    """The union of the ids in `learned_sources` (reads the big encoded files once)."""
     root = root or data_dir()
     union: dict[str, set[str]] = {"species": set(), "ability": set(), "item": set(), "moves": set()}
     used: list[str] = []
-    for filename, format_id in LEARNED_SOURCES:
-        found = _ids_in_npz(root / filename, format_id)
+    for filename, source_format in learned_sources(format_id):
+        found = _ids_in_npz(root / filename, source_format)
         for key, names in found.items():
             union[key] |= names
-        used.append(f"{filename} ({format_id}): " + ", ".join(f"{k} {len(v)}" for k, v in found.items()))
+        used.append(f"{filename} ({source_format}): " + ", ".join(f"{k} {len(v)}" for k, v in found.items()))
     return LearnedIds(
         species=frozenset(union["species"]), moves=frozenset(union["moves"]),
         items=frozenset(union["item"]), abilities=frozenset(union["ability"]),
@@ -229,14 +281,16 @@ def build_learned_ids(root: Path | None = None) -> LearnedIds:
     )
 
 
-def load_learned_ids(root: Path | None = None, *, source_root: Path | None = None) -> LearnedIds:
-    """The cache at `LEARNED_CACHE`; built from the encoded sets (in ``source_root``, default
-    ``root``) and written when absent."""
+def load_learned_ids(root: Path | None = None, *, source_root: Path | None = None,
+                     format_id: str | None = None) -> LearnedIds:
+    """The cache at `learned_cache` (``format_id``'s, M-C's by default); built from the
+    encoded sets (in ``source_root``, default ``root``) and written when absent. Each
+    regulation has its own cache, so M-D never reads M-C's list as its own."""
     root = root or data_dir()
-    cache = root / LEARNED_CACHE
+    cache = root / learned_cache(format_id)
     if cache.exists():
         return LearnedIds.from_json(json.loads(cache.read_text(encoding="utf-8")))
-    learned = build_learned_ids(source_root or root)
+    learned = build_learned_ids(source_root or root, format_id=format_id)
     cache.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(learned.to_json(), ensure_ascii=False, indent=1) + "\n"
     cache.write_bytes(text.encode("utf-8"))
@@ -261,22 +315,128 @@ class Candidate:
 class Observation:
     """What has been seen of one opponent member in play: moves it used, the item it showed
     (or consumed), the ability that activated. `SetBelief.observe` drops the sets that
-    cannot have produced it (stage 1b, IKA-408, feeds these in)."""
+    cannot have produced it (stage 1b, IKA-408, feeds these in).
+
+    Every exclusion is rule-guaranteed, never "not seen yet": ``used_status_move`` (an
+    Assault Vest holder cannot select one), ``distinct_moves_in_stay`` (two different moves
+    without leaving the field are impossible under a Choice lock; the caller resets the
+    count on a switch, a faint or any item change), and the explicit ``excluded_items`` /
+    ``excluded_abilities``. A holder that may have Klutz is exempt from the item rules."""
 
     moves: frozenset[str] = frozenset()
     item: str | None = None
     ability: str | None = None
+    used_status_move: bool = False
+    distinct_moves_in_stay: int = 0
+    excluded_items: frozenset[str] = frozenset()
+    excluded_abilities: frozenset[str] = frozenset()
 
     def merged(self, other: Observation) -> Observation:
-        return Observation(self.moves | other.moves, other.item or self.item, other.ability or self.ability)
+        return Observation(
+            self.moves | other.moves, other.item or self.item, other.ability or self.ability,
+            used_status_move=self.used_status_move or other.used_status_move,
+            distinct_moves_in_stay=max(self.distinct_moves_in_stay, other.distinct_moves_in_stay),
+            excluded_items=self.excluded_items | other.excluded_items,
+            excluded_abilities=self.excluded_abilities | other.excluded_abilities,
+        )
+
+    def ruled_out_items(self, ability: str | None = None) -> frozenset[str]:
+        """The items no holder with ``ability`` can have produced this with."""
+        if ability in ITEM_SUPPRESSING_ABILITIES:
+            return self.excluded_items
+        out = set(self.excluded_items)
+        if self.used_status_move:
+            out.add("assaultvest")
+        if self.distinct_moves_in_stay >= 2:
+            out |= CHOICE_ITEMS
+        return frozenset(out)
+
+    def allows(self, ability: str | None, item: str | None) -> bool:
+        """Whether a holder of ``ability`` and ``item`` survives the hard exclusions."""
+        if ability is not None and ability in self.excluded_abilities:
+            return False
+        return item is None or item not in self.ruled_out_items(ability)
 
     def consistent(self, member: TeamMember) -> bool:
         if not self.moves <= set(member.moves):
             return False
         if self.item is not None and member.item != self.item:
             return False
+        if not self.allows(member.ability, member.item):
+            return False
         # A field record whose ability is the mega forme's is unknown here: it cannot rule out.
         return self.ability is None or member.ability in (None, self.ability)
+
+
+@dataclass(frozen=True, slots=True)
+class Smoothing:
+    """The hierarchical prior over one species' whole sets (`SetBelief.posterior`).
+
+    A field team sharing ``k`` of the opponent's ``K`` species weighs
+    ``overlap_decay ** (K - k)``: no hard tier, so the teams nearest the opponent's lead
+    without silencing the rest. The context counts are Dirichlet-smoothed towards the
+    species-wide distribution with ``species_strength`` pseudo-teams, and
+    ``marginal_mass`` of the prior goes to sets built factor by factor from the species'
+    item, ability, nature and move marginals (``marginal_variants`` of them, by item), so an
+    unseen combination is never impossible. ``floor`` is the pseudo-count an unseen value
+    of one factor gets when an observation names it."""
+
+    overlap_decay: float = 0.4
+    #: Three pseudo-teams: even 12 copies of one six leave the species' other sets ~5%.
+    species_strength: float = 3.0
+    marginal_mass: float = 0.05
+    marginal_variants: int = 2
+    floor: float = 0.5
+
+
+@dataclass(frozen=True, slots=True)
+class WeightedSet:
+    """One whole set of the smoothed posterior.
+
+    ``source`` is "field" (a set field teams played; ``count`` of them) or "marginal" (built
+    from the species' marginals and every observation, ``count`` 0). ``weight`` is the
+    effective number of field teams behind it (overlap-weighted)."""
+
+    candidate: Candidate
+    prob: float
+    source: str
+    weight: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class SetPosterior:
+    """Every set consistent with what was seen, with probabilities summing to 1."""
+
+    species: str
+    sets: tuple[WeightedSet, ...]
+    #: The posterior mass on field sets and on marginal (factorised) ones.
+    field_mass: float
+    marginal_mass: float
+    #: How many field members are consistent with what was seen.
+    consistent: int
+
+    def item_probs(self) -> dict[str | None, float]:
+        out: dict[str | None, float] = {}
+        for one in self.sets:
+            out[one.candidate.item] = out.get(one.candidate.item, 0.0) + one.prob
+        return dict(sorted(out.items(), key=lambda kv: (-kv[1], str(kv[0]))))
+
+    def ability_probs(self) -> dict[str | None, float]:
+        out: dict[str | None, float] = {}
+        for one in self.sets:
+            out[one.candidate.ability] = out.get(one.candidate.ability, 0.0) + one.prob
+        return dict(sorted(out.items(), key=lambda kv: (-kv[1], str(kv[0]))))
+
+    def move_probs(self) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for one in self.sets:
+            for move in one.candidate.moves:
+                out[move] = out.get(move, 0.0) + one.prob
+        return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _set_key(member: TeamMember) -> tuple[str | None, str | None, str, tuple[str, ...]]:
+    return (member.ability, member.item, member.nature, tuple(sorted(member.moves)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,10 +457,155 @@ class SetBelief:
     overlap: int
     tiers: tuple[tuple[int, int], ...]
     seen: Observation = Observation()
+    #: Every field member of the species with how many of the six its team shares: the
+    #: prior `posterior` reads (``members`` is the legacy hard tier of it). Never narrowed,
+    #: so the prior's marginals stay those of the field, not of what is left.
+    field: tuple[tuple[TeamMember, int], ...] = ()
+    #: How many species the six holds (``K`` of `Smoothing`).
+    six_size: int = 1
+    smoothing: Smoothing = Smoothing()
+    #: The species' max move count (4 in every Champions regulation).
+    max_moves: int = 4
 
     def observe(self, obs: Observation) -> SetBelief:
+        """The belief with what ``obs`` rules out removed from ``members``. The smoothed
+        `posterior` still answers when nothing in the field survives: its marginal sets carry
+        every observation."""
         merged = self.seen.merged(obs)
-        return replace(self, members=tuple(m for m in self.members if obs.consistent(m)), seen=merged)
+        return replace(self, members=tuple(m for m in self.members if merged.consistent(m)), seen=merged)
+
+    def _entries(self) -> tuple[tuple[TeamMember, int], ...]:
+        if self.field:
+            return self.field
+        # A belief built by hand (no field): its members, all at the top overlap.
+        return tuple((m, self.six_size) for m in self.members)
+
+    def posterior(self) -> SetPosterior:
+        """The smoothed posterior over whole sets given ``seen`` (see `Smoothing`).
+
+        Prior: ``(1 - eps) * P_field(s) + eps * P_marginal(s)``, where ``P_field`` is the
+        overlap-weighted, species-smoothed share of the field members holding ``s``.
+        Conditioning keeps the field sets consistent with ``seen`` at their prior mass, and
+        the marginal component at ``eps`` times the probability, under independent factors,
+        that a set shows what was seen and none of what is ruled out. That mass is spread over
+        sets that carry every observed fact, the rest filled with the commonest allowed parts.
+        """
+        cfg = self.smoothing
+        entries = self._entries()
+        n = len(entries)
+        if n == 0:
+            return SetPosterior(self.species, (), 0.0, 0.0, 0)
+        seen = self.seen
+        weights = [cfg.overlap_decay ** max(0, self.six_size - k) for _m, k in entries]
+        n_ctx = sum(weights)
+        alpha = cfg.species_strength
+        per = [(w + alpha / n) / (n_ctx + alpha) for w in weights]
+
+        field_p: dict[tuple[Any, ...], float] = {}
+        field_w: dict[tuple[Any, ...], float] = {}
+        field_n: Counter[tuple[Any, ...]] = Counter()
+        consistent: dict[tuple[Any, ...], bool] = {}
+        item_p: dict[str | None, float] = {}
+        ability_p: dict[str, float] = {}
+        nature_p: dict[str, float] = {}
+        move_p: dict[str, float] = {}
+        n_consistent = 0
+        for (member, _k), w, p in zip(entries, weights, per, strict=True):
+            key = _set_key(member)
+            field_p[key] = field_p.get(key, 0.0) + p
+            field_w[key] = field_w.get(key, 0.0) + w
+            field_n[key] += 1
+            ok = seen.consistent(member)
+            consistent[key] = ok
+            n_consistent += int(ok)
+            item_p[member.item] = item_p.get(member.item, 0.0) + p
+            if member.ability:
+                ability_p[member.ability] = ability_p.get(member.ability, 0.0) + p
+            nature_p[member.nature] = nature_p.get(member.nature, 0.0) + p
+            for move in member.moves:
+                move_p[move] = move_p.get(move, 0.0) + p
+
+        eps = min(max(cfg.marginal_mass, 0.0), 1.0)
+        mass: dict[tuple[Any, ...], float] = {
+            key: (1.0 - eps) * p for key, p in field_p.items() if consistent[key]
+        }
+        sources: dict[tuple[Any, ...], str] = dict.fromkeys(mass, "field")
+
+        def smoothed(p: float, values: int) -> float:
+            return (n * p + cfg.floor) / (n + cfg.floor * (values + 1))
+
+        if eps > 0.0:
+            for key, m_mass in self._marginal_sets(seen, item_p, ability_p, nature_p, move_p,
+                                                   smoothed):
+                if key in mass:
+                    mass[key] += eps * m_mass
+                else:
+                    mass[key] = eps * m_mass
+                    sources[key] = "marginal"
+        total = sum(mass.values())
+        if total <= 0.0:
+            return SetPosterior(self.species, (), 0.0, 0.0, n_consistent)
+        ranked = sorted(mass.items(), key=lambda kv: (-kv[1], str(kv[0])))
+        sets = tuple(
+            WeightedSet(
+                Candidate(key[0], key[1], key[2], key[3], field_n.get(key, 0)),
+                value / total, sources[key], field_w.get(key, 0.0),
+            )
+            for key, value in ranked
+        )
+        field_mass = sum(one.prob for one in sets if one.source == "field")
+        return SetPosterior(self.species, sets, field_mass, 1.0 - field_mass, n_consistent)
+
+    def _marginal_sets(
+        self,
+        seen: Observation,
+        item_p: dict[str | None, float],
+        ability_p: dict[str, float],
+        nature_p: dict[str, float],
+        move_p: dict[str, float],
+        smoothed: Callable[[float, int], float],
+    ) -> list[tuple[tuple[Any, ...], float]]:
+        """The factorised component conditioned on ``seen``: ``(set key, mass)`` pairs whose
+        masses sum to the component's likelihood of ``seen``."""
+
+        def top(table: dict[Any, float]) -> list[Any]:
+            return [k for k, _v in sorted(table.items(), key=lambda kv: (-kv[1], str(kv[0])))]
+
+        # The ability: the one seen, else the commonest one not ruled out.
+        if seen.ability is not None:
+            ability: str | None = seen.ability
+            like = smoothed(ability_p.get(ability, 0.0), len(ability_p))
+        else:
+            allowed = [a for a in top(ability_p) if a not in seen.excluded_abilities]
+            ability = allowed[0] if allowed else None
+            like = max(1.0 - sum(v for a, v in ability_p.items() if a in seen.excluded_abilities),
+                       smoothed(0.0, len(ability_p)))
+        for move in seen.moves:
+            like *= min(1.0, smoothed(move_p.get(move, 0.0), 1))
+        # The items: the one seen, else the commonest ones the rules leave.
+        ruled_out = seen.ruled_out_items(ability)
+        if seen.item is not None:
+            items: list[str | None] = [seen.item]
+            like *= smoothed(item_p.get(seen.item, 0.0), len(item_p))
+            item_share = {seen.item: 1.0}
+        else:
+            items = [i for i in top(item_p) if i not in ruled_out][: max(1, self.smoothing.marginal_variants)]
+            if not items:
+                items = [None]
+            like *= max(1.0 - sum(v for i, v in item_p.items() if i in ruled_out),
+                        smoothed(0.0, len(item_p)))
+            shares = {i: item_p.get(i, 0.0) for i in items}
+            total = sum(shares.values())
+            item_share = {i: (v / total if total > 0 else 1.0 / len(items)) for i, v in shares.items()}
+        nature = top(nature_p)[0] if nature_p else "Serious"
+        moves = [m for m in sorted(seen.moves)][: self.max_moves]
+        for move in top(move_p):
+            if len(moves) >= self.max_moves:
+                break
+            if move not in moves:
+                moves.append(move)
+        key_moves = tuple(sorted(moves))
+        return [((ability, item, nature, key_moves), like * item_share[item]) for item in items]
 
     def candidates(self) -> list[Candidate]:
         """Every whole set among the members, commonest first (ties by name, so it is fixed)."""
@@ -374,14 +679,117 @@ def check_spread(reg: Regulation, sp: dict[str, int]) -> dict[str, int]:
     return out
 
 
+@dataclass(frozen=True, slots=True)
+class SpreadArchetype:
+    """One plausible kind of spread for a species: the commonest spread of its kind.
+
+    ``label``: "fast" (Speed near the cap), "trickroom" (no Speed with a Speed-lowering
+    nature), "bulky" (half the total or more in HP and the defences), "balanced" (the
+    rest) or "neutral" (`neutral_spread`, made up). ``weight`` is the kind's share of the
+    pool spreads read (``count``), the neutral one's a small fixed share."""
+
+    label: str
+    sp: dict[str, int]
+    weight: float
+    count: int
+    source: str
+
+
+#: The share the made-up neutral spread keeps beside real pool spreads.
+NEUTRAL_SPREAD_WEIGHT = 0.05
+
+
+def spread_label(reg: Regulation, sp: Sequence[int], nature: str) -> str:
+    """The archetype of one spread (in `STAT_IDS` order) under ``nature``."""
+    values = dict(zip(STAT_IDS, (int(v) for v in sp), strict=True))
+    found = reg.natures.get(nature)
+    minus = getattr(found, "minus", None)
+    if values["spe"] == 0 and minus == "spe":
+        return "trickroom"
+    if values["spe"] >= 0.75 * reg.meta.sp_per_stat_max:
+        return "fast"
+    if values["hp"] + values["def"] + values["spd"] >= reg.meta.sp_limit / 2:
+        return "bulky"
+    return "balanced"
+
+
+def spread_pool_names(format_id: str) -> list[str]:
+    """The pools the spreads are read from: the regulation's own (``pool``, then
+    ``expandedPool`` in ``configs/shipped.json``), then the shipped default ones as a
+    reference (spreads do not depend on the regulation; a newer one's pools mostly fill
+    theirs from the older pools by rule)."""
+    from .shipped import for_regulation, load_shipped
+
+    names: list[str] = []
+    own = for_regulation(format_id)
+    base = load_shipped()
+    for name in (own.get("pool"), own.get("expandedPool"), base.get("pool"), base.get("expandedPool")):
+        if name and str(name) not in names:
+            names.append(str(name))
+    return names
+
+
+def _spread_sets_from_pool_files(
+    reg: Regulation, paths: Sequence[Path]
+) -> tuple[list[tuple[str, str, tuple[int, ...]]], list[str], int]:
+    """``(species, nature, spread)`` of every pasted set in the pool files that exist.
+
+    A set carrying ``spSource`` had its spread filled in by rule (a copy of another pool's
+    commonest one, or a neutral one), not pasted, so it is no evidence and is skipped."""
+    out: list[tuple[str, str, tuple[int, ...]]] = []
+    used: list[str] = []
+    teams = 0
+    for path in paths:
+        if not path.exists():
+            continue
+        data = json.loads(path.read_bytes().decode("utf-8"))
+        used.append(path.stem)
+        for team in data.get("teams") or ():
+            teams += 1
+            for mon in team.get("team") or ():
+                if mon.get("spSource"):
+                    continue
+                species_id = to_id(str(mon.get("species") or ""))
+                if species_id not in reg.species:
+                    continue
+                sp = mon.get("sp") or {}
+                out.append((species_id, str(mon.get("nature") or ""),
+                            tuple(int(sp.get(stat, 0)) for stat in STAT_IDS)))
+    return out, used, teams
+
+
+def _pool_tournament_ids(root: Path, format_id: str) -> list[str] | None:
+    """The Limitless events the regulation's pools were built from (their
+    ``source.tournaments``): the fetch tool's own M-D verdicts. ``None`` when no pool says."""
+    from .shipped import for_regulation
+
+    own = for_regulation(format_id)
+    ids: list[str] = []
+    for name in (own.get("expandedPool"), own.get("pool")):
+        path = root / "pool" / f"{name}.json"
+        if not name or not path.exists():
+            continue
+        data = json.loads(path.read_bytes().decode("utf-8"))
+        if data.get("regulation") != format_id:
+            continue
+        for row in (data.get("source") or {}).get("tournaments") or ():
+            if row.get("id") and str(row["id"]) not in ids:
+                ids.append(str(row["id"]))
+    return ids or None
+
+
 class FieldPrior:
     """What one tournament field and the pool of pasted teams say about each species."""
 
     def __init__(self, reg: Regulation, standings: Standings, pool: Pool | None,
-                 *, event_file: str = EVENT_FILE) -> None:
+                 *, event_file: str = EVENT_FILE,
+                 spread_sets: Sequence[tuple[str, str, tuple[int, ...]]] = (),
+                 pool_label: str | None = None, pool_teams: int | None = None,
+                 smoothing: Smoothing | None = None) -> None:
         self.reg = reg
         self.standings = standings
         self.event_file = event_file
+        self.smoothing = smoothing or Smoothing()
         self.members: dict[str, list[TeamMember]] = {}
         #: per species, (index of the field team, member): the composition read needs the team.
         self.entries: dict[str, list[tuple[int, TeamMember]]] = {}
@@ -392,23 +800,53 @@ class FieldPrior:
                 self.members.setdefault(member.species, []).append(member)
                 self.entries.setdefault(member.species, []).append((index, member))
         self.spreads: dict[str, list[tuple[str, tuple[int, ...]]]] = {}
-        self.pool_id = pool.id if pool is not None else None
+        self.pool_id = pool.id if pool is not None else pool_label
         self.pool_teams = len(pool.teams) if pool is not None else 0
         for roster in (pool.teams if pool is not None else ()):
             for one in roster.sets:
                 self.spreads.setdefault(one.species, []).append(
                     (one.nature, tuple(int(one.sp.get(s, 0)) for s in STAT_IDS))
                 )
+        for species_id, nature, sp in spread_sets:
+            self.spreads.setdefault(species_id, []).append((nature, tuple(sp)))
+        if pool_teams is not None:
+            self.pool_teams += pool_teams
 
     @classmethod
-    def load(cls, reg: Regulation, root: Path | None = None) -> FieldPrior:
-        root = root or data_dir()
-        standings = load_standings(root / "standings" / EVENT_FILE, reg)
-        try:
-            pool = load_pool(root / "pool" / f"{POOL_NAME}.json", reg)
-        except FileNotFoundError:
-            pool = None
-        return cls(reg, standings, pool)
+    def load(cls, reg: Regulation, root: Path | None = None, *,
+             data_dir: Path | None = None) -> FieldPrior:
+        """The field of ``reg``'s own regulation (`FIELD_SOURCES`, or a compact
+        ``<format_id>-field.json.gz``) with the spreads of its pools (`spread_pool_names`).
+
+        A regulation with no field file raises `FileNotFoundError` (the caller reports "no
+        tournament data"); it never reads another regulation's field."""
+        root = Path(data_dir or root or _default_data_dir())
+        format_id = reg.meta.format_id
+        standings_root = root / "standings"
+        compact = standings_root / f"{format_id}-field.json.gz"
+        if compact.exists():
+            standings, event_file = load_standings(compact, reg), compact.name
+        else:
+            source = FIELD_SOURCES.get(format_id)
+            if source is None:
+                raise FileNotFoundError(2, f"no tournament field for {format_id}", str(compact))
+            kind, rel = source
+            path = standings_root / rel
+            if kind == "reportworm":
+                standings = load_standings(path, reg)
+            elif kind == "limitless":
+                standings = load_limitless_standings(
+                    path, reg, tournament_ids=_pool_tournament_ids(root, format_id)
+                )
+            else:
+                raise ValueError(f"unknown field source kind {kind!r} for {format_id}")
+            event_file = rel
+        names = spread_pool_names(format_id)
+        sets, used, teams = _spread_sets_from_pool_files(
+            reg, [root / "pool" / f"{name}.json" for name in names]
+        )
+        return cls(reg, standings, None, event_file=event_file, spread_sets=sets,
+                   pool_label="+".join(used) or None, pool_teams=teams)
 
     # -- what the field shows
     def species_ids(self) -> list[str]:
@@ -426,18 +864,21 @@ class FieldPrior:
 
     def spread_line(self) -> str:
         return ("配分（SP）は大会の公開シートに載らないので、"
-                + (f"貼り付けで集めた {self.pool_teams} 構築（Match Up Web）にある同じ種族の配分を使い、"
+                + (f"貼り付けで集めた {self.pool_teams} 構築（{self.pool_id or 'Match Up Web'}）にある"
+                   "同じ種族の配分を使い、"
                    if self.pool_teams else "")
                 + "それも無い種族は「仮の配分」にします。")
 
     def belief(self, species_id: str, composition: Sequence[str] | None = None,
-               *, tier_min: int = TIER_MIN) -> SetBelief:
+               *, tier_min: int = TIER_MIN, smoothing: Smoothing | None = None) -> SetBelief:
         """The field's sets for the species, read for the opposing six ``composition``.
 
-        Every field team holding the species shares some of the six with it; the sets come
-        from the teams sharing the most, down to the first tier (6 shared, at least 5, ...)
-        that holds ``tier_min`` members of the species, and from all of them when none does.
-        Without a composition every team shares just the species: the species' marginal.
+        Every field team holding the species shares some of the six with it; ``members`` (the
+        point estimate's) come from the teams sharing the most, down to the first tier (6
+        shared, at least 5, ...) that holds ``tier_min`` members of the species, and from all
+        of them when none does. Without a composition every team shares just the species: the
+        species' marginal. The belief also carries every member with its overlap (``field``),
+        which `SetBelief.posterior` weighs smoothly instead of cutting at a tier.
         """
         entries = self.entries.get(species_id)
         if not entries:
@@ -455,7 +896,12 @@ class FieldPrior:
                 overlap = k
                 break
         members = tuple(m for (_i, m), k in zip(entries, shared, strict=True) if k >= overlap)
-        return SetBelief(species_id, members, overlap, tuple(sorted(exact.items(), reverse=True)))
+        return SetBelief(
+            species_id, members, overlap, tuple(sorted(exact.items(), reverse=True)),
+            field=tuple((m, k) for (_i, m), k in zip(entries, shared, strict=True)),
+            six_size=len(six), smoothing=smoothing or self.smoothing,
+            max_moves=self.reg.meta.max_move_count,
+        )
 
     def candidates(self, species_id: str, composition: Sequence[str] | None = None) -> list[Candidate]:
         return self.belief(species_id, composition).candidates()
@@ -488,6 +934,37 @@ class FieldPrior:
                 top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
                 return dict(zip(STAT_IDS, top, strict=True)), label, len(pick)
         return neutral_spread(self.reg, species_id), "neutral", 0
+
+    def spread_archetypes(self, species_id: str, nature: str | None = None,
+                          *, max_kinds: int = 4) -> list[SpreadArchetype]:
+        """The plausible kinds of spread for the species, heaviest first.
+
+        The pool spreads with the same nature (else every pool spread of the species) are
+        grouped by `spread_label`; each kind gives its commonest spread and its share. The
+        neutral spread is appended at `NEUTRAL_SPREAD_WEIGHT` (alone at 1 when the pool has
+        nothing), so a reader never sees one fixed spread as certain."""
+        have = self.spreads.get(species_id, [])
+        same = [s for nat, s in have if nature is not None and nat == nature]
+        pick, source = (same, "pool-nature") if same else ([s for _n, s in have], "pool-species")
+        neutral = neutral_spread(self.reg, species_id)
+        if not pick:
+            return [SpreadArchetype("neutral", neutral, 1.0, 0, "neutral")]
+        kinds: dict[str, Counter[tuple[int, ...]]] = {}
+        for sp in pick:
+            kinds.setdefault(spread_label(self.reg, sp, nature or ""), Counter())[sp] += 1
+        total = len(pick)
+        out = []
+        for label, counts in kinds.items():
+            top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            n = sum(counts.values())
+            out.append(SpreadArchetype(label, dict(zip(STAT_IDS, top, strict=True)),
+                                       (1.0 - NEUTRAL_SPREAD_WEIGHT) * n / total, n, source))
+        out.sort(key=lambda a: (-a.weight, a.label))
+        out = out[: max(1, max_kinds - 1)]
+        if all(a.sp != neutral for a in out):
+            out.append(SpreadArchetype("neutral", neutral, NEUTRAL_SPREAD_WEIGHT, 0, "neutral"))
+        norm = sum(a.weight for a in out)
+        return [replace(a, weight=a.weight / norm) for a in out]
 
     def estimate(self, belief: SetBelief) -> OpponentSet:
         """The estimate from a belief: the commonest whole set, or part by part when rare.
@@ -633,7 +1110,8 @@ def apply_override(reg: Regulation, one: OpponentSet, patch: dict[str, Any]) -> 
                    sp_source=sp_source, sp_n=sp_n, overridden=tuple(changed))
 
 
-def opponent_roster(reg: Regulation, sets: Sequence[SampledSet], *, name: str = "相手（推定）") -> Roster:
+def opponent_roster(reg: Regulation, sets: Sequence[SampledSet], *, name: str = "相手（推定）",
+                    event: str = EVENT_FILE) -> Roster:
     """The estimated six as the roster `humanplay.solve_entry` takes."""
     if len(sets) != reg.meta.team_size:
         raise RankedError(f"{len(sets)} 体です。{reg.meta.team_size} 体が要ります")
@@ -642,7 +1120,7 @@ def opponent_roster(reg: Regulation, sets: Sequence[SampledSet], *, name: str = 
             raise RankedError(f"{index + 1} 体目（{reg.species[one.species].name}）の技がありません")
     return Roster(
         id="ranked-opponent", name=name, reg=reg, sets=[replace(s, moves=list(s.moves)) for s in sets],
-        shown_stats=[None] * len(sets), source={"kind": "estimated", "event": EVENT_FILE},
+        shown_stats=[None] * len(sets), source={"kind": "estimated", "event": event},
     )
 
 

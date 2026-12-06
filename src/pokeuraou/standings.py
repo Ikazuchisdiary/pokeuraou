@@ -28,8 +28,11 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -392,16 +395,225 @@ def label_for(group: list[TournamentTeam], reg: Regulation) -> str:
     return f"{names} #{min(t.place for t in group)}"
 
 
+# ---------------------------------------------------------------------------------------
+# Limitless open team sheets (Reg M-D's first events are online grassroots ones)
+
+#: Titles that name Reg M-D: ``M-D``, ``MD``, ``M D`` after "reg"/"regulation"/"champions",
+#: or a bare ``M-D`` token.
+LIMITLESS_MD_TITLE = re.compile(
+    r"(?:\breg(?:ulation)?\.?\s*|champions[\s-]*|\b)m[\s-]?d\b", re.IGNORECASE
+)
+#: Titles that name another regulation: Reg M-A/B/C or a Scarlet/Violet regulation.
+LIMITLESS_OTHER_TITLE = re.compile(
+    r"(?:\breg(?:ulation)?\.?\s*|champions[\s-]*)(?:m[\s-]?[abc]|[a-l])\b"
+    r"|\bm-[abc]\b|\breg\s*mc\b",
+    re.IGNORECASE,
+)
+
+
+def classify_limitless_title(meta: dict[str, Any], since: str) -> tuple[str, str]:
+    """``("md" | "other" | "evidence", reason)`` from a Limitless listing row alone.
+
+    ``evidence`` means the title does not decide it and the sheets have to.
+    """
+    date = str(meta.get("date", ""))[:10]
+    if date < since:
+        return "other", f"dated {date}, before {since}"
+    fmt = str(meta.get("format") or "")
+    if fmt.upper().startswith("SV"):
+        return "other", f"format {fmt} (Scarlet/Violet)"
+    name = str(meta.get("name") or "")
+    if LIMITLESS_MD_TITLE.search(name):
+        return "md", "title names M-D"
+    if LIMITLESS_OTHER_TITLE.search(name):
+        return "other", "title names another regulation"
+    return "evidence", f"format {fmt or '-'}, title silent"
+
+
+def _base_of_mega(reg: Regulation) -> dict[tuple[str, str], str]:
+    return {(mega, stone): base for (base, stone), mega in reg.mega_by_species.items()}
+
+
+def _sole_forme(reg: Regulation) -> dict[str, str]:
+    """Base-species id -> its one team-legal forme, where the base itself is not in the dump.
+
+    Champions has only Eternal Floette, and some sheets write it ``floette``: the reading is
+    the only species of that name the regulation has, not a guess.
+    """
+    by: dict[str, list[str]] = {}
+    for sid, sp in reg.species.items():
+        if sp.team_legal:
+            by.setdefault(to_id(sp.base_species), []).append(sid)
+    return {b: v[0] for b, v in by.items() if len(v) == 1 and b not in reg.species}
+
+
+def parse_limitless_decklist(
+    raw: Any, reg: Regulation  # noqa: ANN401
+) -> tuple[tuple[TeamMember, ...] | None, str]:
+    """A Limitless ``decklist`` as six validated members, or ``(None, reason)``.
+
+    The checks are `load_standings`'s: team size, team-legal species, moves and items in the
+    dump, a known nature, Species and Item Clause. A Tera type is ignored (Showdown's paste
+    export writes one by default; Champions has none). A mega forme written with its stone
+    is read as the base species, and an ability that belongs to the mega forme becomes
+    unknown (``ability_is_post_mega``). Reasons start with a category word for tallies.
+    """
+    if not isinstance(raw, list) or len(raw) != reg.meta.team_size:
+        return None, f"size {len(raw) if isinstance(raw, list) else 0}"
+    back = _base_of_mega(reg)
+    sole = _sole_forme(reg)
+    members: list[TeamMember] = []
+    for mon in raw:
+        item = to_id(str(mon.get("item") or ""))
+        item_id = None if item in ("", "noitem", "nothing", "none") else item
+        if item_id is not None and item_id not in reg.items:
+            return None, f"item {item_id}"
+        species_id = to_id(str(mon.get("id") or mon.get("name") or ""))
+        species_id = sole.get(species_id, species_id)
+        species = reg.species.get(species_id)
+        if species is not None and species.is_mega:
+            base = back.get((species_id, item_id or ""))
+            if base is None:
+                return None, f"mega forme {species_id} without its stone"
+            species_id, species = base, reg.species[base]
+        if species is None or not species.team_legal:
+            return None, f"species {species_id}"
+        moves = tuple(to_id(str(m)) for m in (mon.get("attacks") or []) if m)
+        if not moves or len(moves) > reg.meta.max_move_count:
+            return None, f"moves {species_id}: {len(moves)}"
+        bad = [m for m in moves if m not in reg.moves]
+        if bad:
+            return None, f"move {bad[0]}"
+        if len(set(moves)) != len(moves):
+            return None, f"moves {species_id}: a move repeats"
+        nature = str(mon.get("nature") or "")
+        if nature not in reg.natures:
+            return None, f"nature {nature or '-'}"
+        ability = to_id(str(mon.get("ability") or "")) or None
+        post_mega = False
+        if ability is None:
+            return None, f"ability {species_id}: none"
+        if ability not in {to_id(a) for a in species.abilities}:
+            if ability in reg.abilities and reg.mega_target(species_id, item_id):
+                post_mega, ability = True, None
+            else:
+                return None, f"ability {ability} on {species_id}"
+        members.append(TeamMember(species_id, ability, item_id, nature, moves, post_mega))
+    bases = [reg.species[m.species].base_species for m in members]
+    if len(set(bases)) != len(bases):
+        return None, "clause species"
+    items = [m.item for m in members if m.item]
+    if reg.meta.item_clause is not None and len(set(items)) != len(items):
+        return None, "clause item"
+    return tuple(members), ""
+
+
+def _limitless_cut(details: dict[str, Any]) -> int:
+    """How many players the top cut holds (the bracket phase's 2^rounds), else 0."""
+    for phase in details.get("phases") or []:
+        if "BRACKET" in str(phase.get("type", "")).upper():
+            return 2 ** int(phase.get("rounds") or 0)
+    return 0
+
+
+def _read_json(path: Path) -> Any:  # noqa: ANN401
+    return json.loads(path.read_bytes().decode("utf-8"))
+
+
+def load_limitless_standings(
+    cache_dir: str | Path,
+    reg: Regulation,
+    *,
+    tournament_ids: Sequence[str] | None = None,
+    since: str = "",
+) -> Standings:
+    """Every valid open team sheet of the cached Limitless events, as one field.
+
+    ``cache_dir`` holds the raw API responses ``tools/fetch_limitless_regmd.py`` caches
+    (``<id>.details.json`` and ``<id>.standings.json``). ``tournament_ids`` names the events
+    to read (the pool file's ``source.tournaments``, i.e. the fetch tool's own M-D verdicts);
+    without it, only events whose title names M-D (`classify_limitless_title`) are read --
+    a title-silent event needs the sheet evidence only the fetch tool weighs.
+    """
+    root = Path(cache_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(2, "no Limitless cache", str(root))
+    if tournament_ids is None:
+        ids = []
+        for path in sorted(root.glob("*.details.json")):
+            meta = _read_json(path)
+            if classify_limitless_title(meta, since)[0] == "md":
+                ids.append(path.name[: -len(".details.json")])
+    else:
+        ids = list(dict.fromkeys(str(t) for t in tournament_ids))
+    teams: list[TournamentTeam] = []
+    rejected: dict[str, str] = {}
+    post_mega: list[str] = []
+    entries = 0
+    events = 0
+    for tid in ids:
+        rows_path = root / f"{tid}.standings.json"
+        if not rows_path.exists():
+            rejected[f"{tid}:*"] = "event: standings not cached"
+            continue
+        details_path = root / f"{tid}.details.json"
+        details = _read_json(details_path) if details_path.exists() else {}
+        cut = _limitless_cut(details)
+        events += 1
+        for row in _read_json(rows_path) or []:
+            entries += 1
+            deck = row.get("decklist")
+            name = f"{tid}:{row.get('player') or row.get('name')}"
+            if not deck:
+                rejected[name] = "sheet: none"
+                continue
+            members, problem = parse_limitless_decklist(deck, reg)
+            if members is None:
+                rejected[name] = f"{problem.split(' ')[0]}: {problem}"
+                continue
+            post_mega += [
+                f"{reg.species[m.species].name}" for m in members if m.ability_is_post_mega
+            ]
+            rec = row.get("record") or {}
+            placing = row.get("placing")
+            place = int(placing) if placing is not None else 0
+            teams.append(
+                TournamentTeam(
+                    player=name,
+                    place=place,
+                    country=str(row.get("country") or ""),
+                    wins=int(rec.get("wins") or 0),
+                    losses=int(rec.get("losses") or 0),
+                    made_cut=bool(cut and placing is not None and place <= cut),
+                    phase_two=False,
+                    members=members,
+                )
+            )
+    if not teams:
+        raise StandingsError(f"{root.name}: no Limitless sheet validated against {reg.meta.format_id}")
+    return Standings(
+        event=f"Limitless {events} events",
+        event_format=reg.meta.format_id,
+        player_count=entries,
+        teams=teams,
+        rejected=rejected,
+        post_mega_abilities=tuple(post_mega),
+    )
+
+
 __all__ = [
     "Standings",
     "StandingsError",
     "TeamMember",
     "TournamentTeam",
     "cluster_core",
+    "classify_limitless_title",
     "cluster_teams",
     "find_cached_standings",
     "label_for",
+    "load_limitless_standings",
     "load_standings",
+    "parse_limitless_decklist",
     "sample_standings_team",
     "species_frequency",
     "standings_dir",

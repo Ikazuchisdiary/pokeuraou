@@ -18,7 +18,7 @@ import numpy as np
 
 from pokeuraou import cts_belief
 from pokeuraou.priors import SampledSet
-from pokeuraou.rankedentry import FieldPrior
+from pokeuraou.rankedentry import FieldPrior, Smoothing
 from pokeuraou.regulation import to_id
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.standings import Standings, TeamMember, TournamentTeam
@@ -160,11 +160,19 @@ def test_a_candidate_holds_its_share_of_every_set(reg) -> None:  # noqa: ANN001
         ],
     )
     prior = FieldPrior(reg, standings, None)
+    # Without the marginal component the read is the field's own shares: 5 of 10.
     got = cts_belief.build_species_belief(
-        reg, prior, "incineroar", ["incineroar"], max_candidates=3
+        reg, prior, "incineroar", ["incineroar"], max_candidates=3,
+        smoothing=Smoothing(marginal_mass=0.0),
     )
     assert abs(got.candidates[0].prob - 0.5) < 1e-9
     assert abs(sum(c.prob for c in got.candidates) + got.other_prob - 1.0) < 1e-9
+    # The default keeps a marginal share; still one distribution over every set.
+    smooth = cts_belief.build_species_belief(
+        reg, prior, "incineroar", ["incineroar"], max_candidates=3
+    )
+    assert abs(sum(c.prob for c in smooth.candidates) + smooth.other_prob - 1.0) < 1e-9
+    assert 0.45 < smooth.candidates[0].prob < 0.55
 
 
 def test_charizard_x_and_y_name_their_own_stones(reg) -> None:  # noqa: ANN001
