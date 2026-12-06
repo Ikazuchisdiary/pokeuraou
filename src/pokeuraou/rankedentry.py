@@ -343,12 +343,15 @@ class Observation:
     def ruled_out_items(self, ability: str | None = None) -> frozenset[str]:
         """The items no holder with ``ability`` can have produced this with."""
         if ability in ITEM_SUPPRESSING_ABILITIES:
-            return self.excluded_items
-        out = set(self.excluded_items)
-        if self.used_status_move:
-            out.add("assaultvest")
-        if self.distinct_moves_in_stay >= 2:
-            out |= CHOICE_ITEMS
+            out = set(self.excluded_items)
+        else:
+            out = set(self.excluded_items)
+            if self.used_status_move:
+                out.add("assaultvest")
+            if self.distinct_moves_in_stay >= 2:
+                out |= CHOICE_ITEMS
+        if self.item is not None:
+            out.discard(self.item)
         return frozenset(out)
 
     def allows(self, ability: str | None, item: str | None) -> bool:
@@ -499,7 +502,8 @@ class SetBelief:
         weights = [cfg.overlap_decay ** max(0, self.six_size - k) for _m, k in entries]
         n_ctx = sum(weights)
         alpha = cfg.species_strength
-        per = [(w + alpha / n) / (n_ctx + alpha) for w in weights]
+        denom = n_ctx + alpha
+        per = [(w + alpha / n) / denom for w in weights] if denom > 0.0 else [1.0 / n] * n
 
         field_p: dict[tuple[Any, ...], float] = {}
         field_w: dict[tuple[Any, ...], float] = {}

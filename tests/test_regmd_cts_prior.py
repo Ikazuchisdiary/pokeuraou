@@ -439,13 +439,34 @@ def test_the_stay_count_rules_out_choice_and_a_switch_restarts_it(md) -> None:  
         [_action("heatran", "heatwave")],
     )
     assert read(out)["distinctMovesInStay"] == 1
-    # A Knock Off from our side may have taken the item: the count restarts.
+    # A Knock Off from our side may have taken the item: counters freeze permanently (neither
+    # further distinct moves nor a subsequent Status move rule out Choice / Assault Vest).
     knocked = _turns(
         [_action("heatran", "earthpower")],
         [_action("incineroar", "knockoff", side="player")],
         [_action("heatran", "heatwave")],
+        [_action("heatran", "flashcannon")],
+        [_action("heatran", "protect")],
     )
-    assert read(knocked)["distinctMovesInStay"] == 1
+    ko_obs = read(knocked)
+    assert ko_obs["distinctMovesInStay"] == 1
+    assert not ko_obs["usedStatusMove"]
+    # Revealed Assault Vest + Status move (e.g. after item removal) must never exclude itself.
+    av_obs = Observation(item="assaultvest", used_status_move=True, distinct_moves_in_stay=3)
+    assert "assaultvest" not in av_obs.ruled_out_items()
+    # Sleep Talk / Copycat calling a second move on the same turn must not break Choice lock.
+    called = _turns(
+        [_action("heatran", "sleeptalk"), _action("heatran", "heatwave")],
+    )
+    called_obs = read(called)
+    assert called_obs["distinctMovesInStay"] == 1
+    assert "heatwave" in called_obs["moves"]
+    copycat = _turns(
+        [_action("heatran", "copycat"), _action("heatran", "earthpower")],
+    )
+    copycat_obs = read(copycat)
+    assert copycat_obs["distinctMovesInStay"] == 1
+    assert "earthpower" not in copycat_obs["moves"]
     # Magic Room suppresses items: moves under it count for nothing.
     room = _turns(
         [{"kind": "field", "side": None, "effect": "magicroom", "active": True}],
@@ -533,6 +554,63 @@ def test_item_and_ability_triggers_are_revealed(md) -> None:  # noqa: ANN001
         ]
     )
     assert cts_belief.extract_turn_observations(toxic, md, 1)["heatran"]["item"] == "toxicorb"
+    # [of] source tags belong to the other Pokemon (e.g. Rocky Helmet / Rough Skin), never the victim.
+    foreign = _turns(
+        [
+            _action(
+                "rillaboom",
+                "woodhammer",
+                effects=[
+                    {
+                        "kind": "damage",
+                        "side": "opponent",
+                        "target": "rillaboom",
+                        "from": "[from] item: Rocky Helmet|[of] p1a: Amoonguss",
+                    },
+                    {
+                        "kind": "damage",
+                        "side": "opponent",
+                        "target": "rillaboom",
+                        "from": "[from] ability: Rough Skin",
+                        "of": "p1a: Garchomp",
+                    },
+                ],
+            )
+        ]
+    )
+    f_obs = cts_belief.extract_turn_observations(foreign, md, 1)["rillaboom"]
+    assert f_obs["item"] is None
+    assert f_obs["ability"] is None
+
+
+def test_cluster_sets_keeps_distinct_natures_and_klutz_keeps_choice(md) -> None:  # noqa: ANN001
+    from pokeuraou.rankedentry import Candidate, WeightedSet
+
+    moves = ("heatwave", "earthpower", "flashcannon", "protect")
+    a = WeightedSet(
+        Candidate(ability="flashfire", item="lifeorb", nature="Modest", moves=moves, count=5),
+        0.5,
+        "field",
+    )
+    b = WeightedSet(
+        Candidate(ability="flashfire", item="lifeorb", nature="Quiet", moves=moves, count=5),
+        0.5,
+        "field",
+    )
+    clustered = cts_belief._cluster_sets([a, b])  # noqa: SLF001
+    assert len(clustered) == 2
+    assert {c.nature for c, _p, _s in clustered} == {"Modest", "Quiet"}
+
+    # Klutz candidate keeps Choice Scarf even when distinctMovesInStay >= 2 and obs_ability is None.
+    klutz_moves = ("fakeout", "switcheroo", "encore", "protect")
+    klutz_cand = Candidate(ability="klutz", item="choicescarf", nature="Jolly", moves=klutz_moves, count=3)
+    if "lopunny" in md.species:
+        obs_obj = Observation(used_status_move=True, distinct_moves_in_stay=2)
+        sampled = cts_belief._candidate_to_sampled(  # noqa: SLF001
+            md, None, "lopunny", klutz_cand, ["fakeout", "encore"], None, None, False,
+            ruled_out_items=sorted(obs_obj.ruled_out_items(klutz_cand.ability)),
+        )
+        assert sampled.item == "choicescarf"
 
 
 # ------------------------------------------------------------------------------ SP archetypes

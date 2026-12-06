@@ -94,21 +94,30 @@ def _mega_stone_for(reg: Regulation, base_sid: str, mega_form: str | None = None
     return stones[0][0] if len(stones) == 1 else None
 
 
-#: Moves that move or remove a held item: after one, a Choice lock may have ended, so every
-#: opponent's per-stay move count restarts (the target is not always known).
+#: Moves that move or remove a held item: once one fires, any affected opponent's item may be
+#: gone, so Assault Vest / Choice deductive counters freeze (never add further counts after loss).
 ITEM_MOVING_MOVES = frozenset(
     {"trick", "switcheroo", "knockoff", "thief", "covet", "bestow", "fling", "corrosivegas"}
 )
+#: Abilities that can steal/remove an opponent's item on contact or hit.
+ITEM_MOVING_ABILITIES = frozenset({"pickpocket", "magician"})
 #: Moves that are not a choice of the user's (they do not show a Choice lock broken).
 UNCHOSEN_MOVES = frozenset({"struggle", "recharge"})
+#: Moves that call another move on the same turn: the called move is not chosen separately.
+#: Only Sleep Talk guarantees the called move belongs to the user's own moveset.
+SELF_CALLING_MOVES = frozenset({"sleeptalk"})
+EXTERNAL_CALLING_MOVES = frozenset({"copycat", "mefirst", "metronome", "assist", "naturepower"})
 
 
 def _source_reveal(reg: Regulation, raw: Any) -> tuple[str, str] | None:  # noqa: ANN401
-    """``("item" | "ability", id)`` from a ``from`` / ``source`` tag such as Showdown's
-    ``[from] item: Flame Orb`` or ``ability: Flash Fire``; None when it names neither."""
+    """``("item" | "ability", id)`` from a self-sourced ``from`` / ``source`` tag such as
+    Showdown's ``[from] item: Flame Orb`` or ``ability: Download``; None when it names neither
+    or attributes the effect to another Pokemon via ``[of]``."""
     if not raw:
         return None
     text = str(raw).strip()
+    if "[of]" in text.lower():
+        return None
     if text.lower().startswith("[from]"):
         text = text[len("[from]"):].strip()
     kind, _sep, name = text.partition(":")
@@ -163,6 +172,11 @@ def extract_turn_observations(
     obs: dict[str, dict[str, Any]] = {}
     #: Per species, the different moves selected in the current stay.
     stay: dict[str, set[str]] = {}
+    #: Species whose held item may have been removed/swapped/consumed: AV and Choice counters
+    #: are frozen for them (prior observations stand, later moves no longer add to exclusions).
+    item_uncertain: set[str] = set()
+    #: Opponents believed to be on the field right now (for scoping item-disrupting moves).
+    on_field: set[str] = set()
     magic_room = False
 
     def _entry(raw_sp: str) -> dict[str, Any]:
@@ -176,7 +190,20 @@ def extract_turn_observations(
         return ent
 
     def _end_stay(raw_sp: str) -> None:
-        stay.pop(_base_species(reg, to_id(raw_sp)), None)
+        sid = _base_species(reg, to_id(raw_sp))
+        stay.pop(sid, None)
+        on_field.discard(sid)
+
+    def _freeze_item(raw_sp: str | None = None) -> None:
+        if raw_sp:
+            sid = _base_species(reg, to_id(raw_sp))
+            item_uncertain.add(sid)
+            stay.pop(sid, None)
+            return
+        targets = on_field or set(obs)
+        item_uncertain.update(targets)
+        for sid in targets:
+            stay.pop(sid, None)
 
     def _reveal(ent: dict[str, Any], kind: str, found: str, consumed: bool = False) -> None:
         if kind == "ability":
@@ -206,35 +233,53 @@ def extract_turn_observations(
         # missed the switch: its stay is over.
         active = _active_at_start(d)
         if active is not None:
+            on_field = set(active)
             for sid in [k for k in stay if k not in active]:
                 stay.pop(sid)
+        #: Same-turn called move state per opponent species: "self" (Sleep Talk) or "external".
+        calling: dict[str, str] = {}
         for node in d.get("timeline") or []:
             side = node.get("side")
             kind = node.get("kind")
             actor = node.get("actor")
             if side == "opponent" and actor:
+                sid = _base_species(reg, to_id(str(actor)))
                 ent = _entry(str(actor))
                 if kind == "action" and node.get("move"):
+                    on_field.add(sid)
                     mv = to_id(str(node["move"]))
-                    if mv in reg.moves and mv not in ent["moves"]:
+                    called_kind = calling.pop(sid, None)
+                    if mv in reg.moves and called_kind != "external" and mv not in ent["moves"]:
                         ent["moves"].append(mv)
-                    chosen = mv in reg.moves and mv not in UNCHOSEN_MOVES and not node.get("from")
-                    if chosen and not magic_room:
-                        sid = _base_species(reg, to_id(str(actor)))
+                    if mv in SELF_CALLING_MOVES:
+                        calling[sid] = "self"
+                    elif mv in EXTERNAL_CALLING_MOVES:
+                        calling[sid] = "external"
+                    chosen = (
+                        mv in reg.moves
+                        and mv not in UNCHOSEN_MOVES
+                        and called_kind is None
+                        and not node.get("from")
+                    )
+                    if chosen and not magic_room and sid not in item_uncertain:
                         here = stay.setdefault(sid, set())
                         here.add(mv)
                         ent["distinctMovesInStay"] = max(ent["distinctMovesInStay"], len(here))
                         if reg.moves[mv].category == "Status":
                             ent["usedStatusMove"] = True
                 elif kind == "mega":
+                    on_field.add(sid)
                     ent["mega"] = True
                     to = to_id(str(node.get("to") or ""))
                     if to in reg.species and reg.species[to].is_mega:
                         ent["megaForm"] = to
                 elif kind == "switch":
                     _end_stay(str(actor))
+                    on_field.add(sid)
+                    calling.pop(sid, None)
             if kind == "action" and to_id(str(node.get("move") or "")) in ITEM_MOVING_MOVES:
-                stay.clear()
+                target_sp = node.get("target") if node.get("targetSide") == "opponent" else None
+                _freeze_item(str(target_sp) if target_sp else None)
             # An effect seen with no action open (an Intimidate on a switch-in, say) is a
             # top-level element of the timeline: read it as its own effect.
             effects = node.get("effects") if "effects" in node else [node]
@@ -244,29 +289,37 @@ def extract_turn_observations(
                     magic_room = bool(eff.get("active", True))
                     stay.clear()
                     continue
+                if ek == "ability" and to_id(str(eff.get("ability") or "")) in ITEM_MOVING_ABILITIES:
+                    _freeze_item()
                 if eff.get("side") != "opponent" or not eff.get("target"):
                     continue
+                tgt_sid = _base_species(reg, to_id(str(eff["target"])))
                 ent = _entry(str(eff["target"]))
                 if ek in ("switch-out", "faint"):
                     _end_stay(str(eff["target"]))
+                    calling.pop(tgt_sid, None)
+                else:
+                    on_field.add(tgt_sid)
                 if ek == "ability" and eff.get("ability"):
                     ab = to_id(str(eff["ability"]))
                     if ab in reg.abilities:
                         ent["ability"] = ab
                 elif ek == "item" and eff.get("item"):
-                    _end_stay(str(eff["target"]))
+                    _freeze_item(str(eff["target"]))
                     it = to_id(str(eff["item"]))
                     if it in reg.items:
                         _reveal(ent, "item", it, bool(eff.get("consumed")))
                 elif ek == "mega-done":
                     ent["mega"] = True
-                # ``[from] item: Flame Orb`` on a status, ``[from] ability: Download`` on a boost.
-                for tag in ("from", "source"):
-                    got = _source_reveal(reg, eff.get(tag))
-                    if got is not None:
-                        if got[0] == "item":
-                            _end_stay(str(eff["target"]))
-                        _reveal(ent, got[0], got[1], bool(eff.get("consumed")))
+                # Self-sourced ``[from] item: Flame Orb`` / ``[from] ability: Download`` only;
+                # skip effects attributed to another actor via ``of`` / ``sourceActor``.
+                if not any(eff.get(k) for k in ("of", "sourceActor", "fromActor")):
+                    for tag in ("from", "source"):
+                        got = _source_reveal(reg, eff.get(tag))
+                        if got is not None:
+                            if got[0] == "item":
+                                _freeze_item(str(eff["target"]))
+                            _reveal(ent, got[0], got[1], bool(eff.get("consumed")))
 
     # 2. Only merge match.observed.opponent when this is a single-turn live snapshot (no timeline)
     if up_to_decision_idx == 0 and len(decisions) == 1 and not any(d.get("timeline") for d in decisions):
@@ -537,7 +590,7 @@ def _cluster_sets(sets: Sequence[Any]) -> list[tuple[Candidate, float, str]]:
         cand = one.candidate
         for group in groups:
             rep = group[0].candidate
-            if (rep.item, rep.ability) != (cand.item, cand.ability):
+            if (rep.item, rep.ability, rep.nature) != (cand.item, cand.ability, cand.nature):
                 continue
             if len(set(rep.moves) ^ set(cand.moves)) <= 2:
                 group.append(one)
@@ -635,9 +688,10 @@ def build_species_belief(
     if ranked:
         # The share of every consistent set, not of the top K alone: the rest is `other_prob`.
         for idx, (cand, prob, source) in enumerate(ranked[:max_candidates]):
+            cand_ruled_out = sorted(obs_obj.ruled_out_items(obs_ability or cand.ability))
             sampled = _candidate_to_sampled(
                 reg, prior, base_sid, cand, obs_moves, obs_ability, obs_item, obs_mega, mega_form,
-                ruled_out_items=ruled_out_items,
+                ruled_out_items=cand_ruled_out,
             )
             spreads = (
                 [
@@ -667,10 +721,6 @@ def build_species_belief(
         if not mvs:
             mvs = ["protect"] if "protect" in reg.moves else [next(iter(reg.moves))]
             notes.append("その時点で分かっている技が無いので、技は仮に入れた")
-        fb_item = to_id(str(fallback_sheet_mon["item"])) if fallback_sheet_mon.get("item") else None
-        if fb_item in ruled_out_items:
-            notes.append(f"持ち物 {fb_item} は見た行動と両立しないので外した")
-            fb_item = None
         fb_ability = to_id(str(fallback_sheet_mon.get("ability") or ""))
         if fb_ability not in base_abilities:
             fb_ability = (
@@ -678,6 +728,11 @@ def build_species_belief(
                 if base_sid in reg.species and reg.species[base_sid].abilities
                 else fb_ability
             )
+        fb_item = to_id(str(fallback_sheet_mon["item"])) if fallback_sheet_mon.get("item") else None
+        fb_ruled_out = obs_obj.ruled_out_items(obs_ability or fb_ability)
+        if fb_item in fb_ruled_out:
+            notes.append(f"持ち物 {fb_item} は見た行動と両立しないので外した")
+            fb_item = None
         sampled = SampledSet(
             species=base_sid,
             ability=obs_ability or fb_ability,
