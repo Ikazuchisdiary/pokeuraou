@@ -33,10 +33,11 @@ builds one warm: the trunk from a value net (``value-mc*.pt``) and the action la
 
 from __future__ import annotations
 
+import contextlib
 import json
 import socket
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from multiprocessing import shared_memory
 from pathlib import Path
@@ -615,6 +616,21 @@ def installed(name: str = "") -> Any:  # noqa: ANN401
     return _INSTALLED[name]
 
 
+@contextlib.contextmanager
+def using(model: Any, name: str = "") -> Iterator[None]:  # noqa: ANN401
+    """Temporarily binds `model` as the installed VPQ arm for the duration of a block."""
+    had = name in _INSTALLED
+    prev = _INSTALLED.get(name)
+    _INSTALLED[name] = model
+    try:
+        yield
+    finally:
+        if had:
+            _INSTALLED[name] = prev
+        else:
+            _INSTALLED.pop(name, None)
+
+
 __all__ = [
     "KIND",
     "VPQConfig",
@@ -628,5 +644,6 @@ __all__ = [
     "load_vpq",
     "mirror_batch",
     "save_vpq",
+    "using",
     "vp_outputs",
 ]

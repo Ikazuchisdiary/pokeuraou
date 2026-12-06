@@ -57,7 +57,7 @@ from typing import Any
 
 import numpy as np
 
-from . import engine_client, engine_deepen, humanplay, luck, selection_deep
+from . import engine_client, engine_deepen, humanplay, luck, selection_deep, vpq
 from .deepen import ALL_ACTIONS, MAX_LEVELS
 from .selfplay import _do_self_switch_node, _sample_index
 from .sprt import CorrectedPair, corrected_pair, elo_of
@@ -359,6 +359,7 @@ class TimedGame(humanplay.HumanGame):
         *args: Any,  # noqa: ANN401
         seats: tuple[humanplay.Agent, humanplay.Agent],
         conditions: tuple[Condition, Condition],
+        vpqs: tuple[Any, Any] = (None, None),
         adjudication: tuple[int, float] | None = None,
         transcript: bool = False,
         **kwargs: Any,  # noqa: ANN401
@@ -372,6 +373,7 @@ class TimedGame(humanplay.HumanGame):
         self.read_notes: dict[int, dict[int, dict[str, Any]]] | None = {} if transcript else None
         self.seats = seats
         self.conditions = conditions
+        self.vpqs = vpqs
         #: The person's seat's move this turn, read beside the agent's.
         self._answer: Any = None
         self._owed: Any = None
@@ -423,8 +425,11 @@ class TimedGame(humanplay.HumanGame):
         spread_threads(self.reg, condition.threads)
         start = len(self.clock)
         decision = len(self.record.decisions)
+        vp_model = self.vpqs[side]
+        vp_ctx = vpq.using(vp_model) if vp_model is not None else contextlib.nullcontext()
         try:
-            got = humanplay.HumanGame._agent_move(self, pos, spreads, shown)
+            with vp_ctx:
+                got = humanplay.HumanGame._agent_move(self, pos, spreads, shown)
         finally:
             self.agent, self.me, self.you = saved
         if self.read_notes is not None and got is not None and self.last_read is not None:
@@ -618,6 +623,10 @@ class Match:
     #: selection solve read its leaf only.
     other_evaluate: Any = None  # noqa: ANN401
     other_leaf_name: str | None = None
+    #: Per-condition VPQ models for VPQ-vs-VPQ matches (`--other-vpq-model`); when None,
+    #: both conditions read whatever `vpq.install` bound globally.
+    tested_vpq: Any = None  # noqa: ANN401
+    other_vpq: Any = None  # noqa: ANN401
     #: AIVAT (`luck`, Phase 2-B): each game played inside `luck.collecting`, its line
     #: carrying the terms under ``aivat``. ``aivat_evaluate`` is the reference leaf: a
     #: client of its own (so the arms' leaves count no extra call), the same in every game
@@ -634,11 +643,18 @@ class Match:
             return self.other_evaluate, self.other_leaf_name or self.leaf_name
         return self.evaluate, self.leaf_name
 
+    def vpq_of(self, condition: Condition) -> Any:  # noqa: ANN401
+        """The VPQ arm a condition reads, or None to use the process-global one."""
+        if self.other_vpq is not None and condition is self.other:
+            return self.other_vpq
+        return self.tested_vpq
+
     def solve_key(self, condition: Condition) -> tuple[str | None, bool]:
         """What a condition's selection solve depends on: its reading and whether it has a
-        leaf of its own. Conditions with the same key share one solve."""
+        leaf or VPQ of its own. Conditions with the same key share one solve."""
         return condition.selection, (
-            self.other_evaluate is not None and condition is self.other
+            condition is self.other
+            and (self.other_evaluate is not None or self.other_vpq is not None)
         )
 
     def agent(self, condition: Condition) -> humanplay.Agent:
@@ -716,26 +732,32 @@ def play_pair(match: Match, pair: int, teams: tuple[Any, Any],  # noqa: ANN401
             reports[key], entries[key] = [], None
         elif key not in entries:
             reports[key] = []
+            vp_model = match.vpq_of(condition)
             if condition.selection is not None:
-                own_leaf = match.other_evaluate is not None and condition is match.other
+                own_leaf = condition is match.other and (
+                    match.other_evaluate is not None or match.other_vpq is not None
+                )
                 if selection_deep.READER is not None and own_leaf:
                     # Phase S3: the reader's workers read the tested condition's leaf; a cell of
                     # the other's own leaf read there would be priced by the wrong one.
                     raise ValueError(
                         "selection_deep.READER reads the tested condition's leaf: the other "
                         "condition's selection reads its own leaf (IKA-398) and cannot share it")
+                memo_tag = f"{leaf_name}|vpq:{id(vp_model)}" if vp_model is not None else leaf_name
                 memos[key] = selection_deep.MemoReader(
                     selection_deep.READER or selection_deep.SerialReader(
                         reg, evaluate, rank_fill=match.rank_fill, rank_by_leaf=match.rank_by_leaf),
-                    memo, tag=leaf_name)
-            entries[key] = (
-                humanplay.solve_entry(reg, teams, evaluate, leaf_name,
-                                      reading=condition.selection,
-                                      seconds=condition.selection_seconds,
-                                      reader=memos.get(key),
-                                      report=reports[key])
-                if evaluate is not None else None
-            )
+                    memo, tag=memo_tag)
+            vp_ctx = vpq.using(vp_model) if vp_model is not None else contextlib.nullcontext()
+            with vp_ctx:
+                entries[key] = (
+                    humanplay.solve_entry(reg, teams, evaluate, leaf_name,
+                                          reading=condition.selection,
+                                          seconds=condition.selection_seconds,
+                                          reader=memos.get(key),
+                                          report=reports[key])
+                    if evaluate is not None else None
+                )
     if selection_deep.READER is not None and hasattr(selection_deep.READER, "release"):
         selection_deep.READER.release()
     selection_seconds = time.perf_counter() - started
@@ -777,8 +799,12 @@ def play_pair(match: Match, pair: int, teams: tuple[Any, Any],  # noqa: ANN401
                 for side in (0, 1)
             )
 
-        def make_game(*args: Any, seats=seats, conditions=conditions, **kwargs: Any) -> TimedGame:  # noqa: ANN401
-            return TimedGame(*args, seats=seats, conditions=conditions,
+        seat_vpqs = (match.vpq_of(conditions[0]), match.vpq_of(conditions[1]))
+
+        def make_game(
+            *args: Any, seats=seats, conditions=conditions, vpqs=seat_vpqs, **kwargs: Any,  # noqa: ANN401
+        ) -> TimedGame:
+            return TimedGame(*args, seats=seats, conditions=conditions, vpqs=vpqs,
                              adjudication=match.adjudication, transcript=match.transcript,
                              **kwargs)
 

@@ -121,8 +121,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="Milestone 2A-1: VPQ files (`vpq.save_vpq`), served as arm 'vpq' beside the "
                     "Q and read by a condition with sm_prior=vp (M-SM's expansion by its policy "
                     "logits; several: the members' value logits and policy logits both averaged). "
-                    "With --served it joins the Q's server; with --inference that server must "
-                    "hold it as arm 'vpq'")
+                    "With --served it joins the Q's server (or the tested leaf's server when "
+                    "--other-vpq-model is also given); with --inference that server must hold it "
+                    "as arm 'vpq'")
+    ap.add_argument("--other-vpq-model", type=Path, nargs="+", default=None,
+                    help="The second condition's own VPQ files (`vpq.save_vpq`), for VPQ-vs-VPQ "
+                    "matches. With --served it is served as arm 'vpq' on the other leaf's server "
+                    "while --vpq-model is served on the tested leaf's server")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
     ap.add_argument("--max-turns", type=int, default=MAX_TURNS)
     ap.add_argument("--served", action="store_true",
@@ -277,18 +282,25 @@ def conditions(args: argparse.Namespace) -> tuple[timematch.Condition, timematch
         raise SystemExit(f"--arm: {problem}") from problem
     if tested.name == other.name:
         raise SystemExit("the two conditions need different names")
-    if (getattr(args, "selection_pool", False) and getattr(args, "other_value", None) is not None
+    if (getattr(args, "selection_pool", False)
+            and (getattr(args, "other_value", None) is not None
+                 or getattr(args, "other_vpq_model", None) is not None)
             and other.selection is not None):
-        # Phase S3: the pool's workers read one leaf, the tested condition's (--inference).
+        # Phase S3: the pool's workers read one leaf/VPQ, the tested condition's (--inference).
         raise SystemExit(
-            "--selection-pool reads every cell on the tested condition's leaf (--inference): the "
-            "other condition's selection= reads its own --other-value leaf. Drop --selection-pool "
-            "(each game's process then reads the other's cells on its own leaf)")
-    if getattr(args, "vpq_model", None) is None:
+            "--selection-pool reads every cell on the tested condition's leaf/VPQ (--inference): "
+            "the other condition's selection= reads its own --other-value / --other-vpq-model. "
+            "Drop --selection-pool (each game's process then reads the other's cells on its own)")
+    if getattr(args, "vpq_model", None) is None or getattr(args, "other_vpq_model", None) is None:
         from pokeuraou import selection_deep
 
-        for c in (tested, other):
-            if c.selection is not None and selection_deep.parse_reading(c.selection).stage == "sm":
+        for c, has_vpq in (
+            (tested, getattr(args, "vpq_model", None) is not None),
+            (other, getattr(args, "other_vpq_model", None) is not None
+             or getattr(args, "vpq_model", None) is not None),
+        ):
+            if (not has_vpq and c.selection is not None
+                    and selection_deep.parse_reading(c.selection).stage == "sm"):
                 raise SystemExit(f"{c.name}: selection=stage=sm needs --vpq-model")
     if args.probe and args.starts is None:
         raise SystemExit("--probe reads the first move of a start: it needs --starts")
@@ -330,6 +342,19 @@ def other_files(args: argparse.Namespace) -> list[Path] | None:
         raise SystemExit("--other-value needs the leaves on servers: --served, or --inference "
                          "with --other-inference")
     return [Path(v) for v in args.other_value]
+
+
+def other_vpq_files(args: argparse.Namespace) -> list[Path] | None:
+    """The second condition's VPQ files (``--other-vpq-model``), or None: shared --vpq-model."""
+    if getattr(args, "other_vpq_model", None) is None:
+        return None
+    missing = [str(p) for p in args.other_vpq_model if not Path(p).exists()]
+    if missing:
+        raise SystemExit(f"missing: {', '.join(missing)} (--other-vpq-model)")
+    if not (args.served or (args.inference and args.other_inference)):
+        raise SystemExit("--other-vpq-model needs servers: --served, or --inference "
+                         "with --other-inference")
+    return [Path(v) for v in args.other_vpq_model]
 
 
 def cpu_sets(spec: str | None, parallel: int) -> list[list[int]]:
@@ -380,6 +405,8 @@ def settings(args: argparse.Namespace, tested, other, values, q_path) -> dict:  
         "qModel": str(q_path),
         **({"vpqModel": [str(f) for f in args.vpq_model]}
            if getattr(args, "vpq_model", None) is not None else {}),
+        **({"otherVpqModel": [str(f) for f in other_vpq_files(args)]}
+           if getattr(args, "other_vpq_model", None) is not None else {}),
         "benchDrop": args.bench_drop,
         "pool": {"id": args.pool, "sha256": hashlib.sha256(pool_path.read_bytes()).hexdigest()},
         "seed": args.seed,
@@ -424,6 +451,7 @@ def worker(args: argparse.Namespace) -> None:
     tested, other = conditions(args)
     values, q_path = files(args)
     other_values = other_files(args)
+    other_vpqs = other_vpq_files(args)
     parse_bench_drop(args.bench_drop)
     pool = load_pool(args.pool)
     reg = pool.reg
@@ -437,7 +465,15 @@ def worker(args: argparse.Namespace) -> None:
         reg, args.inference, values, q_path=None if args.q_inference else q_path)
     if args.q_inference:
         qrank.install(humanplay.served_q(args.q_inference, q_path, encoder))
-    if args.vpq_model is not None:
+    tested_vpq = other_vpq = None
+    if other_vpqs is not None:
+        from pokeuraou import vpq
+
+        if args.vpq_model is not None:
+            tested_vpq = vpq.RemoteVP(args.inference, "vpq", encoder)
+            vpq.install(tested_vpq)
+        other_vpq = vpq.RemoteVP(args.other_inference, "vpq", encoder)
+    elif args.vpq_model is not None:
         from pokeuraou import vpq
 
         vpq.install(vpq.RemoteVP(args.q_inference or args.inference, "vpq", encoder))
@@ -467,6 +503,10 @@ def worker(args: argparse.Namespace) -> None:
         other_note = (f"  other condition's leaf {leaf_name(other_values)} "
                       f"({', '.join(str(v) for v in other_values)}) on server "
                       f"{args.other_inference}, Q on {args.q_inference or args.inference}\n")
+    if other_vpqs is not None:
+        other_note += (f"  VPQ: tested ({', '.join(str(v) for v in (args.vpq_model or ()))}) on "
+                       f"{args.inference}, other ({', '.join(str(v) for v in other_vpqs)}) on "
+                       f"{args.other_inference}\n")
     aivat_note = ""
     aivat_evaluate = aivat_name = None
     if args.aivat:
@@ -484,6 +524,8 @@ def worker(args: argparse.Namespace) -> None:
         aivat_detail=bool(args.aivat_detail),
         other_evaluate=other_evaluate,
         other_leaf_name=None if other_values is None else leaf_name(other_values),
+        tested_vpq=tested_vpq,
+        other_vpq=other_vpq,
         bench_drop=args.bench_drop, tested=tested, other=other, seed=args.seed,
         max_turns=args.max_turns, halt=halt,
         adjudication=None if args.adjudicate is None
@@ -890,12 +932,13 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
     other_inference = args.other_inference
     q_inference = args.q_inference
     other_values = other_files(args)
+    other_vpqs = other_vpq_files(args)
     if args.served:
         from pokeuraou.inference import start_server
         from pokeuraou.pool import load_pool
 
         regulation = load_pool(args.pool).reg.meta.format_id
-        if other_values is None:
+        if other_values is None and other_vpqs is None:
             server, inference = start_server(
                 {"value": values}, q_arms={"q": q_path}, regulation=regulation,
                 vpq_arms=None if args.vpq_model is None else {"vpq": list(args.vpq_model)},
@@ -904,16 +947,22 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
         else:
             # IKA-398: one server a leaf, and the Q on a third that the two conditions share
             # (its 'value' arm is never asked): each condition's leaf calls queue behind its
-            # own leaf's calls only.
+            # own leaf's calls only. When --other-vpq-model is set, each condition's VPQ arm
+            # rides on its own leaf's server so the two VPQ models stay isolated too.
+            other_leaf_files = other_values if other_values is not None else values
             server, inference = start_server(
                 {"value": values}, regulation=regulation,
+                vpq_arms=({"vpq": list(args.vpq_model)}
+                          if other_vpqs is not None and args.vpq_model is not None else None),
                 log=out / "logs" / "inference.log", env=env)
             other_server, other_inference = start_server(
-                {"value": other_values}, regulation=regulation,
+                {"value": other_leaf_files}, regulation=regulation,
+                vpq_arms=None if other_vpqs is None else {"vpq": list(other_vpqs)},
                 log=out / "logs" / "inference-other.log", env=env)
             q_server, q_inference = start_server(
-                {"value": other_values}, q_arms={"q": q_path}, regulation=regulation,
-                vpq_arms=None if args.vpq_model is None else {"vpq": list(args.vpq_model)},
+                {"value": other_leaf_files}, q_arms={"q": q_path}, regulation=regulation,
+                vpq_arms=(None if (other_vpqs is not None or args.vpq_model is None)
+                          else {"vpq": list(args.vpq_model)}),
                 log=out / "logs" / "inference-q.log", env=env)
             extra_servers = [other_server, q_server]
             print(f"  other leaf's server {other_inference}, Q's server {q_inference}",
