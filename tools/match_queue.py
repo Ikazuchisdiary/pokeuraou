@@ -170,7 +170,8 @@ def run_manifest(args: argparse.Namespace, extra: list[str]) -> dict:
         q_models=qs or None,
         extra={"resume": bool(args.resume), "sprt": args.sprt, "gate": args.gate,
                "baselineHpShare": bool(args.baseline_hp_share), "workers": args.workers,
-               "servers": args.servers, "compact": bool(getattr(args, "compact", False)),
+               "servers": args.servers, "slots": getattr(args, "slots", None),
+               "compact": bool(getattr(args, "compact", False)),
                **({"aivat": aivat_settings(args)} if getattr(args, "aivat", False) else {}),
                "rest": list(extra)},
     )
@@ -307,14 +308,19 @@ def main() -> None:
         "--servers",
         type=int,
         default=2,
-        help="inference server processes, with workers dealt round robin between them. "
-        "Two, not one, and it is the largest single effect measured on this: sixteen "
-        "workers through one server ran 55.5 games/min and the same sixteen through two "
-        "ran 116.2, on the same card. One Python process serialises more than the card "
-        "does -- the arithmetic releases the GIL but the JSON, the buffer views and the "
-        "result do not -- so the server has to be more than one process before it beats "
-        "a direct run at all. Answers do not depend on this: requests are never merged, "
-        "so a batch gets the same numbers wherever it is served.",
+        help="inference server processes, with workers dealt round robin between them. Two: "
+        "first for the Python server, which serialised the JSON and the buffer views (sixteen "
+        "workers ran 55.5 games/min through one and 116.2 through two), and still for the Rust "
+        "one (IKA-FJ): on an RTX 5070 under WDDM one process tops out about 13%% below two "
+        "whatever its slots, and a third adds nothing. Answers do not depend on this: requests "
+        "are never merged, so a batch gets the same numbers wherever it is served.",
+    )
+    ap.add_argument(
+        "--slots",
+        type=int,
+        default=None,
+        help="each server's slots per pool (`inference-server --slots`): the requests it runs "
+        "at once. Default: the server's (4)",
     )
     add_bench_flags(ap)
     ap.add_argument("--device", default="cuda")
@@ -631,7 +637,7 @@ def main() -> None:
             # IKA-461: every arm and every Q in the Rust server.
             from pokeuraou.rustnet import server_command
 
-            command = server_command(pool_regulation, arms, qs, out_dir, hp_arms)
+            command = server_command(pool_regulation, arms, qs, out_dir, hp_arms, slots=args.slots)
             log = server_log / f"inference{tag}{index}.log"
             process = subprocess.Popen(  # noqa: S603
                 command, env=env, cwd=str(ROOT), stdout=subprocess.PIPE,

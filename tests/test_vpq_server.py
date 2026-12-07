@@ -358,6 +358,150 @@ def test_describe_vp_and_a_missing_arm(served, encoder):
     assert "vp" in ask({"op": "ping"})["models"]
 
 
+def _ask(address: str, request: dict) -> dict:
+    host, _, port = address.rpartition(":")
+    with socket.create_connection((host, int(port))) as sock:
+        file = sock.makefile("rwb")
+        file.write((json.dumps(request) + "\n").encode())
+        file.flush()
+        return json.loads(file.readline())
+
+
+def _rows_of(encoded: Encoded, rows: int) -> Encoded:
+    """`rows` rows of an encoded batch, its rows repeated in order."""
+    reps = -(-rows // len(encoded.species))
+    return Encoded(
+        **{
+            name: np.ascontiguousarray(np.concatenate([getattr(encoded, name)] * reps)[:rows])
+            for name in ARRAYS
+        },
+        unknown_volatiles={},
+    )
+
+
+#: Value batches across the fork-join rule (`infer_gpu::ForkJoin`): under 128 rows the auto road
+#: runs a 2-net arm's members one after another, from 128 to 1,024 at once, past it one after
+#: another again, and 4,100 is cut at the 4,096-row graph.
+FORK_ROWS = (1, 16, 64, 130, 300, 1024, 1100, 4100)
+
+
+def test_fork_join_gives_the_serial_roads_bits(served, encoder, asks, tmp_path):
+    """IKA-FJ: an ensemble's members at once (`POKEURAOU_FORK_JOIN=1`, and the default `auto`)
+    give the bits of the members one after another (`0`, the road before fork-join), on the value
+    road at every bucket class and on the VP road. Control: the arm's first member alone is far
+    from the pair, so a road that dropped a member would show."""
+    server, _nets, files = served
+    encoded = encoder.encode_positions([pos for pos, _ in asks])
+    arrays = [a for _p, a in asks]
+
+    def answers(address: str) -> tuple[list[np.ndarray], list]:
+        with contextlib.closing(RemoteValue(address, "pair", encoder)) as leaf:
+            values = [leaf.from_encoded(_rows_of(encoded, rows)) for rows in FORK_ROWS]
+        with contextlib.closing(vpq.RemoteVP(address, "pair", encoder)) as remote:
+            vp = remote.outputs(arrays[:1]) + remote.outputs(arrays) + remote.outputs(arrays[3:9])
+        return values, vp
+
+    roads = {}
+    for mode in ("0", "1"):
+        (tmp_path / mode).mkdir()
+        other = VpServer(
+            {"pair": [files["vp"], files["vp2"]]}, tmp_path / mode, env={"POKEURAOU_FORK_JOIN": mode}
+        )
+        try:
+            roads[mode] = answers(other.address)
+            assert _ask(other.address, {"op": "stats"})["forkJoin"] == ("off" if mode == "0" else "on")
+        finally:
+            other.close()
+    roads["auto"] = answers(server.address)
+    assert _ask(server.address, {"op": "stats"})["forkJoin"] == "auto"
+    serial_values, serial_vp = roads["0"]
+    for mode in ("1", "auto"):
+        values, vp = roads[mode]
+        for rows, got, want in zip(FORK_ROWS, values, serial_values, strict=True):
+            same = np.array_equal(got.view(np.uint64), want.view(np.uint64))
+            assert got.shape == (rows,) and same, (mode, rows)
+        for (a, b0, b1), (c, d0, d1) in zip(vp, serial_vp, strict=True):
+            assert a == c and np.array_equal(b0, d0) and np.array_equal(b1, d1), mode
+    with contextlib.closing(RemoteValue(server.address, "vp", encoder)) as leaf:
+        alone = leaf.from_encoded(_rows_of(encoded, 300))
+    assert np.abs(alone - serial_values[FORK_ROWS.index(300)]).max() > 1e-3
+
+
+def _trunk_rnet(net, encoder, tmp: Path, name: str) -> Path:
+    """A VPQ net's trunk saved as a value net and exported as one (what a `-value.pt` is)."""
+    from pokeuraou.rustnet import write_net
+    from pokeuraou.value import load_model, save_model
+
+    trunk = net.trunk
+    save_model(tmp / f"{name}.pt", trunk, trunk.state_dict(), encoder.vocab, net.value_config, {})
+    leaf, _meta = load_model(tmp / f"{name}.pt", encoder)
+    write_net(leaf.eval(), encoder, tmp / f"{name}.rnet", source=f"{name}.pt")
+    return tmp / f"{name}.rnet"
+
+
+def test_a_value_arm_of_a_vpq_arms_trunks_rides_its_graphs(served, encoder, asks, tmp_path):
+    """IKA-FJ: a value arm whose files are a VPQ arm's trunks bit for bit (in order) is scored on
+    that arm's graphs: `describe` names its own files and says whose graphs it rides, and it
+    answers the VPQ arm's value road bit for bit. Controls: another net's trunk, and the pair's
+    trunks in the other order, get roads of their own."""
+    _server, nets, files = served
+    one = _trunk_rnet(nets["vp"], encoder, tmp_path, "vp-value")
+    two = _trunk_rnet(nets["vp2"], encoder, tmp_path, "vp2-value")
+    other = _trunk_rnet(nets["vpn"], encoder, tmp_path, "vpn-value")
+    server = VpServer(
+        {"vp": [files["vp"]], "pair": [files["vp"], files["vp2"]]},
+        tmp_path,
+        arms={"value": [one], "pvalue": [one, two], "swapped": [two, one], "other": [other]},
+    )
+    try:
+        about = _ask(server.address, {"op": "describe"})
+        assert about["shared"] == {"value": "vp", "pvalue": "pair"}, about
+        assert about["arms"]["value"] == ["vp-value.pt"]
+        assert about["arms"]["pvalue"] == ["vp-value.pt", "vp2-value.pt"]
+        # vp, pair, swapped and other: four roads for six value arms.
+        assert _ask(server.address, {"op": "stats"})["roads"] == 4
+        encoded = encoder.encode_positions([pos for pos, _ in asks])
+        got = {}
+        for arm in ("vp", "value", "pair", "pvalue", "swapped", "other"):
+            with contextlib.closing(RemoteValue(server.address, arm, encoder)) as leaf:
+                got[arm] = leaf.from_encoded(_rows_of(encoded, 200))
+        assert np.array_equal(got["value"], got["vp"]) and np.array_equal(got["pvalue"], got["pair"])
+        assert np.abs(got["other"] - got["vp"]).max() > 1e-3
+        # Two members in either order: the same mean within float32, its own graphs all the same.
+        assert np.abs(got["swapped"] - got["pair"]).max() < TOLERANCE
+        stats = _ask(server.address, {"op": "stats"})
+        assert stats["arms"]["value"]["requests"] == 1 and stats["arms"]["value"]["rows"] == 200
+        assert stats["arms"]["vp"]["requests"] == 1 and stats["requests"] == 6
+    finally:
+        server.close()
+
+
+def test_the_pools_take_their_own_sizes(served, tmp_path):
+    """IKA-FJ: --vp-slots and --q-slots size the VP and Q pools apart from --slots; out of range
+    stops the server."""
+    from pokeuraou.regulation import regulation_dir
+
+    _server, _nets, files = served
+    exe = engine_client.binary_path()
+    dlls = Path(torch.__file__).parent / "lib"
+    base = [str(exe), "inference-server", "--regulation", str(regulation_dir() / f"{FORMAT_ID}.json"),
+            "--dll-dir", str(dlls), "--report-every", "0",
+            "--vpq-arm", "pair", str(files["vp"]), str(files["vp2"])]
+    process = subprocess.Popen([*base, "--slots", "3", "--vp-slots", "2"],  # noqa: S603
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        address = process.stdout.readline().strip()
+        stats = _ask(address, {"op": "stats"})
+        assert (stats["slots"], stats["vpSlots"], stats["qSlots"]) == (3, 2, 0), stats
+    finally:
+        process.terminate()
+        process.wait(timeout=20)
+    refused = subprocess.run(  # noqa: S603
+        [*base, "--slots", "17"], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert refused.returncode == 2 and "--slots takes 1 to 16" in refused.stderr
+
+
 # ---------------------------------------------------------------------------------------
 # VPQ-Large: a value head of 3 hidden layers
 

@@ -127,3 +127,162 @@ def test_time_match_cli_other_vpq_model_validation(tmp_path: Path) -> None:
     ])
     with pytest.raises(SystemExit, match="--selection-pool"):
         tm.conditions(args_pool)
+
+
+# --------------------------------------------------------------------------------------------
+# IKA-FJ: one inference server for every arm of a --served run
+
+
+ARM_SPEC = "seconds=4,clock=wall,search=sm,sm_prior=vp,selection=stage=sm;sims=64;width=8"
+
+
+def _files(tmp_path: Path, *names: str) -> list[Path]:
+    out = []
+    for name in names:
+        path = tmp_path / name
+        path.write_bytes(name.encode())
+        out.append(path)
+    return out
+
+
+def _vpq_vs_vpq_argv(tmp_path: Path, *extra: str) -> list[str]:
+    value, other, vp_a, vp_b, q = _files(tmp_path, "v.pt", "ov.pt", "a.pt", "b.pt", "q.pt")
+    return [
+        "--arm", f"cand:{ARM_SPEC}", "--arm", f"base:{ARM_SPEC}",
+        "--value", str(value), "--other-value", str(other), "--q-model", str(q),
+        "--vpq-model", str(vp_a), "--other-vpq-model", str(vp_b),
+        "--served", "--pairs", "1", "--out", str(tmp_path / "out"), *extra,
+    ]
+
+
+def test_the_arms_and_their_slots(tmp_path: Path) -> None:
+    tm = _load_time_match()
+    args = tm.parse_args(_vpq_vs_vpq_argv(tmp_path, "--parallel", "7"))
+    values, _q = tm.files(args)
+    arms, vpq_arms = tm.served_arms(args, values)
+    assert arms == {"value": [tmp_path / "v.pt"], tm.OTHER_ARM: [tmp_path / "ov.pt"]}
+    assert vpq_arms == {"vpq": [tmp_path / "a.pt"], tm.OTHER_VPQ_ARM: [tmp_path / "b.pt"]}
+    # One slot a game process (each asks one thing at a time), within the bound.
+    assert tm.served_slots(args) == 7
+    assert tm.served_slots(tm.parse_args(_vpq_vs_vpq_argv(tmp_path, "--parallel", "1"))) == 2
+    wide = tm.parse_args(_vpq_vs_vpq_argv(tmp_path, "--parallel", "14"))
+    assert tm.served_slots(wide) == tm.MAX_SERVED_SLOTS
+    # Without the other condition's files, the server holds the tested ones only.
+    plain = tm.parse_args([
+        "--arm", f"cand:{ARM_SPEC}", "--arm", f"base:{ARM_SPEC}", "--value", str(tmp_path / "v.pt"),
+        "--q-model", str(tmp_path / "q.pt"), "--served", "--pairs", "1", "--out", str(tmp_path / "o2"),
+    ])
+    assert tm.served_arms(plain, [tmp_path / "v.pt"]) == ({"value": [tmp_path / "v.pt"]}, {})
+
+
+def test_a_worker_reads_the_other_conditions_arms_by_the_names_it_is_given(tmp_path: Path) -> None:
+    tm = _load_time_match()
+    args = tm.parse_args(_vpq_vs_vpq_argv(tmp_path))
+    # A server a person started holds each condition's files under the old names.
+    assert (args.other_arm, args.other_vpq_arm) == ("value", "vpq")
+    named = tm.parse_args([*_vpq_vs_vpq_argv(tmp_path), "--other-arm", tm.OTHER_ARM,
+                           "--other-vpq-arm", tm.OTHER_VPQ_ARM])
+    assert (named.other_arm, named.other_vpq_arm) == ("other-value", "other-vpq")
+
+
+def _drive(tm, tmp_path: Path, monkeypatch, argv: list[str]):  # noqa: ANN001, ANN202
+    """Run the driver up to its workers: (the servers it started, worker 0's and 1's command
+    lines, whether every server was ended)."""
+    from pokeuraou import inference
+
+    started: list[dict] = []
+
+    class Process:
+        terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    processes: list[Process] = []
+
+    def fake_start(arms, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        started.append({"arms": arms, **kwargs})
+        processes.append(Process())
+        return processes[-1], f"127.0.0.1:{9 + len(started)}"
+
+    commands: list[list[str]] = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_run(numbers, command, **_kwargs):  # noqa: ANN001, ANN003, ANN202
+        commands.extend([command(0, "127.0.0.1:8"), command(1, "127.0.0.1:8")])
+        raise Stop
+
+    monkeypatch.setattr(inference, "start_server", fake_start)
+    monkeypatch.setattr(tm, "run_workers", fake_run)
+    monkeypatch.setattr(tm, "server_shared", lambda address: {})
+    with pytest.raises(Stop):
+        tm.driver(tm.parse_args(argv), argv)
+    return started, commands, all(p.terminated for p in processes)
+
+
+def _flag(command: list[str], name: str) -> str | None:
+    return command[command.index(name) + 1] if name in command else None
+
+
+def test_the_driver_gives_each_condition_its_own_server(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    """Two servers by default (one process tops out below two): each condition's leaf and VPQ under
+    the names a server a person starts uses, and the Q on the tested condition's."""
+    from .test_poolplay import _variants, _write_pool
+
+    tm = _load_time_match()
+    pool = _write_pool(tmp_path / "pool.json", _variants())
+    argv = _vpq_vs_vpq_argv(tmp_path, "--parallel", "7", "--pool", str(pool))
+    started, commands, ended = _drive(tm, tmp_path, monkeypatch, argv)
+    assert len(started) == 2 and ended
+    tested, other = started
+    assert tested["arms"] == {"value": [tmp_path / "v.pt"]} and set(tested["vpq_arms"]) == {"vpq"}
+    assert set(tested["q_arms"]) == {"q"} and other["q_arms"] is None
+    assert other["arms"] == {"value": [tmp_path / "ov.pt"]}
+    assert other["vpq_arms"] == {"vpq": [tmp_path / "b.pt"]}
+    assert tested["slots"] == other["slots"] == 4
+    for worker in commands:
+        assert _flag(worker, "--inference") == "127.0.0.1:10"
+        assert _flag(worker, "--other-inference") == "127.0.0.1:11"
+        assert "--q-inference" not in worker and "--other-arm" not in worker
+        parsed = tm.parse_args(worker[2:])
+        assert (parsed.other_arm, parsed.other_vpq_arm) == ("value", "vpq")
+
+
+def test_one_server_holds_every_arm_with_servers_1(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    from .test_poolplay import _variants, _write_pool
+
+    tm = _load_time_match()
+    pool = _write_pool(tmp_path / "pool.json", _variants())
+    argv = _vpq_vs_vpq_argv(tmp_path, "--parallel", "3", "--pool", str(pool), "--servers", "1")
+    started, commands, ended = _drive(tm, tmp_path, monkeypatch, argv)
+    assert len(started) == 1 and ended
+    one = started[0]
+    assert set(one["arms"]) == {"value", tm.OTHER_ARM}
+    assert set(one["vpq_arms"]) == {"vpq", tm.OTHER_VPQ_ARM} and set(one["q_arms"]) == {"q"}
+    assert one["slots"] == 3
+    worker = commands[0]
+    assert _flag(worker, "--inference") == _flag(worker, "--other-inference") == "127.0.0.1:10"
+    assert _flag(worker, "--other-arm") == tm.OTHER_ARM
+    assert _flag(worker, "--other-vpq-arm") == tm.OTHER_VPQ_ARM
+    parsed = tm.parse_args(worker[2:])
+    assert (parsed.other_arm, parsed.other_vpq_arm) == (tm.OTHER_ARM, tm.OTHER_VPQ_ARM)
+
+
+def test_one_leaf_is_dealt_over_two_servers_of_the_same_arms(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    from .test_poolplay import _variants, _write_pool
+
+    tm = _load_time_match()
+    pool = _write_pool(tmp_path / "pool.json", _variants())
+    value, vp, q = _files(tmp_path, "v.pt", "a.pt", "q.pt")
+    argv = ["--arm", f"cand:{ARM_SPEC}", "--arm", f"base:{ARM_SPEC}", "--value", str(value),
+            "--vpq-model", str(vp), "--q-model", str(q), "--served", "--pairs", "2",
+            "--parallel", "7", "--pool", str(pool), "--out", str(tmp_path / "out")]
+    started, commands, ended = _drive(tm, tmp_path, monkeypatch, argv)
+    assert len(started) == 2 and ended
+    assert started[0]["arms"] == started[1]["arms"] == {"value": [value]}
+    assert started[0]["vpq_arms"] == started[1]["vpq_arms"] == {"vpq": [vp]}
+    assert all(set(s["q_arms"]) == {"q"} for s in started) and started[0]["slots"] == 4
+    assert [_flag(c, "--inference") for c in commands] == ["127.0.0.1:10", "127.0.0.1:11"]
+    assert all("--other-inference" not in c for c in commands)

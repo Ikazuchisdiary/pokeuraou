@@ -75,7 +75,7 @@ def _driver(tmp_path, monkeypatch, argv):  # noqa: ANN001, ANN202
     match_queue = load_tool("match_queue")
     seen: dict = {"hp": []}
 
-    def fake_server_command(regulation, arms, qs, out_dir, hp_arms=()):  # noqa: ANN001, ANN202
+    def fake_server_command(regulation, arms, qs, out_dir, hp_arms=(), **_kwargs):  # noqa: ANN001, ANN003, ANN202
         seen["hp"].append(tuple(hp_arms))
         return [sys.executable, "-c", "print('127.0.0.1:1', flush=True)"]
 
@@ -157,7 +157,7 @@ def test_a_failed_worker_config_ends_the_servers(tmp_path, monkeypatch, pool_fil
         started.append(process)
         return process
 
-    def fake_server_command(regulation, arms, qs, out_dir, hp_arms=()):  # noqa: ANN001, ANN202
+    def fake_server_command(regulation, arms, qs, out_dir, hp_arms=(), **_kwargs):  # noqa: ANN001, ANN003, ANN202
         # Names an address, then stays alive like a real server until it is terminated.
         return [sys.executable, "-c",
                 "import time; print('127.0.0.1:1', flush=True); time.sleep(120)"]

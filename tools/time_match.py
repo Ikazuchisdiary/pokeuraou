@@ -19,9 +19,17 @@ tested condition**: the Elo is its, and ``--sprt E0 E1`` tests it (`pokeuraou.sp
 is "it is worth E1 or more"). ``--pairs`` is the cap.
 
 **The leaf on a server** (IKA-363, IKA-460). ``--served`` starts one inference server (the
-Rust one: the leaf and the Q) and every process sends its forward passes there;
-``--inference HOST:PORT`` names a server already running. A process holds no torch and no
-CUDA context, so the processes are limited by the CPU and the RAM rather than the card.
+Rust one) and every process sends its forward passes there; ``--inference HOST:PORT`` names a
+server already running. A process holds no torch and no CUDA context, so the processes are
+limited by the CPU and the RAM rather than the card. ``--served`` starts two server processes
+(IKA-FJ, ``--servers``): measured on this machine's RTX 5070 under WDDM, one process tops out
+about 13% below two whatever its slots (synthetic 7-client load: 2,190 against 2,470 requests
+a second, the old binary the same), and a third adds nothing. When the conditions have leaves
+or VPQ files of their own, each condition's arms are one server's (``value`` and ``vpq`` on
+both) and the Q rides the tested condition's; otherwise the two servers hold the same arms and
+the processes are dealt between them. ``--servers 1`` puts every arm on one process (``value``,
+``other-value``, ``vpq``, ``other-vpq``, ``q``): less memory, slower. A value arm whose files
+are a VPQ arm's trunks bit for bit (a ``-value.pt`` exported from it) rides that arm's graphs.
 
 The pairs are handed out by `workqueue.run_workers` to ``--parallel`` processes, one game at
 a time in each. Each process is held to its own share of the logical cores (``--cpu-sets``;
@@ -109,10 +117,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--other-value", type=Path, nargs="+", default=None,
                     help="IKA-398: the second condition's own leaf (the first --arm reads --value, "
                     "the second this). Served only, and threads=1 in both conditions. With "
-                    "--served the run starts one server for each leaf, and a third for the Q "
-                    "alone, so a condition's forward passes queue behind its own leaf only")
+                    "--served it is the other condition's server's arm 'value' (with --servers 1, the one "
+                    "server's 'other-value')")
     ap.add_argument("--other-inference", default=None, metavar="HOST:PORT",
-                    help="a running server holding --other-value as arm 'value'")
+                    help="a running server holding --other-value as arm 'value' (and "
+                    "--other-vpq-model as arm 'vpq')")
     ap.add_argument("--q-inference", default=None, metavar="HOST:PORT",
                     help="a running server holding the Q (--q-model) as arm 'q', asked for the "
                     "menus of both conditions; default: the --inference server")
@@ -121,18 +130,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="Milestone 2A-1: VPQ files (`vpq.save_vpq`), served as arm 'vpq' beside the "
                     "Q and read by a condition with sm_prior=vp (M-SM's expansion by its policy "
                     "logits; several: the members' value logits and policy logits both averaged). "
-                    "With --served it joins the Q's server (or the tested leaf's server when "
-                    "--other-vpq-model is also given); with --inference that server must hold it "
-                    "as arm 'vpq'")
+                    "With --served it is the tested condition's server's arm 'vpq'; with "
+                    "--inference that server must hold it as arm 'vpq'")
     ap.add_argument("--other-vpq-model", type=Path, nargs="+", default=None,
                     help="The second condition's own VPQ files (`vpq.save_vpq`), for VPQ-vs-VPQ "
-                    "matches. With --served it is served as arm 'vpq' on the other leaf's server "
-                    "while --vpq-model is served on the tested leaf's server")
+                    "matches. With --served it is the other condition's server's arm 'vpq' "
+                    "(with --servers 1, the one server's 'other-vpq')")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
     ap.add_argument("--max-turns", type=int, default=MAX_TURNS)
     ap.add_argument("--served", action="store_true",
-                    help="start one inference server for the leaf and the Q; the processes hold "
-                    "no model (IKA-363)")
+                    help="start the inference servers holding every leaf, VPQ and Q the run "
+                    "reads; the processes hold no model (IKA-363)")
+    ap.add_argument("--servers", type=int, choices=(1, 2), default=2,
+                    help="IKA-FJ: --served's server processes: 2 (one a condition, or two of the "
+                    "same arms with the processes dealt between them; about 13%% more requests "
+                    "a second than one on an RTX 5070 under WDDM) or 1 (every arm on one "
+                    "process: less memory). The games do not depend on it")
     ap.add_argument("--inference", default=None, metavar="HOST:PORT",
                     help="an inference server already running (its arms value and q must be the "
                     "leaf's and the Q's files); --served starts one")
@@ -206,6 +219,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--worker", type=int, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--address", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--cpus", default="", help=argparse.SUPPRESS)
+    # IKA-FJ: the other condition's arms on --other-inference ('value' / 'vpq' on a server a
+    # person started; the --served server's names when the driver started it).
+    ap.add_argument("--other-arm", default="value", help=argparse.SUPPRESS)
+    ap.add_argument("--other-vpq-arm", default="vpq", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     args.parallel = resolve_parallel(args.parallel, args.arm)
     if args.sprt_aivat:
@@ -357,6 +374,81 @@ def other_vpq_files(args: argparse.Namespace) -> list[Path] | None:
     return [Path(v) for v in args.other_vpq_model]
 
 
+#: IKA-FJ: the other condition's arms when ``--servers 1`` puts every arm on one server.
+OTHER_ARM = "other-value"
+OTHER_VPQ_ARM = "other-vpq"
+#: The most slots a pool of one server holds: a 2-net VPQ-Base value slot and its VP slot are
+#: about 0.56 GB together with fork-join (`infer_gpu`), so 8 is about 5 GB of the card.
+MAX_SERVED_SLOTS = 8
+
+
+def served_arms(args: argparse.Namespace, values: list[Path]) -> tuple[dict, dict]:
+    """(value arms, VPQ arms) of every arm the run reads, as one server holds them: the tested
+    leaf ``value``, the other condition's ``other-value`` (``--other-value``), the VPQ arms
+    ``vpq`` (``--vpq-model``) and ``other-vpq`` (``--other-vpq-model``). The Q is arm ``q``."""
+    arms: dict[str, list[Path]] = {"value": list(values)}
+    other_values = other_files(args)
+    if other_values is not None:
+        arms[OTHER_ARM] = other_values
+    vpq_arms: dict[str, list[Path]] = {}
+    if args.vpq_model is not None:
+        vpq_arms["vpq"] = [Path(f) for f in args.vpq_model]
+    other_vpqs = other_vpq_files(args)
+    if other_vpqs is not None:
+        vpq_arms[OTHER_VPQ_ARM] = other_vpqs
+    return arms, vpq_arms
+
+
+def served_slots(args: argparse.Namespace, share: float = 1.0) -> int:
+    """Each pool's slots on a --served server that gets ``share`` of the processes' requests:
+    the requests that can be in flight there at once. A game process asks one thing at a time
+    (its leaf, VPQ and AIVAT calls are one thread's); a selection pool's readers ask at once, so
+    it gets the bound."""
+    if args.selection_pool:
+        return MAX_SERVED_SLOTS
+    return max(2, min(MAX_SERVED_SLOTS, -(-int(args.parallel * share * 2) // 2)))
+
+
+def served_plan(args: argparse.Namespace, values: list[Path]) -> tuple[list[dict], str]:
+    """The --served servers (each its value arms, VPQ arms, whether it holds the Q, its slots and
+    its log's name) and how the processes use them: ``one`` (every arm on one server), ``split``
+    (one server a condition: the tested's with the Q, the other's arms named ``value`` / ``vpq``
+    as on a server a person started) or ``dealt`` (two servers of the same arms, process k on
+    server k % 2)."""
+    arms, vpq_arms = served_arms(args, values)
+    if args.servers == 1 or args.parallel == 1:
+        return [{"arms": arms, "vpq": vpq_arms, "q": True, "slots": served_slots(args),
+                 "log": "inference.log"}], "one"
+    if OTHER_ARM in arms or OTHER_VPQ_ARM in vpq_arms:
+        # Each server is asked by every process, for its condition's moves: about half of them
+        # at once (7 processes: 4 slots, waits of 0.00 ms a request; 5 cost 1.1 GB more peak).
+        slots = served_slots(args, 0.5)
+        tested = {"arms": {"value": arms["value"]},
+                  "vpq": {"vpq": vpq_arms["vpq"]} if "vpq" in vpq_arms else {},
+                  "q": True, "slots": slots, "log": "inference.log"}
+        other = {"arms": {"value": arms[OTHER_ARM]} if OTHER_ARM in arms else {},
+                 "vpq": {"vpq": vpq_arms[OTHER_VPQ_ARM]} if OTHER_VPQ_ARM in vpq_arms else {},
+                 "q": False, "slots": slots, "log": "inference-other.log"}
+        return [tested, other], "split"
+    return [{"arms": arms, "vpq": vpq_arms, "q": True, "slots": served_slots(args, 0.5),
+             "log": f"inference{'' if k == 0 else '-1'}.log"} for k in range(2)], "dealt"
+
+
+def server_shared(address: str) -> dict:
+    """The arms riding another arm's graphs on the server at ``address`` (its ``describe``)."""
+    import socket
+
+    host, _, port = address.rpartition(":")
+    try:
+        with socket.create_connection((host, int(port)), timeout=30) as sock:
+            stream = sock.makefile("rwb")
+            stream.write(b'{"op": "describe"}\n')
+            stream.flush()
+            return dict(json.loads(stream.readline()).get("shared") or {})
+    except (OSError, ValueError):
+        return {}
+
+
 def cpu_sets(spec: str | None, parallel: int) -> list[list[int]]:
     if spec is None:
         if parallel <= 1:
@@ -472,7 +564,7 @@ def worker(args: argparse.Namespace) -> None:
         if args.vpq_model is not None:
             tested_vpq = vpq.RemoteVP(args.inference, "vpq", encoder)
             vpq.install(tested_vpq)
-        other_vpq = vpq.RemoteVP(args.other_inference, "vpq", encoder)
+        other_vpq = vpq.RemoteVP(args.other_inference, args.other_vpq_arm, encoder)
     elif args.vpq_model is not None:
         from pokeuraou import vpq
 
@@ -499,7 +591,8 @@ def worker(args: argparse.Namespace) -> None:
     other_evaluate = None
     other_note = ""
     if other_values is not None:
-        other_evaluate, _ = humanplay.served_leaf(reg, args.other_inference, other_values)
+        other_evaluate, _ = humanplay.served_leaf(reg, args.other_inference, other_values,
+                                                  arm=args.other_arm)
         other_note = (f"  other condition's leaf {leaf_name(other_values)} "
                       f"({', '.join(str(v) for v in other_values)}) on server "
                       f"{args.other_inference}, Q on {args.q_inference or args.inference}\n")
@@ -514,7 +607,8 @@ def worker(args: argparse.Namespace) -> None:
         # extra call, and it is the same leaf in every game and seat.
         ref_files, aivat_name = aivat_leaf(args, values)
         ref_address = args.inference if args.aivat_leaf == "tested" else args.other_inference
-        aivat_evaluate, _ = humanplay.served_leaf(reg, ref_address, ref_files)
+        ref_arm = "value" if args.aivat_leaf == "tested" else args.other_arm
+        aivat_evaluate, _ = humanplay.served_leaf(reg, ref_address, ref_files, arm=ref_arm)
         aivat_note = (f"  AIVAT: reference leaf {aivat_name} ({args.aivat_leaf} condition's) on "
                       f"{ref_address}, its own client; "
                       + ("drives the stop" if args.sprt_aivat else "shadow") + "\n")
@@ -926,56 +1020,62 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
 
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
-    server = None
-    extra_servers: list = []
+    servers: list = []
     inference = args.inference
     other_inference = args.other_inference
     q_inference = args.q_inference
-    other_values = other_files(args)
-    other_vpqs = other_vpq_files(args)
+    layout: dict | None = None
+    started: list[list[str]] = []
     if args.served:
         from pokeuraou.inference import start_server
         from pokeuraou.pool import load_pool
 
         regulation = load_pool(args.pool).reg.meta.format_id
-        if other_values is None and other_vpqs is None:
-            server, inference = start_server(
-                {"value": values}, q_arms={"q": q_path}, regulation=regulation,
-                vpq_arms=None if args.vpq_model is None else {"vpq": list(args.vpq_model)},
-                log=out / "logs" / "inference.log", env=env,
+        plan, mode = served_plan(args, values)
+        addresses = []
+        for one in plan:
+            process, address = start_server(
+                one["arms"], q_arms={"q": q_path} if one["q"] else None, vpq_arms=one["vpq"] or None,
+                regulation=regulation, log=out / "logs" / one["log"], env=env, slots=one["slots"],
             )
+            servers.append(process)
+            addresses.append(address)
+        if mode == "one":
+            arms, vpq_arms = plan[0]["arms"], plan[0]["vpq"]
+            other = (["--other-inference", addresses[0], "--other-arm",
+                      OTHER_ARM if OTHER_ARM in arms else "value", "--other-vpq-arm", OTHER_VPQ_ARM]
+                     if OTHER_ARM in arms or OTHER_VPQ_ARM in vpq_arms else [])
+            started = [["--inference", addresses[0], *other]]
+        elif mode == "split":
+            started = [["--inference", addresses[0], "--other-inference", addresses[1]]]
         else:
-            # IKA-398: one server a leaf, and the Q on a third that the two conditions share
-            # (its 'value' arm is never asked): each condition's leaf calls queue behind its
-            # own leaf's calls only. When --other-vpq-model is set, each condition's VPQ arm
-            # rides on its own leaf's server so the two VPQ models stay isolated too.
-            other_leaf_files = other_values if other_values is not None else values
-            server, inference = start_server(
-                {"value": values}, regulation=regulation,
-                vpq_arms=({"vpq": list(args.vpq_model)}
-                          if other_vpqs is not None and args.vpq_model is not None else None),
-                log=out / "logs" / "inference.log", env=env)
-            other_server, other_inference = start_server(
-                {"value": other_leaf_files}, regulation=regulation,
-                vpq_arms=None if other_vpqs is None else {"vpq": list(other_vpqs)},
-                log=out / "logs" / "inference-other.log", env=env)
-            q_server, q_inference = start_server(
-                {"value": other_leaf_files}, q_arms={"q": q_path}, regulation=regulation,
-                vpq_arms=(None if (other_vpqs is not None or args.vpq_model is None)
-                          else {"vpq": list(args.vpq_model)}),
-                log=out / "logs" / "inference-q.log", env=env)
-            extra_servers = [other_server, q_server]
-            print(f"  other leaf's server {other_inference}, Q's server {q_inference}",
+            started = [["--inference", address] for address in addresses]
+        layout = {
+            "processes": len(plan), "mode": mode,
+            "servers": [{
+                "address": address, "slots": one["slots"], "log": one["log"],
+                "arms": {name: [Path(f).name for f in files] for name, files in one["arms"].items()},
+                "vpqArms": {name: [Path(f).name for f in files] for name, files in one["vpq"].items()},
+                **({"qArms": {"q": Path(q_path).name}} if one["q"] else {}),
+                "shared": server_shared(address),
+            } for one, address in zip(plan, addresses, strict=True)],
+        }
+        for one in layout["servers"]:
+            print(f"  inference server {one['address']} ({mode}): arms {', '.join(one['arms']) or 'none'}, "
+                  f"VPQ arms {', '.join(one['vpqArms']) or 'none'}"
+                  + (", Q arm q" if "qArms" in one else "") + f", {one['slots']} slots"
+                  + (f"; riding another arm's graphs: {one['shared']}" if one["shared"] else ""),
                   file=sys.stderr, flush=True)
-        print(f"  inference server {inference} (the processes hold no model)",
-              file=sys.stderr, flush=True)
+        print("  (the processes hold no model)", file=sys.stderr, flush=True)
 
     def command(k: int, address: str) -> list[str]:
+        mine = started[k % len(started)] if started and not args.inference else []
         return [sys.executable, str(Path(__file__).resolve()), *argv, "--worker", str(k),
                 "--address", address, "--cpus", ",".join(str(c) for c in sets[k]),
-                *(["--inference", inference] if inference and not args.inference else []),
+                *(["--inference", inference] if inference and not args.inference and not mine else []),
+                *mine,
                 *(["--other-inference", other_inference]
-                  if other_inference and not args.other_inference else []),
+                  if other_inference and not args.other_inference and not mine else []),
                 *(["--q-inference", q_inference] if q_inference and not args.q_inference else [])]
 
     outcome: dict = {}
@@ -988,13 +1088,16 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
             torn_patterns=WRITTEN_FILES,
         )
     finally:
-        for proc in (server, *extra_servers):
-            if proc is not None:
-                proc.terminate()
+        for process in servers:
+            process.terminate()
     monitor.save()
     result = summary(out, tested, other, monitor, outcome, aivat=bool(args.aivat),
                      bounds=None if args.sprt is None else (args.sprt[0], args.sprt[1]),
                      alpha=args.sprt_alpha, beta=args.sprt_beta)
+    if layout is not None:
+        # Where the forward passes ran: not a setting (the answers do not depend on it), so it is
+        # this invocation's, beside the games' summary.
+        result["inference"] = layout
     (out / "summary.json").write_bytes((json.dumps(result, indent=1) + "\n").encode("utf-8"))
     e = result["elo"]
     print(

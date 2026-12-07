@@ -11,6 +11,12 @@
 //! copy of the answers back are all in the graph) and sleeps on a blocking-sync event until
 //! the card is done. Rows between the request's and its bucket's size are whatever the
 //! slot held before: they are computed and thrown away.
+//!
+//! IKA-FJ: an ensemble's members can run at once. A slot then has a side stream (a *lane*, with
+//! its own cuBLAS handle, workspace and activations) for each member past the first; the graph
+//! forks after the inputs are copied in, runs member j on lane j, and joins before the members'
+//! logits are averaged on the slot's own stream -- the same kernels into the same places as one
+//! member after another, so the same bits (`ForkJoin`, `infer-bench`).
 
 use crate::rnet::RNet;
 use cudarc::cublas::{result as bres, sys as bsys, CudaBlas};
@@ -326,6 +332,167 @@ impl Drop for Pinned {
     }
 }
 
+/// IKA-FJ: when an ensemble's members run at once on a slot's side streams (fork-join) rather than
+/// one after another on its own stream (the road before fork-join). Both give the same bits: each
+/// member runs the same kernels on the same rows into its own buffers, and the members' logits are
+/// averaged by the same kernel on the slot's stream after the join.
+///
+/// `POKEURAOU_FORK_JOIN`: `auto` (unset) at once for value graphs of `FORK_MIN_ROWS` rows or more
+/// and every VP graph; `1` at once always; `0` never. On an RTX 5070 under WDDM a graph's branches
+/// cost about 90 us at the 64-row bucket, more than the second net's 70 us they hide, and win from
+/// 128 rows (`infer-bench`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ForkJoin {
+    Off,
+    Auto,
+    On,
+}
+
+/// The smallest value bucket `ForkJoin::Auto` runs at once.
+pub const FORK_MIN_ROWS: usize = 128;
+/// The largest value bucket that runs at once, and the rows a side stream's activations hold: past
+/// it the members fill the card one at a time (1.5% at 4,096 rows against 12% at 1,024), and a
+/// lane sized for MAX_ROWS would double a slot's memory.
+pub const FORK_MAX_ROWS: usize = 1024;
+/// The largest VP actions bucket that runs at once, and the actions a side stream's activations
+/// hold (4% at 16,384 actions against 14% at 64; a `vp_batch` averages about 750).
+pub const VP_FORK_MAX_ACTS: usize = 4096;
+
+impl ForkJoin {
+    pub fn from_env() -> Result<ForkJoin, String> {
+        match std::env::var("POKEURAOU_FORK_JOIN").as_deref() {
+            Err(_) | Ok("auto") => Ok(ForkJoin::Auto),
+            Ok("1") => Ok(ForkJoin::On),
+            Ok("0") => Ok(ForkJoin::Off),
+            Ok(other) => Err(format!("POKEURAOU_FORK_JOIN is {other:?}; it takes auto, 0 or 1")),
+        }
+    }
+
+    /// The smallest value graph that runs at once (`usize::MAX`: none).
+    pub fn value_min_rows(self) -> usize {
+        match self {
+            ForkJoin::Off => usize::MAX,
+            ForkJoin::Auto => FORK_MIN_ROWS,
+            ForkJoin::On => 0,
+        }
+    }
+
+    /// Whether VP graphs run at once.
+    pub fn vp(self) -> bool {
+        self != ForkJoin::Off
+    }
+}
+
+/// A cuBLAS handle on `stream` with a workspace of its own (32 MB, as every handle here: the
+/// workspace's size is one of the things cuBLAS picks its kernel by, so every handle has the same).
+fn blas_on(stream: &Arc<CudaStream>) -> Result<(CudaBlas, CudaSlice<u8>), String> {
+    let blas = CudaBlas::new(stream.clone()).map_err(|e| e.to_string())?;
+    let workspace = stream.alloc_zeros::<u8>(32 << 20).map_err(|e| e.to_string())?;
+    unsafe { bsys::cublasSetWorkspace_v2(*blas.handle(), ptr(&workspace, stream) as *mut _, 32 << 20) }
+        .result()
+        .map_err(|e| e.to_string())?;
+    Ok((blas, workspace))
+}
+
+/// IKA-FJ: a side stream of a slot, for an ensemble's member j >= 1 (member 0 runs on the slot's
+/// own stream). Its own cuBLAS handle and workspace, since two products running at once must not
+/// share a workspace, and the event the slot's stream joins on.
+struct Lane {
+    stream: Arc<CudaStream>,
+    blas: CudaBlas,
+    _workspace: CudaSlice<u8>,
+    done: CudaEvent,
+}
+
+impl Lane {
+    fn new(gpu: &Gpu) -> Result<Lane, String> {
+        let stream = gpu.ctx.new_stream().map_err(|e| e.to_string())?;
+        let (blas, workspace) = blas_on(&stream)?;
+        let done = gpu.ctx.new_event(None).map_err(|e| e.to_string())?;
+        Ok(Lane { stream, blas, _workspace: workspace, done })
+    }
+}
+
+/// Record `fork` on `main` and make the first `n` lanes wait on it: work issued on them after
+/// this sees everything issued on `main` before (the inputs copied in).
+fn fork_lanes(main: &Arc<CudaStream>, fork: &CudaEvent, lanes: &[Lane]) -> Result<(), String> {
+    fork.record(main).map_err(|e| e.to_string())?;
+    for lane in lanes {
+        lane.stream.wait(fork).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Make `main` wait for everything issued on the lanes (a captured graph's branches end here).
+fn join_lanes(main: &Arc<CudaStream>, lanes: &[Lane]) -> Result<(), String> {
+    for lane in lanes {
+        lane.done.record(&lane.stream).map_err(|e| e.to_string())?;
+        main.wait(&lane.done).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The widths a slot's activations are sized by: the largest over the nets it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NetWidths {
+    pub mon_in: usize,
+    pub mon: usize,
+    pub pooled: usize,
+    pub side: usize,
+    pub head_in: usize,
+    pub head: usize,
+}
+
+impl NetWidths {
+    pub fn of(net: &Net) -> NetWidths {
+        let d = &net.dims;
+        NetWidths { mon_in: d.mon_in, mon: d.mon, pooled: d.pooled, side: d.side, head_in: d.head_in, head: d.head }
+    }
+
+    pub fn max(self, o: NetWidths) -> NetWidths {
+        NetWidths {
+            mon_in: self.mon_in.max(o.mon_in),
+            mon: self.mon.max(o.mon),
+            pooled: self.pooled.max(o.pooled),
+            side: self.side.max(o.side),
+            head_in: self.head_in.max(o.head_in),
+            head: self.head.max(o.head),
+        }
+    }
+}
+
+/// One net's activations in a value slot, MAX_ROWS rows. An ensemble's members each have their
+/// own when they run at once; one after another they share the first.
+struct Acts {
+    feat: CudaSlice<f32>,
+    h0: CudaSlice<f32>,
+    h1: CudaSlice<f32>,
+    pooled: CudaSlice<f32>,
+    sides: CudaSlice<f32>,
+    head_in: CudaSlice<f32>,
+    ha: CudaSlice<f32>,
+    hb: CudaSlice<f32>,
+}
+
+impl Acts {
+    /// Room for `rows` rows.
+    fn new(stream: &Arc<CudaStream>, geom: Geometry, w: NetWidths, rows: usize) -> Result<Acts, String> {
+        let t = 2 * geom.m * rows;
+        let r = rows;
+        let buf = |n: usize| stream.alloc_zeros::<f32>(n.max(1)).map_err(|e| e.to_string());
+        Ok(Acts {
+            feat: buf(t * w.mon_in)?,
+            h0: buf(t * w.mon)?,
+            h1: buf(t * w.mon)?,
+            pooled: buf(2 * r * w.pooled)?,
+            sides: buf(2 * r * w.side)?,
+            head_in: buf(2 * r * w.head_in)?,
+            ha: buf(2 * r * w.head)?,
+            hb: buf(2 * r * w.head)?,
+        })
+    }
+}
+
 pub struct Slot {
     stream: Arc<CudaStream>,
     blas: CudaBlas,
@@ -337,15 +504,14 @@ pub struct Slot {
     /// The eight input arrays on the card and in pinned memory, MAX_ROWS rows each.
     dev_in: Vec<CudaSlice<u8>>,
     host_in: Vec<Pinned>,
-    // Activations, shared by every net of the slot (they run one after another).
-    feat: CudaSlice<f32>,
-    h0: CudaSlice<f32>,
-    h1: CudaSlice<f32>,
-    pooled: CudaSlice<f32>,
-    sides: CudaSlice<f32>,
-    head_in: CudaSlice<f32>,
-    ha: CudaSlice<f32>,
-    hb: CudaSlice<f32>,
+    /// Activations: one set per member that runs at once (`acts[j]` is member j's; members run
+    /// one after another use `acts[0]`).
+    acts: Vec<Acts>,
+    /// IKA-FJ: side streams for members 1.. of an ensemble, and the event they fork on.
+    lanes: Vec<Lane>,
+    fork: CudaEvent,
+    /// IKA-FJ: the smallest bucket whose graphs run an ensemble at once (`ForkJoin::value_min_rows`).
+    fork_min_rows: usize,
     logits: CudaSlice<f32>,
     out_dev: CudaSlice<f64>,
     host_out: Pinned,
@@ -489,18 +655,30 @@ fn cfg(grid: usize, block: usize) -> LaunchConfig {
     LaunchConfig { grid_dim: (grid as u32, 1, 1), block_dim: (block as u32, 1, 1), shared_mem_bytes: 0 }
 }
 
+/// `bias_ln_gelu` on `stream`: bias, LayerNorm and GELU of each of `rows` rows of `n` values.
+#[allow(clippy::too_many_arguments)]
+fn bln_on(stream: &Arc<CudaStream>, k: &Kernels, x: u64, rows: usize, n: usize, b: u64, g: u64, be: u64) -> Result<(), String> {
+    let n = n as i32;
+    let mut l = stream.launch_builder(&k.bias_ln_gelu);
+    l.arg(&x).arg(&b).arg(&g).arg(&be).arg(&n);
+    unsafe { l.launch(cfg(rows, 256)) }.map(|_| ()).map_err(|e| e.to_string())
+}
+
 impl Slot {
-    /// `widest`: the largest (mon_in, pooled, head_in) of the nets the slot will run.
-    pub fn new(gpu: &Gpu, geom: Geometry, arms: usize, widest: (usize, usize, usize)) -> Result<Slot, String> {
+    /// `widths`: the largest widths of the nets the slot will run; `members`: how many of an
+    /// arm's nets may run at once (the largest ensemble, or 1: one set of activations and no side
+    /// streams); `fork_min_rows`: the smallest bucket that runs them at once.
+    pub fn new(
+        gpu: &Gpu,
+        geom: Geometry,
+        arms: usize,
+        widths: NetWidths,
+        members: usize,
+        fork_min_rows: usize,
+    ) -> Result<Slot, String> {
         let e = |e: cudarc::driver::DriverError| e.to_string();
         let stream = gpu.ctx.new_stream().map_err(e)?;
-        let blas = CudaBlas::new(stream.clone()).map_err(|e| e.to_string())?;
-        let workspace = stream.alloc_zeros::<u8>(32 << 20).map_err(e)?;
-        unsafe {
-            bsys::cublasSetWorkspace_v2(*blas.handle(), ptr(&workspace, &stream) as *mut _, 32 << 20)
-        }
-        .result()
-        .map_err(|e| e.to_string())?;
+        let (blas, workspace) = blas_on(&stream)?;
         let row_bytes = geom.row_bytes();
         let mut dev_in = Vec::new();
         let mut host_in = Vec::new();
@@ -508,24 +686,23 @@ impl Slot {
             dev_in.push(stream.alloc_zeros::<u8>(bytes * MAX_ROWS).map_err(e)?);
             host_in.push(Pinned::new(bytes * MAX_ROWS)?);
         }
-        let t = 2 * geom.m * MAX_ROWS;
+        let members = members.max(1);
+        // The slot's own activations hold MAX_ROWS rows; a lane's hold FORK_MAX_ROWS.
+        let acts = (0..members)
+            .map(|j| Acts::new(&stream, geom, widths, if j == 0 { MAX_ROWS } else { FORK_MAX_ROWS }))
+            .collect::<Result<Vec<_>, _>>()?;
+        let lanes = (1..members).map(|_| Lane::new(gpu)).collect::<Result<Vec<_>, _>>()?;
         let r = MAX_ROWS;
-        let wide = 256usize.max(1);
-        let buf = |n: usize| stream.alloc_zeros::<f32>(n).map_err(e);
         let slot = Slot {
             event: gpu
                 .ctx
                 .new_event(Some(dsys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))
                 .map_err(e)?,
-            feat: buf(t * widest.0)?,
-            h0: buf(t * wide)?,
-            h1: buf(t * wide)?,
-            pooled: buf(2 * r * widest.1)?,
-            sides: buf(2 * r * wide)?,
-            head_in: buf(2 * r * widest.2)?,
-            ha: buf(2 * r * wide)?,
-            hb: buf(2 * r * wide)?,
-            logits: buf(8 * r)?,
+            fork: gpu.ctx.new_event(None).map_err(e)?,
+            acts,
+            lanes,
+            fork_min_rows,
+            logits: stream.alloc_zeros::<f32>(8 * r).map_err(e)?,
             out_dev: stream.alloc_zeros::<f64>(r).map_err(e)?,
             host_out: Pinned::new(r * 8)?,
             _workspace: workspace,
@@ -539,28 +716,30 @@ impl Slot {
             dev_in,
             host_in,
         };
+        // Allocations are queued on the slot's stream; the lanes must not read them before then.
+        slot.stream.synchronize().map_err(e)?;
         Ok(slot)
     }
 
-    /// A net's (mon_in, pooled, head_in), the widths a slot's buffers are sized by.
+    /// A net's (mon_in, pooled, head_in).
     pub fn widths_of(net: &Net) -> (usize, usize, usize) {
         (net.dims.mon_in, net.dims.pooled, net.dims.head_in)
     }
 
-    fn gemm(&self, w: u64, x: u64, y: u64, n: usize, k: usize, rows: usize) -> Result<(), String> {
-        sgemm_nt(&self.blas, self.gemm.get(), w, x, y, n, k, rows, 0.0)
+    /// Member `lane`'s stream, cuBLAS handle and activations (0: the slot's own).
+    fn lane(&self, lane: usize) -> (&Arc<CudaStream>, &CudaBlas, &Acts) {
+        if lane == 0 {
+            (&self.stream, &self.blas, &self.acts[0])
+        } else {
+            let l = &self.lanes[lane - 1];
+            (&l.stream, &l.blas, &self.acts[lane])
+        }
     }
 
-    fn bln(&self, k: &Kernels, x: u64, rows: usize, n: usize, b: u64, g: u64, be: u64) -> Result<(), String> {
-        let n = n as i32;
-        let mut l = self.stream.launch_builder(&k.bias_ln_gelu);
-        l.arg(&x).arg(&b).arg(&g).arg(&be).arg(&n);
-        unsafe { l.launch(cfg(rows, 256)) }.map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    /// Every kernel of one net on the first `rows` rows of the slot's input arrays, its
-    /// logits into `logits[net_index * rows ..]`. `stage` is called after each step with
-    /// the buffer, its element count and its row width (for the tests' op "stages").
+    /// Every kernel of one net on the first `rows` rows of the slot's input arrays, on lane
+    /// `lane` (its stream, handle and activations), its logits into `logits[net_index * rows ..]`.
+    /// `stage` is called after each step with the buffer, its element count and its row width (for
+    /// the tests' op "stages").
     #[allow(clippy::too_many_arguments)]
     fn run_net(
         &self,
@@ -568,16 +747,19 @@ impl Slot {
         net: &Net,
         rows: usize,
         net_index: usize,
+        lane: usize,
         mut stage: impl FnMut(&'static str, u64, usize, usize),
     ) -> Result<(), String> {
         let d = &net.dims;
         let g = self.geom;
-        let s = &self.stream;
+        let (s, blas, a) = self.lane(lane);
+        let mode = self.gemm.get();
+        let gemm = |w: u64, x: u64, y: u64, n: usize, kk: usize, rows: usize| sgemm_nt(blas, mode, w, x, y, n, kk, rows, 0.0);
         let t = 2 * g.m * rows;
         let inp: Vec<u64> = self.dev_in.iter().map(|b| ptr(b, s)).collect();
-        let (feat, h0, h1) = (ptr(&self.feat, s), ptr(&self.h0, s), ptr(&self.h1, s));
-        let (pooled, sides, head_in) = (ptr(&self.pooled, s), ptr(&self.sides, s), ptr(&self.head_in, s));
-        let (ha, hb) = (ptr(&self.ha, s), ptr(&self.hb, s));
+        let (feat, h0, h1) = (ptr(&a.feat, s), ptr(&a.h0, s), ptr(&a.h1, s));
+        let (pooled, sides, head_in) = (ptr(&a.pooled, s), ptr(&a.sides, s), ptr(&a.head_in, s));
+        let (ha, hb) = (ptr(&a.ha, s), ptr(&a.hb, s));
         let i = |v: usize| v as i32;
         {
             let (sd, ad, idd, md) = (i(d.sd), i(d.ad), i(d.id), i(d.md));
@@ -593,10 +775,10 @@ impl Slot {
             unsafe { l.launch(cfg(t, 128)) }.map_err(|e| e.to_string())?;
         }
         stage("features", feat, t * d.mon_in, d.mon_in);
-        self.gemm(net.w("mon_mlp.0.weight"), feat, h0, d.mon, d.mon_in, t)?;
-        self.bln(k, h0, t, d.mon, net.w("mon_mlp.0.bias"), net.w("mon_mlp.1.weight"), net.w("mon_mlp.1.bias"))?;
-        self.gemm(net.w("mon_mlp.3.weight"), h0, h1, d.mon, d.mon, t)?;
-        self.bln(k, h1, t, d.mon, net.w("mon_mlp.3.bias"), net.w("mon_mlp.4.weight"), net.w("mon_mlp.4.bias"))?;
+        gemm(net.w("mon_mlp.0.weight"), feat, h0, d.mon, d.mon_in, t)?;
+        bln_on(s, k, h0, t, d.mon, net.w("mon_mlp.0.bias"), net.w("mon_mlp.1.weight"), net.w("mon_mlp.1.bias"))?;
+        gemm(net.w("mon_mlp.3.weight"), h0, h1, d.mon, d.mon, t)?;
+        bln_on(s, k, h1, t, d.mon, net.w("mon_mlp.3.bias"), net.w("mon_mlp.4.weight"), net.w("mon_mlp.4.bias"))?;
         stage("mon", h1, t * d.mon, d.mon);
         {
             let (m, wm, act, ws, sc, dd) = (i(g.m), i(g.wm), i(d.active), i(g.ws), i(d.side_cut), i(d.mon));
@@ -606,8 +788,8 @@ impl Slot {
             unsafe { l.launch(cfg(2 * rows, 256)) }.map_err(|e| e.to_string())?;
         }
         stage("pooled", pooled, 2 * rows * d.pooled, d.pooled);
-        self.gemm(net.w("side_mlp.0.weight"), pooled, sides, d.side, d.pooled, 2 * rows)?;
-        self.bln(k, sides, 2 * rows, d.side, net.w("side_mlp.0.bias"), net.w("side_mlp.1.weight"), net.w("side_mlp.1.bias"))?;
+        gemm(net.w("side_mlp.0.weight"), pooled, sides, d.side, d.pooled, 2 * rows)?;
+        bln_on(s, k, sides, 2 * rows, d.side, net.w("side_mlp.0.bias"), net.w("side_mlp.1.weight"), net.w("side_mlp.1.bias"))?;
         stage("sides", sides, 2 * rows * d.side, d.side);
         {
             let (r, sd, wf, fc) = (i(rows), i(d.side), i(g.wf), i(d.field_cut));
@@ -617,16 +799,16 @@ impl Slot {
         }
         stage("head_in", head_in, 2 * rows * d.head_in, d.head_in);
         // hidden layers ping-pong between `ha` and `hb`; `top` holds the last one's output
-        self.gemm(net.w("head.0.weight"), head_in, ha, d.head, d.head_in, 2 * rows)?;
-        self.bln(k, ha, 2 * rows, d.head, net.w("head.0.bias"), net.w("head.1.weight"), net.w("head.1.bias"))?;
+        gemm(net.w("head.0.weight"), head_in, ha, d.head, d.head_in, 2 * rows)?;
+        bln_on(s, k, ha, 2 * rows, d.head, net.w("head.0.bias"), net.w("head.1.weight"), net.w("head.1.bias"))?;
         let mut top = ha;
         for layer in 1..d.head_layers {
             let next = if top == ha { hb } else { ha };
             let (lin, norm) = (format!("head.{}", 4 * layer), format!("head.{}", 4 * layer + 1));
-            self.gemm(net.w(&format!("{lin}.weight")), top, next, d.head, d.head, 2 * rows)?;
+            gemm(net.w(&format!("{lin}.weight")), top, next, d.head, d.head, 2 * rows)?;
             let (b, g, be) =
                 (net.w(&format!("{lin}.bias")), net.w(&format!("{norm}.weight")), net.w(&format!("{norm}.bias")));
-            self.bln(k, next, 2 * rows, d.head, b, g, be)?;
+            bln_on(s, k, next, 2 * rows, d.head, b, g, be)?;
             top = next;
         }
         stage("head", top, 2 * rows * d.head, d.head);
@@ -642,15 +824,37 @@ impl Slot {
         Ok(())
     }
 
-    fn run_arm(
-        &self,
-        k: &Kernels,
-        nets: &[Net],
-        rows: usize,
-        mut stage: impl FnMut(&'static str, u64, usize, usize),
-    ) -> Result<(), String> {
-        for (index, net) in nets.iter().enumerate() {
-            self.run_net(k, net, rows, index, &mut stage)?;
+    /// Whether this slot can run `n` nets at once (it has a lane for each past the first).
+    fn parallel(&self, n: usize) -> bool {
+        n > 1 && self.lanes.len() + 1 >= n
+    }
+
+    /// Whether `n` nets on `rows` rows run at once here.
+    pub fn forks(&self, n: usize, rows: usize) -> bool {
+        self.parallel(n) && rows >= self.fork_min_rows && rows <= FORK_MAX_ROWS
+    }
+
+    /// Every net of the arm, then their logits' mean. An ensemble runs at once when `parallel`
+    /// (member j on lane j, forked after the inputs and joined before the mean), else one after
+    /// another on the slot's own stream; the mean is the same kernel on the same logits either way.
+    fn run_arm(&self, k: &Kernels, nets: &[Net], rows: usize, parallel: bool) -> Result<(), String> {
+        if nets.len() > 8 {
+            return Err(format!("an arm of {} nets; a slot holds the logits of 8", nets.len()));
+        }
+        if parallel && self.parallel(nets.len()) {
+            if rows > FORK_MAX_ROWS {
+                return Err(format!("{rows} rows at once; a lane holds {FORK_MAX_ROWS}"));
+            }
+            let lanes = &self.lanes[..nets.len() - 1];
+            fork_lanes(&self.stream, &self.fork, lanes)?;
+            for (index, net) in nets.iter().enumerate() {
+                self.run_net(k, net, rows, index, index, |_, _, _, _| {})?;
+            }
+            join_lanes(&self.stream, lanes)?;
+        } else {
+            for (index, net) in nets.iter().enumerate() {
+                self.run_net(k, net, rows, index, 0, |_, _, _, _| {})?;
+            }
         }
         let (r, n) = (rows as i32, nets.len() as i32);
         let (logits, out) = (ptr(&self.logits, &self.stream), ptr(&self.out_dev, &self.stream));
@@ -676,11 +880,16 @@ impl Slot {
     }
 
     /// Warm every net up eagerly once, then capture one graph per bucket for this arm, its
-    /// products in `gemm`.
+    /// products in `gemm`. A graph of an ensemble that runs at once holds one branch per member.
     pub fn capture_arm(&mut self, gpu: &Gpu, nets: &[Net], gemm: GemmMode) -> Result<(), String> {
         self.gemm.set(gemm);
         let k = &gpu.kernels;
-        self.run_arm(k, nets, MAX_ROWS, |_, _, _, _| {})?;
+        // Both roads once eagerly: every lane's handle and the slot's own see their shapes before
+        // a capture does.
+        self.run_arm(k, nets, MAX_ROWS, false)?;
+        if self.parallel(nets.len()) {
+            self.run_arm(k, nets, FORK_MAX_ROWS, true)?;
+        }
         self.stream.synchronize().map_err(|e| e.to_string())?;
         let mut graphs = Vec::with_capacity(BUCKETS);
         for bucket in 0..BUCKETS {
@@ -690,7 +899,7 @@ impl Slot {
                 .map_err(|e| e.to_string())?;
             let result = (|| {
                 self.copy_in(rows)?;
-                self.run_arm(k, nets, rows, |_, _, _, _| {})?;
+                self.run_arm(k, nets, rows, self.forks(nets.len(), rows))?;
                 self.copy_out(rows)
             })();
             let graph = self
@@ -738,7 +947,7 @@ impl Slot {
         self.copy_in(rows)?;
         let mut seen: Vec<(&'static str, u64, usize, usize)> = Vec::new();
         // Only the first net's stages: the ensemble's members are checked one at a time.
-        self.run_net(&gpu.kernels, &nets[0], rows, 0, |name, p, n, w| seen.push((name, p, n, w)))?;
+        self.run_net(&gpu.kernels, &nets[0], rows, 0, 0, |name, p, n, w| seen.push((name, p, n, w)))?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for (name, p, n, w) in seen {
@@ -748,7 +957,7 @@ impl Slot {
             out.push((name, w, host));
         }
         // The logit and the probability, from the full arm.
-        self.run_arm(&gpu.kernels, nets, rows, |_, _, _, _| {})?;
+        self.run_arm(&gpu.kernels, nets, rows, self.forks(nets.len(), bucket_rows(bucket_of(rows))))?;
         self.copy_out(rows)?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
         let probs = unsafe { std::slice::from_raw_parts(self.host_out.ptr as *const f64, rows) };
@@ -1614,18 +1823,9 @@ pub fn vp_layout(geom: Geometry, feats: usize) -> VpLayout {
     VpLayout { pos, acts, owner, feats, total }
 }
 
-pub struct VpSlot {
-    stream: Arc<CudaStream>,
-    blas: CudaBlas,
-    gemm: std::cell::Cell<GemmMode>,
-    event: CudaEvent,
-    geom: Geometry,
-    pub layout: VpLayout,
-    stage_host: Pinned,
-    stage_dev: CudaSlice<u8>,
-    out_dev: CudaSlice<f64>,
-    out_host: Pinned,
-    _workspace: CudaSlice<u8>,
+/// One VPQ member's activations in a VP slot (its trunk on VP_ITEMS positions, its policy branch
+/// on VP_ACTS actions). An ensemble's members each have their own when they run at once.
+struct VpActs {
     feat: CudaSlice<f32>,
     h0: CudaSlice<f32>,
     h1: CudaSlice<f32>,
@@ -1634,7 +1834,6 @@ pub struct VpSlot {
     head_in: CudaSlice<f32>,
     ha: CudaSlice<f32>,
     hb: CudaSlice<f32>,
-    vlogits: CudaSlice<f32>,
     qkv: CudaSlice<f32>,
     att: CudaSlice<f32>,
     hq: CudaSlice<f32>,
@@ -1647,39 +1846,15 @@ pub struct VpSlot {
     a0: CudaSlice<f32>,
     u: CudaSlice<f32>,
     ph: CudaSlice<f32>,
-    /// An ensemble arm's members' policy logits, VP_ACTS apart, before their mean (one element
-    /// when no arm has more than one member).
-    plogits: CudaSlice<f64>,
-    /// (arm's address, positions bucket, actions bucket) -> its graph.
-    graphs: HashMap<(usize, usize, usize), CudaGraph>,
-    failed: std::collections::HashSet<(usize, usize, usize)>,
 }
 
-unsafe impl Send for VpSlot {}
-
-impl VpSlot {
-    pub fn new(gpu: &Gpu, geom: Geometry, sizes: VpSizes) -> Result<VpSlot, String> {
-        if 2 * geom.m > 32 {
-            return Err("the VPQ's attention reads at most 32 Pokemon rows a position".into());
-        }
-        let e = |e: cudarc::driver::DriverError| e.to_string();
-        let stream = gpu.ctx.new_stream().map_err(e)?;
-        let blas = CudaBlas::new(stream.clone()).map_err(|e| e.to_string())?;
-        let workspace = stream.alloc_zeros::<u8>(32 << 20).map_err(e)?;
-        unsafe { bsys::cublasSetWorkspace_v2(*blas.handle(), ptr(&workspace, &stream) as *mut _, 32 << 20) }
-            .result()
-            .map_err(|e| e.to_string())?;
-        let layout = vp_layout(geom, sizes.feats);
+impl VpActs {
+    /// Room for VP_ITEMS positions and `a` actions.
+    fn new(stream: &Arc<CudaStream>, geom: Geometry, sizes: VpSizes, a: usize) -> Result<VpActs, String> {
         let t = 2 * geom.m * VP_ITEMS;
         let r = VP_ITEMS;
-        let a = VP_ACTS;
-        let buf = |n: usize| stream.alloc_zeros::<f32>(n.max(1)).map_err(e);
-        Ok(VpSlot {
-            event: gpu.ctx.new_event(Some(dsys::CUevent_flags::CU_EVENT_BLOCKING_SYNC)).map_err(e)?,
-            stage_host: Pinned::new(layout.total)?,
-            stage_dev: stream.alloc_zeros::<u8>(layout.total).map_err(e)?,
-            out_dev: stream.alloc_zeros::<f64>(VP_ITEMS + VP_ACTS).map_err(e)?,
-            out_host: Pinned::new((VP_ITEMS + VP_ACTS) * 8)?,
+        let buf = |n: usize| stream.alloc_zeros::<f32>(n.max(1)).map_err(|e| e.to_string());
+        Ok(VpActs {
             feat: buf(t * sizes.mon_in)?,
             h0: buf(t * sizes.mon)?,
             h1: buf(t * sizes.mon)?,
@@ -1688,7 +1863,6 @@ impl VpSlot {
             head_in: buf(2 * r * sizes.head_in)?,
             ha: buf(2 * r * sizes.head)?,
             hb: buf(2 * r * sizes.head)?,
-            vlogits: buf(sizes.members.max(1) * r)?,
             qkv: buf(t * 3 * sizes.mon)?,
             att: buf(t * sizes.mon)?,
             hq: buf(t * sizes.mon)?,
@@ -1701,6 +1875,68 @@ impl VpSlot {
             a0: buf(a * sizes.act)?,
             u: buf(a * sizes.act)?,
             ph: buf(a * sizes.hidden)?,
+        })
+    }
+}
+
+pub struct VpSlot {
+    stream: Arc<CudaStream>,
+    blas: CudaBlas,
+    gemm: std::cell::Cell<GemmMode>,
+    event: CudaEvent,
+    geom: Geometry,
+    pub layout: VpLayout,
+    stage_host: Pinned,
+    stage_dev: CudaSlice<u8>,
+    out_dev: CudaSlice<f64>,
+    out_host: Pinned,
+    _workspace: CudaSlice<u8>,
+    /// Activations: one set per member that runs at once (`acts[0]` when they run one after
+    /// another).
+    acts: Vec<VpActs>,
+    /// IKA-FJ: side streams for members 1.. of an ensemble, and the event they fork on.
+    lanes: Vec<Lane>,
+    fork: CudaEvent,
+    vlogits: CudaSlice<f32>,
+    /// An ensemble arm's members' policy logits, VP_ACTS apart, before their mean (one element
+    /// when no arm has more than one member).
+    plogits: CudaSlice<f64>,
+    /// (arm's address, positions bucket, actions bucket) -> its graph.
+    graphs: HashMap<(usize, usize, usize), CudaGraph>,
+    failed: std::collections::HashSet<(usize, usize, usize)>,
+}
+
+unsafe impl Send for VpSlot {}
+
+impl VpSlot {
+    /// `parallel`: whether an ensemble's members run at once (a set of activations and a side
+    /// stream for each member past the first).
+    pub fn new(gpu: &Gpu, geom: Geometry, sizes: VpSizes, parallel: bool) -> Result<VpSlot, String> {
+        if 2 * geom.m > 32 {
+            return Err("the VPQ's attention reads at most 32 Pokemon rows a position".into());
+        }
+        let e = |e: cudarc::driver::DriverError| e.to_string();
+        let stream = gpu.ctx.new_stream().map_err(e)?;
+        let (blas, workspace) = blas_on(&stream)?;
+        let layout = vp_layout(geom, sizes.feats);
+        let r = VP_ITEMS;
+        let a = VP_ACTS;
+        let sets = if parallel { sizes.members.max(1) } else { 1 };
+        // The slot's own activations hold VP_ACTS actions; a lane's hold VP_FORK_MAX_ACTS.
+        let acts = (0..sets)
+            .map(|j| VpActs::new(&stream, geom, sizes, if j == 0 { VP_ACTS } else { VP_FORK_MAX_ACTS }))
+            .collect::<Result<Vec<_>, _>>()?;
+        let lanes = (1..sets).map(|_| Lane::new(gpu)).collect::<Result<Vec<_>, _>>()?;
+        let slot = VpSlot {
+            event: gpu.ctx.new_event(Some(dsys::CUevent_flags::CU_EVENT_BLOCKING_SYNC)).map_err(e)?,
+            fork: gpu.ctx.new_event(None).map_err(e)?,
+            stage_host: Pinned::new(layout.total)?,
+            stage_dev: stream.alloc_zeros::<u8>(layout.total).map_err(e)?,
+            out_dev: stream.alloc_zeros::<f64>(VP_ITEMS + VP_ACTS).map_err(e)?,
+            out_host: Pinned::new((VP_ITEMS + VP_ACTS) * 8)?,
+            acts,
+            lanes,
+            vlogits: stream.alloc_zeros::<f32>((sizes.members.max(1) * r).max(1)).map_err(e)?,
             plogits: stream
                 .alloc_zeros::<f64>(if sizes.members > 1 { sizes.members * a } else { 1 })
                 .map_err(e)?,
@@ -1712,7 +1948,9 @@ impl VpSlot {
             gemm: std::cell::Cell::new(GemmMode::Fp32),
             geom,
             layout,
-        })
+        };
+        slot.stream.synchronize().map_err(e)?;
+        Ok(slot)
     }
 
     pub fn geometry(&self) -> Geometry {
@@ -1731,37 +1969,38 @@ impl VpSlot {
         ptr(s, &self.stream)
     }
 
-    fn lin(&self, w: u64, x: u64, y: u64, n: usize, k: usize, rows: usize) -> Result<(), String> {
-        sgemm_nt(&self.blas, self.gemm.get(), w, x, y, n, k, rows, 0.0)
+    /// Member `lane`'s stream, cuBLAS handle and activations (0: the slot's own).
+    fn lane(&self, lane: usize) -> (&Arc<CudaStream>, &CudaBlas, &VpActs) {
+        if lane == 0 {
+            (&self.stream, &self.blas, &self.acts[0])
+        } else {
+            let l = &self.lanes[lane - 1];
+            (&l.stream, &l.blas, &self.acts[lane])
+        }
     }
 
-    fn bln(&self, k: &Kernels, x: u64, rows: usize, n: usize, b: u64, g: u64, be: u64) -> Result<(), String> {
-        let n = n as i32;
-        let mut l = self.stream.launch_builder(&k.bias_ln_gelu);
-        l.arg(&x).arg(&b).arg(&g).arg(&be).arg(&n);
-        unsafe { l.launch(cfg(rows, 256)) }.map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    fn bias(&self, k: &Kernels, x: u64, rows: usize, n: usize, b: u64) -> Result<(), String> {
+    fn bias(s: &Arc<CudaStream>, k: &Kernels, x: u64, rows: usize, n: usize, b: u64) -> Result<(), String> {
         let (n, total) = (n as i32, (rows * n) as i32);
-        let mut l = self.stream.launch_builder(&k.add_bias);
+        let mut l = s.launch_builder(&k.add_bias);
         l.arg(&x).arg(&b).arg(&n).arg(&total);
         unsafe { l.launch(cfg((total as usize).div_ceil(256).max(1), 256)) }.map(|_| ()).map_err(|e| e.to_string())
     }
 
-    /// Member `j`'s trunk and value head on the first `rows` positions: the Pokemon rows (`h1`),
-    /// the side vectors, the head's input (`head_in`: both orders) and the logit into
-    /// `vlogits[j * rows ..]`.
-    fn trunk(&self, k: &Kernels, net: &Net, rows: usize, j: usize) -> Result<(), String> {
+    /// Member `j`'s trunk and value head on the first `rows` positions, on lane `lane`: the
+    /// Pokemon rows (`h1`), the side vectors, the head's input (`head_in`: both orders) and the
+    /// logit into `vlogits[j * rows ..]`.
+    fn trunk(&self, k: &Kernels, net: &Net, rows: usize, j: usize, lane: usize) -> Result<(), String> {
         let d = &net.dims;
         let g = self.geom;
-        let s = &self.stream;
+        let (s, blas, a) = self.lane(lane);
+        let mode = self.gemm.get();
+        let lin = |w: u64, x: u64, y: u64, n: usize, kk: usize, rows: usize| sgemm_nt(blas, mode, w, x, y, n, kk, rows, 0.0);
         let t = 2 * g.m * rows;
         let base = self.p(&self.stage_dev);
         let inp: Vec<u64> = self.layout.pos.iter().map(|o| base + *o as u64).collect();
-        let (feat, h0, h1) = (self.p(&self.feat), self.p(&self.h0), self.p(&self.h1));
-        let (pooled, sides, head_in) = (self.p(&self.pooled), self.p(&self.sides), self.p(&self.head_in));
-        let (ha, hb) = (self.p(&self.ha), self.p(&self.hb));
+        let (feat, h0, h1) = (ptr(&a.feat, s), ptr(&a.h0, s), ptr(&a.h1, s));
+        let (pooled, sides, head_in) = (ptr(&a.pooled, s), ptr(&a.sides, s), ptr(&a.head_in, s));
+        let (ha, hb) = (ptr(&a.ha, s), ptr(&a.hb, s));
         let i = |v: usize| v as i32;
         {
             let (sd, ad, idd, md) = (i(d.sd), i(d.ad), i(d.id), i(d.md));
@@ -1776,10 +2015,10 @@ impl VpSlot {
             l.arg(&wm).arg(&id_lo).arg(&n_ids).arg(&cut).arg(&mon_in).arg(&feat);
             unsafe { l.launch(cfg(t, 128)) }.map_err(|e| e.to_string())?;
         }
-        self.lin(net.w("mon_mlp.0.weight"), feat, h0, d.mon, d.mon_in, t)?;
-        self.bln(k, h0, t, d.mon, net.w("mon_mlp.0.bias"), net.w("mon_mlp.1.weight"), net.w("mon_mlp.1.bias"))?;
-        self.lin(net.w("mon_mlp.3.weight"), h0, h1, d.mon, d.mon, t)?;
-        self.bln(k, h1, t, d.mon, net.w("mon_mlp.3.bias"), net.w("mon_mlp.4.weight"), net.w("mon_mlp.4.bias"))?;
+        lin(net.w("mon_mlp.0.weight"), feat, h0, d.mon, d.mon_in, t)?;
+        bln_on(s, k, h0, t, d.mon, net.w("mon_mlp.0.bias"), net.w("mon_mlp.1.weight"), net.w("mon_mlp.1.bias"))?;
+        lin(net.w("mon_mlp.3.weight"), h0, h1, d.mon, d.mon, t)?;
+        bln_on(s, k, h1, t, d.mon, net.w("mon_mlp.3.bias"), net.w("mon_mlp.4.weight"), net.w("mon_mlp.4.bias"))?;
         {
             let (m, wm, act, ws, sc, dd) = (i(g.m), i(g.wm), i(d.active), i(g.ws), i(d.side_cut), i(d.mon));
             let mut l = s.launch_builder(&k.pool);
@@ -1787,8 +2026,8 @@ impl VpSlot {
             l.arg(&ws).arg(&sc).arg(&dd).arg(&pooled);
             unsafe { l.launch(cfg(2 * rows, 256)) }.map_err(|e| e.to_string())?;
         }
-        self.lin(net.w("side_mlp.0.weight"), pooled, sides, d.side, d.pooled, 2 * rows)?;
-        self.bln(k, sides, 2 * rows, d.side, net.w("side_mlp.0.bias"), net.w("side_mlp.1.weight"), net.w("side_mlp.1.bias"))?;
+        lin(net.w("side_mlp.0.weight"), pooled, sides, d.side, d.pooled, 2 * rows)?;
+        bln_on(s, k, sides, 2 * rows, d.side, net.w("side_mlp.0.bias"), net.w("side_mlp.1.weight"), net.w("side_mlp.1.bias"))?;
         {
             let (r, sd, wf, fc) = (i(rows), i(d.side), i(g.wf), i(d.field_cut));
             let mut l = s.launch_builder(&k.head_input);
@@ -1796,16 +2035,16 @@ impl VpSlot {
             unsafe { l.launch(cfg(2 * rows, 256)) }.map_err(|e| e.to_string())?;
         }
         // hidden layers ping-pong between `ha` and `hb` (as `Slot::run_net`)
-        self.lin(net.w("head.0.weight"), head_in, ha, d.head, d.head_in, 2 * rows)?;
-        self.bln(k, ha, 2 * rows, d.head, net.w("head.0.bias"), net.w("head.1.weight"), net.w("head.1.bias"))?;
+        lin(net.w("head.0.weight"), head_in, ha, d.head, d.head_in, 2 * rows)?;
+        bln_on(s, k, ha, 2 * rows, d.head, net.w("head.0.bias"), net.w("head.1.weight"), net.w("head.1.bias"))?;
         let mut top = ha;
         for layer in 1..d.head_layers {
             let next = if top == ha { hb } else { ha };
-            let (lin, norm) = (format!("head.{}", 4 * layer), format!("head.{}", 4 * layer + 1));
-            self.lin(net.w(&format!("{lin}.weight")), top, next, d.head, d.head, 2 * rows)?;
+            let (lname, norm) = (format!("head.{}", 4 * layer), format!("head.{}", 4 * layer + 1));
+            lin(net.w(&format!("{lname}.weight")), top, next, d.head, d.head, 2 * rows)?;
             let (b, g, be) =
-                (net.w(&format!("{lin}.bias")), net.w(&format!("{norm}.weight")), net.w(&format!("{norm}.bias")));
-            self.bln(k, next, 2 * rows, d.head, b, g, be)?;
+                (net.w(&format!("{lname}.bias")), net.w(&format!("{norm}.weight")), net.w(&format!("{norm}.bias")));
+            bln_on(s, k, next, 2 * rows, d.head, b, g, be)?;
             top = next;
         }
         {
@@ -1820,32 +2059,35 @@ impl VpSlot {
         Ok(())
     }
 
-    /// The policy branch of member `j` (its trunk just run) on `rows` positions and `acts`
-    /// actions: each action's logit into the output after the V's (`out[rows + n]`) when the arm
-    /// has one member, else into member `j`'s row of `plogits` (`plogits[j * VP_ACTS + n]`).
-    fn policy(&self, k: &Kernels, vp: &VpNet, j: usize, rows: usize, acts: usize) -> Result<(), String> {
+    /// The policy branch of member `j` (its trunk just run on the same lane) on `rows` positions
+    /// and `acts` actions: each action's logit into the output after the V's (`out[rows + n]`)
+    /// when the arm has one member, else into member `j`'s row of `plogits`
+    /// (`plogits[j * VP_ACTS + n]`).
+    fn policy(&self, k: &Kernels, vp: &VpNet, j: usize, rows: usize, acts: usize, lane: usize) -> Result<(), String> {
         let net = &vp.members[j];
         let (d, q) = (&net.dims, &vp.d);
         let g = self.geom;
-        let s = &self.stream;
+        let (s, blas, a) = self.lane(lane);
+        let mode = self.gemm.get();
+        let lin = |w: u64, x: u64, y: u64, n: usize, kk: usize, rows: usize| sgemm_nt(blas, mode, w, x, y, n, kk, rows, 0.0);
         let t = 2 * g.m * rows;
         let i = |v: usize| v as i32;
         let base = self.p(&self.stage_dev);
         let (acts_at, owner_at, feats_at) =
             (base + self.layout.acts as u64, base + self.layout.owner as u64, base + self.layout.feats as u64);
         // attention over each position's rows: hfin = attend_norm(h1 + attention(h1))
-        let (h1, qkv, att, hq, hfin) = (self.p(&self.h1), self.p(&self.qkv), self.p(&self.att), self.p(&self.hq), self.p(&self.hfin));
+        let (h1, qkv, att, hq, hfin) = (ptr(&a.h1, s), ptr(&a.qkv, s), ptr(&a.att, s), ptr(&a.hq, s), ptr(&a.hfin, s));
         let mask = base + self.layout.pos[5] as u64;
-        self.lin(net.raw("attend.in_proj_weight"), h1, qkv, 3 * d.mon, d.mon, t)?;
-        self.bias(k, qkv, t, 3 * d.mon, net.raw("attend.in_proj_bias"))?;
+        lin(net.raw("attend.in_proj_weight"), h1, qkv, 3 * d.mon, d.mon, t)?;
+        Self::bias(s, k, qkv, t, 3 * d.mon, net.raw("attend.in_proj_bias"))?;
         {
             let (tokens, heads, hd) = (i(2 * g.m), i(q.heads), i(d.mon / q.heads));
             let mut l = s.launch_builder(&k.attend);
             l.arg(&qkv).arg(&mask).arg(&tokens).arg(&heads).arg(&hd).arg(&att);
             unsafe { l.launch(cfg(t, d.mon)) }.map_err(|e| e.to_string())?;
         }
-        self.lin(net.raw("attend.out_proj.weight"), att, hq, d.mon, d.mon, t)?;
-        self.bias(k, hq, t, d.mon, net.raw("attend.out_proj.bias"))?;
+        lin(net.raw("attend.out_proj.weight"), att, hq, d.mon, d.mon, t)?;
+        Self::bias(s, k, hq, t, d.mon, net.raw("attend.out_proj.bias"))?;
         {
             let (gamma, beta, n) = (net.raw("attend_norm.weight"), net.raw("attend_norm.bias"), i(d.mon));
             let mut l = s.launch_builder(&k.ln_residual);
@@ -1853,14 +2095,12 @@ impl VpSlot {
             unsafe { l.launch(cfg(t, 256)) }.map_err(|e| e.to_string())?;
         }
         // each side's context: `head_in` holds (own, other, field) of side 0 then of side 1
-        let (head_in, ctx) = (self.p(&self.head_in), self.p(&self.ctx));
-        self.lin(net.raw("context.0.weight"), head_in, ctx, q.act, d.head_in, 2 * rows)?;
-        self.bln(k, ctx, 2 * rows, q.act, net.raw("context.0.bias"), net.raw("context.1.weight"), net.raw("context.1.bias"))?;
+        let (head_in, ctx) = (ptr(&a.head_in, s), ptr(&a.ctx, s));
+        lin(net.raw("context.0.weight"), head_in, ctx, q.act, d.head_in, 2 * rows)?;
+        bln_on(s, k, ctx, 2 * rows, q.act, net.raw("context.0.bias"), net.raw("context.1.weight"), net.raw("context.1.bias"))?;
         let slot_width = 16 + d.mon + d.md + q.props + 1 + 8 + d.mon + d.mon;
-        let (x, s0, s1, act_in, a0, u, ph) = (
-            self.p(&self.x), self.p(&self.s0), self.p(&self.s1), self.p(&self.act_in), self.p(&self.a0), self.p(&self.u),
-            self.p(&self.ph),
-        );
+        let (x, s0, s1, act_in, a0, u, ph) =
+            (ptr(&a.x, s), ptr(&a.s0, s), ptr(&a.s1, s), ptr(&a.act_in, s), ptr(&a.a0, s), ptr(&a.u, s), ptr(&a.ph, s));
         let owners = i(2 * rows);
         {
             let (m, hd, md, pd, nmv) = (i(g.m), i(d.mon), i(d.md), i(q.props), i(d.vocab[3]));
@@ -1871,9 +2111,9 @@ impl VpSlot {
             l.arg(&move_w).arg(&md).arg(&props).arg(&pd).arg(&nmv).arg(&x);
             unsafe { l.launch(cfg(acts * 2, 256)) }.map_err(|e| e.to_string())?;
         }
-        self.lin(net.raw("slot_mlp.0.weight"), x, s0, q.act, slot_width, acts * 2)?;
-        self.bln(k, s0, acts * 2, q.act, net.raw("slot_mlp.0.bias"), net.raw("slot_mlp.1.weight"), net.raw("slot_mlp.1.bias"))?;
-        self.lin(net.raw("slot_mlp.3.weight"), s0, s1, q.act, q.act, acts * 2)?;
+        lin(net.raw("slot_mlp.0.weight"), x, s0, q.act, slot_width, acts * 2)?;
+        bln_on(s, k, s0, acts * 2, q.act, net.raw("slot_mlp.0.bias"), net.raw("slot_mlp.1.weight"), net.raw("slot_mlp.1.bias"))?;
+        lin(net.raw("slot_mlp.3.weight"), s0, s1, q.act, q.act, acts * 2)?;
         {
             let (bias, pos) = (net.raw("slot_mlp.3.bias"), net.raw("slot_pos.weight"));
             let (ad, nf, positions) = (i(q.act), i(q.feats), i(rows));
@@ -1882,11 +2122,11 @@ impl VpSlot {
             l.arg(&feats_at).arg(&ad).arg(&nf).arg(&act_in);
             unsafe { l.launch(cfg(acts, 256)) }.map_err(|e| e.to_string())?;
         }
-        self.lin(net.raw("act_mlp.0.weight"), act_in, a0, q.act, 2 * q.act + q.feats, acts)?;
-        self.bln(k, a0, acts, q.act, net.raw("act_mlp.0.bias"), net.raw("act_mlp.1.weight"), net.raw("act_mlp.1.bias"))?;
-        self.lin(net.raw("act_mlp.4.weight"), a0, u, q.act, q.act, acts)?;
-        self.bln(k, u, acts, q.act, net.raw("act_mlp.4.bias"), net.raw("act_mlp.5.weight"), net.raw("act_mlp.5.bias"))?;
-        self.lin(net.raw("policy_head.0.weight"), u, ph, q.hidden, q.act, acts)?;
+        lin(net.raw("act_mlp.0.weight"), act_in, a0, q.act, 2 * q.act + q.feats, acts)?;
+        bln_on(s, k, a0, acts, q.act, net.raw("act_mlp.0.bias"), net.raw("act_mlp.1.weight"), net.raw("act_mlp.1.bias"))?;
+        lin(net.raw("act_mlp.4.weight"), a0, u, q.act, q.act, acts)?;
+        bln_on(s, k, u, acts, q.act, net.raw("act_mlp.4.bias"), net.raw("act_mlp.5.weight"), net.raw("act_mlp.5.bias"))?;
+        lin(net.raw("policy_head.0.weight"), u, ph, q.hidden, q.act, acts)?;
         {
             let (n, total) = (i(q.hidden), i(acts * q.hidden));
             let b = net.raw("policy_head.0.bias");
@@ -1909,23 +2149,35 @@ impl VpSlot {
     }
 
     /// Every member's trunk and policy, the policy logits' mean and the V's: the whole answer
-    /// on the card.
+    /// on the card. An ensemble runs at once when the slot has lanes for it (member j's trunk and
+    /// policy on lane j), else one after another; the means are the same kernels either way.
     fn compute(&self, k: &Kernels, vp: &VpNet, rows: usize, acts: usize) -> Result<(), String> {
-        for (j, net) in vp.members.iter().enumerate() {
-            self.trunk(k, net, rows, j)?;
-            self.policy(k, vp, j, rows, acts)?;
+        let n = vp.members.len();
+        if n > 1 && self.lanes.len() + 1 >= n && acts <= VP_FORK_MAX_ACTS {
+            let lanes = &self.lanes[..n - 1];
+            fork_lanes(&self.stream, &self.fork, lanes)?;
+            for (j, net) in vp.members.iter().enumerate() {
+                self.trunk(k, net, rows, j, j)?;
+                self.policy(k, vp, j, rows, acts, j)?;
+            }
+            join_lanes(&self.stream, lanes)?;
+        } else {
+            for (j, net) in vp.members.iter().enumerate() {
+                self.trunk(k, net, rows, j, 0)?;
+                self.policy(k, vp, j, rows, acts, 0)?;
+            }
         }
-        if vp.members.len() > 1 {
-            let (na, m, stride) = (acts as i32, vp.members.len() as i32, VP_ACTS as i32);
+        if n > 1 {
+            let (na, m, stride) = (acts as i32, n as i32, VP_ACTS as i32);
             let (stack, out) = (self.p(&self.plogits), self.p(&self.out_dev) + (rows * 8) as u64);
             let mut l = self.stream.launch_builder(&k.logit_mean);
             l.arg(&na).arg(&m).arg(&stride).arg(&stack).arg(&out);
             unsafe { l.launch(cfg(acts.div_ceil(256).max(1), 256)) }.map_err(|e| e.to_string())?;
         }
-        let (r, n) = (rows as i32, vp.members.len() as i32);
+        let (r, nn) = (rows as i32, n as i32);
         let (logits, out) = (self.p(&self.vlogits), self.p(&self.out_dev));
         let mut l = self.stream.launch_builder(&k.finalize);
-        l.arg(&r).arg(&n).arg(&logits).arg(&out);
+        l.arg(&r).arg(&nn).arg(&logits).arg(&out);
         unsafe { l.launch(cfg(rows.div_ceil(256), 256)) }.map(|_| ()).map_err(|e| e.to_string())
     }
 

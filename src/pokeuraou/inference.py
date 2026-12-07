@@ -177,6 +177,7 @@ def start_server(
     regulation: str,
     log: Path,
     env: dict[str, str] | None = None,
+    slots: int | None = None,
 ) -> tuple[Any, str]:
     """Start the inference server as a child process: (the process, its address).
 
@@ -185,6 +186,7 @@ def start_server(
     Python server (`tools/inference_server.py`) is gone (IKA-460). For a tool that wants one
     server for its own processes (`time_match --served`). The address is
     the server's first line of stdout; its log is ``log``. Stop it with ``process.terminate()``.
+    ``slots``: each pool's size (`rustnet.server_command`), the server's default when None.
     """
     import subprocess
 
@@ -194,6 +196,7 @@ def start_server(
         regulation, {name: list(files) for name, files in arms.items()},
         {name: file for name, file in (q_arms or {}).items()}, log.parent,
         vpq_arms={name: list(files) for name, files in (vpq_arms or {}).items()},
+        slots=slots,
     )
     log.parent.mkdir(parents=True, exist_ok=True)
     errors = log.open("w", encoding="utf-8")

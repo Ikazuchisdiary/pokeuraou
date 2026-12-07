@@ -293,6 +293,7 @@ def server_command(
     out_dir: str | Path,
     hp_arms: Sequence[str] = (),
     vpq_arms: dict[str, list[str | Path]] | None = None,
+    slots: int | None = None,
 ) -> list[str]:
     """The command of one `pokeuraou-engine inference-server`, the nets exported first.
 
@@ -305,6 +306,11 @@ def server_command(
     their source hash is unchanged). The CUDA 12 DLLs are the server's own search
     (`--dll-dir`, `POKEURAOU_CUDA_DLLS`, `CUDA_PATH_V12*`, the Toolkit's folder); the `.venv`'s
     torch's are passed only when none of those is set.
+
+    ``slots`` is each pool's size (`--slots`; the server's default when None): the requests it
+    serves at once, each slot holding its buffers and graphs on the card. A value arm whose files
+    are a VPQ arm's trunks (or another value arm's files) bit for bit rides that arm's graphs on
+    the server (IKA-FJ), so a launcher may name both without paying for both.
     """
     import importlib.util
     import os
@@ -324,6 +330,8 @@ def server_command(
     command = [str(exe), "inference-server", "--regulation", str(regulation_dir() / f"{regulation}.json")]
     for name in hp_arms:
         command += ["--hp-share-arm", name]
+    if slots is not None:
+        command += ["--slots", str(int(slots))]
     try:
         for name, files in arms.items():
             rnets = [ensure_exported(f, regulation, Path(out_dir) / "rnet") for f in files]

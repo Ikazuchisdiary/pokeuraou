@@ -77,3 +77,34 @@ def test_a_server_that_names_no_address_ends_the_ones_before_it(
     assert isinstance(stopped.value.code, str) and "before naming an address" in stopped.value.code
     assert len(started) == 2
     _ended(started)
+
+
+
+@pytest.mark.parametrize("tool", ["generate_queue", "match_queue"])
+def test_slots_reach_every_server(tmp_path, monkeypatch, pool_file, tool) -> None:  # noqa: ANN001
+    """IKA-FJ: --slots is each server's pool size (`inference-server --slots`); without it the
+    server's own default. Two servers by default."""
+    from pokeuraou import rustnet
+
+    driver = load_tool(tool)
+    for slots, expected in ((None, None), ("6", 6)):
+        calls: list[dict] = []
+        started = _recorded_servers(monkeypatch, driver, [ALIVE, ALIVE])
+        stand_in = rustnet.server_command
+
+        def recording(*args, _calls=calls, _stand_in=stand_in, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            _calls.append(kwargs)
+            return _stand_in(*args, **kwargs)
+
+        monkeypatch.setattr(rustnet, "server_command", recording)
+        monkeypatch.setattr(driver.subprocess, "run", lambda command, **kwargs: (
+            subprocess.CompletedProcess(command, 2, stdout="stopped here\n")))
+        argv = [f"{tool}.py", "--out", str(tmp_path / f"out{slots}"), "--games", "1", "--value", "a.pt",
+                "--pool", pool_file, "--hide-bench", "--served",
+                *(["--slots", slots] if slots else []),
+                *(["--baseline", "b.pt"] if tool == "match_queue" else [])]
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit):
+            driver.main()
+        assert [c.get("slots") for c in calls] == [expected, expected], calls
+        _ended(started)

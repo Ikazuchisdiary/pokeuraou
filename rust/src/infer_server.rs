@@ -16,11 +16,19 @@
 //!
 //! One thread a connection. A request takes a free slot (`infer_gpu::Slot`), copies its rows
 //! into the slot's pinned memory, replays a CUDA Graph and sleeps until the card is done.
+//!
+//! IKA-FJ: one server holds every arm a run needs (one CUDA context: on Windows the card
+//! time-slices between contexts). The value, VP and Q requests have pools of their own
+//! (`--slots`, `--vp-slots`, `--q-slots`). A value arm whose files are another arm's nets bit for
+//! bit (`rnet::same_value_net`: a `-value.pt` exported from a VPQ arm's trunks) rides that arm's
+//! *road* -- its graphs and weights -- and `describe` names its own files and, under `shared`,
+//! whose road it rides. An ensemble's members run at once on each slot's side streams
+//! (`infer_gpu::ForkJoin`). Op `stats` returns the counters, the pools and each arm's share.
 
 use crate::encode::Encoder;
 use crate::infer_gpu::{
-    self, GemmMode, GemmModes, Geometry, Gpu, Net, QItem, QMode, QNet, QSlot, Slot, VpNet, VpSizes, VpSlot, MAX_ROWS, Q_ARRAYS,
-    VP_ACTS, VP_ITEMS,
+    self, ForkJoin, GemmMode, GemmModes, Geometry, Gpu, Net, NetWidths, QItem, QMode, QNet, QSlot, Slot, VpNet, VpSizes,
+    VpSlot, FORK_MAX_ROWS, FORK_MIN_ROWS, MAX_ROWS, Q_ARRAYS, VP_ACTS, VP_FORK_MAX_ACTS, VP_ITEMS,
 };
 use crate::reg::Reg;
 use crate::rnet;
@@ -36,12 +44,42 @@ use std::time::{Duration, Instant};
 
 const ARRAYS: [&str; 8] = ["species", "ability", "item", "moves", "mon", "mask", "side", "field"];
 
+/// A value arm: a name the requests use and the files `describe` reports, scored on a road.
 struct Arm {
     name: String,
     files: Vec<String>,
+    /// Index into `Server::roads` (and each slot's graphs).
+    road: usize,
+    /// IKA-FJ: the arm whose road this one rides because its nets are the same bits
+    /// (`rnet::same_value_net`), e.g. a `-value.pt` exported from a VPQ arm's trunks.
+    shares: Option<String>,
+    stats: ArmStats,
+}
+
+/// IKA-FJ: the nets one set of captured graphs runs, and the precision of their products
+/// (`GemmModes`). Arms with the same nets bit for bit and the same mode share one.
+struct Road {
     nets: Vec<Net>,
-    /// The precision of its matrix products (`GemmModes`).
     gemm: GemmMode,
+}
+
+/// IKA-FJ: one arm's share of the server's work, for the report and op `stats`.
+#[derive(Default)]
+struct ArmStats {
+    requests: AtomicU64,
+    rows: AtomicU64,
+    slot_wait_ns: AtomicU64,
+    gpu_ns: AtomicU64,
+}
+
+impl ArmStats {
+    fn json(&self) -> Value {
+        json!({
+            "requests": self.requests.load(Relaxed), "rows": self.rows.load(Relaxed),
+            "slotWaitMs": self.slot_wait_ns.load(Relaxed) as f64 / 1e6,
+            "gpuMs": self.gpu_ns.load(Relaxed) as f64 / 1e6,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -62,6 +100,8 @@ struct Stats {
     q_requests: AtomicU64,
     q_copy_ns: AtomicU64,
     q_gpu_ns: AtomicU64,
+    /// IKA-FJ: nanoseconds the Q requests waited for a Q slot.
+    q_slot_wait_ns: AtomicU64,
     /// IKA-473 (`POKEURAOU_Q_GRAPHS=check`): cells compared, and cells whose bits differed.
     q_checked: AtomicU64,
     q_differ: AtomicU64,
@@ -74,6 +114,7 @@ struct Stats {
     vp_acts: AtomicU64,
     vp_copy_ns: AtomicU64,
     vp_gpu_ns: AtomicU64,
+    vp_slot_wait_ns: AtomicU64,
 }
 
 /// A VPQ arm's policy road (its value road is an `Arm` of the same name).
@@ -82,6 +123,7 @@ struct VpArm {
     files: Vec<String>,
     net: VpNet,
     gemm: GemmMode,
+    stats: ArmStats,
 }
 
 struct QArm {
@@ -93,6 +135,7 @@ struct QArm {
 struct Server {
     gpu: Gpu,
     arms: Vec<Arm>,
+    roads: Vec<Road>,
     q_arms: Vec<QArm>,
     /// Arms with no net (`--hp-share-arm NAME`): `payoff.HP_SHARE` read off the encoding.
     hp_arms: Vec<String>,
@@ -110,6 +153,9 @@ struct Server {
     vp_free: Condvar,
     /// `POKEURAOU_VP_GRAPHS`: graphs (unset or `1`) or eager (`0`), both at the bucket's shapes.
     vp_graphs: bool,
+    /// IKA-FJ: the slots of each pool, and when ensembles run at once (`POKEURAOU_FORK_JOIN`).
+    pools: [usize; 3],
+    fork_join: ForkJoin,
 }
 
 impl Server {
@@ -291,7 +337,11 @@ fn vp_request(server: &Server, req: &Value, attached: &mut HashMap<String, Share
         }
     }
     let shared = attach(attached, req["shm"].as_str().ok_or("`shm` is missing")?, needed)?;
+    let waiting = Instant::now();
     let mut slot = server.take_vp_slot();
+    let waited = waiting.elapsed().as_nanos() as u64;
+    server.stats.vp_slot_wait_ns.fetch_add(waited, Relaxed);
+    arm.stats.slot_wait_ns.fetch_add(waited, Relaxed);
     let mut note: Option<String> = None;
     let result = (|| -> Result<usize, String> {
         let started = Instant::now();
@@ -299,7 +349,9 @@ fn vp_request(server: &Server, req: &Value, attached: &mut HashMap<String, Share
         server.stats.vp_copy_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         let on_card = Instant::now();
         let (values, rows, failed) = slot.answer(&server.gpu, &arm.net, arm.gemm, count, acts, server.vp_graphs)?;
-        server.stats.vp_gpu_ns.fetch_add(on_card.elapsed().as_nanos() as u64, Relaxed);
+        let card = on_card.elapsed().as_nanos() as u64;
+        server.stats.vp_gpu_ns.fetch_add(card, Relaxed);
+        arm.stats.gpu_ns.fetch_add(card, Relaxed);
         if let Some(why) = failed {
             note = Some(format!("a VP graph capture failed and the request was answered eagerly: {why}"));
         }
@@ -318,6 +370,8 @@ fn vp_request(server: &Server, req: &Value, attached: &mut HashMap<String, Share
     server.give_vp_slot(slot);
     let acts = result?;
     server.stats.vp_requests.fetch_add(1, Relaxed);
+    arm.stats.requests.fetch_add(1, Relaxed);
+    arm.stats.rows.fetch_add(items.len() as u64, Relaxed);
     server.stats.vp_items.fetch_add(items.len() as u64, Relaxed);
     server.stats.vp_acts.fetch_add(acts as u64, Relaxed);
     Ok(match note {
@@ -413,7 +467,9 @@ fn q_request(server: &Server, req: &Value, attached: &mut HashMap<String, Shared
     }
     let shared = attach(attached, req["shm"].as_str().ok_or("`shm` is missing")?, needed)?;
     let geom = server.geometry;
+    let waiting = Instant::now();
     let mut slot = server.take_q_slot();
+    server.stats.q_slot_wait_ns.fetch_add(waiting.elapsed().as_nanos() as u64, Relaxed);
     let mut note: Option<String> = None;
     let result = (|| -> Result<(), String> {
         let started = Instant::now();
@@ -632,7 +688,7 @@ fn score(server: &Server, req: &Value, attached: &mut HashMap<String, Shared>) -
     let arm = server
         .arms
         .iter()
-        .position(|a| a.name == name)
+        .find(|a| a.name == name)
         .ok_or(format!("no model named {name:?}; have {:?}", server.arms.iter().map(|a| &a.name).collect::<Vec<_>>()))?;
     let rows = req["rows"].as_u64().ok_or("`rows` is missing")? as usize;
     let result_offset = req["result_offset"].as_u64().ok_or("`result_offset` is missing")? as usize;
@@ -644,7 +700,9 @@ fn score(server: &Server, req: &Value, attached: &mut HashMap<String, Shared>) -
     }
     let waiting = Instant::now();
     let mut slot = server.take_slot();
-    server.stats.slot_wait_ns.fetch_add(waiting.elapsed().as_nanos() as u64, Relaxed);
+    let waited = waiting.elapsed().as_nanos() as u64;
+    server.stats.slot_wait_ns.fetch_add(waited, Relaxed);
+    arm.stats.slot_wait_ns.fetch_add(waited, Relaxed);
     let done = (|| -> Result<(), String> {
         let mut first = 0;
         while first < rows {
@@ -653,8 +711,10 @@ fn score(server: &Server, req: &Value, attached: &mut HashMap<String, Shared>) -
             fill(&mut slot, shared, &items, first, n)?;
             server.stats.copy_ns.fetch_add(copied.elapsed().as_nanos() as u64, Relaxed);
             let on_card = Instant::now();
-            let values = slot.score(arm, n)?;
-            server.stats.gpu_ns.fetch_add(on_card.elapsed().as_nanos() as u64, Relaxed);
+            let values = slot.score(arm.road, n)?;
+            let card = on_card.elapsed().as_nanos() as u64;
+            server.stats.gpu_ns.fetch_add(card, Relaxed);
+            arm.stats.gpu_ns.fetch_add(card, Relaxed);
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
             shared.write_at(result_offset + first * 8, &bytes).map_err(|e| e.to_string())?;
             first += n;
@@ -665,6 +725,8 @@ fn score(server: &Server, req: &Value, attached: &mut HashMap<String, Shared>) -
     done?;
     server.stats.requests.fetch_add(1, Relaxed);
     server.stats.rows.fetch_add(rows as u64, Relaxed);
+    arm.stats.requests.fetch_add(1, Relaxed);
+    arm.stats.rows.fetch_add(rows as u64, Relaxed);
     server.stats.handled_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     Ok(json!({ "ok": true, "rows": rows }))
 }
@@ -685,7 +747,8 @@ fn stages(server: &Server, req: &Value, attached: &mut HashMap<String, Shared>) 
     let mut slot = server.take_slot();
     let result = (|| {
         fill(&mut slot, shared, &items, 0, rows)?;
-        slot.stages(&server.gpu, &arm.nets, rows, arm.gemm)
+        let road = &server.roads[arm.road];
+        slot.stages(&server.gpu, &road.nets, rows, road.gemm)
     })();
     server.give_slot(slot);
     let mut listed = Vec::new();
@@ -745,8 +808,15 @@ fn handle(server: Arc<Server>, stream: TcpStream) {
                 for name in &server.hp_arms {
                     arms.insert(name.clone(), json!(["hp-share"]));
                 }
-                Ok(json!({ "ok": true, "arms": arms }))
+                // IKA-FJ: arms that ride another arm's road (the same nets bit for bit).
+                let shared: serde_json::Map<String, Value> = server
+                    .arms
+                    .iter()
+                    .filter_map(|a| a.shares.as_ref().map(|s| (a.name.clone(), json!(s))))
+                    .collect();
+                Ok(json!({ "ok": true, "arms": arms, "shared": shared }))
             }
+            "stats" => Ok(stats_json(&server)),
             "score" | "score_segments" => score(&server, &request, &mut attached),
             "stages" => stages(&server, &request, &mut attached),
             "q" | "q_many" | "q_batch" | "describe_q" if !server.q_arms.is_empty() => {
@@ -833,11 +903,45 @@ pub(crate) fn process_cpu_seconds() -> f64 {
     0.0
 }
 
+/// IKA-FJ: one arm's counters as the report line shows them: requests, on-card ms a request,
+/// slot-wait ms a request.
+fn arm_line(name: &str, s: &ArmStats) -> String {
+    let req = s.requests.load(Relaxed);
+    let per = |ns: &AtomicU64| ns.load(Relaxed) as f64 / 1e6 / req.max(1) as f64;
+    format!("{name} {req} ({:.2} ms on the card, {:.2} ms waiting)", per(&s.gpu_ns), per(&s.slot_wait_ns))
+}
+
+/// IKA-FJ: op `stats`: the server's counters, its pools and each arm's share.
+fn stats_json(server: &Server) -> Value {
+    let s = &server.stats;
+    let ms = |ns: &AtomicU64| ns.load(Relaxed) as f64 / 1e6;
+    let arms: serde_json::Map<String, Value> = server.arms.iter().map(|a| (a.name.clone(), a.stats.json())).collect();
+    let vp: serde_json::Map<String, Value> = server.vp_arms.iter().map(|a| (a.name.clone(), a.stats.json())).collect();
+    json!({
+        "ok": true,
+        "slots": server.pools[0], "vpSlots": server.pools[1], "qSlots": server.pools[2],
+        "forkJoin": format!("{:?}", server.fork_join).to_lowercase(), "roads": server.roads.len(),
+        "requests": s.requests.load(Relaxed), "rows": s.rows.load(Relaxed),
+        "handledMs": ms(&s.handled_ns), "slotWaitMs": ms(&s.slot_wait_ns), "copyMs": ms(&s.copy_ns),
+        "gpuMs": ms(&s.gpu_ns),
+        "vpRequests": s.vp_requests.load(Relaxed), "vpGpuMs": ms(&s.vp_gpu_ns), "vpSlotWaitMs": ms(&s.vp_slot_wait_ns),
+        "qRequests": s.q_requests.load(Relaxed), "qGpuMs": ms(&s.q_gpu_ns), "qSlotWaitMs": ms(&s.q_slot_wait_ns),
+        "arms": arms, "vpArms": vp,
+    })
+}
+
+/// IKA-FJ: slots a pool holds where `--slots` is not given. Each holds its buffers and graphs on
+/// the card (about 0.4 GB for a 2-net VPQ-Base value slot and as much for its VP slot), so a
+/// launcher passes the concurrency it expects; this is the bound for one that does not.
+const DEFAULT_SLOTS: usize = 4;
+/// The most slots a pool may hold: 12 GB is about 14 slots of a 2-net VPQ-Base arm.
+const MAX_SLOTS: usize = 16;
+
 fn usage() -> ! {
     eprintln!(
         "usage: inference-server --regulation <regulation.json> --arm NAME FILE.rnet [FILE.rnet ...] \
          [--arm ...] [--vpq-arm NAME FILE.rnet [FILE.rnet ...]] [--hp-share-arm NAME] [--q-forward HOST:PORT] \
-         [--host H] [--port P] [--slots N] [--dll-dir DIR] \
+         [--host H] [--port P] [--slots N] [--vp-slots N] [--q-slots N] [--dll-dir DIR] \
          [--report-every SECONDS]"
     );
     std::process::exit(2);
@@ -862,7 +966,10 @@ pub fn main(args: &[String]) {
     #[cfg(not(feature = "served-report"))]
     let slots_env: Option<usize> = None;
     let (mut host, mut port, mut slots, mut report) =
-        ("127.0.0.1".to_string(), 0u16, slots_env.unwrap_or(4usize), every.unwrap_or(60.0f64));
+        ("127.0.0.1".to_string(), 0u16, slots_env.unwrap_or(DEFAULT_SLOTS), every.unwrap_or(60.0f64));
+    // IKA-FJ: the VP and Q pools default to the value pool's size and to at most 4 (a Q request
+    // is rare: one a menu).
+    let (mut vp_slots, mut q_slots): (Option<usize>, Option<usize>) = (None, None);
     let mut q_forward = None;
     let mut q_specs: Vec<(String, String)> = Vec::new();
     let mut vpq_specs: Vec<(String, Vec<String>)> = Vec::new();
@@ -924,6 +1031,14 @@ pub fn main(args: &[String]) {
             }
             "--slots" => {
                 slots = value(i).parse().unwrap_or_else(|_| usage());
+                i += 2;
+            }
+            "--vp-slots" => {
+                vp_slots = Some(value(i).parse().unwrap_or_else(|_| usage()));
+                i += 2;
+            }
+            "--q-slots" => {
+                q_slots = Some(value(i).parse().unwrap_or_else(|_| usage()));
                 i += 2;
             }
             "--dll-dir" => {
@@ -1013,25 +1128,27 @@ pub fn main(args: &[String]) {
         }
     }
     let stream = gpu.ctx.new_stream().expect("a stream");
-    let mut arms = Vec::new();
-    let mut widest = (0usize, 0usize, 0usize);
-    for (name, files) in &arm_specs {
-        let mut nets = Vec::new();
-        for file in files {
-            let net = rnet::read(file).and_then(|r| Net::upload(&stream, &r)).unwrap_or_else(|e| {
-                eprintln!("arm {name}: {e}");
-                std::process::exit(1);
-            });
-            let w = Slot::widths_of(&net);
-            widest = (widest.0.max(w.0), widest.1.max(w.1), widest.2.max(w.2));
-            nets.push(net);
+    // IKA-FJ: when an ensemble's members run at once on each slot's side streams
+    // (`POKEURAOU_FORK_JOIN`, `ForkJoin`; the same bits either way, `Slot::run_arm`).
+    let fork_join = ForkJoin::from_env().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    });
+    for (what, n) in [("--slots", Some(slots)), ("--vp-slots", vp_slots), ("--q-slots", q_slots)] {
+        if n.is_some_and(|n| n == 0 || n > MAX_SLOTS) {
+            eprintln!("{what} takes 1 to {MAX_SLOTS}");
+            std::process::exit(2)
         }
-        let sources = nets.iter().map(|n| n.source.clone()).collect();
-        arms.push(Arm { name: name.clone(), files: sources, nets, gemm: gemm.of_arm(name) });
     }
-    // VPQ arms: the files' trunks as a value arm of the same name (the leaf's road), and the
-    // whole nets as a policy arm.
+    let vp_slots = vp_slots.unwrap_or(slots);
+    let q_slots = q_slots.unwrap_or(slots.min(4));
+    // VPQ arms first: the files' trunks are a value arm of the same name (the leaf's road), and
+    // the whole nets a policy arm. Their files are kept to tell a value arm of the same nets.
+    let mut roads: Vec<Road> = Vec::new();
+    let mut road_files: Vec<(String, Vec<rnet::RNet>)> = Vec::new();
+    let mut widths = NetWidths::default();
     let mut vp_arms: Vec<VpArm> = Vec::new();
+    let mut vpq_arms: Vec<Arm> = Vec::new();
     for (name, files) in &vpq_specs {
         let rnets: Vec<rnet::RNet> = files
             .iter()
@@ -1047,8 +1164,7 @@ pub fn main(args: &[String]) {
                 eprintln!("VPQ arm {name}: {e}");
                 std::process::exit(1);
             });
-            let w = Slot::widths_of(&net);
-            widest = (widest.0.max(w.0), widest.1.max(w.1), widest.2.max(w.2));
+            widths = widths.max(NetWidths::of(&net));
             nets.push(net);
         }
         let vp = VpNet::upload(&stream, &rnets).unwrap_or_else(|e| {
@@ -1057,19 +1173,61 @@ pub fn main(args: &[String]) {
         });
         let sources: Vec<String> = nets.iter().map(|n| n.source.clone()).collect();
         let mode = gemm.of_arm(name);
-        arms.push(Arm { name: name.clone(), files: sources.clone(), nets, gemm: mode });
-        vp_arms.push(VpArm { name: name.clone(), files: sources, net: vp, gemm: mode });
+        vpq_arms.push(Arm { name: name.clone(), files: sources.clone(), road: roads.len(), shares: None, stats: ArmStats::default() });
+        roads.push(Road { nets, gemm: mode });
+        road_files.push((name.clone(), rnets));
+        vp_arms.push(VpArm { name: name.clone(), files: sources, net: vp, gemm: mode, stats: ArmStats::default() });
     }
+    // Value arms: one whose files are an existing road's nets bit for bit, in the same order and
+    // with the same products, rides that road (no graphs or weights of its own); `describe` still
+    // names its own files.
+    let mut arms: Vec<Arm> = Vec::new();
+    for (name, files) in &arm_specs {
+        let rnets: Vec<rnet::RNet> = files
+            .iter()
+            .map(|f| rnet::read(f))
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| {
+                eprintln!("arm {name}: {e}");
+                std::process::exit(1);
+            });
+        let mode = gemm.of_arm(name);
+        let same = road_files.iter().position(|(_, held)| {
+            held.len() == rnets.len() && held.iter().zip(&rnets).all(|(a, b)| rnet::same_value_net(a, b))
+        });
+        let sources: Vec<String> = rnets.iter().map(|r| r.source.clone()).collect();
+        if let Some(road) = same.filter(|&r| roads[r].gemm == mode) {
+            let owner = road_files[road].0.clone();
+            arms.push(Arm { name: name.clone(), files: sources, road, shares: Some(owner), stats: ArmStats::default() });
+            continue;
+        }
+        let mut nets = Vec::new();
+        for r in &rnets {
+            let net = Net::upload(&stream, r).unwrap_or_else(|e| {
+                eprintln!("arm {name}: {e}");
+                std::process::exit(1);
+            });
+            widths = widths.max(NetWidths::of(&net));
+            nets.push(net);
+        }
+        arms.push(Arm { name: name.clone(), files: sources, road: roads.len(), shares: None, stats: ArmStats::default() });
+        roads.push(Road { nets, gemm: mode });
+        road_files.push((name.clone(), rnets));
+    }
+    drop(road_files);
+    // `describe`, `ping` and the log list the value arms, then the VPQ arms, as before.
+    arms.extend(vpq_arms);
     stream.synchronize().expect("weights uploaded");
+    let members = if fork_join == ForkJoin::Off { 1 } else { roads.iter().map(|r| r.nets.len()).max().unwrap_or(1) };
     let mut pool = Vec::new();
     // A server of hp-share arms alone has no net to score on the card: no slots.
-    for _ in 0..(if arms.is_empty() { 0 } else { slots }) {
-        let mut slot = Slot::new(&gpu, geom, arms.len(), widest).unwrap_or_else(|e| {
+    for _ in 0..(if roads.is_empty() { 0 } else { slots }) {
+        let mut slot = Slot::new(&gpu, geom, roads.len(), widths, members, fork_join.value_min_rows()).unwrap_or_else(|e| {
             eprintln!("slot: {e}");
             std::process::exit(1);
         });
-        for arm in &arms {
-            slot.capture_arm(&gpu, &arm.nets, arm.gemm).unwrap_or_else(|e| {
+        for road in &roads {
+            slot.capture_arm(&gpu, &road.nets, road.gemm).unwrap_or_else(|e| {
                 eprintln!("capture: {e}");
                 std::process::exit(1);
             });
@@ -1097,7 +1255,7 @@ pub fn main(args: &[String]) {
     stream.synchronize().expect("Q weights uploaded");
     let mut q_pool = Vec::new();
     if let Some(first) = q_arms.first() {
-        for _ in 0..slots {
+        for _ in 0..q_slots {
             q_pool.push(QSlot::new(&gpu, geom, &first.net, gemm.q).unwrap_or_else(|e| {
                 eprintln!("Q slot: {e}");
                 std::process::exit(1);
@@ -1113,8 +1271,8 @@ pub fn main(args: &[String]) {
     let mut vp_pool = Vec::new();
     if !vp_arms.is_empty() {
         let sizes = vp_arms.iter().fold(VpSizes::default(), |a, arm| a.max(arm.net.sizes()));
-        for _ in 0..slots {
-            vp_pool.push(VpSlot::new(&gpu, geom, sizes).unwrap_or_else(|e| {
+        for _ in 0..vp_slots {
+            vp_pool.push(VpSlot::new(&gpu, geom, sizes, fork_join.vp()).unwrap_or_else(|e| {
                 eprintln!("VP slot: {e}");
                 std::process::exit(1);
             }));
@@ -1128,6 +1286,7 @@ pub fn main(args: &[String]) {
             std::process::exit(2)
         }
     };
+    let pools = [pool.len(), vp_pool.len(), q_pool.len()];
     let server = Arc::new(Server {
         vp_arms,
         vp_slots: Mutex::new(vp_pool),
@@ -1135,6 +1294,7 @@ pub fn main(args: &[String]) {
         vp_graphs,
         gpu,
         arms,
+        roads,
         q_arms,
         hp_arms: hp_specs,
         q_slots: Mutex::new(q_pool),
@@ -1148,6 +1308,8 @@ pub fn main(args: &[String]) {
             eprintln!("{e}");
             std::process::exit(2)
         }),
+        pools,
+        fork_join,
     });
     let listener = TcpListener::bind((host.as_str(), port)).unwrap_or_else(|e| {
         eprintln!("bind: {e}");
@@ -1158,12 +1320,17 @@ pub fn main(args: &[String]) {
     println!("{address}");
     let _ = std::io::stdout().flush();
     for arm in &server.arms {
+        let road = &server.roads[arm.road];
         eprintln!(
-            "  arm {}: {}{}{}",
+            "  arm {}: {}{}{}{}",
             arm.name,
             arm.files.join(", "),
-            if arm.nets.len() > 1 { " (ensemble, logits averaged)" } else { "" },
-            if arm.gemm == GemmMode::Fp32 { String::new() } else { format!("; products {:?}", arm.gemm) }
+            if road.nets.len() > 1 { " (ensemble, logits averaged)" } else { "" },
+            if road.gemm == GemmMode::Fp32 { String::new() } else { format!("; products {:?}", road.gemm) },
+            match &arm.shares {
+                Some(owner) => format!("; the same nets bit for bit as arm {owner}'s, scored on its graphs"),
+                None => String::new(),
+            }
         );
     }
     for name in &server.hp_arms {
@@ -1188,9 +1355,22 @@ pub fn main(args: &[String]) {
         );
     }
     eprintln!(
-        "  {} slots x {} graphs a net-set, ready in {:.1} s; Q requests {}",
-        slots,
+        "  {} slots x {} graphs a net-set ({} net-sets), {} VP slots, {} Q slots; ensembles {}; ready in {:.1} s; Q requests {}",
+        pools[0],
         infer_gpu::BUCKETS,
+        server.roads.len(),
+        pools[1],
+        pools[2],
+        match fork_join {
+            ForkJoin::Off => "one net after another (POKEURAOU_FORK_JOIN=0)".to_string(),
+            ForkJoin::On => format!(
+                "at once (fork-join) in value graphs of up to {FORK_MAX_ROWS} rows and VP graphs of up to {VP_FORK_MAX_ACTS} actions"
+            ),
+            ForkJoin::Auto => format!(
+                "at once (fork-join) in value graphs of {FORK_MIN_ROWS} to {FORK_MAX_ROWS} rows and VP graphs of up to \
+                 {VP_FORK_MAX_ACTS} actions"
+            ),
+        },
         started.elapsed().as_secs_f64(),
         if !server.q_arms.is_empty() {
             "answered here".to_string()
@@ -1237,6 +1417,19 @@ pub fn main(args: &[String]) {
                     s.vp_gpu_ns.load(Relaxed) as f64 / 1e6 / s.vp_requests.load(Relaxed).max(1) as f64,
                     cpu,
                     cpu - last.2
+                );
+                // IKA-FJ: each arm's share, and the VP and Q pools' waits.
+                let named = |list: Vec<String>| if list.is_empty() { "none".to_string() } else { list.join(", ") };
+                let value_arms = server.arms.iter().map(|a| arm_line(&a.name, &a.stats)).collect();
+                let vp_arms = server.vp_arms.iter().map(|a| arm_line(&a.name, &a.stats)).collect();
+                let vp_req = s.vp_requests.load(Relaxed).max(1) as f64;
+                eprintln!(
+                    "  value arms: {}; VP arms: {}; per VP request {:.2} ms waiting for a VP slot; per Q request \
+                     {:.2} ms waiting for a Q slot",
+                    named(value_arms),
+                    named(vp_arms),
+                    s.vp_slot_wait_ns.load(Relaxed) as f64 / 1e6 / vp_req,
+                    per_q(&s.q_slot_wait_ns)
                 );
                 last = (req, rows, cpu);
             }

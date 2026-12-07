@@ -188,11 +188,18 @@ def main() -> None:
         "--servers",
         type=int,
         default=2,
-        help="inference server processes, workers dealt round robin. Two, not one: the "
-        "same sixteen workers ran 55.5 games/min through one server and 116.2 through "
-        "two, because one Python process serialises the JSON, the buffer views and the "
-        "result even though the arithmetic releases the GIL. One server is the only "
-        "configuration that loses to not serving at all.",
+        help="inference server processes, workers dealt round robin. Two: first for the "
+        "Python server, which serialised the JSON and the buffer views (55.5 games/min through "
+        "one against 116.2), and still for the Rust one (IKA-FJ): on an RTX 5070 under WDDM one "
+        "process tops out about 13%% below two whatever its slots, and a third adds nothing "
+        "(synthetic 7-client load of value and VP requests, the old binary the same).",
+    )
+    ap.add_argument(
+        "--slots",
+        type=int,
+        default=None,
+        help="each server's slots per pool (`inference-server --slots`): the requests it runs "
+        "at once. Default: the server's (4)",
     )
     add_bench_flags(ap)
     ap.add_argument("--no-bridge", action="store_true")
@@ -312,6 +319,7 @@ def main() -> None:
                     {"q": args.q_model} if args.q_model else {},
                     out_dir,
                     vpq_arms={SM_VP_ARM: [args.vp_model]} if args.vp_model else None,
+                    slots=args.slots,
                 )
                 process = subprocess.Popen(  # noqa: S603
                     command, env=env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=errors, text=True,
@@ -357,7 +365,8 @@ def main() -> None:
             value_models=[args.value] if args.value else ([args.vp_model] if args.vp_model else []),
             q_models={"q": str(args.q_model)} if args.q_model else None,
             extra={"firstGame": args.first_game, "limit": args.limit,
-                   "workers": args.workers, "servers": args.servers, "rest": list(extra),
+                   "workers": args.workers, "servers": args.servers, "slots": args.slots,
+                   "rest": list(extra),
                    **({"vpModel": str(args.vp_model)} if args.vp_model else {}),
                    **({"sm": rustworker.sm_argv(args)} if args.sm else {})},
         ))

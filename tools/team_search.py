@@ -286,7 +286,8 @@ def _value(args: argparse.Namespace) -> int:
     for i in range(args.servers):
         # IKA-461: the Rust server.
         p, address = start_server(
-            {"value": args.model}, regulation=reg, log=out / f"server{i}.log", env=env)
+            {"value": args.model}, regulation=reg, log=out / f"server{i}.log", env=env,
+            slots=args.slots)
         servers.append(p)
         addrs.append(address)
     name = "+".join(Path(m).stem for m in args.model)
@@ -360,6 +361,8 @@ def main() -> int:
     v.add_argument("--out", required=True)
     v.add_argument("--workers", type=int, default=14)
     v.add_argument("--servers", type=int, default=2)
+    # IKA-FJ: each server's slots per pool (default: the server's).
+    v.add_argument("--slots", type=int, default=None)
     v.add_argument("--model", nargs="+", required=True)
     w = sub.add_parser("value-worker")
     for flag in ("--pool", "--candidates", "--out", "--addr", "--model-name"):
