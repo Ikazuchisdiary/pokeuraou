@@ -327,7 +327,8 @@ def parse_gate(gate: Gate, resolve: str, sources: dict[str, str]) -> Parsed:
 
 def port_sources() -> dict[str, str]:
     return {
-        path.name: path.read_text(encoding="utf-8") for path in sorted(RUST_SRC.glob("*.rs"))
+        path.relative_to(RUST_SRC).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(RUST_SRC.rglob("*.rs"))
     }
 
 

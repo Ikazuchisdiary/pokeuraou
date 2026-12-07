@@ -61,15 +61,35 @@ def test_priors_fetch_propagates_other_errors(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "relative", ["src/infer.cu", "build.rs", "Cargo.lock", "Cargo.toml", "src/lib_part.rs"]
+    "relative",
+    [
+        "src/infer.cu",
+        "build.rs",
+        "Cargo.lock",
+        "Cargo.toml",
+        "src/lib_part.rs",
+        "src/deepen/step.rs",
+        "src/smnode/tree.rs",
+    ],
 )
 def test_sources_newer_than_binary(tmp_path: Path, monkeypatch, relative: str) -> None:
     rust = tmp_path / "rust"
     (rust / "src").mkdir(parents=True)
     binary = rust / "target" / "release" / "pokeuraou-engine"
     binary.parent.mkdir(parents=True)
-    for name in ("src/main.rs", "src/infer.cu", "src/lib_part.rs", "build.rs", "Cargo.toml", "Cargo.lock"):
-        (rust / name).write_bytes(b"x\n")
+    for name in (
+        "src/main.rs",
+        "src/infer.cu",
+        "src/lib_part.rs",
+        "src/deepen/step.rs",
+        "src/smnode/tree.rs",
+        "build.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+    ):
+        target = rust / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x\n")
     binary.write_bytes(b"bin")
     old = time.time() - 100
     for p in [*rust.rglob("*")]:
@@ -85,7 +105,13 @@ def test_sources_newer_than_binary(tmp_path: Path, monkeypatch, relative: str) -
 
     touched = rust / relative
     os.utime(touched, (old + 20, old + 20))
-    assert engine_client.sources_newer_than_binary() == [touched.name]
+    rust_src = rust / "src"
+    expected = (
+        touched.relative_to(rust_src).as_posix()
+        if touched.is_relative_to(rust_src)
+        else touched.name
+    )
+    assert engine_client.sources_newer_than_binary() == [expected]
 
 
 # ------------------------------------------------------------------ skip audit

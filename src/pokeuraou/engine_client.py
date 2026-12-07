@@ -156,15 +156,20 @@ def sources_newer_than_binary() -> list[str]:
         return []
     built = path.stat().st_mtime
     rust = repo_root() / "rust"
-    # Everything cargo compiles or resolves: the sources, the CUDA kernel build.rs compiles,
-    # the build script itself, and the manifest and lockfile.
-    candidates = [*(rust / "src").glob("*.rs"), *(rust / "src").glob("*.cu")]
+    rust_src = rust / "src"
+    # Everything cargo compiles or resolves: the sources (including submodule directories
+    # like `deepen/` and `smnode/`), the CUDA kernel build.rs compiles, the build script
+    # itself, and the manifest and lockfile.
+    candidates = [*rust_src.rglob("*.rs"), *rust_src.rglob("*.cu")]
     candidates += [rust / "build.rs", rust / "Cargo.toml", rust / "Cargo.lock"]
     sources = sorted(
         (p for p in candidates if p.exists() and p.stat().st_mtime > built),
         key=lambda p: -p.stat().st_mtime,
     )
-    return [p.name for p in sources]
+    return [
+        p.relative_to(rust_src).as_posix() if p.is_relative_to(rust_src) else p.name
+        for p in sources
+    ]
 
 
 def require_current_binary() -> dict[str, Any]:

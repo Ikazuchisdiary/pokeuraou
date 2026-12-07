@@ -112,9 +112,9 @@ def engine_fingerprint() -> dict[str, Any]:
         return _ENGINE
     root = repo_root()
     digest = hashlib.blake2b(digest_size=8)
-    for pattern in ("src/pokeuraou/*.py", "rust/src/*.rs"):
+    for pattern in ("src/pokeuraou/**/*.py", "rust/src/**/*.rs"):
         for path in sorted(root.glob(pattern)):
-            digest.update(path.name.encode("utf-8"))
+            digest.update(path.relative_to(root).as_posix().encode("utf-8"))
             digest.update(path.read_bytes())
     commit, dirty = "", False
     try:
