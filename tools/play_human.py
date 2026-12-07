@@ -248,7 +248,7 @@ def memory_watch(
     * this process past ``rss_gb``, the card past ``gpu_gb``, the host under
       ``hard_free_gb``, or under ``free_gb`` because this move's deepening grew this
       process: it sets ``halt``, which makes the move in hand stop deepening at its next
-      step and play the answer it has (`humanplay.HaltingCost`);
+      step and play the answer it has (`humanplay.Halt`);
     * the host under ``free_gb`` because other work took the memory: it reads on and says so.
       Before IKA-355 this stopped every move too, and on a busy machine the agent played at
       0.08-0.19 of its budget (IKA-343 §1.2).

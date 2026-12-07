@@ -79,7 +79,6 @@ Value モデルが対戦評価で本番採用されたあと、世代ごとに�
 1. 新世代の局面 10 万を新 Value モデルで `tools/q_teach.py fill` する（`try/finally` で推論サーバを確実に終了し、実モデル名・SHA-256 を来歴に記録する）。
 2. `tools/q_train.py --state-inputs --bind-inputs --checkpoint --stop-after` で 30 エポック学習する（30 分以内の呼び出しに分割）。
 3. 新 Value モデルの上で、生成の形（探索幅 12）にて旧 Q と **`--gate q`（SPRT(-10, 0) 非劣性）** で比較し、H1（10 Elo 以上悪化とは言えない）なら `tools/promote.py --kind q` で昇格する。
-4. `tools/q_drift.py` の `r`（セル MAE の増え方）は記録のみ残し、採用判定には使わない。
 
 ---
 

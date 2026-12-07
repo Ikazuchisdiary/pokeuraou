@@ -14,6 +14,12 @@
 > `oneshot/depth_effect`・`profile_resolve`・`regret_playout`・`seat_bias`・`selfplay_budget`・
 > `width_vs_ranking` である。port に向け直したもの（`diff_turn`・`diverge_report`・`diff_replacement`・
 > `show_game`・`why_action` ほか）は残っている。
+>
+> **12/07 Phase E-1c / E-4 で削除したツール（下の歴史表の行はそのまま残す）。**
+> 参照・テストが消滅した旧学習順序付けツールと単発調査ツールを承認のうえ整理した。
+> 本文は `git show 5a046879^`（E-1c）および `git show 7ba949d7^`（E-4）で復元・参照できる。
+> - **E-1c (`5a046879`):** `policy_dataset`・`policy_train`・`run_and_report.sh`（`run_job.py` へ移行済み）
+> - **E-4 (`7ba949d7`):** `archetype_audit`・`bayes_auc`・`belief_reach`・`blunders`・`cell_noise`・`cooc_report`・`legal_moves_cost`・`mirror_check`・`paired_match`・`pool_games`・`pool_matches`・`q_drift`・`rank_scores_check`・`roll_collapse`・`roster_from_standings`・`search_optimism`・`selfplay_analyse`・`slot_swap_check`・`standings_report`・`value_move_rarity`・`what_the_data_lacks`、および `tools/oneshot/*` 全 7 本（`does_the_sweep_happen`・`ika66_train.sh`・`ika66_truncate`・`ika73_train.sh`・`served_matches_direct`・`served_throughput`・`why_no_handoff`）。あわせて `configs/archetypes/wcs2026-regmb.json` と `teams.py` の旧アーキタイプサンプラを削除した。
 
 ## 数えた結果（IKA-25 で再測定）
 

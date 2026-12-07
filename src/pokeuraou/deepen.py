@@ -288,9 +288,11 @@ class EndlessBudget:
 
     def __post_init__(self) -> None:
         _predicate("EndlessBudget.stop", self.stop, required=True)
+        if self.stepped and self.cap_ms is not None:
+            raise ValueError("EndlessBudget.stepped is machine-independent and cannot set cap_ms")
         if self.cap_ms is not None:
             _amount("EndlessBudget.cap_ms", self.cap_ms)
-        if self.start is not None and not math.isfinite(float(self.start)):
+        if isinstance(self.start, bool) or (self.start is not None and not math.isfinite(float(self.start))):
             raise ValueError(f"EndlessBudget.start is finite, not {self.start!r}")
 
 

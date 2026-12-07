@@ -1429,7 +1429,9 @@ def solve_move(
     elif search_budget is not None and (cells or cost is not None):
         raise ValueError("give search_budget or the legacy cells/cost, not both")
     if other_by_world is not None and search_budget is None:
-        raise ValueError("per-world menus (a CTS root) are read by M-SM: give cells (a budget)")
+        raise ValueError(
+            "per-world menus (a CTS root) are read by M-SM: give search_budget (or legacy cells)"
+        )
     if search_budget is not None:
         from . import engine_deepen
 
