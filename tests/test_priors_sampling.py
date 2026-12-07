@@ -84,14 +84,16 @@ def test_every_sampled_pokemon_can_deal_damage(bundle) -> None:  # noqa: ANN001
 
     rng = np.random.default_rng(5)
     checked = 0
+    skipped: set[str] = set()
     for member in _sampled_sets(rng, reg, prior, 120 * reg.meta.team_size):
         if not any(damaging(m) for m in prior.species[member.species].moves if m in reg.moves):
+            skipped.add(member.species)
             continue
         checked += 1
         assert any(damaging(m) for m in member.moves), (
             f"{member.species} has no damaging move: {member.moves}"
         )
-    # Only a handful of draws may be species without any damaging move in their data.
+    assert skipped <= {"ditto"}, f"unexpected species without damaging moves in usage data: {skipped}"
     assert checked > 0.95 * 120 * reg.meta.team_size
 
 
