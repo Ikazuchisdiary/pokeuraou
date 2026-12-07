@@ -548,7 +548,8 @@ class RankedServer:
     """The page and its JSON routes on ``host:port`` (the game page's server is separate).
 
     ``token``: when set, every POST and DELETE must carry it (`http_server.TOKEN_HEADER` or
-    ``Authorization: Bearer``), else 403; GETs stay open. None (the default): no token."""
+    ``Authorization: Bearer``), else 403; GETs stay open. Currently for API clients only
+    (the ranked pages do not send a token yet). None (the default): no token."""
 
     def __init__(self, app: RankedApp, host: str = "127.0.0.1", port: int = 0,
                  *, sprite_url: str | None = None, web: Path = WEB, token: str | None = None) -> None:
@@ -605,13 +606,18 @@ class RankedServer:
                             self.send_error(404)
                             return
                         raise HttpError(404, "その API はありません")
-                    send_json(self, 200, fn(parse_json_object(raw)))
+                    data = parse_json_object(raw)
+                    try:
+                        payload = fn(data)
+                    except (KeyError, ValueError, TypeError) as exc:
+                        if method == "POST" and path != "/api/board/save-match":
+                            raise HttpError(400, f"入力を読めません: {exc}") from exc
+                        raise
+                    send_json(self, 200, payload)
                 except HttpError as err:
                     send_http_error(self, err)
                 except (RankedError, UnknownSpecies) as exc:
                     send_http_error(self, HttpError(400, str(exc)))
-                except (KeyError, ValueError, TypeError) as exc:
-                    send_http_error(self, HttpError(400, f"入力を読めません: {exc}"))
                 except Exception as exc:  # noqa: BLE001 - the page shows it
                     send_http_error(self, HttpError(500, f"{type(exc).__name__}: {exc}"))
 
