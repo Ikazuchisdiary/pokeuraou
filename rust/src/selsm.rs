@@ -219,6 +219,9 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
     if classes.is_empty() {
         return Err(fault("ctsSelectionSolve without a sheet"));
     }
+    if classes.iter().any(|c| c.len() != ours.len()) {
+        return Err(fault("every opposing sheet must have the same length as ours"));
+    }
     let w: Vec<f64> = match value.get("weights").and_then(Value::as_array) {
         None => vec![1.0; classes.len()],
         Some(list) => list.iter().map(|v| v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)).collect::<Option<Vec<_>>>().ok_or_else(|| fault("a sheet's weight is a number >= 0"))?,
@@ -267,11 +270,14 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
     };
 
     // Stage 2: the rectangle read by M-SM, core first, until the deadline.
+    // On any Stage-2 error (e.g. an unmodelled move or mid-rectangle server error), fall back
+    // cleanly to Stage 1's Bayesian answer with a note rather than losing the whole selection.
     let (rows, cols) = rectangle(&matrices, n, &w, &first, rect);
     let order = read_order(&rows, &cols);
     let pick = |sheet: &[SheetSet], sel: &[usize]| -> Vec<SheetSet> { sel.iter().map(|i| sheet[*i].clone()).collect() };
     let mut read: Vec<Vec<(usize, f64)>> = vec![Vec::new(); classes.len()];
     let (mut branches, mut sims, mut cut) = (0u64, 0u64, false);
+    let mut stage2_error: Option<String> = None;
     for &(k, i, j) in &order {
         if deadline.is_some_and(|t| started.elapsed().as_secs_f64() * 1e3 >= t) {
             cut = true;
@@ -279,17 +285,56 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
         }
         let (mine, theirs) = (pick(&ours, &selections[i]), pick(&classes[k], &selections[j]));
         let (mine, theirs): (Vec<&SheetSet>, Vec<&SheetSet>) = (mine.iter().collect(), theirs.iter().collect());
-        let opening = crate::prep::opening(reg, [&mine, &theirs]).map_err(fault)?;
-        let led = crate::resolve::commands::lead_branches(reg, &opening).map_err(fault)?;
-        let (mut total, mut weight) = (0.0, 0.0);
-        for (b, (bw, pos)) in led.iter().enumerate() {
-            let (v, row) = read_branch(reg, encoder, &how, pos, branch_seed(seed, [k as u64, i as u64, j as u64, b as u64]))?;
-            total += bw * v;
-            weight += bw;
-            branches += 1;
-            sims += row["read"]["sims"].as_u64().unwrap_or(0);
+        let step: Result<f64, String> = (|| {
+            let opening = crate::prep::opening(reg, [&mine, &theirs])?;
+            let led = crate::resolve::commands::lead_branches(reg, &opening)?;
+            let (mut total, mut weight) = (0.0, 0.0);
+            for (b, (bw, pos)) in led.iter().enumerate() {
+                let (v, row) = read_branch(reg, encoder, &how, pos, branch_seed(seed, [k as u64, i as u64, j as u64, b as u64]))
+                    .map_err(|e| e.to_string())?;
+                total += bw * v;
+                weight += bw;
+                branches += 1;
+                sims += row["read"]["sims"].as_u64().unwrap_or(0);
+            }
+            if weight <= 0.0 {
+                return Err("no opening lead branches".into());
+            }
+            Ok(total / weight)
+        })();
+        match step {
+            Ok(val) => read[k].push((i * n + j, val)),
+            Err(why) => {
+                stage2_error = Some(why);
+                break;
+            }
         }
-        read[k].push((i * n + j, total / weight));
+    }
+    // If Stage 2 failed or the deadline stopped before every sheet got at least 1 cell,
+    // return Stage 1 cleanly so partially-shifted sheets never bias against unshifted sheets.
+    let all_read = read.iter().all(|cells| !cells.is_empty());
+    if stage2_error.is_some() || !all_read {
+        answer["matrices"] = json!(crate::lp::f64s_text(&matrices.iter().flatten().copied().collect::<Vec<_>>()));
+        answer["stage"] = json!("d1");
+        answer["value"] = json!(first.value);
+        answer["x"] = json!(first.x);
+        answer["ys"] = json!(first.ys);
+        if let Some(why) = stage2_error {
+            answer["stage2Error"] = json!(why);
+        }
+        answer["read"] = json!({
+            "cells": read.iter().map(Vec::len).sum::<usize>(),
+            "planned": order.len(),
+            "perSheet": read.iter().map(Vec::len).collect::<Vec<_>>(),
+            "rows": rows,
+            "cols": cols,
+            "branches": branches,
+            "sims": sims,
+            "cut": cut,
+            "fallback": true,
+        });
+        answer["seconds"] = json!(started.elapsed().as_secs_f64());
+        return Ok(answer);
     }
     let (deep, shifts) = shifted(&matrices, &read);
     let second = solve_sheets(&deep, n, &w).map_err(fault)?;

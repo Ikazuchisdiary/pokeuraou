@@ -80,16 +80,9 @@ def make_reader(analyzer, limits=None):  # noqa: ANN001, ANN201
     return read
 
 
-def _vpq_served(reg, args) -> bool:  # noqa: ANN001
-    """Whether the read serves a VPQ arm (given, or the regulation's shipped one on disk)."""
-    if getattr(args, "vpq_model", None):
-        return True
-    paths = shipped.for_regulation(reg.meta.format_id).get("vpq") or []
-    return bool(paths) and all((args.data_dir_root / shipped.data_relative(p)).exists() for p in paths)
-
-
 def stub_solver(reg):  # noqa: ANN001, ANN201
-    def solve(mine, opponent, report):  # noqa: ANN001, ANN202
+    def solve(mine, opponent, report, sheets=None):  # noqa: ANN001, ANN202
+        del sheets
         report({"seconds": 3.0})
         time.sleep(3.0)
         return humanplay.solve_entry(reg, (mine, opponent), stub_leaf, "stub"), "stub"
@@ -142,16 +135,26 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
         report({"seconds": seconds})
         if sheets is not None:
             # Phase C-1: K weighted sheets, Bayesian, in the port (an M-SM rectangle on the VPQ
-            # arm where one is served, else depth 1); no worker process.
+            # arm where one is served, else depth 1); no worker process. Fall back cleanly if any
+            # sheet has an unmodelled move/ability or the port declines it.
             from pokeuraou.rankedentry import solve_ranked_cts
 
-            entry, read = solve_ranked_cts(reg, mine, sheets, evaluate, name,
-                                           stage="sm" if vpq_models is not None else "d1",
-                                           seconds=seconds, key=f"{mine.id}|{opponent.id}",
-                                           player=opponent.name)
-            say(f"K-sheet selection: {len(sheets)} sheets, {read.stage}, {read.cells}/{read.planned} cells, "
-                f"stage 1 {read.stage1_seconds:.1f} s, total {read.seconds:.1f} s")
-            return entry, entry.model
+            try:
+                entry, read = solve_ranked_cts(reg, mine, sheets, evaluate, name,
+                                               stage="sm" if vpq_models is not None else "d1",
+                                               seconds=seconds, key=f"{mine.id}|{opponent.id}",
+                                               player=opponent.name)
+                say(
+                    f"K-sheet selection: {len(sheets)} sheets, {read.stage}, "
+                    f"{read.cells}/{read.planned} cells, "
+                    f"stage 1 {read.stage1_seconds:.1f} s, total {read.seconds:.1f} s"
+                )
+                return entry, entry.model
+            except Exception as exc:  # noqa: BLE001 - fall back to single-estimate selection
+                say(
+                    f"K-sheet selection failed ({type(exc).__name__}: {exc}); "
+                    "falling back to single estimate"
+                )
         reader = selection_deep.READER or selection_deep.SerialReader(
             reg, evaluate, rank_fill=fill, rank_by_leaf=True)
         deep: list = []
@@ -175,10 +178,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--q-model", type=Path, default=None)
     ap.add_argument("--vpq-model", type=Path, nargs="+", default=None)
     ap.add_argument("--selection-workers", type=int, default=None)
-    ap.add_argument("--cts-sheets", type=int, default=None,
+    ap.add_argument("--cts-sheets", type=int, default=0,
                     help="Phase C-1: read the selection over this many weighted opposing sheets "
                     "(FieldPrior.worlds), Bayesian, in the port (an M-SM rectangle on the VPQ arm). "
-                    "Default: 4 where a VPQ arm is served, else 0 (the one estimate, as before)")
+                    "Default: 0 (the one estimate, as before; pass e.g. 4 to opt in)")
     ap.add_argument("--read-seconds", type=float, default=40.0,
                     help="how long the typed-in position is read for (a person's move: 30-45)")
     ap.add_argument("--threads", type=int, default=None,
@@ -211,9 +214,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         solver, name, seconds, reader = real_solver(reg, args)
         read_seconds = args.read_seconds
-    cts_sheets = args.cts_sheets
-    if cts_sheets is None:
-        cts_sheets = 4 if (not args.stub and _vpq_served(reg, args)) else 0
+    cts_sheets = max(0, int(args.cts_sheets))
     app = RankedApp(reg, prior, learned, args.loc, solver, seconds=seconds, model=name,
                     reader=reader, read_seconds=read_seconds,
                     match_target=args.save_match or (root / "matches"), cts_sheets=cts_sheets)

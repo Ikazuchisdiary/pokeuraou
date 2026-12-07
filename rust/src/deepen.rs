@@ -359,6 +359,25 @@ impl Root {
         }
     }
 
+    /// World `k`'s own actions for row `i` and union column `j`, side 0's first.
+    /// Uses `world_menus[k]` when a CTS root has per-world opponent menus so switches carry
+    /// world `k`'s own party index even if party order differs across worlds.
+    fn pair_for(&self, k: usize, i: usize, j: usize) -> [SideAct; 2] {
+        let other = match (&self.world_cols, &self.world_menus) {
+            (Some(wc), Some(wm)) => wc
+                .get(k)
+                .and_then(|cols| cols.iter().position(|&col| col == j))
+                .and_then(|idx| wm.get(k).and_then(|m| m.get(idx)))
+                .unwrap_or(&self.other[j]),
+            _ => &self.other[j],
+        };
+        if self.side == 0 {
+            [self.own[i].clone(), other.clone()]
+        } else {
+            [other.clone(), self.own[i].clone()]
+        }
+    }
+
     /// Whether column j is in completion k's menu (always, without per-world menus).
     fn has(&self, k: usize, j: usize) -> bool {
         self.avail.as_ref().is_none_or(|a| a[k][j])
@@ -3244,8 +3263,17 @@ fn make_read(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value, with_sm
                 return Err(fault("a world's menu in theirsByWorld is empty".into()));
             }
             let (union, avail, world_cols) = union_menus(&worlds);
+            // Keep each world's menu 1:1 with `world_cols[k]` (first action per key wins) so
+            // `Root::pair_for(k, i, j)` indexes the exact action even if a caller passes duplicates.
+            let dedup_worlds: Vec<Vec<SideAct>> = worlds
+                .into_iter()
+                .map(|list| {
+                    let mut seen = HashSet::new();
+                    list.into_iter().filter(|a| seen.insert(world_key(a))).collect()
+                })
+                .collect();
             other = union;
-            (Some(avail), Some((world_cols, worlds)))
+            (Some(avail), Some((world_cols, dedup_worlds)))
         }
     };
     let (world_cols, world_menus) = match world_cols {
@@ -3806,5 +3834,51 @@ mod tests {
         heap.push(Open { bound: 0.5, order: 1, at: Some(1), inherited: None });
         let order: Vec<usize> = std::iter::from_fn(|| heap.pop()).map(|o| o.at.unwrap()).collect();
         assert_eq!(order, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn root_pair_for_uses_each_worlds_own_action_slots() {
+        use crate::id::Id;
+        let mv = |id: &str, idx: usize| -> SideAct {
+            vec![
+                Act::Move { slot: 0, index: idx, move_id: Id::new(id), target: Some(1), mega: false },
+                Act::Pass { slot: 1 },
+            ]
+        };
+        let sw = |party_slot: usize| -> SideAct {
+            vec![
+                Act::Switch { slot: 0, party: party_slot, species: Id::new("incineroar") },
+                Act::Pass { slot: 1 },
+            ]
+        };
+        let w0 = vec![mv("earthpower", 1), mv("protect", 2), sw(2)];
+        let w1 = vec![mv("magmastorm", 1), mv("protect", 4), sw(3)];
+        let (union, avail, world_cols) = union_menus(&[w0.clone(), w1.clone()]);
+        assert_eq!(union.len(), 4); // earthpower, protect, switch(incineroar), magmastorm
+        let root = Root {
+            side: 0,
+            own: vec![mv("closecombat", 1)],
+            other: union,
+            comps: Vec::new(),
+            w: vec![0.5, 0.5],
+            prices: Vec::new(),
+            eq: Eq { value: 0.5, row_loss: vec![0.0], col_loss: vec![], x: vec![1.0], ys: vec![] },
+            children: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            solves: 0,
+            avail: Some(avail),
+            world_cols: Some(world_cols),
+            world_menus: Some(vec![w0, w1]),
+        };
+        // Union col 1 is `protect`: world 0 uses index 2, world 1 uses index 4.
+        let p0 = root.pair_for(0, 0, 1);
+        let p1 = root.pair_for(1, 0, 1);
+        assert!(matches!(&p0[1][0], Act::Move { index: 2, .. }));
+        assert!(matches!(&p1[1][0], Act::Move { index: 4, .. }));
+        // Union col 2 is switch to incineroar: world 0 uses party slot 2, world 1 uses party slot 3.
+        let s0 = root.pair_for(0, 0, 2);
+        let s1 = root.pair_for(1, 0, 2);
+        assert!(matches!(&s0[1][0], Act::Switch { party: 2, .. }));
+        assert!(matches!(&s1[1][0], Act::Switch { party: 3, .. }));
     }
 }

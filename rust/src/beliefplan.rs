@@ -513,13 +513,18 @@ fn node(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
     let mut reference_block: Option<usize> = None;
     let mut jobs: Vec<Job> = Vec::with_capacity(jobs_in.len());
     let (f, mons) = (widths.mon, widths.mons_per_side);
-    let root_position = crate::held::position(&value["position"]);
+    let mut root_position: Option<crate::position::Position> = None;
     for (jidx, jd) in jobs_in.iter().enumerate() {
         let side = jd["side"].as_u64().ok_or_else(|| error("a job without side".into()))? as usize;
         let slots = slot_list(&jd["slots"], "a job's slots").map_err(error)?;
-        if side < 2 && !value[format!("p{jidx}")].is_null() {
-            let comp = crate::held::position(&value[format!("p{jidx}")]);
-            if let Some(why) = differs_outside(&root_position, &comp, side, &slots) {
+        let is_root = jd["root"].as_bool().unwrap_or(false);
+        let pval = &value[format!("p{jidx}")];
+        // Skip parsing when this job is the root itself or points at the exact same held id.
+        let same_as_root = is_root || (!pval.is_null() && pval == &value["position"]);
+        if side < 2 && !pval.is_null() && !same_as_root {
+            let root_pos = root_position.get_or_insert_with(|| crate::held::position(&value["position"]));
+            let comp = crate::held::position(pval);
+            if let Some(why) = differs_outside(root_pos, &comp, side, &slots) {
                 return Err(error(format!("beliefNode job {jidx}: {why}")));
             }
         }

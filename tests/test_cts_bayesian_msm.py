@@ -446,3 +446,23 @@ def test_field_worlds_are_the_joint_of_the_species_sets(reg) -> None:  # noqa: A
     if reg.meta.item_clause is not None:
         with pytest.raises(RankedError):
             clash.worlds([a, b], k=4, per_species=1)
+
+
+def test_ranked_entry_cts_sheets_defaults_opt_in_and_stub_accepts_sheets(reg) -> None:  # noqa: ANN001
+    """Must-Fix 1 & SF7: --cts-sheets defaults to 0 (opt-in) and stub_solver accepts sheets=."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "ranked_entry_tool", Path(__file__).resolve().parents[1] / "tools" / "ranked_entry.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # stub_solver must accept sheets= without TypeError.
+    import inspect
+
+    sig = inspect.signature(mod.stub_solver(reg))
+    assert "sheets" in sig.parameters
+    src = (Path(__file__).resolve().parents[1] / "tools" / "ranked_entry.py").read_text(encoding="utf-8")
+    assert '"--cts-sheets", type=int, default=0' in src

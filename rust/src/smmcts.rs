@@ -1079,7 +1079,7 @@ impl Env for Real<'_, '_> {
                 .iter()
                 .filter_map(|q| match q.menu {
                     Menu::Root => {
-                        let pair = read.root.pair(q.a, q.b);
+                        let pair = read.root.pair_for(q.k, q.a, q.b);
                         Some((&read.root.comps[q.k], [slot_actions(&pair[0]), slot_actions(&pair[1])]))
                     }
                     Menu::Child { rows, cols } => Some((q.state, [slot_actions(&rows[q.a]), slot_actions(&cols[q.b])])),

@@ -140,9 +140,9 @@ class RankedApp:
         self.team_problems: list[str] = []
         self.lock = threading.RLock()
         self._job: dict[str, Any] = {"state": "idle"}
-        self._jobs: queue.Queue[tuple[Roster, Roster, list[OpponentSet]]] = queue.Queue()
-        #: The sheets the last read was given (Phase C-1), for the summary.
-        self._sheets: list[tuple[float, list[Any]]] | None = None
+        self._jobs: queue.Queue[
+            tuple[Roster, Roster, list[OpponentSet], list[tuple[float, Roster]] | None]
+        ] = queue.Queue()
         self._names = self._species_names()
         self._worker = threading.Thread(target=self._work, daemon=True)
         self._worker.start()
@@ -414,23 +414,28 @@ class RankedApp:
             if self._job.get("state") == "running":
                 raise RankedError("読んでいる最中です")
             assert self.mine is not None
+            mine = self.mine
             sets = [o for o in self.opponent if o is not None]
             roster = opponent_roster(self.reg, [o.set for o in sets], event=self.prior.event_file)
-            self._sheets = self._cts_sheets(sets)
+        # Build K-sheet worlds outside self.lock so UI polls stay responsive.
+        sheets = self._cts_sheets(sets)
+        with self.lock:
+            if self._job.get("state") == "running":
+                raise RankedError("読んでいる最中です")
             self._job = {"state": "running", "startedAt": time.perf_counter(), "seconds": self.seconds}
-            self._jobs.put((self.mine, roster, sets))
+            self._jobs.put((mine, roster, sets, sheets))
         return self.job()
 
     def _cts_sheets(self, sets: list[OpponentSet]) -> list[tuple[float, list[Any]]] | None:
         """Phase C-1: the K weighted opposing sheets the selection reads (`FieldPrior.worlds`),
-        a set given by hand fixed; None without ``cts_sheets`` or where the field has no read
-        (the one estimate is read instead)."""
+        a set chosen or edited by hand fixed; None without ``cts_sheets`` or where the field has
+        no read (the one estimate is read instead)."""
         if self.cts_sheets <= 0:
             return None
-        fixed = {i: o.set for i, o in enumerate(sets) if o.kind in ("override", "manual")}
+        fixed = {i: o.set for i, o in enumerate(sets) if o.kind in ("override", "manual", "candidate")}
         try:
             return self.prior.worlds([o.set.species for o in sets], k=self.cts_sheets, fixed=fixed)
-        except RankedError:
+        except Exception:  # noqa: BLE001 - fall back to single-estimate solver
             return None
 
     def job(self) -> dict[str, Any]:
@@ -443,14 +448,13 @@ class RankedApp:
 
     def _work(self) -> None:
         while True:
-            mine, roster, sets = self._jobs.get()
+            mine, roster, sets, sheets = self._jobs.get()
 
             def report(info: dict[str, Any]) -> None:
                 with self.lock:
                     self._job.update(info)
 
             try:
-                sheets = self._sheets
                 if sheets is not None:
                     entry, model = self.solver(mine, roster, report, sheets=sheets)
                 else:

@@ -1302,6 +1302,8 @@ impl Pokemon {
         if hide & HIDE_ITEM != 0 {
             p.item = None;
             p.base_item = None;
+            // Choice lock is never announced by the game; hide it until the Choice item is shown.
+            p.volatiles.retain(|v| v.id.as_str() != "choicelock");
         }
         if hide & HIDE_ABILITY != 0 {
             p.ability = Id::EMPTY;
@@ -1660,5 +1662,27 @@ mod structural_tests {
         let back = Position::from_json(&p.to_json());
         assert!(back == p);
         assert_eq!(back.structural_hash(), p.structural_hash());
+    }
+
+    /// Phase C-1: hiding an unrevealed Choice item also hides its internal `choicelock` volatile
+    /// so two CTS worlds (Choice-locked vs non-Choice) share one public state until the item shows.
+    #[test]
+    fn public_view_hides_choicelock_with_item() {
+        let mut a = sample();
+        let mut b = a.clone();
+        mon_mut(&mut a, 1, 0).item = Some(Id::new("choicescarf"));
+        mon_mut(&mut a, 1, 0).base_item = Some(Id::new("choicescarf"));
+        mon_mut(&mut a, 1, 0).volatiles.push(Effect::new(Id::new("choicelock")));
+        mon_mut(&mut b, 1, 0).item = Some(Id::new("focussash"));
+        mon_mut(&mut b, 1, 0).base_item = Some(Id::new("focussash"));
+        let va = a.public_view(1, &[HIDE_ITEM]);
+        let vb = b.public_view(1, &[HIDE_ITEM]);
+        let open = [false; 3];
+        assert_eq!(va.public_hash(1, &open), vb.public_hash(1, &open));
+        assert!(va.public_same(&open, &vb, &open, 1));
+        assert!(!va.sides[1].pokemon[0].volatiles.iter().any(|v| v.id.as_str() == "choicelock"));
+        // Control: once the item is revealed (hide == 0), choicelock stays visible.
+        let shown = a.public_view(1, &[0]);
+        assert!(shown.sides[1].pokemon[0].volatiles.iter().any(|v| v.id.as_str() == "choicelock"));
     }
 }
