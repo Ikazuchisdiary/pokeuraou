@@ -58,8 +58,8 @@ def test_for_regulation_returns_regmd_override_and_falls_back_for_mc() -> None:
 
     md = shipped.for_regulation("gen9championsvgc2026regmd")
     assert md["regulation"] == "gen9championsvgc2026regmd"
-    assert md["value"] == ["data/models/value-md1.pt", "data/models/value-md1-s1.pt"]
-    assert md["vpq"] == ["data/models/vpq-md1.pt", "data/models/vpq-md1-s1.pt"]
+    assert md["value"] == ["data/models/value-md2.pt", "data/models/value-md2-s1.pt"]
+    assert md["vpq"] == ["data/models/vpq-md2.pt", "data/models/vpq-md2-s1.pt"]
     assert md["pool"] == "regmd-eval"
     assert md["expandedPool"] == "regmd-limitless"
 

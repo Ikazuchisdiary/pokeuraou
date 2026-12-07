@@ -2,7 +2,7 @@
 
 Pokémon Champions VGC 2026 Regulation M-D（`gen9championsvgc2026regmd`）の第 2 世代モデル（`md2`：`VPQ-Base ×2`）を構築した記録。`md1` による選出再解決、M-SM 自己対戦 20 万局（Gen-1 と合算 35 万局）、ウォームスタート比較、および 4 秒実時間 400 ペア対戦評価（`md2` 対 `md1`）の結果をまとめる。
 
-> 本記録の時点で `configs/shipped.json` の Reg M-D 本番指定は `md1` のまま維持している。`md2` のモデル本体と一時データは作業ディレクトリに保管した。
+> 2026-12-07 ユーザー承認により、`data/models/{value,vpq}-md2{,-s1}.pt` を配置し `configs/shipped.json` の Reg M-D（`gen9championsvgc2026regmd`）本番モデルを `md1` から `md2` へ昇格した。
 
 ---
 

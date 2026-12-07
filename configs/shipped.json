@@ -14,12 +14,12 @@
   "regulations": {
     "gen9championsvgc2026regmd": {
       "value": [
-        "data/models/value-md1.pt",
-        "data/models/value-md1-s1.pt"
+        "data/models/value-md2.pt",
+        "data/models/value-md2-s1.pt"
       ],
       "vpq": [
-        "data/models/vpq-md1.pt",
-        "data/models/vpq-md1-s1.pt"
+        "data/models/vpq-md2.pt",
+        "data/models/vpq-md2-s1.pt"
       ],
       "q": "data/models/q-mc6.pt",
       "pool": "regmd-eval",
