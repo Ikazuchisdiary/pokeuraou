@@ -188,7 +188,6 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     actions = _actions(reg, before, choices)
     if accuracy == "hit":
         there = node.resolve(before, actions, BUDGET)
-        assert there is not None, f"the port refused the turn: {node.refusal}"
         assert len(there.branches) == 1, there.branches
         picked = node.resolve(before, actions, BUDGET, select=0)
         assert picked is not None and picked.position is not None
@@ -197,7 +196,6 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
         return
     budget = replace(BUDGET, enumerate_accuracy=True)
     there = node.resolve(before, actions, budget)
-    assert there is not None, f"the port refused the turn: {node.refusal}"
     states = []
     for index in range(len(there.branches)):
         picked = node.resolve(before, actions, budget, select=index)

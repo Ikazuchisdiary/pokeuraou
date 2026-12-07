@@ -597,6 +597,7 @@ def turn_trace(
         raise TypeError("turn_events needs the port's node (engine_client.RustNode); see render()")
     from pokeuraou.action_filter import narrow
     from pokeuraou.chance import ChanceConfig
+    from pokeuraou.engine_client import EngineRefused
     from pokeuraou.position import Position
 
     own = decision.get("ownChosen")
@@ -634,8 +635,9 @@ def turn_trace(
             ]
         lookup.append(actions[wanted])
 
-    answered = node.turn(pos, lookup, ChanceConfig.exact(), full=True, events=True)
-    if answered is None:
+    try:
+        answered = node.turn(pos, lookup, ChanceConfig.exact(), full=True, events=True)
+    except EngineRefused:
         return [(None, ["⚠ port が このターンを断りました"])]
     result = _PortTurn(answered)
     prefix: list[str] = []
@@ -665,8 +667,9 @@ def turn_trace(
         # Which side owes the replacement decides which half of the next record answers
         # it. Reading `ownChosen` either way silently lost every turn where the *opponent*
         # was the one switching out -- half of them.
-        resumed_by_port = node.resume_alternatives(paused, events=True)
-        if resumed_by_port is None:
+        try:
+            resumed_by_port = node.resume_alternatives(paused, events=True)
+        except EngineRefused:
             return [(None, ["⚠ port が 再開を断りました"])]
         side = resumed_by_port[0]
         alternatives = [(action, _PortTurn(r)) for action, r in resumed_by_port[1]]

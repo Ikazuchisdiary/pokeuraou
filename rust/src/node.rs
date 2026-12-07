@@ -485,7 +485,8 @@ fn qfeatures_binary<W: Write>(
         }
     }
     let written = std::time::Instant::now();
-    if let Some(refusal) = refusal {
+    if let Some(mut refusal) = refusal {
+        crate::protocol::envelope(&mut refusal);
         let text = refusal.to_string();
         crate::wire::wrote(written, text.len());
         writeln!(stdout, "{text}")?;
@@ -551,7 +552,8 @@ pub fn serve(reg: &Reg) {
             }
             Err(_) => {
                 // `catch_unwind` has already printed the panic and where it came from.
-                let refusal = json!({ "refused": "the port panicked on this node" });
+                let mut refusal = json!({ "refused": "the port panicked on this node" });
+                crate::protocol::envelope(&mut refusal);
                 if writeln!(stdout, "{refusal}").and_then(|()| stdout.flush()).is_err() {
                     break;
                 }
@@ -665,7 +667,7 @@ fn many(reg: &Reg, value: &Value) -> Value {
         return json!({ "error": "`many` without a list of requests" });
     };
     let answer_one = |one: &Value| -> Value {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match one["kind"].as_str() {
+        let mut answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match one["kind"].as_str() {
             Some("score") => score_pool(reg, one),
             Some("qfeatures") => qfeatures(reg, one),
             kind if crate::resolve::commands::handles(kind) => {
@@ -673,7 +675,10 @@ fn many(reg: &Reg, value: &Value) -> Value {
             }
             _ => json!({ "error": "`many` answers `score` and the turn commands only" }),
         }))
-        .unwrap_or_else(|_| json!({ "refused": "the port panicked on this node" }))
+        .unwrap_or_else(|_| json!({ "refused": "the port panicked on this node" }));
+        // Each answer is what its own line would have been, envelope included.
+        crate::protocol::envelope(&mut answer);
+        answer
     };
     // Each request parses its own position and answers in JSON, so nothing of one thread's
     // is seen by another's: on the pool they go one per item and come back in the order sent
@@ -730,8 +735,10 @@ fn answer<R: BufRead, W: Write>(
         parse_started.elapsed().as_nanos() as u64,
         line.len(),
     );
-    let response = match parsed {
+    let mut response = match parsed {
         Err(error) => json!({ "error": error.to_string() }),
+        // Phase E-3a: the protocol version, asked once when the caller starts this process.
+        Ok(value) if value["kind"].as_str() == Some("handshake") => crate::protocol::handshake(),
         // IKA-302: a position to hold, and the end of a decision. Neither is answered:
         // they go down the pipe ahead of the request that needs them.
         Ok(value) if value["kind"].as_str() == Some("hold") => {
@@ -948,6 +955,8 @@ fn answer<R: BufRead, W: Write>(
             }
         },
     };
+    // Phase E-3a: every error reply leaves with the `err` envelope (`protocol.rs`).
+    crate::protocol::envelope(&mut response);
     let written = std::time::Instant::now();
     let text = response.to_string();
     crate::wire::wrote(written, text.len());

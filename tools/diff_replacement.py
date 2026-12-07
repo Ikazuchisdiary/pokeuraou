@@ -61,14 +61,7 @@ def replacements_needed(reg: Regulation, pos: Position) -> tuple[tuple[bool, ...
 def resolve_replacements(reg: Regulation, pos: Position, choices: list) -> object:
     """The phase with its trace, for the examples; a refusal raises `engine.EngineRefused`."""
     shown = port_position(pos.to_json())
-
-    def call(node):  # noqa: ANN001, ANN202
-        answer = node.resolve_replacements(shown, list(choices), events=True)
-        if answer is None:
-            raise engine.EngineRefused(f"the port refused a replacement phase: {node.refusal}")
-        return answer
-
-    return engine.ask(reg, call)
+    return engine.ask(reg, lambda node: node.resolve_replacements(shown, list(choices), events=True))
 
 
 @dataclass

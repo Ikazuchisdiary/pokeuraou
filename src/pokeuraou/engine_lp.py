@@ -42,6 +42,7 @@ from typing import Any
 
 import numpy as np
 
+from .engine_client import EngineFault, raise_for_reply
 from .equilibrium import (
     BayesianEquilibrium,
     Equilibrium,
@@ -109,19 +110,10 @@ def _ask(reg: Any, request: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401 -
     COUNTS["lps"] += int(answer.get("lps", 0))
     COUNTS["closed"] += int(answer.get("closed", 0))
     COUNTS["column_lps"] += int(answer.get("columnLps", 0))
-    if "fault" in answer:
-        raise EngineFault("lp", str(answer["fault"]))
+    # A fault (or any error envelope) raises (`engine_client.raise_for_reply`); a game's own
+    # `failed` / `invalid` inside `answers` is payload, read by `_error`.
+    raise_for_reply(answer, "lp")
     return answer
-
-
-class EngineFault(RuntimeError):
-    """The port could not answer a request and said so (``fault``). The game is not played on
-    in Python: the sentence names the request and what the port said happened."""
-
-    def __init__(self, where: str, why: str) -> None:
-        super().__init__(f"the port could not answer `{where}`: {why}")
-        self.where = where
-        self.why = why
 
 
 def _error(answer: dict[str, Any]) -> Exception | None:

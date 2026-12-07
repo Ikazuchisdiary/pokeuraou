@@ -86,21 +86,23 @@ def _before_turn(kind: str) -> None:
         raise EngineRefused(f"the binary predates the {kind!r} command")
 
 
-def _asked[T](reg: Regulation, call: Callable[[engine_client.RustNode], T | None], what: str,
+def _asked[T](reg: Regulation, call: Callable[[engine_client.RustNode], T], what: str,
               pos: Position | None = None, *, retry: bool = True) -> T:
-    """`engine.ask`, with a `None` answer turned into the port's reason. Without `retry` (a
-    phase drawing from a generator: a second try would draw twice) it asks once."""
+    """`engine.ask`, with the port's refusal (`EngineRefused`, its reason inside) said as a
+    refusal of `what`. Without `retry` (a phase drawing from a generator: a second try would
+    draw twice) it asks once."""
     require_binary()
 
     def ask(node: engine_client.RustNode) -> T:
-        answer = call(node)
-        if answer is None:
-            reason = node.refusal or "no reason given"
+        try:
+            return call(node)
+        except EngineRefused as refused:
+            reason = refused.reason
             if reason == "position carries unmodelled volatiles" and pos is not None:
                 names = {v for s in pos.sides for m in s.pokemon for v in m.unmodelled_volatiles}
                 reason = f"{reason}: {','.join(sorted(names))}"
-            raise EngineRefused(f"the port refused {what}: {reason}")
-        return answer
+            raise EngineRefused(f"the port refused {what}: {reason}", reason=reason,
+                                cells=refused.cells, err=refused.err) from refused
 
     return engine.ask(reg, ask) if retry else ask(engine_client.require_node(reg))
 

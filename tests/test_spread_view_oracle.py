@@ -254,6 +254,6 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     assert node is not None
     actions = _actions(reg, before, [choice, FOES])
     picked = node.resolve(before, actions, BUDGET, select=0)
-    assert picked is not None and picked.position is not None, f"the port refused the turn: {node.refusal}"
+    assert picked.position is not None, "the port gave no position for the turn"
     rust_now = _state(picked.position)
     assert rust_now == theirs, f"{name}: showdown {theirs} != rust {rust_now}"

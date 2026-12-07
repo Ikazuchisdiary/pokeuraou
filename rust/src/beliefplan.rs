@@ -352,7 +352,7 @@ fn gather(
     plan.next_ticket += 1;
     let (header, bytes, encoded) = plan.fill(&format!("p{jidx}"), Some(cells), ticket, "dirty")?;
     if header["refused"].as_array().is_some_and(|r| !r.is_empty()) {
-        return Ok(Some(json!({ "refused": header["refused"], "fills": plan.fills })));
+        return Ok(Some(crate::protocol::refused_cells(&header["refused"], json!({ "fills": plan.fills }))));
     }
     let leaves = header["leaves"].as_u64().unwrap_or(0) as usize;
     let count = header["spanCount"].as_u64().unwrap_or(0) as usize;
@@ -460,7 +460,7 @@ fn node(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
     let echo = header["encoding"]["megaFromSlots"].clone();
     let refused_of = |h: &Value| h["refused"].as_array().is_some_and(|r| !r.is_empty());
     if refused_of(&header) {
-        return Ok(json!({ "refused": header["refused"], "fills": plan.fills, "mega": echo }));
+        return Ok(crate::protocol::refused_cells(&header["refused"], json!({ "fills": plan.fills, "mega": echo })));
     }
     let ref_leaves = header["leaves"].as_u64().unwrap_or(0) as usize;
     let ref_count = header["spanCount"].as_u64().unwrap_or(0) as usize;

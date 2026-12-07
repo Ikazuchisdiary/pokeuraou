@@ -33,6 +33,11 @@ so a missing or stale binary stops them (`require_node`) rather than falling bac
 
 `available()` answers without raising (it was for resolve.py's `batched_payoffs`, which had
 Python behind it until IKA-212 deleted it). `require_node` is every road's door.
+
+Phase E-3a: a process is asked its `protocolVersion` once when it starts (`RustNode`), and
+every error reply carries one envelope, `{"err": {"class", "msg", ...}}` (`rust/src/protocol.rs`),
+which `raise_for_reply` turns into one exception per class. A refusal's reason travels in the
+`EngineRefused` it raises; nothing about the last request is kept on the node.
 """
 
 from __future__ import annotations
@@ -647,19 +652,126 @@ def disable(reason: str) -> bool:
     return False
 
 
-def _raise_unknown_kind(response: dict[str, Any]) -> None:
-    """A binary that does not know the request's kind (`node.rs`, IKA-458) is older than this
-    source: a restart is the same binary and the same answer, so stop now (`engine.ask` does not
-    restart on `EngineUnavailable`) instead of restarting until the restarts run out."""
-    if response.get("unknownKind"):
-        raise EngineUnavailable(
-            f"the Rust node does not know this request ({response.get('error')}); "
-            "the binary predates it -- rebuild it (`cd rust && cargo build --release`)"
-        )
+#: The wire protocol this source speaks (`rust/src/protocol.rs`'s `PROTOCOL_VERSION`). A
+#: binary whose handshake answers less is refused when its process starts.
+PROTOCOL_VERSION = 2
 
 
 class EngineUnavailable(RuntimeError):
     """The production roads were asked for the port and there is none to ask (IKA-209)."""
+
+
+class EngineError(RuntimeError):
+    """An error reply's envelope (`err`), raised. The process answered, so it is well."""
+
+    def __init__(self, message: str, *, err: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        #: The envelope as it came, for a caller that wants a field this class does not name.
+        self.err = dict(err or {})
+
+
+class EngineProtocolError(EngineError):
+    """`protocol`: the port could not read the request (a malformed line, an unknown kind)."""
+
+
+class EngineRefused(EngineError):
+    """`refused`: the port declined a turn, and there is no Python resolver to hand it to.
+
+    `reason` is the port's words; `cells` the `(i, j, why)` of a node refused cell by cell."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str | None = None,
+        cells: Sequence[tuple[int, int, str]] = (),
+        err: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, err=err)
+        self.reason = message if reason is None else reason
+        self.cells = [(int(i), int(j), str(why)) for i, j, why in cells]
+
+
+class EngineFault(EngineError):
+    """`fault`: the port could not answer a request and said so. The game is not played on
+    in Python: the sentence names the request and what the port said happened."""
+
+    def __init__(self, where: str, why: str, *, err: dict[str, Any] | None = None) -> None:
+        super().__init__(f"the port could not answer `{where}`: {why}", err=err)
+        self.where = where
+        self.why = why
+
+
+class EngineTooBig(EngineFault):
+    """`tooBig`: a request past one of the port's size caps (a fault of its size)."""
+
+
+class EngineInvalid(EngineError, ValueError):
+    """`invalid`: a request input the port rejects (a `ValueError`, as the readers raised)."""
+
+
+def raise_for_reply(reply: dict[str, Any], where: str = "request") -> None:
+    """Raise the reply's `err` envelope as its class's exception; nothing without one.
+
+    `where` names the request in the message (its kind). A `server` error is
+    `inference.request_failed`'s exception: `ServerOutOfMemory` for a CUDA OOM, else a
+    `RuntimeError`, as every reader of the inference server raises it."""
+    err = reply.get("err") if isinstance(reply, dict) else None
+    if err is None:
+        return
+    if not isinstance(err, dict):
+        raise EngineProtocolError(f"`{where}` answered a malformed envelope: {err!r}")
+    cls = err.get("class")
+    msg = str(err.get("msg", ""))
+    if cls == "refused":
+        raise EngineRefused(
+            f"the port refused `{where}`: {msg}", reason=msg, cells=err.get("cells") or (), err=err
+        )
+    if cls == "fault":
+        raise EngineFault(where, msg, err=err)
+    if cls == "tooBig":
+        raise EngineTooBig(where, msg, err=err)
+    if cls == "invalid":
+        raise EngineInvalid(f"`{where}` was given an input the port rejects: {msg}", err=err)
+    if cls == "server":
+        from .inference import request_failed
+
+        raise request_failed({"error": msg, "oom": err.get("oom"), "capGb": err.get("capGb")},
+                             f"{where}: inference failed")
+    if cls == "protocol":
+        _raise_unknown_kind(reply)
+        raise EngineProtocolError(f"the Rust node refused the request: {msg}", err=err)
+    raise EngineProtocolError(f"`{where}` answered an unknown error class {cls!r}: {msg}", err=err)
+
+
+def refusal_of(reply: dict[str, Any], where: str = "request") -> EngineRefused | None:
+    """The reply's refusal as the `EngineRefused` it would raise, or None; any other error
+    class is raised. For a batch whose refused items stand in their own places."""
+    try:
+        raise_for_reply(reply, where)
+    except EngineRefused as refused:
+        return refused
+    return None
+
+
+def _raise_protocol(reply: dict[str, Any]) -> None:
+    """The one class every crossing raises at once: a request the port could not read. The
+    others are the reader's to raise (`raise_for_reply`) or hand back."""
+    err = reply.get("err")
+    if isinstance(err, dict) and err.get("class") == "protocol":
+        raise_for_reply(reply)
+
+
+def _raise_unknown_kind(response: dict[str, Any]) -> None:
+    """A binary that does not know the request's kind (`node.rs`, IKA-458) is older than this
+    source: a restart is the same binary and the same answer, so stop now (`engine.ask` does not
+    restart on `EngineUnavailable`) instead of restarting until the restarts run out."""
+    err = response.get("err")
+    if isinstance(err, dict) and err.get("unknownKind"):
+        raise EngineUnavailable(
+            f"the Rust node does not know this request ({err.get('msg')}); "
+            "the binary predates it -- rebuild it (`cd rust && cargo build --release`)"
+        )
 
 
 def require_node(reg: Regulation) -> RustNode:
@@ -754,6 +866,35 @@ class RustNode:
         self._acts: set[int] = set()
         #: Serializes stdin/stdout pipe crossings when HTTP threads share a node with analysis.
         self._lock = threading.RLock()
+        #: The protocol the binary answered its handshake with (`PROTOCOL_VERSION` or more).
+        self.protocol_version = self._handshake()
+
+    def _handshake(self) -> int:
+        """Ask the binary its protocol version; stop on one older than this source's."""
+        try:
+            self._process.stdin.write(b'{"kind": "handshake"}\n')
+            self._process.stdin.flush()
+            line = self._with_deadline(self._process.stdout.readline, "handshake")
+        except OSError as exc:
+            line = b""
+            failure = str(exc)
+        else:
+            failure = ""
+        reply: dict[str, Any] = {}
+        if line:
+            try:
+                reply = json.loads(line.decode("utf-8"))
+            except ValueError:
+                reply = {}
+        version = reply.get("protocolVersion")
+        if isinstance(version, int) and version >= PROTOCOL_VERSION:
+            return version
+        said = self._stderr_text() if not line else line.decode("utf-8", "replace").strip()
+        self.close()
+        raise EngineUnavailable(
+            f"{self.binary} answers protocol {version!r}, this source needs {PROTOCOL_VERSION} "
+            f"or later ({failure or said}); rebuild it (`cd rust && cargo build --release`)"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -817,7 +958,7 @@ class RustNode:
             "candidates": _candidates(candidates),
         }
         response = self._exchange(request)
-        if response.get("refused"):
+        if refusal_of(response, "score") is not None:
             return None
         return [
             (float(score), [(int(a), int(b), bool(c), float(d), bool(e)) for a, b, c, d, e in parts])
@@ -857,9 +998,7 @@ class RustNode:
                 raise RuntimeError(f"the Rust node process stopped: {self._stderr_text()}")
             with timing.stage("rust.header"):
                 header = json.loads(line.decode("utf-8"))
-            if "error" in header:
-                raise RuntimeError(f"the Rust node refused the request: {header['error']}")
-            if header.get("refused"):
+            if refusal_of(header, "qfeatures") is not None:
                 return None
             if int(header["width"]) != width:
                 raise ValueError(f"the port answers {header['width']} features, this reads {width}")
@@ -880,8 +1019,8 @@ class RustNode:
         actions: list[SideAction],
         budget: ChanceConfig,
         select: int | None = None,
-    ) -> ResolvedTurn | None:
-        """One turn, for advancing a game. None when the port declines it.
+    ) -> ResolvedTurn:
+        """One turn, for advancing a game. `EngineRefused` when the port declines it.
 
         Two calls rather than one: the weights come back first so the caller can sample an
         index with its own generator -- which is what keeps a generated game identical to
@@ -897,9 +1036,7 @@ class RustNode:
             "select": select,
         }
         response = self._exchange(request)
-        if response.get("refused"):
-            self.refusal = str(response["refused"])
-            return None
+        raise_for_reply(response, "resolve")
         raw = response.get("position")
         return ResolvedTurn(
             branches=list(response["branches"]),
@@ -913,12 +1050,11 @@ class RustNode:
     def advance_turn(
         self, pos: Position, actions: list[SideAction], budget: ChanceConfig, rng: Any,  # noqa: ANN401
         self_switch: dict[str, Any] | None = None,
-    ) -> AdvancedTurn | str | None:
+    ) -> AdvancedTurn:
         """IKA-458 stage 3.1: `resolve`'s weights, the draw among them with `rng`'s PCG64 state
         and the drawn branch, in one request (`advanceTurn`). `rng` is set to the state after
         the draw, and only once the answer is in: a refusal, a fault or a failed crossing leaves
-        it as it was. None when the port declines the turn, the port's words (a `str`) when it
-        answers a fault."""
+        it as it was. A refusal, a fault or a server error raises (`raise_for_reply`)."""
         before = rng.bit_generator.state
         request = {
             "kind": "advanceTurn",
@@ -933,19 +1069,7 @@ class RustNode:
         if self_switch is not None:
             request["selfSwitch"] = self_switch
         response = self._exchange(request)
-        if response.get("refused"):
-            self.refusal = str(response["refused"])
-            return None
-        if "fault" in response:
-            # Said by the caller (`engine.advance`), outside the restart loop: the port is well.
-            return str(response["fault"])
-        if "serverError" in response:
-            from .inference import request_failed
-
-            raise request_failed({"error": response["serverError"], "oom": response.get("oom"),
-                                  "capGb": response.get("capGb")}, "inference failed")
-        if "rng" not in response:
-            raise RuntimeError("the port did not answer `advanceTurn`; the binary predates it -- rebuild it")
+        raise_for_reply(response, "advanceTurn")
         index = response["index"]
         if index is not None:
             after = dict(before)
@@ -1059,9 +1183,7 @@ class RustNode:
                 raise RuntimeError(f"the Rust node process stopped: {self._stderr_text()}")
             with timing.stage("rust.header"):
                 response = json.loads(line.decode("utf-8"))
-            _raise_unknown_kind(response)
-            if "error" in response:
-                raise RuntimeError(f"the Rust node refused the request: {response['error']}")
+            _raise_protocol(response)
             _keep(request, payload, response)
             return response
 
@@ -1105,8 +1227,7 @@ class RustNode:
                     )
                 with timing.stage("rust.header"):
                     response = json.loads(line.decode("utf-8"))
-                if "error" in response:
-                    raise RuntimeError(f"the Rust node refused the request: {response['error']}")
+                _raise_protocol(response)
                 answers.append(response)
             writer.join()
             if failure:
@@ -1148,9 +1269,7 @@ class RustNode:
                 raise RuntimeError(f"the Rust node process stopped: {self._stderr_text()}")
             with timing.stage("rust.header"):
                 response = json.loads(line.decode("utf-8"))
-            _raise_unknown_kind(response)
-            if "error" in response:
-                raise RuntimeError(f"the Rust node refused the request: {response['error']}")
+            _raise_protocol(response)
             return response
 
     def _many(
@@ -1163,8 +1282,7 @@ class RustNode:
         if len(answers) != len(requests):
             raise RuntimeError(f"`many` answered {len(answers)} of {len(requests)} requests")
         for answer in answers:
-            if "error" in answer:
-                raise RuntimeError(f"the Rust node refused the request: {answer['error']}")
+            _raise_protocol(answer)
         return answers
 
     @timing.timed("rust.score")
@@ -1205,7 +1323,7 @@ class RustNode:
             responses[index] = response
         out: list = []
         for response in responses:
-            if response.get("refused"):
+            if refusal_of(response, "score") is not None:
                 out.append(None)
                 continue
             out.append(
@@ -1222,9 +1340,9 @@ class RustNode:
     @timing.timed("rust.turn")
     def turn_many(
         self, asks: Sequence[tuple[Position, list[SideAction]]], budget: ChanceConfig, *, full: bool,
-    ) -> list[PortTurn | str]:
+    ) -> list[PortTurn | EngineRefused]:
         """`turn` for many (position, actions) in one crossing (IKA-295). A refused turn is
-        its refusal's text in place of the answer, where `turn` would have returned None."""
+        the `EngineRefused` that `turn` would have raised, in place of the answer."""
         # IKA-302: with positions held, the port keeps every branch it writes under a
         # number, and a later request names it instead of sending it back.
         refs = {"refs": True} if _HOLD[0] and full else {}
@@ -1243,10 +1361,11 @@ class RustNode:
                 for pos, actions in asks
             ]
         )
-        out: list[PortTurn | str] = []
+        out: list[PortTurn | EngineRefused] = []
         for answer in answers:
-            if answer.get("refused"):
-                out.append(str(answer["refused"]))
+            refused = refusal_of(answer, "turn")
+            if refused is not None:
+                out.append(refused)
                 continue
             turn = PortTurn.read(answer)
             if refs and turn.outcomes:
@@ -1285,18 +1404,16 @@ class RustNode:
             np.asarray(response["side"], dtype=np.float32),
         )
 
-    def apply_lead_abilities_many(self, positions: Sequence[Position]) -> list[PortPhase | None]:
-        """`apply_lead_abilities` without a generator, for many positions in one go."""
+    def apply_lead_abilities_many(self, positions: Sequence[Position]) -> list[PortPhase | EngineRefused]:
+        """`apply_lead_abilities` without a generator, for many positions in one go. A refused
+        position is its `EngineRefused`, in its place."""
         answers = self._exchange_many(
             [{"kind": "leads", "position": pos.to_json()} for pos in positions]
         )
-        out: list[PortPhase | None] = []
+        out: list[PortPhase | EngineRefused] = []
         for response in answers:
-            if response.get("refused"):
-                self.refusal = str(response["refused"])
-                out.append(None)
-            else:
-                out.append(PortPhase.read(response))
+            refused = refusal_of(response, "leads")
+            out.append(PortPhase.read(response) if refused is None else refused)
         return out
 
     def _grow_to(self, body_bytes: int) -> Any:
@@ -1539,15 +1656,11 @@ class RustNode:
     # -- What only Python's resolver answered (IKA-211). The production roads reach these
     # -- through `port` (IKA-209).
 
-    #: Why the port declined the last request it declined -- for a caller that stops on a
-    #: refusal and has to say what it was (IKA-209).
-    refusal: str | None = None
-
-    def _ask(self, request: dict[str, Any]) -> dict[str, Any] | None:
+    def _ask(self, request: dict[str, Any]) -> dict[str, Any]:
+        """One request whose error reply raises (`raise_for_reply`): a refusal is `EngineRefused`
+        with the port's reason in it (IKA-209's stop), never state left on the node."""
         response = self._exchange(request)
-        if response.get("refused"):
-            self.refusal = str(response["refused"])
-            return None
+        raise_for_reply(response, str(request.get("kind", "request")))
         return response
 
     @timing.timed("rust.turn")
@@ -1560,10 +1673,10 @@ class RustNode:
         full: bool = False,
         select: int | None = None,
         events: bool = False,
-    ) -> PortTurn | None:
+    ) -> PortTurn:
         """`resolve_turn` through the port: every branch with `full`, and with `select` the
         outcome at that index of the branches followed by the pauses -- a pause included,
-        which `resolve` could only give the weight of. None when the port declines.
+        which `resolve` could only give the weight of. `EngineRefused` when the port declines.
 
         `events` asks for each outcome's trace, Python's `Branch.events` and `acts`
         (IKA-215). Off by default: the port then formats and keeps nothing."""
@@ -1578,7 +1691,7 @@ class RustNode:
                 "events": events,
             }
         )
-        return None if response is None else PortTurn.read(response)
+        return PortTurn.read(response)
 
     @timing.timed("rust.resume")
     def resume(
@@ -1590,7 +1703,7 @@ class RustNode:
         select: int | None = None,
         world: tuple[Position, int] | None = None,
         events: bool = False,
-    ) -> PortTurn | None:
+    ) -> PortTurn:
         """`resume_turn`: the rest of a paused turn with both sides' replacement choices.
         `world` is `paused_in`'s position and side: the pause resumed in that completion.
         With `events` the trace goes on from the pause's own, as Python's does."""
@@ -1605,7 +1718,7 @@ class RustNode:
                 "events": events,
             }
         )
-        return None if response is None else PortTurn.read(response)
+        return PortTurn.read(response)
 
     @timing.timed("rust.alternatives")
     def resume_alternatives(
@@ -1616,7 +1729,7 @@ class RustNode:
         full: bool = True,
         events: bool = False,
         share: int = 1,
-    ) -> tuple[int | None, list[tuple[SideAction, PortTurn]]] | None:
+    ) -> tuple[int | None, list[tuple[SideAction, PortTurn]]]:
         """`resume_alternatives` (and, with `world`, of `paused_in`'s pause): who chooses, and
         every replacement with the turn it produces, in Python's order. `share=n` resumes it
         as one of `n` pauses of the same turn, on the budget they share (IKA-284)."""
@@ -1630,8 +1743,6 @@ class RustNode:
         if share > 1:
             request["share"] = int(share)
         response = self._ask(request)
-        if response is None:
-            return None
         chooser = response["chooser"]
         return (
             None if chooser is None else int(chooser),
@@ -1652,7 +1763,7 @@ class RustNode:
         rules: Any = None,  # noqa: ANN401 - EncodingRules
         objectives: Sequence[str] = (),
         encode: bool = True,
-    ) -> EncodedAlternatives | None:
+    ) -> EncodedAlternatives:
         """`resume_alternatives` with each wanted option's turn flattened over there, as
         `turn_leaves` flattens it, and every leaf encoded (IKA-209).
 
@@ -1660,7 +1771,7 @@ class RustNode:
         road an encoded node's take, instead of as positions. `shared=(side, slots)` also
         answers `_shared_self_switch_plans`' question per option. `objectives` are
         scored over there per leaf; with `encode=False` no arrays are built -- an hp-share
-        node wants the values alone. None when the port declines the pause.
+        node wants the values alone. `EngineRefused` when the port declines the pause.
         """
         request: dict[str, Any] = {
             "kind": "alternativesEncoded",
@@ -1686,9 +1797,7 @@ class RustNode:
                     else {"name": None, "bytes": 0}
                 )
             header = self._exchange(request)
-            if header.get("refused"):
-                self.refusal = str(header["refused"])
-                return None
+            raise_for_reply(header, "alternativesEncoded")
             count = int(header["bytes"])
             _road, body = self._body(header, count)
         node = EncodedNode.unpack(header, body)
@@ -1737,7 +1846,7 @@ class RustNode:
         *,
         rng: Any = None,  # noqa: ANN401 - numpy.random.Generator
         events: bool = False,
-    ) -> PortPhase | None:
+    ) -> PortPhase:
         """`resolve_replacements`. A draw inside a switch-in is sampled from `rng` exactly as
         Python's `_draw` samples it -- same call, same order -- or is the first, noted."""
         return self._phase(
@@ -1757,10 +1866,10 @@ class RustNode:
         pairs: Sequence[tuple[SideAction, SideAction]],
         *,
         rules: Any = None,  # noqa: ANN401 - EncodingRules
-    ) -> EncodedNode | None:
+    ) -> EncodedNode:
         """`resolve_replacements(pos, [a, b])` of each pair without a generator, each phase's
-        position encoded over there, one row per pair in order (IKA-350). None when the port
-        refuses a pair.
+        position encoded over there, one row per pair in order (IKA-350). `EngineRefused` when
+        the port refuses a pair.
 
         The replacement node's matrix read every phase's position back as JSON (about 7 KB
         each, 36 a game) only to encode it for the leaf; the rows are the encoder's arrays of
@@ -1781,9 +1890,7 @@ class RustNode:
                     else {"name": None, "bytes": 0}
                 )
             header = self._exchange(request)
-            if header.get("refused"):
-                self.refusal = str(header["refused"])
-                return None
+            raise_for_reply(header, "replacementsEncoded")
             count = int(header["bytes"])
             road, body = self._body(header, count)
         node = EncodedNode.unpack(header, body)
@@ -1812,28 +1919,23 @@ class RustNode:
         *,
         rng: Any = None,  # noqa: ANN401 - numpy.random.Generator
         events: bool = False,
-    ) -> PortPhase | None:
+    ) -> PortPhase:
         """`apply_lead_abilities`, with its draws answered as `resolve_replacements`'."""
         return self._phase({"kind": "leads", "position": _position(pos), "events": events}, rng)
 
     @timing.timed("rust.needed")
-    def replacements_needed(self, pos: Position) -> tuple[tuple[bool, ...], ...] | None:
+    def replacements_needed(self, pos: Position) -> tuple[tuple[bool, ...], ...]:
         response = self._ask({"kind": "needed", "position": _position(pos)})
-        if response is None:
-            return None
         return tuple(tuple(bool(flag) for flag in side) for side in response["needed"])
 
-    def _phase(self, request: dict[str, Any], rng: Any) -> PortPhase | None:  # noqa: ANN401
+    def _phase(self, request: dict[str, Any], rng: Any) -> PortPhase:  # noqa: ANN401
         """Asks for a phase, and once more per draw: the port replays the choices made so far
         and hands back the weights of the next one, which is sampled here."""
         if rng is None:
-            response = self._ask(request)
-            return None if response is None else PortPhase.read(response)
+            return PortPhase.read(self._ask(request))
         presets: list[int] = []
         while True:
             response = self._ask({**request, "presets": presets})
-            if response is None:
-                return None
             weights = response.get("draw")
             if not weights:
                 return PortPhase.read(response)
@@ -1842,7 +1944,7 @@ class RustNode:
 
     def replacement_branches(
         self, pos: Position, choices: list[SideAction]
-    ) -> list[tuple[float, PortPhase]] | None:
+    ) -> list[tuple[float, PortPhase]]:
         """`resolve_replacements` with every draw answered every way (IKA-352): the phase's
         outcomes and their weights, for a caller with no generator that reads them all."""
         return self._phase_branches(
@@ -1854,11 +1956,11 @@ class RustNode:
             }
         )
 
-    def lead_branches(self, pos: Position) -> list[tuple[float, PortPhase]] | None:
+    def lead_branches(self, pos: Position) -> list[tuple[float, PortPhase]]:
         """`apply_lead_abilities` with every draw answered every way (IKA-352)."""
         return self._phase_branches({"kind": "leads", "position": _position(pos), "events": False})
 
-    def _phase_branches(self, request: dict[str, Any]) -> list[tuple[float, PortPhase]] | None:
+    def _phase_branches(self, request: dict[str, Any]) -> list[tuple[float, PortPhase]]:
         """`_phase` walked over every answer to every draw, breadth first: one request for a
         phase that draws nothing (its only outcome at weight 1), one more per option of each
         draw met. Options of weight 0 are left out."""
@@ -1867,8 +1969,6 @@ class RustNode:
         while pending:
             presets, weight = pending.pop(0)
             response = self._ask({**request, "presets": presets})
-            if response is None:
-                return None
             weights = response.get("draw")
             if not weights:
                 out.append((weight, PortPhase.read(response)))

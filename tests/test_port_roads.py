@@ -68,7 +68,8 @@ def test_the_lps_fault_stops_too(setup, monkeypatch) -> None:  # noqa: ANN001, F
     reg, *_ = setup
     games = [np.array([[0.5, 0.2], [0.1, 0.4]])]
     assert not isinstance(engine_lp.solve_many(reg, games)[0], Exception)
-    monkeypatch.setattr(engine_client.RustNode, "lp", lambda self, request: {"fault": "injected"})
+    monkeypatch.setattr(engine_client.RustNode, "lp",
+                        lambda self, request: {"err": {"class": "fault", "msg": "injected"}})
     with pytest.raises(engine_lp.EngineFault, match="`lp`.*injected"):
         engine_lp.solve_many(reg, games)
 
@@ -78,9 +79,19 @@ def test_the_advance_of_a_turn_stops_on_a_fault(setup, monkeypatch) -> None:  # 
     rng = np.random.default_rng(1)
     chosen = [ours[0], theirs[0]]
     assert engine.advance(reg, position, chosen, ChanceConfig.exact(), rng).index is not None
-    monkeypatch.setattr(engine_client.RustNode, "advance_turn", lambda self, *a, **k: "injected")
+    original = engine_client.RustNode._exchange  # noqa: SLF001
+
+    def exchange(self: engine_client.RustNode, request: dict) -> dict:
+        if request.get("kind") == "advanceTurn":
+            return {"fault": "injected", "err": {"class": "fault", "msg": "injected"}}
+        return original(self, request)
+
+    monkeypatch.setattr(engine_client.RustNode, "_exchange", exchange)
+    restarts = engine_client._RESTARTS  # noqa: SLF001
     with pytest.raises(engine_lp.EngineFault, match="advanceTurn.*injected"):
         engine.advance(reg, position, chosen, ChanceConfig.exact(), rng)
+    # The port answered, so the process was not started again.
+    assert restarts == engine_client._RESTARTS  # noqa: SLF001
 
 
 @pytest.mark.unserved

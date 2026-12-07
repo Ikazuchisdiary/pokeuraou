@@ -34,6 +34,9 @@ from .actions import SideAction
 from .chance import ChanceConfig
 from .engine_client import (
     EncodedAlternatives,
+    EngineFault,
+    EngineInvalid,
+    EngineRefused,
     EngineUnavailable,
     PortPause,
     PortPhase,
@@ -53,10 +56,6 @@ PORTED_OBJECTIVES = frozenset({"hp-share", "faints"})
 LEAF_CHUNK = int(os.environ.get("POKEURAOU_LEAF_CHUNK", "32768"))
 
 
-class EngineRefused(RuntimeError):
-    """The port declined a turn, and there is no Python resolver to hand it to."""
-
-
 def ask[T](reg: Regulation, call: Callable[[RustNode], T]) -> T:
     """`call` on the warm node; a failure restarts the process and asks again.
 
@@ -72,15 +71,13 @@ def ask[T](reg: Regulation, call: Callable[[RustNode], T]) -> T:
         node = engine_client.require_node(reg)
         try:
             return call(node)
-        except (EngineRefused, EngineUnavailable):
+        except (EngineRefused, EngineFault, EngineInvalid, EngineUnavailable):
+            # The process answered (an `err` envelope) or there is none: a restart is the same
+            # binary and the same answer.
             raise
         except Exception as exc:  # noqa: BLE001 - restarted, then re-raised
             if not engine_client.disable(str(exc)):
                 raise EngineUnavailable(f"the Rust node kept failing: {exc}") from exc
-
-
-def _refused(node: RustNode, what: str) -> EngineRefused:
-    return EngineRefused(f"the port refused {what}: {node.refusal}")
 
 
 # -- One turn, and what only Python's resolver used to answer (IKA-211's commands).
@@ -102,8 +99,6 @@ def turn(
 
     def call(node: RustNode) -> PortTurn:
         answer = node.turn(pos, list(actions), budget, full=full, select=select, events=events)
-        if answer is None:
-            raise _refused(node, "a turn")
         return answer
 
     return ask(reg, call)
@@ -126,12 +121,7 @@ def turns(
         return []
 
     def call(node: RustNode) -> list[PortTurn | EngineRefused]:
-        answers = node.turn_many([(pos, list(actions)) for pos, actions in asks], budget,
-                                 full=full)
-        return [
-            EngineRefused(f"the port refused a turn: {answer}") if isinstance(answer, str) else answer
-            for answer in answers
-        ]
+        return node.turn_many([(pos, list(actions)) for pos, actions in asks], budget, full=full)
 
     return ask(reg, call)
 
@@ -141,8 +131,6 @@ def weights(reg: Regulation, pos: Position, actions: Sequence[SideAction], budge
 
     def call(node: RustNode):  # noqa: ANN202
         answer = node.resolve(pos, list(actions), budget)
-        if answer is None:
-            raise _refused(node, "a turn")
         return answer
 
     return ask(reg, call)
@@ -160,20 +148,9 @@ def advance(
     there from its PCG64 state, which is set to the state after) and `branch`, in one request.
     With `self_switch` (stage 3.2) a drawn pause is carried on over there to the turn's end."""
 
-    def call(node: RustNode) -> engine_client.AdvancedTurn | str:
-        answer = node.advance_turn(pos, list(actions), budget, rng, self_switch)
-        if answer is None:
-            raise _refused(node, "a turn")
-        return answer
-
-    answer = ask(reg, call)
-    if isinstance(answer, str):
-        # Not a failure of the process (`ask` would restart it): the port answered a fault,
-        # which stops the game with its words (IKA-460).
-        from .engine_lp import EngineFault
-
-        raise EngineFault("advanceTurn", answer)
-    return answer
+    # A fault stops the game with the port's words (`EngineFault`, IKA-460); `ask` does not
+    # restart on it, since the process answered.
+    return ask(reg, lambda node: node.advance_turn(pos, list(actions), budget, rng, self_switch))
 
 
 def branch(
@@ -183,8 +160,8 @@ def branch(
 
     def call(node: RustNode) -> Position:
         answer = node.resolve(pos, list(actions), budget, select=index)
-        if answer is None or answer.position is None:
-            raise _refused(node, f"branch {index} of a turn")
+        if answer.position is None:
+            raise EngineRefused(f"the port refused branch {index} of a turn: it has no position")
         return answer.position
 
     return ask(reg, call)
@@ -203,8 +180,6 @@ def resume_alternatives(
 
     def call(node: RustNode) -> tuple[int | None, list[tuple[SideAction, PortTurn]]]:
         answer = node.resume_alternatives(pause, world=world, full=True, share=share)
-        if answer is None:
-            raise _refused(node, "a paused turn")
         return answer
 
     return ask(reg, call)
@@ -229,8 +204,6 @@ def alternatives_encoded(
             pause, world=world, want=want, shared=shared, rules=rules,
             objectives=objectives, encode=encode,
         )
-        if answer is None:
-            raise _refused(node, "a paused turn")
         return answer
 
     return ask(reg, call)
@@ -241,8 +214,6 @@ def resume(reg: Regulation, pause: PortPause, choices: Sequence[SideAction]) -> 
 
     def call(node: RustNode) -> PortTurn:
         answer = node.resume(pause, list(choices), full=True)
-        if answer is None:
-            raise _refused(node, "a paused turn")
         return answer
 
     return ask(reg, call)
@@ -259,16 +230,12 @@ def resumed(reg: Regulation, pause: PortPause, choices: Sequence[SideAction]) ->
     def fetch(select: int | None) -> PortTurn:
         def call(node: RustNode) -> PortTurn:
             answer = node.resume(pause, chosen, full=select is None, select=select)
-            if answer is None:
-                raise _refused(node, "a paused turn")
             return answer
 
         return ask(reg, call)
 
     def weights(node: RustNode) -> PortTurn:
         answer = node.resume(pause, chosen, full=False)
-        if answer is None:
-            raise _refused(node, "a paused turn")
         return answer
 
     return ResumedTurn(ask(reg, weights), fetch)
@@ -395,8 +362,6 @@ def turn_expectation(
 def replacements_needed(reg: Regulation, pos: Position) -> tuple[tuple[bool, ...], ...]:
     def call(node: RustNode) -> tuple[tuple[bool, ...], ...]:
         answer = node.replacements_needed(pos)
-        if answer is None:
-            raise _refused(node, "a replacement check")
         return answer
 
     return ask(reg, call)
@@ -418,8 +383,6 @@ def resolve_replacements(
 
     def call(node: RustNode) -> PortPhase:
         answer = node.resolve_replacements(pos, list(choices), rng=rng)
-        if answer is None:
-            raise _refused(node, "a replacement phase")
         return answer
 
     return _phase(reg, call, rng)
@@ -438,8 +401,6 @@ def replacements_encoded(
 
     def call(node: RustNode) -> Any:  # noqa: ANN401
         answer = node.replacements_encoded(pos, pairs, rules=rules)
-        if answer is None:
-            raise _refused(node, "a replacement phase")
         return answer
 
     return ask(reg, call)
@@ -452,8 +413,6 @@ def apply_lead_abilities(
 
     def call(node: RustNode) -> PortPhase:
         answer = node.apply_lead_abilities(pos, rng=rng)
-        if answer is None:
-            raise _refused(node, "the leads")
         return answer
 
     return _phase(reg, call, rng)
@@ -473,8 +432,6 @@ def replacement_branches(
 
     def call(node: RustNode) -> list[tuple[float, PortPhase]]:
         answer = node.replacement_branches(pos, list(choices))
-        if answer is None:
-            raise _refused(node, "a replacement phase")
         return answer
 
     return ask(reg, call)
@@ -495,8 +452,6 @@ def lead_branches_many(
 
         def call(node: RustNode, pos: Position = pos) -> list[tuple[float, PortPhase]]:
             branches = node.lead_branches(pos)
-            if branches is None:
-                raise _refused(node, "the leads")
             return branches
 
         out.append(ask(reg, call))
@@ -515,9 +470,10 @@ def apply_lead_abilities_many(reg: Regulation, positions: Sequence[Position]) ->
 
     def call(node: RustNode) -> list[PortPhase]:
         answers = node.apply_lead_abilities_many(positions)
-        if any(answer is None for answer in answers):
-            raise _refused(node, "the leads")
-        return answers
+        for answer in answers:
+            if isinstance(answer, EngineRefused):
+                raise answer
+        return answers  # type: ignore[return-value] - no refusal left
 
     return ask(reg, call)
 
@@ -528,7 +484,7 @@ def _phase(reg: Regulation, call: Callable[[RustNode], PortPhase], rng: Any) -> 
     node = engine_client.require_node(reg)
     try:
         return call(node)
-    except (EngineRefused, EngineUnavailable):
+    except (EngineRefused, EngineFault, EngineInvalid, EngineUnavailable):
         raise
     except Exception as exc:
         engine_client.disable(str(exc))
@@ -594,7 +550,9 @@ def raise_refused(refused: Sequence[tuple[int, int, str]]) -> None:
     reasons = sorted({why for _i, _j, why in refused})
     raise EngineRefused(
         f"the port refused {len(refused)} cell(s) of a node ({'; '.join(reasons)}), and "
-        "there is no Python resolver to fill them (IKA-209)"
+        "there is no Python resolver to fill them (IKA-209)",
+        reason="; ".join(reasons),
+        cells=refused,
     )
 
 

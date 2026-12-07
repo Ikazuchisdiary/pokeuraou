@@ -23,7 +23,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from . import engine, engine_lp
+from . import engine, engine_client, engine_lp
 from .actions import MoveAction, PassAction, SideAction, SwitchAction
 from .chance import ChanceConfig
 from .deepen import (
@@ -304,12 +304,12 @@ def _ask_run(reg: Regulation, run: dict[str, Any]) -> dict[str, Any]:
     """One `deepenRun` (or `smRun`) and its answer, a fault raised."""
     kind = str(run.get("kind", "deepenRun"))
     got = engine.ask(reg, lambda node: node._exchange(run))  # noqa: SLF001
-    if "no deepening is held" in str(got.get("fault", "")):
+    err = got.get("err") or {}
+    if err.get("class") == "fault" and "no deepening is held" in str(err.get("msg", "")):
         raise engine_lp.EngineFault(
             kind, "the read was lost: the port was started again mid-read, and a "
-            "read lives only in the process that began it")
-    if "fault" in got or "serverError" in got or "tooBig" in got:
-        raise engine_lp.EngineFault(kind, str(got))
+            "read lives only in the process that began it", err=err)
+    engine_client.raise_for_reply(got, kind)
     return got
 
 
@@ -571,8 +571,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
             start["sm"].update(_vp_server())
     oracle = ChildOracle(**children["childOracle"]) if "childOracle" in children else None
     answer = engine.ask(reg, lambda node: node._exchange(start))  # noqa: SLF001
-    if "fault" in answer or "serverError" in answer or "tooBig" in answer:
-        raise engine_lp.EngineFault(str(start["kind"]), str(answer))
+    engine_client.raise_for_reply(answer, str(start["kind"]))
     COUNTS["reads"] += 1
     ident = int(answer["id"])
     use_sm_prices = bool(

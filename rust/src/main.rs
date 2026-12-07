@@ -63,6 +63,7 @@ mod moves;
 mod par;
 mod position;
 mod prep;
+mod protocol;
 mod reg;
 mod rnet;
 mod residual;
