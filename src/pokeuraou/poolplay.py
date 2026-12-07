@@ -361,7 +361,7 @@ def content_store_for_leaf(root: Path, leaf_tag: str) -> Path:
     """
     if not leaf_tag:
         raise ValueError("a content store needs the leaf_tag its answers depend on")
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", leaf_tag).strip("-._")[:60] or "leaf"
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", leaf_tag).strip("-_")[:60] or "leaf"
     digest = hashlib.sha256(leaf_tag.encode("utf-8")).hexdigest()[:8]
     return Path(root) / f"{slug}-{digest}"
 

@@ -749,6 +749,10 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
 
     config = out_dir / "worker-config.json"
     earlier = config.read_bytes() if args.resume and config.exists() else None
+    content_root = (
+        Path(args.selection_content_store).resolve()
+        if getattr(args, "selection_content_store", None) is not None else None
+    )
     flags = [
         sys.executable, str(ROOT / "tools" / "pool_match.py"),
         "--pool", args.pool,
@@ -760,8 +764,10 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
         *(["--q-arm", "q"] if args.q_model is not None else []),
         *[part for name, _model in args.q_model_named for part in ("--q-arm-named", name, name)],
         *bench_argv(args.hide_bench),
-        *(["--selection-content-store", str(args.selection_content_store)]
-          if getattr(args, "selection_content_store", None) is not None else []),
+        # Skip pre-seeding during --resume before the worker-config comparison passes, so a
+        # rejected resume with a modified pool never writes mismatched files into the old store.
+        *(["--selection-content-store", str(content_root)]
+          if content_root is not None and not args.resume else []),
         *extra,
         *(["--aivat", "--aivat-samples", str(args.aivat_samples), "--aivat-chance", args.aivat_chance]
           if getattr(args, "aivat", False) else []),
@@ -868,16 +874,15 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
                 file=sys.stderr,
                 flush=True,
             )
-    root = getattr(args, "selection_content_store", None)
-    if root is not None:
+    if content_root is not None:
         try:
-            copied = backfill_selection_content(config, args.pool, root)
-        except (OSError, ValueError) as problem:
+            copied = backfill_selection_content(config, args.pool, content_root)
+        except Exception as problem:  # noqa: BLE001 - best-effort backfill
             # The games are written either way; the store only misses this board's pairs.
             print(f"  selection content store: NOT filled back: {problem}",
                   file=sys.stderr, flush=True)
         else:
-            print(f"  selection content store {root}: {copied} new pair(s) from this board",
+            print(f"  selection content store {content_root}: {copied} new pair(s) from this board",
                   file=sys.stderr, flush=True)
     return status
 

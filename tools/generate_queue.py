@@ -72,7 +72,7 @@ def config_command(
         *(["--q-arm", "q"] if args.q_model else []),
         *(["--vp-arm", rustworker.SM_VP_ARM] if args.vp_model else []),
         *rustworker.sm_argv(args),
-        *(["--selection-content-store", str(args.selection_content_store)]
+        *(["--selection-content-store", str(Path(args.selection_content_store).resolve())]
           if getattr(args, "selection_content_store", None) is not None else []),
         *extra,
     ]
@@ -444,16 +444,17 @@ def main() -> None:
     finally:
         stop_servers()
     if args.selection_content_store is not None:
+        content_root = Path(args.selection_content_store).resolve()
         try:
             copied = backfill_selection_content(
-                out_dir / "worker-config.json", args.pool, args.selection_content_store
+                out_dir / "worker-config.json", args.pool, content_root
             )
-        except (OSError, ValueError) as problem:
+        except Exception as problem:  # noqa: BLE001 - best-effort backfill
             # The games are written either way; the store only misses this run's pairs.
             print(f"  selection content store: NOT filled back: {problem}",
                   file=sys.stderr, flush=True)
         else:
-            print(f"  selection content store {args.selection_content_store}: {copied} new "
+            print(f"  selection content store {content_root}: {copied} new "
                   "pair(s) from this run", file=sys.stderr, flush=True)
     raise SystemExit(status)
 
