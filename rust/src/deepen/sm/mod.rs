@@ -1,0 +1,563 @@
+//! M-SM below the deepening's root (Milestone 1A): `smStart`, `smRun`, `smEnd`.
+//!
+//! The root is the deepening's own (`deepen/`): the Bayesian game over the other side's completions, filled at
+//! depth 1 by the root's `beliefNode` fill, the swap oracle (`outside`, `sall`), and the HiGHS
+//! LP on the root's matrix that answers the move. Below it the tree is M-SM (`smnode.rs`)
+//! instead of the best-first refinement: the root is an M-SM node of K types (its first-play
+//! values the depth-1 prices, its rows the reading side's), each child a node of one
+//! position. A cell's turn is `Read::turn_prep`'s (the `branches` likeliest kept with their
+//! ties and every finished game, the mid-turn and post-faint replacements read on), a leaf is
+//! the value server's, an expansion is the Q's ranking of both legal pools (`qmenus::rank_finish_with`:
+//! the priors a softmax of the Q's scores, the first-play values the Q's matrix).
+//!
+//! **The vp prior** (Milestone 2A-1, `"prior": "vp"`): an expansion asks a served VPQ arm
+//! (`vpServer`, op `vp_batch`) for each side's policy logit of every action of its legal pool,
+//! all of a batch's expansions in a few requests, and ranks each pool by its logits (ties by
+//! choice text): no pairwise matrix and no LP. The priors are a softmax of the kept logits over
+//! `vpTemp`; the cells start at the node's own leaf value (no first-play matrix, nothing to
+//! anchor). The Q road stays the default.
+//!
+//! **The overlap** (`"overlap"`, on by default): a batch's expansions are known once its descents
+//! are made, so the vp prior's pools and arrays are made and its request sent then
+//! (`Env::expand_early`, `qmenus::vp_send`); the card answers it while the batch's turns are
+//! resolved, and the expansion reads the reply where it would have asked (`qmenus::vp_receive`).
+//! The same requests, answered the same, installed in the same order: the same tree to the bit
+//! (off: the request after the leaves, as before). Without information sets only (a set's later
+//! members wait for its first member's menu). Each expanded node's leaf is held to the VPQ's own
+//! V of it (`vpLeafChecked`, `vpLeafMaxDiff`, `vpLeafMeanDiff`): a value arm of the VPQ arm's
+//! trunks differs by float noise (measured: 1.4e-6 at most), another net by more.
+//!
+//! ```text
+//! { "kind": "smStart", ...deepenStart's keys...,
+//!   "sm": { "batch": B, "k0": 6, "widenC": 1, "widenAlpha": 0.5, "rmIters": 2, "gammaC": 1,
+//!           "gammaMax": 0.4, "gammaFloor": 0.02, "nMin": 2, "seed": s, "tau": 0.05,
+//!           "attempts": 4, "avgPower": 2,
+//!           "qWidth": 48, "qFirst": true, "anchorQ": true, "oracleEvery": 4, "maxDepth": 64,
+//!           "maxNodes": 2000000, "backup": "nash" | "sample", "decidedNode": 1e-6,
+//!           "prior": "q" | "vp", "vpServer": S?, "vpProperties": bool?, "vpTemp": 1,
+//!           "infoSet": false, "isAlign": 4, "overlap": true } }
+//! { "kind": "smRun", "id": n, "ms": t?, "cells": c?, "sims": s?, "steps": k?, "grow": [A0, A1]?,
+//!   "walk": bool? }
+//! { "kind": "smEnd", "id": n }
+//! ```
+//!
+//! A snapshot is `deepenRun`'s (the root's prices are the resolved root cells' values, the
+//! others their depth-1 values, and the LP's answer on them), its counts M-SM's: `cells` the
+//! counted cells (leaves evaluated, turns resolved and the replacement nodes' cells), `refines`
+//! and `expanded` the cells resolved, `fills` the leaf requests, `steps` the batches, `depth`
+//! one more than the deepest descent; and `sm`: the simulations, evaluations, expansions,
+//! nodes, the depths reached, the batches overlapped and the V check, and `phaseUs` by M-SM's
+//! phases.
+//!
+//! **Information sets** (Milestone 3-A, `"infoSet": true`; off by default): below a root of
+//! K > 1 completions the nodes whose positions are one public state share the reading side's
+//! strategy (`smnode.rs`). The public state masks the other side's unseen bench: a completion's
+//! hidden Pokemon are those of the other side's party indices where the completions differ
+//! (`Hidden`), and one is unseen on a path until it shows itself there (`hiddenbench::
+//! shows_itself`: on the field, fainted, hurt, statused, boosted, ...; seen once, seen for the
+//! rest of the path: the node's mark). The reading side's actions are matched across members by
+//! their choice text. With one completion the read is the one without it, to the bit.
+//!
+//! Milestone 3-B: the public state reads no party index of the other side (`Position::
+//! public_hash`: its field by position, its seen bench a multiset, its unseen bench a count), so
+//! the completions that hold a Pokemon at another index, or swapped one to another index on a
+//! switch, stay one state. A post-faint replacement the reading side chooses among two options
+//! or more (`reader_replaces`) is a node of the tree (`Menu::Replace`: each side's options, its
+//! leaf and first-play values the scored phases), so the reading side's choice is one strategy
+//! over the set and none of its probability enters the types' reach; the other replacements
+//! stay folded into the turn (`Env::finish`). A set's later members are expanded with its first
+//! member's reading-side menu (`Env::expand_in`: the Q's or the vp's ranking of the other side
+//! only). A self-switch's mid-turn choice (`Read::resumed`) is still each type's own.
+//!
+//! **Threads** (Milestone 1C): with the port's cell pool (`par::Pool`, `--threads` /
+//! `POKEURAOU_PORT_THREADS`) a batch's turns, its expansions' legal pools, arrays and Q games,
+//! and its leaves' encodings are made on the pool's threads, each item from its own copy of its
+//! position (`Position::detached`), and taken back in the order they were asked: a read is the
+//! same tree to the bit at any thread count.
+//!
+//! **Files**: `mod.rs` M-SM's state (`Sm`), its settings, `smStart` / `smRun` and the read's
+//! sync with the tree; `env.rs` the tree's environment of real positions (`Real`); `hidden.rs`
+//! the information sets' hidden Pokemon; `vp.rs` the vp prior; `decide.rs` `sm_decide`.
+
+use super::*;
+use crate::smnode::{self, Branches, Env, Expansion, Next, Params, Tree, Turn, TurnAsk};
+
+mod decide;
+mod env;
+mod hidden;
+#[cfg(test)]
+mod tests;
+mod vp;
+
+pub(crate) use decide::sm_decide;
+use env::*;
+use hidden::*;
+use vp::*;
+
+/// The phases outside the tree's own (`smnode::Clock`), in microseconds.
+#[derive(Clone, Copy, Default)]
+struct Phases {
+    encode: f64,
+    leaf_wait: f64,
+    /// The post-faint replacement nodes' server wait (`Env::finish`).
+    replace_wait: f64,
+    q_wait: f64,
+    solve: f64,
+    oracle: f64,
+    /// The batch's turns resolved (`resolve_turn`, on the pool's threads where there is one).
+    resolve: f64,
+    /// The cells' turns read on after `resolve_turn` (`turn_cut_after`: the mid-turn
+    /// replacements, each a request), and the server's share of it.
+    resume: f64,
+    resume_wait: f64,
+    /// Phase C-2: the requests the mid-turn replacements were scored in.
+    resume_requests: u64,
+    /// The expansions' legal pools and Q arrays, and their Q games solved and ranked.
+    q_prep: f64,
+    q_rank: f64,
+}
+
+/// M-SM's state in a read.
+pub(super) struct Sm {
+    tree: Tree<Position, Menu>,
+    leaf_server: crate::served::Server,
+    q_server: crate::served::Server,
+    /// The ranked pool's cap per side.
+    q_width: usize,
+    tau: f64,
+    q_first: bool,
+    oracle_every: u64,
+    phases: Phases,
+    /// The pool the batch's work is spread over (None: one thread).
+    pool: Option<&'static crate::par::Pool>,
+    /// Consecutive batches that did nothing.
+    idle_run: u64,
+    resolved_turns: u64,
+    /// The vp prior's settings (None: the Q's).
+    vp: Option<VpPrior>,
+    /// Information sets: each completion's hidden Pokemon (None: off, or one completion), and
+    /// the reveals met (`Env::reveal` calls that found a hidden Pokemon shown).
+    hidden: Option<Hidden>,
+    reveals: u64,
+    /// Information sets: the replacement nodes expanded (`Menu::Replace`).
+    replace_nodes: u64,
+    /// Cached replacement node scores from `leaves()` for `expand_in()` so each replacement node
+    /// is scored and counted once.
+    replace_cache: std::collections::HashMap<u64, Vec<(Position, [Vec<Vec<SlotAction>>; 2], Vec<f32>)>>,
+    /// Whether the last `sm_sync` root LP solve succeeded.
+    solved: bool,
+    /// The vp prior: each expanded node's leaf against the VPQ's own V of it (`VpCheck`).
+    vp_check: VpCheck,
+}
+
+/// The `sm` settings of `smStart`.
+fn params_of(value: &Value) -> Result<(Params, usize, f64, bool, u64), String> {
+    let d = Params::default();
+    let count = |key: &str, default: usize| -> Result<usize, String> {
+        match value.get(key).filter(|v| !v.is_null()) {
+            None => Ok(default),
+            Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| format!("sm's {key} is not a count")),
+        }
+    };
+    let number = |key: &str, default: f64| -> Result<f64, String> {
+        match value.get(key).filter(|v| !v.is_null()) {
+            None => Ok(default),
+            Some(v) => v.as_f64().filter(|f| f.is_finite()).ok_or_else(|| format!("sm's {key} is not a number")),
+        }
+    };
+    let backup = match value.get("backup").and_then(Value::as_str) {
+        None | Some("nash") => smnode::Backup::Nash,
+        Some("sample") => smnode::Backup::Sample,
+        Some(other) => return Err(format!("sm's backup is nash or sample, not {other}")),
+    };
+    let params = Params {
+        k0: count("k0", d.k0)?.max(1),
+        widen_c: number("widenC", d.widen_c)?,
+        widen_alpha: number("widenAlpha", d.widen_alpha)?,
+        rm_iters: count("rmIters", d.rm_iters)?.max(1),
+        avg_power: number("avgPower", d.avg_power)?,
+        gamma_c: number("gammaC", d.gamma_c)?,
+        gamma_max: number("gammaMax", d.gamma_max)?,
+        gamma_floor: number("gammaFloor", d.gamma_floor)?,
+        n_min: count("nMin", d.n_min as usize)? as u64,
+        batch: count("batch", d.batch)?.max(1),
+        attempts: count("attempts", d.attempts)?.max(1),
+        seed: value.get("seed").and_then(Value::as_u64).unwrap_or(d.seed),
+        backup,
+        decided: number("decidedNode", d.decided)?,
+        max_depth: count("maxDepth", d.max_depth)?,
+        max_nodes: count("maxNodes", d.max_nodes)?.max(2),
+        anchor: match value.get("anchorQ").filter(|v| !v.is_null()) {
+            None => d.anchor,
+            Some(v) => v.as_bool().ok_or("sm's anchorQ is not a flag")?,
+        },
+        info_set: match value.get("infoSet").filter(|v| !v.is_null()) {
+            None => d.info_set,
+            Some(v) => v.as_bool().ok_or("sm's infoSet is not a flag")?,
+        },
+        is_align: count("isAlign", d.is_align)?.max(1),
+        overlap: match value.get("overlap").filter(|v| !v.is_null()) {
+            None => d.overlap,
+            Some(v) => v.as_bool().ok_or("sm's overlap is not a flag")?,
+        },
+    };
+    if !(0.0..=1.0).contains(&params.gamma_max) || params.gamma_floor < 0.0 || params.gamma_floor > params.gamma_max {
+        return Err("sm wants 0 <= gammaFloor <= gammaMax <= 1".into());
+    }
+    let q_width = count("qWidth", 48)?.max(1);
+    let tau = number("tau", 0.05)?;
+    if tau <= 0.0 {
+        return Err("sm's tau is positive".into());
+    }
+    let q_first = value.get("qFirst").and_then(Value::as_bool).unwrap_or(true);
+    let oracle_every = count("oracleEvery", 4)?.max(1) as u64;
+    Ok((params, q_width, tau, q_first, oracle_every))
+}
+
+impl Read {
+    /// The root's own-orientation values (`K x m x n`) of its prices (side 1's prices are side
+    /// 0's values negated: its own value is 1 plus the price).
+    fn root_own(&self) -> Vec<f32> {
+        let side = self.root.side;
+        self.root.prices.iter().flatten().map(|p| if side == 0 { *p as f32 } else { (1.0 + p) as f32 }).collect()
+    }
+
+    /// The root's prices of the cells M-SM resolved, its `deep` and refused cells as M-SM holds
+    /// them, and the root's LP on them.
+    fn sm_sync(&mut self, sm: &mut Sm) {
+        let clock = Instant::now();
+        let (read, refused) = sm.tree.root_cells();
+        let n = self.root.n();
+        let side = self.root.side;
+        self.root.children.clear();
+        self.root.refused.clear();
+        for ((k, i, j), v) in read {
+            self.root.prices[k][i * n + j] = if side == 0 { v } else { v - 1.0 };
+            self.root.children.insert((k, i, j), Vec::new());
+        }
+        // A CTS root's cells off a world's menu are masked, not refused.
+        let avail = self.root.avail.clone();
+        self.root.refused.extend(refused.into_iter().filter(|&(k, _, j)| avail.as_ref().is_none_or(|a| a[k][j])));
+        sm.solved = self.root.solve();
+        sm.phases.solve += clock.elapsed().as_secs_f64() * 1e6;
+    }
+
+    /// The root's menus changed (from `own`/`other` as they were): M-SM's root follows, each
+    /// kept action's cells kept.
+    fn sm_remap(&mut self, sm: &mut Sm, own: &[SideAct], other: &[SideAct]) {
+        let index = |list: &[SideAct]| -> HashMap<String, usize> { list.iter().enumerate().map(|(i, a)| (choice(a), i)).collect() };
+        let (was_own, was_other) = (index(own), index(other));
+        let rows: Vec<Option<usize>> = self.root.own.iter().map(|a| was_own.get(&choice(a)).copied()).collect();
+        let cols: Vec<Option<usize>> = self.root.other.iter().map(|a| was_other.get(&choice(a)).copied()).collect();
+        if rows.iter().enumerate().all(|(i, r)| *r == Some(i)) && cols.iter().enumerate().all(|(j, c)| *c == Some(j)) && rows.len() == own.len() && cols.len() == other.len() {
+            return;
+        }
+        let first = self.root_own();
+        sm.tree.remap_root(&rows, &cols, first);
+    }
+
+    /// `smRun`'s batches until the budget, the slice or the tree runs out, or the root is
+    /// decided: why it stopped.
+    fn sm_run(
+        &mut self,
+        reg: &Reg,
+        encoder: &crate::encode::Encoder,
+        sm: &mut Sm,
+        limits: (Option<u64>, Option<u64>, Option<f64>, Option<u64>),
+    ) -> Result<&'static str, Value> {
+        let (cells, sims, ms, steps) = limits;
+        let started = Instant::now();
+        let mut taken = 0u64;
+        let why = loop {
+            if self.exhausted {
+                break "exhausted";
+            }
+            if cells.is_some_and(|c| self.spent >= c) || sims.is_some_and(|s| sm.tree.counts.sims >= s) {
+                break "budget";
+            }
+            if ms.is_some_and(|t| started.elapsed().as_secs_f64() * 1e3 >= t) {
+                break "slice";
+            }
+            if steps.is_some_and(|s| taken >= s) {
+                break "steps";
+            }
+            if self.root_decided() {
+                self.decided = true;
+                self.exhausted = true;
+                break "decided";
+            }
+            if self.oracle.is_some() && sm.tree.counts.batches % sm.oracle_every == 0 {
+                let clock = Instant::now();
+                self.sm_sync(sm);
+                let (own, other) = (self.root.own.clone(), self.root.other.clone());
+                self.probe(reg, encoder)?;
+                let widened = self.widen(reg, encoder)?;
+                if widened {
+                    self.sm_remap(sm, &own, &other);
+                }
+                sm.phases.oracle += clock.elapsed().as_secs_f64() * 1e6;
+            }
+            taken += 1;
+            self.steps += 1;
+            let busy = {
+                let mut env = Real {
+                    reg,
+                    encoder,
+                    read: self,
+                    leaf_server: &sm.leaf_server,
+                    q_server: &sm.q_server,
+                    q_width: sm.q_width,
+                    tau: sm.tau,
+                    q_first: sm.q_first,
+                    phases: &mut sm.phases,
+                    resolved: &mut sm.resolved_turns,
+                    pool: sm.pool,
+                    vp: sm.vp.as_ref(),
+                    hidden: sm.hidden.as_ref(),
+                    reveals: &mut sm.reveals,
+                    replace_nodes: &mut sm.replace_nodes,
+                    replace_cache: &mut sm.replace_cache,
+                    early: None,
+                    vp_values: Vec::new(),
+                    vp_check: &mut sm.vp_check,
+                };
+                sm.tree.batch(&mut env)?
+            };
+            if busy {
+                sm.idle_run = 0;
+            } else {
+                sm.idle_run += 1;
+                if sm.idle_run >= 32 {
+                    self.exhausted = true;
+                }
+            }
+        };
+        self.sm_sync(sm);
+        if self.root_decided() && !self.decided {
+            // Read on the next slice: the stop is checked before a batch.
+        }
+        self.elapsed += started.elapsed();
+        Ok(why)
+    }
+
+    /// `snapshot` with M-SM's counts.
+    fn sm_snapshot(&mut self, sm: &Sm, walk: bool) -> Value {
+        let mut out = self.snapshot(walk);
+        let t = &sm.tree;
+        let c = &t.counts;
+        out["search"] = json!("sm");
+        out["batch"] = json!(t.params.batch);
+        out["nodes"] = json!(t.nodes.len());
+        out["depth"] = json!(1 + c.max_depth);
+        let clock = &t.clock;
+        let p = &sm.phases;
+        out["phaseUs"] = json!({
+            "select": clock.select,
+            "turns": clock.turns,
+            "encode": p.encode,
+            "leafWait": p.leaf_wait,
+            "replaceWait": p.replace_wait,
+            "leaves": clock.leaves,
+            "qPrior": clock.expand,
+            "qWait": p.q_wait,
+            "backup": clock.backup,
+            "solve": p.solve,
+            "oracle": p.oracle,
+            "resolve": p.resolve,
+            "resume": p.resume,
+            "resumeWait": p.resume_wait,
+            "qPrep": p.q_prep,
+            "qRank": p.q_rank,
+        });
+        let root = t.root();
+        out["sm"] = json!({
+            "sims": c.sims,
+            "batches": c.batches,
+            "leafEvals": c.leaf_evals,
+            "expansions": c.expansions,
+            "cellsMade": c.cells_made,
+            "refusedCells": c.refused_cells,
+            "ttHits": c.tt_hits,
+            "maxDepth": c.max_depth,
+            "medianDepth": c.median_depth(),
+            "meanDepth": if c.sims > 0 { c.depth_sum as f64 / c.sims as f64 } else { 0.0 },
+            "depthHist": c.depth_hist,
+            "idleBatches": c.idle_batches,
+            "still": c.still,
+            "leafRequests": c.leaf_requests,
+            "resumeRequests": sm.phases.resume_requests,
+            "expandRequests": c.expand_requests,
+            "overlap": t.params.overlap,
+            "overlapped": c.overlapped,
+            "vpLeafChecked": sm.vp_check.checked,
+            "vpLeafMaxDiff": sm.vp_check.max,
+            "vpLeafMeanDiff": if sm.vp_check.checked > 0 { sm.vp_check.sum / sm.vp_check.checked as f64 } else { 0.0 },
+            "turns": sm.resolved_turns,
+            "nodes": t.nodes.len(),
+            "batch": t.params.batch,
+            "k0": t.params.k0,
+            "rmIters": t.params.rm_iters,
+            "seed": t.params.seed,
+            "threads": sm.pool.map_or(1, |p| p.threads()),
+            "prior": if sm.vp.is_some() { "vp" } else { "q" },
+            "vpTemp": sm.vp.as_ref().map(|v| v.temp),
+            "anchorQ": t.params.anchor,
+            "anchored": c.anchored,
+            "anchorMean": if c.anchored > 0 { c.anchor_sum / c.anchored as f64 } else { 0.0 },
+            "anchorAbsMean": if c.anchored > 0 { c.anchor_abs / c.anchored as f64 } else { 0.0 },
+            "anchorValues": c.anchor_values,
+            "anchorClamped": c.anchor_clamped,
+            "waits": c.waits,
+            "rootValue": root.avg_value(),
+            "rootX": root.avg_x(),
+        });
+        let is = t.is_stats();
+        let sm_out = &mut out["sm"];
+        sm_out["infoSet"] = json!(t.params.info_set);
+        sm_out["isOn"] = json!(t.is_on);
+        sm_out["isSets"] = json!(is.sets);
+        sm_out["isMembers"] = json!(is.members);
+        sm_out["isSharedNodes"] = json!(is.shared);
+        sm_out["isMultiTypeVisits"] = json!(is.shared_visits);
+        sm_out["isSharedExpanded"] = json!(is.shared_expanded);
+        sm_out["isAlign"] = json!(t.params.is_align);
+        sm_out["isMinorityVisits"] = json!(is.minority_visits);
+        let share = |m: u64, n: u64| if n > 0 { m as f64 / n as f64 } else { 0.0 };
+        sm_out["isDepth1MinorityShare"] = json!(share(is.depth1_minority, is.depth1_visits));
+        sm_out["isDepth2MinorityShare"] = json!(share(is.depth2_minority, is.depth2_visits));
+        sm_out["isUnmappedCells"] = json!(c.is_unmapped);
+        sm_out["isReplaceNodes"] = json!(sm.replace_nodes);
+        sm_out["isAvgTypesPerNode"] = json!(if is.sets > 0 { is.members as f64 / is.sets as f64 } else { 0.0 });
+        sm_out["isReveals"] = json!(sm.reveals);
+        let a = sm.hidden.as_ref().filter(|_| t.is_on).map(|h| h.audit(t)).unwrap_or_default();
+        let per = |m: u64, n: u64| if n > 0 { m as f64 / n as f64 } else { 0.0 };
+        sm_out["isRevealedSets"] = json!(a.revealed_sets);
+        sm_out["isRevealedTypesPerNode"] = json!(per(a.revealed_members, a.revealed_sets));
+        sm_out["isHiddenTypesPerNode"] = json!(per(a.hidden_members, a.hidden_sets));
+        sm_out["isDepth1Sets"] = json!(a.depth1_sets);
+        sm_out["isDepth1TypesPerNode"] = json!(per(a.depth1_members, a.depth1_sets));
+        sm_out["isFalseMerges"] = json!(a.false_merges);
+        sm_out["isRootCellsMultiType"] = json!(a.root_pairs);
+        sm_out["isRootCellsShared"] = json!(a.root_pairs_shared);
+        out
+    }
+}
+
+/// `smStart`: `deepenStart`'s root, with M-SM below it.
+pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
+    let fault = |e: String| json!({ "fault": e });
+    let settings = value.get("sm").cloned().unwrap_or(json!({}));
+    let (params, q_width, tau, q_first, oracle_every) = params_of(&settings).map_err(fault)?;
+    let vp = vp_of(&settings).map_err(fault)?;
+    let leaf_server = crate::served::Server::from_json(&read.child_base["server"]).map_err(fault)?;
+    // The vp prior asks no Q (Milestone 2B-1's self-play has none): without a `qServer` the
+    // field holds the vp arm's server, which only the Q prior would ask.
+    let q_server = match (&vp, read.q_server.is_null()) {
+        (Some(_), true) => crate::served::Server::from_json(settings.get("vpServer").unwrap_or(&Value::Null)).map_err(fault)?,
+        _ => crate::served::Server::from_json(&read.q_server).map_err(fault)?,
+    };
+    let (m, n, kn) = (read.root.m(), read.root.n(), read.root.comps.len());
+    let exp = Expansion {
+        menu: Menu::Root,
+        n: [m, n],
+        prior: [vec![1.0 / m as f64; m], vec![1.0 / n as f64; n]],
+        first_dims: [m, n],
+        first: read.root_own(),
+        value: None,
+    };
+    debug_assert_eq!(exp.first.len(), kn * m * n);
+    let state = read.root.comps[0].clone();
+    // Phase C-1: a CTS root (`theirsByWorld`), or `"cts": true`, masks the completions' unseen
+    // set fields one by one; otherwise their unseen bench, as before.
+    let cts = read.root.avail.is_some() || settings.get("cts").and_then(Value::as_bool).unwrap_or(false);
+    let hidden = match (params.info_set, cts) {
+        (false, _) => None,
+        (true, false) => Hidden::of(&read.root.comps, read.root.side),
+        (true, true) => Hidden::of_cts(&read.root.comps, read.root.side),
+    };
+    let mut tree = Tree::new(params, state, 0, f64::NAN, exp, read.root.w.clone(), read.root.side == 1);
+    if let Some(avail) = &read.root.avail {
+        // Phase C-1: each world's type plays only its own menu's columns.
+        tree.mask_root_columns(avail.clone());
+    }
+    read.sm = Some(Box::new(Sm {
+        tree,
+        leaf_server,
+        q_server,
+        q_width,
+        tau,
+        q_first,
+        oracle_every,
+        phases: Phases::default(),
+        pool: crate::par::Pool::global(),
+        idle_run: 0,
+        resolved_turns: 0,
+        vp,
+        hidden,
+        reveals: 0,
+        replace_nodes: 0,
+        replace_cache: std::collections::HashMap::new(),
+        solved: false,
+        vp_check: VpCheck::default(),
+    }));
+    Ok(())
+}
+
+/// `smStart`.
+pub fn sm_start(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Value {
+    start_with(reg, encoder, value, true).unwrap_or_else(|failed| failed)
+}
+
+/// `smRun`.
+pub fn sm_run(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Value {
+    let Some(id) = value["id"].as_u64() else {
+        return json!({ "fault": "smRun without an id" });
+    };
+    let Some(mut read) = READS.with(|reads| reads.borrow_mut().remove(&id)) else {
+        return json!({ "fault": format!("no deepening is held under {id} (the port restarted?)") });
+    };
+    let Some(mut sm) = read.sm.take() else {
+        READS.with(|reads| reads.borrow_mut().insert(id, read));
+        return json!({ "fault": "smRun on a read started without M-SM (deepenStart): run it with deepenRun" });
+    };
+    let grown = match value.get("grow").and_then(Value::as_array).filter(|g| g.len() == 2) {
+        None => Ok(0),
+        Some(lists) => match (read_codes(&lists[0], "grow[0]"), read_codes(&lists[1], "grow[1]")) {
+            (Ok(a), Ok(b)) => {
+                let (own, other) = (read.root.own.clone(), read.root.other.clone());
+                read.sm_sync(&mut sm);
+                let got = read.grow(reg, encoder, [a, b]);
+                if matches!(got, Ok(g) if g > 0) {
+                    read.sm_remap(&mut sm, &own, &other);
+                }
+                got
+            }
+            (Err(e), _) | (_, Err(e)) => Err(json!({ "fault": e })),
+        },
+    };
+    let limits = (value["cells"].as_u64(), value["sims"].as_u64(), value["ms"].as_f64(), value["steps"].as_u64());
+    let got = match grown {
+        Ok(_) => read.sm_run(reg, encoder, &mut sm, limits),
+        Err(failed) => Err(failed),
+    };
+    let answer = match got {
+        Ok(why) => {
+            let mut answer = read.sm_snapshot(&sm, value["walk"].as_bool().unwrap_or(true));
+            answer["id"] = json!(id);
+            answer["stopped"] = json!(why);
+            answer
+        }
+        Err(failed) => failed,
+    };
+    read.sm = Some(sm);
+    READS.with(|reads| reads.borrow_mut().insert(id, read));
+    answer
+}
+
+/// The first snapshot of a read `smStart` began.
+pub(super) fn first_snapshot(read: &mut Read) -> Value {
+    let sm = read.sm.take().expect("an M-SM read");
+    let out = read.sm_snapshot(&sm, true);
+    read.sm = Some(sm);
+    out
+}
