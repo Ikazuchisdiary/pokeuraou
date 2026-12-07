@@ -148,6 +148,8 @@ class Games:
     selections: Counter[str]
     information: Counter[str]
     branching: Counter[int]
+    #: The port's header line (`--engine rust` only).
+    port: dict[str, Any] | None = None
 
 
 def _first_format(directory: Path, sources: list[list[Any]]) -> str | None:
@@ -200,6 +202,14 @@ def _read_rust(
     format_id = args.regulation or _first_format(directory, sources)
     if format_id is None:
         return None
+    return read_rust_files(format_id, [directory / name for name, _size in sources], args)
+
+
+def read_rust_files(
+    format_id: str, files: list[Path], args: argparse.Namespace, extra: list[str] | None = None
+) -> Games | None:
+    """`encode-games` over `files` in order; `extra` are more of its arguments (Phase D-1's
+    ``--policy-out``, `tools/encode_vpq.py`). `args` gives ``jobs``, ``limit`` and ``kinds``."""
     reg = load_regulation(format_id)
     encoder = Encoder(reg)
     print(
@@ -218,7 +228,7 @@ def _read_rust(
         command += ["--limit", str(args.limit)]
     for kind in args.kinds or []:
         command += ["--kind", kind]
-    command += ["--", *(str(directory / name) for name, _size in sources)]
+    command += [*(extra or []), "--", *(str(path) for path in files)]
     arrays: dict[str, np.ndarray] = {}
     with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
         assert process.stdout is not None
@@ -288,6 +298,7 @@ def _read_rust(
         selections=_meta_keys("selectionSource", meta["selectionSource"]),
         information=_meta_keys("information", meta["information"]),
         branching=Counter({int(k): v for k, v in header["branching"]}),
+        port=header,
     )
 
 
@@ -519,22 +530,9 @@ def _read_in_parts(
     )
 
 
-def encode_dir(
-    directory: Path, args: argparse.Namespace, *, load: bool = True
-) -> tuple[Dataset | None, dict[str, Any]]:
-    """Encodes one directory of games, or reads back the cache if it is still valid.
-
-    With ``load=False`` (a cacheable run only) the dataset is not handed back: a current
-    shard is not read, and a fresh one is let go once written. `main` then joins the
-    shards from the files a chunk at a time (`write_joined`, IKA-430).
-    """
-    if not load and (args.limit or args.kinds):
-        raise ValueError("load=False needs a cached shard, and a filtered run writes none")
-    cache = shard_path(directory)
-    sources = sources_of(directory)
-    if not sources:
-        raise SystemExit(f"no games in {directory}")
-    want = {
+def shard_want(sources: list[list[Any]], args: argparse.Namespace) -> dict[str, Any]:
+    """The meta keys a cached shard must match to be reused."""
+    want: dict[str, Any] = {
         "sources": sources,
         "kinds_filter": sorted(args.kinds) if args.kinds else None,
         "limit": args.limit,
@@ -557,41 +555,12 @@ def encode_dir(
     # IKA-121 -- a shard from before it would hand the next generation the old feature
     # beside new shards that have the new one.
     want["encoding_revision"] = ENCODING_REVISION
-    # A filtered run does not get a cache, in either direction. `--limit 50` is a
-    # debugging flag, and letting it write `data/selfplay-gen7-encoded.npz` would replace
-    # a full generation with fifty games under a name that says otherwise -- a trap that
-    # would be sprung an hour later by a training run that read the file and believed it.
-    cacheable = not args.limit and not args.kinds
-    if cacheable and cache.exists() and not args.force:
-        try:
-            have = json.loads(str(np.load(cache, allow_pickle=False)["meta_json"]))
-        except (KeyError, ValueError, OSError):
-            have = {}
-        if (
-            all(have.get(k) == v for k, v in want.items())
-            and not _lacks_foe_values(cache, directory, sources)
-            and not _lacks_full_search(cache, directory, sources)
-        ):
-            if not load:
-                print(f"  {directory.name}: shard is current")
-                return None, have
-            # Read once and joined in memory: no mapped copy beside each shard (IKA-426).
-            dataset = load_dataset(cache, cache=False)
-            print(f"  {directory.name}: {len(dataset):,} decisions from cache")
-            return dataset, have
-        print(f"  {directory.name}: cache is stale, re-encoding")
+    return want
 
-    started = time.perf_counter()
-    read = _read_python if args.engine == "python" else _read_rust
-    parts = max(1, min(getattr(args, "parts", 1), len(sources)))
-    if parts > 1:
-        read_games = _read_in_parts(directory, sources, args, read, parts)
-    else:
-        read_games = read(directory, sources, args)
-    if read_games is None:
-        raise SystemExit(f"no finished games found in {directory}")
+
+def shard_meta(directory: Path, want: dict[str, Any], read_games: Games) -> dict[str, Any]:
+    """A shard's meta: `want`, the vocabulary and the games' counts."""
     encoder = read_games.encoder
-    dataset = read_games.dataset
     game_id = read_games.games
     search_limits = read_games.search_limits
     provenances = read_games.provenances
@@ -600,7 +569,7 @@ def encode_dir(
     information = read_games.information
     selections = read_games.selections
     branching = read_games.branching
-    meta = {
+    return {
         **want,
         "format_id": encoder.vocab.format_id,
         "vocab_fingerprint": encoder.vocab.fingerprint(),
@@ -636,6 +605,60 @@ def encode_dir(
         # re-reading the JSON that the shard exists to avoid re-reading.
         "branching": {str(k): v for k, v in sorted(branching.items())},
     }
+
+
+def encode_dir(
+    directory: Path, args: argparse.Namespace, *, load: bool = True
+) -> tuple[Dataset | None, dict[str, Any]]:
+    """Encodes one directory of games, or reads back the cache if it is still valid.
+
+    With ``load=False`` (a cacheable run only) the dataset is not handed back: a current
+    shard is not read, and a fresh one is let go once written. `main` then joins the
+    shards from the files a chunk at a time (`write_joined`, IKA-430).
+    """
+    if not load and (args.limit or args.kinds):
+        raise ValueError("load=False needs a cached shard, and a filtered run writes none")
+    cache = shard_path(directory)
+    sources = sources_of(directory)
+    if not sources:
+        raise SystemExit(f"no games in {directory}")
+    want = shard_want(sources, args)
+    # A filtered run does not get a cache, in either direction. `--limit 50` is a
+    # debugging flag, and letting it write `data/selfplay-gen7-encoded.npz` would replace
+    # a full generation with fifty games under a name that says otherwise -- a trap that
+    # would be sprung an hour later by a training run that read the file and believed it.
+    cacheable = not args.limit and not args.kinds
+    if cacheable and cache.exists() and not args.force:
+        try:
+            have = json.loads(str(np.load(cache, allow_pickle=False)["meta_json"]))
+        except (KeyError, ValueError, OSError):
+            have = {}
+        if (
+            all(have.get(k) == v for k, v in want.items())
+            and not _lacks_foe_values(cache, directory, sources)
+            and not _lacks_full_search(cache, directory, sources)
+        ):
+            if not load:
+                print(f"  {directory.name}: shard is current")
+                return None, have
+            # Read once and joined in memory: no mapped copy beside each shard (IKA-426).
+            dataset = load_dataset(cache, cache=False)
+            print(f"  {directory.name}: {len(dataset):,} decisions from cache")
+            return dataset, have
+        print(f"  {directory.name}: cache is stale, re-encoding")
+
+    started = time.perf_counter()
+    read = _read_python if args.engine == "python" else _read_rust
+    parts = max(1, min(getattr(args, "parts", 1), len(sources)))
+    if parts > 1:
+        read_games = _read_in_parts(directory, sources, args, read, parts)
+    else:
+        read_games = read(directory, sources, args)
+    if read_games is None:
+        raise SystemExit(f"no finished games found in {directory}")
+    dataset = read_games.dataset
+    game_id = read_games.games
+    meta = shard_meta(directory, want, read_games)
     if cacheable:
         save_dataset(cache, dataset, meta=meta)
     print(

@@ -668,6 +668,94 @@ def grow_bind_inputs(net: ValueNet, encoder: Encoder) -> ValueNet:
     return _grown_inputs(net, encoder, replace(net.config, bind_inputs=True))
 
 
+def _mon_layer_keys(state: dict[str, Any]) -> list[str]:
+    return [k for k in state if k == "mon_mlp.0.weight" or k.endswith(".mon_mlp.0.weight")]
+
+
+def mon_layer_index(config: ValueConfig, mon_width: int, mon_column: int) -> int:
+    """The input index in `mon_mlp.0` where columns inserted before per-Pokemon column
+    `mon_column` go, for a net with `config` that reads `mon_width` columns of the block (its
+    stored ``widths["mon"]``).
+
+    The layer reads the four embeddings, the numeric columns before the move ids, the two move
+    ids' embeddings (`state_inputs`), then the bind columns (`bind_inputs`). `mon_column ==
+    mon_width` is the end of the layer. Between the two move ids there is no place (they are
+    read through the move embedding together): ValueError."""
+    start = config.species_dim + config.ability_dim + config.item_dim + config.move_dim
+    if not 0 <= mon_column <= mon_width:
+        raise ValueError(f"mon column {mon_column} is outside the net's {mon_width} columns")
+    k = len(MOVE_ID_FEATURES) if config.state_inputs else 0
+    end = mon_width - len(BIND_MON_FEATURES) if config.bind_inputs else mon_width
+    if mon_column <= end - k:
+        return start + mon_column
+    if mon_column < end:
+        raise ValueError(f"mon column {mon_column} is a move id, read through the move embedding")
+    return start + (end - k) + k * config.move_dim + (mon_column - end)
+
+
+def grow_mon_inputs(
+    state: dict[str, Any], target_mon_in: int, *, at: int | None = None
+) -> dict[str, Any]:
+    """`state` (a value net's, or a VPQ's with its ``trunk.`` prefix) with the per-Pokemon first
+    layer (`mon_mlp.0.weight`) widened to `target_mon_in` input columns.
+
+    The new columns are exact zeros, inserted before input index `at` (`mon_layer_index` turns a
+    column of the encoder's per-Pokemon block into one; default: after the last). Every other
+    tensor is the same object, so on any input whose new columns are 0 the widened net answers
+    as the narrow one (the layer's sum gains only exact-zero terms). A target narrower than the
+    state's, or a state without exactly one such layer, is a ValueError; an equal one is a copy."""
+    keys = _mon_layer_keys(state)
+    if len(keys) != 1:
+        raise ValueError(f"the state has {len(keys)} per-Pokemon first layers (mon_mlp.0.weight): {keys}")
+    key = keys[0]
+    weight = state[key]
+    if weight.dim() != 2:
+        raise ValueError(f"{key} is {tuple(weight.shape)}, not a matrix")
+    have = int(weight.shape[1])
+    if target_mon_in < have:
+        raise ValueError(
+            f"{key} reads {have} columns and the target {target_mon_in}: a per-Pokemon input "
+            "cannot be dropped by widening"
+        )
+    out = dict(state)
+    if target_mon_in == have:
+        return out
+    where = have if at is None else int(at)
+    if not 0 <= where <= have:
+        raise ValueError(f"insert at {where}: outside the layer's {have} input columns")
+    zeros = weight.new_zeros(weight.shape[0], target_mon_in - have)
+    out[key] = torch.cat([weight[:, :where], zeros, weight[:, where:]], dim=1)
+    return out
+
+
+def widen_mon_state(
+    net: nn.Module, state: dict[str, Any], *, at: int | None = None
+) -> tuple[dict[str, Any], int]:
+    """`state` made to fit `net` (a `ValueNet` or a VPQ) whose per-Pokemon first layer reads
+    more columns: `grow_mon_inputs` to the net's width, and every other tensor `net` has must
+    already have the net's shape (ValueError naming each that does not). (state, columns added)."""
+    own = net.state_dict()
+    keys = _mon_layer_keys(own)
+    if len(keys) != 1 or keys != _mon_layer_keys(state):
+        raise ValueError(
+            f"the net's per-Pokemon first layer {keys} is not the state's {_mon_layer_keys(state)}"
+        )
+    target = int(own[keys[0]].shape[1])
+    have = int(state[keys[0]].shape[1])
+    grown = grow_mon_inputs(state, target, at=at)
+    wrong = [
+        f"{k} {tuple(v.shape)} (the net's {tuple(own[k].shape)})"
+        for k, v in grown.items()
+        if k in own and tuple(v.shape) != tuple(own[k].shape)
+    ]
+    if wrong:
+        raise ValueError(
+            "only the per-Pokemon input layer is widened; these weights do not fit the net: "
+            + "; ".join(wrong)
+        )
+    return grown, target - have
+
+
 def _grown_inputs(net: ValueNet, encoder: Encoder, config: ValueConfig) -> ValueNet:
     """`net` rebuilt under `config`, whose first layers read more columns, each appended
     after the ones `net` read: old weights copied to the old places, the new ones 0."""
@@ -1888,7 +1976,9 @@ def _checked_move_props(stored: Tensor, encoder: Encoder) -> Tensor:
     return torch.from_numpy(current)
 
 
-def load_model(path: str | Path, encoder: Encoder) -> tuple[ValueNet, dict[str, Any]]:
+def load_model(
+    path: str | Path, encoder: Encoder, *, grow_mon: bool = False, mon_at: int | None = None
+) -> tuple[ValueNet, dict[str, Any]]:
     """Loads weights, refusing a vocabulary they were not trained against.
 
     The refusal is the point. A model trained on M-B and loaded against M-C would run
@@ -1904,6 +1994,12 @@ def load_model(path: str | Path, encoder: Encoder) -> tuple[ValueNet, dict[str, 
 
     The same holds across regulations whose order extends another's: an M-B model loads
     onto M-C (`_refuse_unless_extended`) and `meta["vocab_extended_from"]` names M-B.
+
+    `grow_mon` (Phase D-1): a model whose per-Pokemon block is narrower than the encoder's (and
+    every other width the same) loads widened (`grow_mon_inputs`): the new columns, before the
+    model's column `mon_at` (default: after its last), read with zero weights, so the net
+    answers as the model did wherever they are 0. ``meta["mon_inputs_grown_from"]`` is the
+    model's width. Without it such a model is refused, as before.
     """
     blob = torch.load(Path(path), map_location="cpu", weights_only=False)
     weights = blob["weights"]
@@ -1946,7 +2042,14 @@ def load_model(path: str | Path, encoder: Encoder) -> tuple[ValueNet, dict[str, 
     config = ValueConfig(**blob["config"])
     expected = net_widths(encoder, config)
     stored = blob.get("widths") or {}
-    if stored and stored != expected:
+    grow = grow_mon and (
+        not stored
+        or (
+            stored.get("mon", 0) <= expected["mon"]
+            and all(stored.get(k) == v for k, v in expected.items() if k != "mon")
+        )
+    )
+    if stored and stored != expected and not grow:
         raise ValueError(
             f"feature widths {expected} do not match the model's {stored}; the "
             "encoder gained or lost a feature, so the same column no longer means the "
@@ -1957,6 +2060,14 @@ def load_model(path: str | Path, encoder: Encoder) -> tuple[ValueNet, dict[str, 
         weights["move_props"] = _checked_move_props(weights["move_props"], encoder)
     net = build(encoder, config)
     net._active_feature = int(blob["active_feature"])
+    if grow:
+        have = int(weights["mon_mlp.0.weight"].shape[1])
+        added = int(net.mon_mlp[0].in_features) - have
+        if added:
+            mon_from = expected["mon"] - added
+            at = None if mon_at is None else mon_layer_index(config, mon_from, mon_at)
+            weights, _added = widen_mon_state(net, weights, at=at)
+            blob["meta"] = {**(blob.get("meta") or {}), "mon_inputs_grown_from": mon_from}
     net.load_state_dict(weights)
     net.eval()
     return net, blob.get("meta", {})
@@ -1971,16 +2082,19 @@ __all__ = [
     "auc",
     "build",
     "grow_bind_inputs",
+    "grow_mon_inputs",
     "grow_state_inputs",
     "net_widths",
     "load_dataset",
     "load_model",
+    "mon_layer_index",
     "move_property_table",
     "predict",
     "save_dataset",
     "save_model",
     "split_for",
     "train",
+    "widen_mon_state",
     "widen_net",
 ]
 

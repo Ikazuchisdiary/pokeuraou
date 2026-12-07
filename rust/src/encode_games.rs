@@ -30,12 +30,21 @@
 //! refuses, and a silently skipped game would be a different dataset.
 //!
 //!     pokeuraou-engine encode-games <regulation.json> [--jobs N] [--limit N]
-//!         [--kind K ...] -- <file.jsonl> ...
+//!         [--kind K ...] [--policy-out FILE ...] -- <file.jsonl> ...
 //!
 //! Output on stdout: one JSON header line, then the arrays as raw little-endian buffers in
 //! the order the header's `arrays` lists them.
+//!
+//! Phase D-1: with `--policy-out FILE` the same pass also builds `encode_sm_policy.py`'s
+//! policy views of the full searches and writes them to FILE (`encode_policy.rs`, a
+//! memory-mappable `.vpqp`) before the arrays go to stdout. `--policy-meta FILE` is a JSON
+//! object for the file's meta (the caller's vocabulary fingerprint and revision);
+//! `--policy-no-properties`, `--policy-full-legal` and `--policy-unsearched-regret R` are
+//! `encode_sm_policy.py`'s `--no-properties`, `--full-legal` and `--unsearched-regret`. Not
+//! with `--kind` (the views number every finished game); `--limit` counts games.
 
 use crate::encode::{Encoder, VOLATILES};
+use crate::encode_policy::{Options as PolicyOptions, Pending, PolicyPart};
 use crate::objective::hp_share;
 use crate::position::Position;
 use crate::reg::Reg;
@@ -91,6 +100,9 @@ struct DecisionLine<'a> {
     /// M-SM game, absent elsewhere. `bool(decision.get("fullSearch", False))`.
     #[serde(borrow, default, deserialize_with = "present", rename = "fullSearch")]
     full_search: Option<&'a RawValue>,
+    /// M-SM's root equilibrium (Milestone 2B-2), read only with `--policy-out`.
+    #[serde(borrow, default, rename = "policyTarget")]
+    policy_target: Option<&'a RawValue>,
 }
 
 /// The meta fields, in the order the header lists them.
@@ -150,6 +162,8 @@ struct Part {
     meta: [Ordered<Option<String>>; 6],
     branching: Ordered<usize>,
     unknown: Ordered<String>,
+    /// The policy views (`--policy-out`), built from the same records.
+    policy: PolicyPart,
 }
 
 /// Python's `bool(value)` of a JSON value read with `.get(key, False)` (a missing key is false).
@@ -189,6 +203,8 @@ struct Job<'a> {
     kinds: &'a [String],
     /// Games to keep in this file at most (the sequential `--limit` road), else unbounded.
     limit: Option<usize>,
+    /// Build the policy views too (`--policy-out`).
+    policy: Option<PolicyOptions>,
 }
 
 fn encode_file(job: &Job, path: &str) -> Result<Part, String> {
@@ -243,8 +259,10 @@ fn encode_file(job: &Job, path: &str) -> Result<Part, String> {
         let game = part.games as i32;
         let mut positions = Vec::with_capacity(decisions.len());
         let mut met: Ordered<String> = Ordered::default();
-        for decision in &decisions {
+        let mut pending: Vec<Pending> = Vec::new();
+        for (index, decision) in decisions.iter().enumerate() {
             let position = Position::from_json(&decision.position);
+            let row = part.outcome.len() as i64;
             part.outcome.push(outcome as f32);
             part.game.push(game);
             let turn = raw_f64(decision.turn, "turn", path, at)?;
@@ -267,7 +285,26 @@ fn encode_file(job: &Job, path: &str) -> Result<Part, String> {
             };
             part.full_search.push(u8::from(full));
             part.hp_share.push(hp_share(&position) as f32);
-            part.kind.push(if decision.kind.as_str() == Some("move") { 0 } else { 1 });
+            let is_move = decision.kind.as_str() == Some("move");
+            part.kind.push(if is_move { 0 } else { 1 });
+            if let Some(options) = job.policy {
+                let at = format!("{path}:{at} decision {index}");
+                part.policy.decision(
+                    job.reg,
+                    &encoder,
+                    options,
+                    &position,
+                    is_move,
+                    full,
+                    decision.policy_target,
+                    turn as i16,
+                    i64::from(game),
+                    row,
+                    index,
+                    &at,
+                    &mut pending,
+                )?;
+            }
             part.foe.push(foe);
             part.branching.add(decision.own_actions.len(), 1);
             // The unknown volatiles in the order `encode_mon` meets them, which is the order
@@ -299,6 +336,9 @@ fn encode_file(job: &Job, path: &str) -> Result<Part, String> {
         }
         for (id, count) in met.items {
             part.unknown.add(id, count);
+        }
+        if !pending.is_empty() {
+            part.policy.finish_game(&encoder, &encoded, &mut pending);
         }
         #[cfg(feature = "ika347-control")]
         let encoded = {
@@ -343,7 +383,11 @@ fn write_all<T: Copy, const N: usize>(
 }
 
 pub fn main(args: &[String]) {
-    let usage = "encode-games <regulation.json> [--jobs N] [--limit N] [--kind K ...] -- <file.jsonl> ...";
+    let usage = concat!(
+        "encode-games <regulation.json> [--jobs N] [--limit N] [--kind K ...] ",
+        "[--policy-out FILE [--policy-meta FILE] [--policy-no-properties] [--policy-full-legal] ",
+        "[--policy-unsearched-regret R]] -- <file.jsonl> ..."
+    );
     let Some(regulation) = args.first() else {
         eprintln!("usage: {usage}");
         std::process::exit(2);
@@ -352,6 +396,9 @@ pub fn main(args: &[String]) {
     let mut limit = 0usize;
     let mut kinds: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
+    let mut policy_out: Option<String> = None;
+    let mut policy_meta: Option<String> = None;
+    let mut policy_options = PolicyOptions { properties: true, full_legal: false, unsearched_regret: 1.0 };
     let mut at = 1;
     while at < args.len() {
         let value = || -> String {
@@ -373,6 +420,29 @@ pub fn main(args: &[String]) {
                 kinds.push(value());
                 at += 2;
             }
+            "--policy-out" => {
+                policy_out = Some(value());
+                at += 2;
+            }
+            "--policy-meta" => {
+                policy_meta = Some(value());
+                at += 2;
+            }
+            "--policy-no-properties" => {
+                policy_options.properties = false;
+                at += 1;
+            }
+            "--policy-full-legal" => {
+                policy_options.full_legal = true;
+                at += 1;
+            }
+            "--policy-unsearched-regret" => {
+                policy_options.unsearched_regret = value().parse().unwrap_or_else(|_| {
+                    eprintln!("--policy-unsearched-regret takes a number");
+                    std::process::exit(2);
+                });
+                at += 2;
+            }
             "--" => {
                 files.extend(args[at + 1..].iter().cloned());
                 break;
@@ -383,10 +453,17 @@ pub fn main(args: &[String]) {
             }
         }
     }
+    if policy_out.is_some() && !kinds.is_empty() {
+        // The policy's game ids count every finished game (`encode_sm_policy.py`); a kind
+        // filter would number them otherwise.
+        eprintln!("--policy-out does not take --kind");
+        std::process::exit(2);
+    }
     let reg = Reg::load(regulation).unwrap_or_else(|e| {
         eprintln!("regulation: {e}");
         std::process::exit(1);
     });
+    let policy = policy_out.as_ref().map(|_| policy_options);
     let started = std::time::Instant::now();
     let parts = if limit > 0 {
         // `--limit` is a debugging road, read in order and stopped early.
@@ -396,14 +473,14 @@ pub fn main(args: &[String]) {
             if kept >= limit {
                 break;
             }
-            let job = Job { reg: &reg, kinds: &kinds, limit: Some(limit - kept) };
+            let job = Job { reg: &reg, kinds: &kinds, limit: Some(limit - kept), policy };
             let part = encode_file(&job, file).unwrap_or_else(|e| fail(&e));
             kept += part.games;
             parts.push(part);
         }
         parts
     } else {
-        let job = Job { reg: &reg, kinds: &kinds, limit: None };
+        let job = Job { reg: &reg, kinds: &kinds, limit: None, policy };
         let next = AtomicUsize::new(0);
         let slots: Vec<Mutex<Option<Result<Part, String>>>> =
             files.iter().map(|_| Mutex::new(None)).collect();
@@ -481,9 +558,45 @@ pub fn main(args: &[String]) {
         "unknownVolatiles": unknown.items,
         "seconds": seconds,
         "control": cfg!(feature = "ika347-control"),
+        "policyViews": parts.iter().map(|p| p.policy.views).sum::<usize>(),
         // Python's encoder hands the indices over as int64, so they cross as int64.
         "arrays": arrays,
     });
+    if let Some(path) = &policy_out {
+        // Written before the value arrays, so a complete stdout means a complete file.
+        let meta: serde_json::Map<String, Value> = match &policy_meta {
+            None => serde_json::Map::new(),
+            Some(file) => std::fs::read_to_string(file)
+                .map_err(|e| e.to_string())
+                .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+                .unwrap_or_else(|e| fail(&format!("--policy-meta {file}: {e}"))),
+        };
+        let mut game_offsets = Vec::with_capacity(parts.len());
+        let mut row_offsets = Vec::with_capacity(parts.len());
+        let (mut g, mut r) = (0i64, 0i64);
+        for p in &parts {
+            game_offsets.push(g);
+            row_offsets.push(r);
+            g += p.games as i64;
+            r += p.outcome.len() as i64;
+        }
+        let mut meta = meta;
+        meta.insert("games".into(), json!(games));
+        meta.insert("limitGames".into(), json!(limit));
+        let borrowed: Vec<&PolicyPart> = parts.iter().map(|p| &p.policy).collect();
+        let written = crate::encode_policy::write(
+            path,
+            &borrowed,
+            &game_offsets,
+            &row_offsets,
+            &encoder.widths,
+            policy_options,
+            meta,
+        );
+        if let Err(error) = written {
+            fail(&format!("writing {path}: {error}"));
+        }
+    }
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::with_capacity(1 << 20, stdout.lock());
     let result = (|| -> std::io::Result<()> {

@@ -11,10 +11,12 @@ Two kinds of batch share the trunk:
   are fitted by cross entropy to the dense target ``(1 - lam) x* + lam softmax(-beta regret)``
   (Milestone 0's, `lam` 0.5 and `beta` 100 its sweep's best).
 * **Or policy batches from M-SM self-play** (`--policy-data`, `tools/encode_sm_policy.py`'s
-  `.npz`, Milestone 2B-2): each full search's own root equilibrium and regrets, recorded by the
-  game that played them, in place of the shards' matrices and their LPs. Exactly one of
-  `--shards` and `--policy-data`; the dense target and the loss are the same. Split by the
-  file's ``game_id``.
+  `.npz`, Milestone 2B-2, or `tools/encode_vpq.py`'s `.vpqp`, Phase D-1, read as memory maps):
+  each full search's own root equilibrium and regrets, recorded by the game that played them,
+  in place of the shards' matrices and their LPs. Exactly one of `--shards` and
+  `--policy-data`; the dense target and the loss are the same. Split by the file's
+  ``game_id``. A batch is gathered with a few numpy fancy indexes (`policy_arrays`), the next
+  one on a worker thread while the current one trains (`Prefetch`).
 
 `--search-value-weight w` fits the value to ``(1 - w) outcome + w v_s`` with ``v_s`` the mean of
 the two seats' search values (``searchValue`` and, where recorded, ``foeSearchValue``; both in
@@ -146,16 +148,42 @@ def solve_targets(views: Any, reg: Any, cache: Path | None) -> dict[str, list[np
     return {"x": xs, "y": ys, "r0": r0s, "r1": r1s, "value": value, "ok": ok}
 
 
+class Ragged:
+    """The views' rows of a flat array: item ``v`` is ``flat[starts[v]:starts[v + 1]]`` (a view
+    of the array, or of its memory map: nothing is copied)."""
+
+    def __init__(self, flat: np.ndarray, starts: np.ndarray) -> None:
+        self.flat = flat
+        self.starts = starts
+
+    def __len__(self) -> int:
+        return len(self.starts) - 1
+
+    def __getitem__(self, v: int) -> np.ndarray:
+        return self.flat[self.starts[v] : self.starts[v + 1]]
+
+    def __iter__(self) -> Any:  # noqa: ANN401
+        return (self[v] for v in range(len(self)))
+
+
 class PolicyData:
-    """`tools/encode_sm_policy.py`'s views, with `q_train.Views`' interface (`encoded`, `acts0`,
-    `acts1`, `feats0`, `feats1`, `meta["game"]`, `split`, `duplicates`) and the targets
-    `solve_targets` would hand back (``x``, ``y``, ``r0``, ``r1``, ``value``, ``ok``)."""
+    """`tools/encode_sm_policy.py`'s views (`.npz`) or `tools/encode_vpq.py`'s (`.vpqp`, read
+    as memory maps: nothing is inflated or copied at load), with `q_train.Views`' interface
+    (`encoded`, `acts0`, `acts1`, `feats0`, `feats1`, `meta["game"]`, `split`, `duplicates`)
+    and the targets `solve_targets` would hand back (``x``, ``y``, ``r0``, ``r1``, ``value``,
+    ``ok``). The per-view lists are `Ragged` over the flat arrays; ``counts`` and ``starts``
+    (per side) let `policy_arrays` gather a batch in a few numpy calls."""
 
     def __init__(self, path: Path, encoder: Any, *, features: bool, limit: int | None = None) -> None:  # noqa: ANN401
+        from pokeuraou import policy_file
         from pokeuraou.encode import ENCODING_REVISION
 
-        with np.load(path, allow_pickle=False) as z:
-            data = {k: z[k] for k in z.files}
+        self.mapped = policy_file.is_policy_file(path)
+        if self.mapped:
+            data = policy_file.read(path, mmap=True)
+        else:
+            with np.load(path, allow_pickle=False) as z:
+                data = {k: z[k] for k in z.files}
         revision = int(data["encoding_revision"])
         if revision != ENCODING_REVISION:
             raise SystemExit(
@@ -177,31 +205,29 @@ class PolicyData:
         n = len(data["game_id"])
         if limit:
             n = min(n, limit)
-        n0 = data["n0"][:n].astype(np.int64)
-        n1 = data["n1"][:n].astype(np.int64)
-        s0 = np.concatenate([[0], np.cumsum(n0)])
-        s1 = np.concatenate([[0], np.cumsum(n1)])
-
-        def cut(flat: np.ndarray, starts: np.ndarray) -> list[np.ndarray]:
-            return [flat[starts[v] : starts[v + 1]] for v in range(n)]
-
+        n0 = np.asarray(data["n0"][:n]).astype(np.int64)
+        n1 = np.asarray(data["n1"][:n]).astype(np.int64)
+        s0 = np.concatenate([[0], np.cumsum(n0)]).astype(np.int64)
+        s1 = np.concatenate([[0], np.cumsum(n1)]).astype(np.int64)
+        self.counts = (n0, n1)
+        self.starts = (s0, s1)
         self.encoded = {name: data[name][:n] for name in ENCODED}
-        self.acts0 = cut(data["acts0"], s0)
-        self.acts1 = cut(data["acts1"], s1)
-        self.feats0 = cut(data["feats0"], s0) if features else None
-        self.feats1 = cut(data["feats1"], s1) if features else None
+        self.acts0 = Ragged(data["acts0"], s0)
+        self.acts1 = Ragged(data["acts1"], s1)
+        self.feats0 = Ragged(data["feats0"], s0) if features else None
+        self.feats1 = Ragged(data["feats1"], s1) if features else None
         self.meta = {
-            "game": data["game_id"][:n],
-            "turn": data["turn"][:n] if "turn" in data else np.zeros(n, np.int16),
-            "shared": data["shared"][:n],
+            "game": np.asarray(data["game_id"][:n]),
+            "turn": np.asarray(data["turn"][:n]) if "turn" in data else np.zeros(n, np.int16),
+            "shared": np.asarray(data["shared"][:n]),
         }
         self.duplicates = 0
         self.targets = {
-            "x": cut(data["x"], s0),
-            "y": cut(data["y"], s1),
-            "r0": cut(data["r0"], s0),
-            "r1": cut(data["r1"], s1),
-            "value": data["v0"][:n].astype(np.float64),
+            "x": Ragged(data["x"], s0),
+            "y": Ragged(data["y"], s1),
+            "r0": Ragged(data["r0"], s0),
+            "r1": Ragged(data["r1"], s1),
+            "value": np.asarray(data["v0"][:n]).astype(np.float64),
             "ok": np.ones(n, bool),
         }
 
@@ -258,44 +284,114 @@ def dense_target(strategy: Any, regret: Any, valid: Any, lam: float, beta: float
     return (1.0 - lam) * strategy + lam * soft
 
 
-def policy_batch(
-    views: Any, targets: dict, index: np.ndarray, properties: bool, device: Any
-) -> dict[str, Any]:  # noqa: ANN401
-    """Padded tensors of the views `index`: the positions, each side's actions (padding: a pass
-    by nobody), features, strategy, regret and validity."""
-    import torch
+def _ragged_rows(starts: np.ndarray, counts: np.ndarray, index: np.ndarray) -> tuple[np.ndarray, ...]:
+    """For views `index`: each row's (batch slot, place in its view, place in the flat array)."""
+    k = counts[index]
+    total = int(k.sum())
+    slot = np.repeat(np.arange(len(index)), k)
+    place = np.arange(total) - np.repeat(np.cumsum(k) - k, k)
+    flat = np.repeat(starts[index], k) + place
+    return slot, place, flat, k
 
-    batch = {
-        name: torch.from_numpy(np.ascontiguousarray(views.encoded[name][index])).to(device)
-        for name in ENCODED
+
+def policy_arrays(views: Any, targets: dict, index: np.ndarray, properties: bool) -> dict[str, Any]:  # noqa: ANN401
+    """`policy_batch`'s arrays in numpy, before the device: the same values whichever road.
+
+    A `PolicyData` (flat arrays and their ``starts``) is gathered with one fancy index per
+    array, reading only the batch's rows of a memory map; `q_train.Views` per view, as it was."""
+    index = np.asarray(index)
+    out: dict[str, Any] = {
+        "batch": {name: np.ascontiguousarray(views.encoded[name][index]) for name in ENCODED}
     }
-    out: dict[str, Any] = {"batch": batch}
+    ragged = getattr(views, "starts", None) is not None and isinstance(targets.get("x"), Ragged)
     for side, (acts, strat, regret) in enumerate(
         ((views.acts0, targets["x"], targets["r0"]), (views.acts1, targets["y"], targets["r1"]))
     ):
-        n = max(len(acts[v]) for v in index)
+        feats = views.feats0 if side == 0 else views.feats1
+        if ragged:
+            slot, place, flat, k = _ragged_rows(views.starts[side], views.counts[side], index)
+            n = int(k.max())
+        else:
+            n = max(len(acts[v]) for v in index)
         a = np.full((len(index), n, 2, 7), -1, np.int64)
         s = np.zeros((len(index), n), np.float32)
         r = np.zeros((len(index), n), np.float32)
         ok = np.zeros((len(index), n), bool)
         f = np.zeros((len(index), n, 34), np.float32) if properties else None
-        feats = views.feats0 if side == 0 else views.feats1
-        for i, v in enumerate(index):
-            k = len(acts[v])
-            a[i, :k] = acts[v]
-            s[i, :k] = strat[v]
-            r[i, :k] = regret[v]
-            ok[i, :k] = True
+        if ragged:
+            a[slot, place] = acts.flat[flat]
+            s[slot, place] = strat.flat[flat]
+            r[slot, place] = regret.flat[flat]
+            ok[slot, place] = True
             if f is not None:
-                f[i, :k] = feats[v]
+                f[slot, place] = feats.flat[flat]
+        else:
+            for i, v in enumerate(index):
+                k = len(acts[v])
+                a[i, :k] = acts[v]
+                s[i, :k] = strat[v]
+                r[i, :k] = regret[v]
+                ok[i, :k] = True
+                if f is not None:
+                    f[i, :k] = feats[v]
         a[..., 0] = np.maximum(a[..., 0], 0)
         a[..., 2:5] = np.maximum(a[..., 2:5], 0)
-        out[f"acts{side}"] = torch.from_numpy(a).to(device)
-        out[f"feats{side}"] = None if f is None else torch.from_numpy(f).to(device)
-        out[f"strat{side}"] = torch.from_numpy(s).to(device)
-        out[f"regret{side}"] = torch.from_numpy(r).to(device)
-        out[f"valid{side}"] = torch.from_numpy(ok).to(device)
+        out[f"acts{side}"] = a
+        out[f"feats{side}"] = f
+        out[f"strat{side}"] = s
+        out[f"regret{side}"] = r
+        out[f"valid{side}"] = ok
     return out
+
+
+def on_device(arrays: dict[str, Any], device: Any) -> dict[str, Any]:  # noqa: ANN401
+    """`policy_arrays`' arrays as tensors on `device`."""
+    import torch
+
+    out: dict[str, Any] = {
+        "batch": {k: torch.from_numpy(v).to(device) for k, v in arrays["batch"].items()}
+    }
+    for key, value in arrays.items():
+        if key != "batch":
+            out[key] = None if value is None else torch.from_numpy(value).to(device)
+    return out
+
+
+def policy_batch(
+    views: Any, targets: dict, index: np.ndarray, properties: bool, device: Any
+) -> dict[str, Any]:  # noqa: ANN401
+    """Padded tensors of the views `index`: the positions, each side's actions (padding: a pass
+    by nobody), features, strategy, regret and validity."""
+    return on_device(policy_arrays(views, targets, index, properties), device)
+
+
+class Prefetch:
+    """`policy_arrays` of the next batch on one worker thread while the current one trains.
+
+    `take(index, upcoming)` hands back `index`'s arrays (the prefetched ones when `index` is
+    the batch asked for last time, by identity) and starts `upcoming`'s. The arrays are the
+    ones `policy_arrays` makes on the main thread; only when they are made changes."""
+
+    def __init__(self, views: Any, targets: dict, properties: bool) -> None:  # noqa: ANN401
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.make = lambda index: policy_arrays(views, targets, index, properties)
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-prefetch")
+        self.pending: tuple[Any, Any] | None = None
+
+    def take(self, index: np.ndarray, upcoming: np.ndarray | None) -> dict[str, Any]:
+        if self.pending is not None and self.pending[0] is index:
+            arrays = self.pending[1].result()
+        else:
+            if self.pending is not None:
+                self.pending[1].cancel()
+            arrays = self.make(index)
+        self.pending = None if upcoming is None else (upcoming, self.pool.submit(self.make, upcoming))
+        return arrays
+
+    def close(self) -> None:
+        self.pending = None
+        self.pool.shutdown(wait=True, cancel_futures=True)
 
 
 def policy_loss(net: Any, pb: dict[str, Any], lam: float, beta: float) -> tuple[Any, Any, Any]:  # noqa: ANN401
@@ -315,7 +411,11 @@ def policy_loss(net: Any, pb: dict[str, Any], lam: float, beta: float) -> tuple[
 def by_size(views: Any, index: np.ndarray, size: int, rng: np.random.Generator) -> list[np.ndarray]:  # noqa: ANN401
     """`index` shuffled and cut into batches of `size`, views of like pools together."""
     order = rng.permutation(index)
-    total = np.array([len(views.acts0[v]) + len(views.acts1[v]) for v in order])
+    counts = getattr(views, "counts", None)
+    if counts is not None:
+        total = counts[0][order] + counts[1][order]
+    else:
+        total = np.array([len(views.acts0[v]) + len(views.acts1[v]) for v in order])
     out = []
     for lo in range(0, len(order), size * 50):
         block = order[lo : lo + size * 50]
@@ -400,7 +500,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         "--policy-data",
         type=Path,
         default=None,
-        help="tools/encode_sm_policy.py's views of M-SM self-play (in place of --shards)",
+        help="M-SM self-play's policy views (in place of --shards): tools/encode_sm_policy.py's "
+        ".npz or tools/encode_vpq.py's .vpqp (memory-mapped)",
     )
     ap.add_argument("--data", type=Path, default=None, help="an encoded dataset (the value's rows)")
     ap.add_argument("--out", type=Path, required=True)
@@ -412,6 +513,18 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         "--init-q", type=Path, default=None, help="the action layers from this Q where shapes agree"
     )
     ap.add_argument("--init-vpq", type=Path, default=None, help="every weight from this VPQ (a continuation)")
+    ap.add_argument(
+        "--grow-mon-inputs",
+        nargs="?",
+        const="end",
+        default=None,
+        metavar="AT",
+        help="Phase D-1: a warm start whose per-Pokemon block is narrower than this encoder's "
+        "loads widened, the new columns with zero weights (value.grow_mon_inputs), so the net "
+        "answers as the file did wherever they are 0. AT: the file's per-Pokemon column the new "
+        "ones go before (an integer), or `end` (the default) after its last. Without the flag "
+        "such a file is refused",
+    )
     ap.add_argument(
         "--properties",
         action=argparse.BooleanOptionalAction,
@@ -527,6 +640,18 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
+def mon_at(value: str | None) -> tuple[bool, int | None]:
+    """`--grow-mon-inputs`: (widen?, the file's column the new ones go before, None at the end)."""
+    if value is None:
+        return False, None
+    if value == "end":
+        return True, None
+    try:
+        return True, int(value)
+    except ValueError:
+        raise SystemExit(f"--grow-mon-inputs {value}: an integer column or `end`") from None
+
+
 def dims_given(args: argparse.Namespace, names: tuple[str, ...]) -> dict[str, int]:
     """The capacity flags among `names` that were set."""
     return {name: getattr(args, name) for name in names if getattr(args, name) is not None}
@@ -568,12 +693,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     trunk_dims = dims_given(args, TRUNK_DIMS)
     policy_dims = dims_given(args, POLICY_DIMS)
     config = vpq.VPQConfig(properties=args.properties, **policy_dims)
+    grow_mon, grow_at = mon_at(args.grow_mon_inputs)
 
     # ---- the net
     if args.init_vpq is not None:
         # For this run's vocabulary: a file of a regulation this one extends (M-C under
         # --regulation M-D) or of an older dump of this one loads grown (`vpq.load_vpq`).
-        net = vpq.load_vpq(args.init_vpq, "cpu", encoder=encoder)
+        net = vpq.load_vpq(args.init_vpq, "cpu", encoder=encoder, grow_mon=grow_mon, mon_at=grow_at)
         if net.meta.get("vocab_grown_from"):
             log(f"{args.init_vpq}: tables grown from {net.meta['vocab_grown_from']}"
                 + (f" ({net.meta['vocab_extended_from']} -> {args.regulation})"
@@ -593,6 +719,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
             q=args.init_q,
             value_config=ValueConfig(state_inputs=True, bind_inputs=True, **trunk_dims),
             seed=args.seed,
+            grow_mon=grow_mon,
+            mon_at=grow_at,
         )
         # A warm trunk keeps its own sizes (`vpq.bootstrap` builds it from the value net's).
         conflicts = (
@@ -602,6 +730,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         )
     if conflicts:
         raise SystemExit("the warm start fixes these sizes: " + "; ".join(conflicts))
+    if getattr(net, "meta", {}).get("mon_inputs_grown_from") is not None:
+        source = args.init_vpq or args.init_value
+        log(f"{source}: per-Pokemon inputs widened from {net.meta['mon_inputs_grown_from']} columns")
     tc = net.value_config
     log(
         f"net: mon {tc.mon_dim} side {tc.side_dim} head {tc.head_dim} x{tc.head_layers}, "
@@ -696,11 +827,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         else WeightAverage(net, args.average, args.ema_decay, args.swa_from, args.epochs)
     )
 
+    prefetch = Prefetch(views, targets, args.properties)
+
     def policy_step() -> None:
         """One policy batch: its weighted loss's gradients added to those the step holds."""
-        pb = policy_batch(
-            views, targets, state["batches"][state["at"] % len(state["batches"])], args.properties, device
-        )
+        batches = state["batches"]
+        index = batches[state["at"] % len(batches)]
+        pb = on_device(prefetch.take(index, batches[(state["at"] + 1) % len(batches)]), device)
         state["at"] += 1
         lp, _l0, _l1 = policy_loss(net, pb, args.lam, args.beta)
         (args.policy_weight * lp).backward()
@@ -815,6 +948,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
                     break
     if graph is not None:
         graph.close()
+    prefetch.close()
     if best is not None:
         net.load_state_dict(best)
         log(f"kept the best epoch's weights (held-out {best_score:.5f})")

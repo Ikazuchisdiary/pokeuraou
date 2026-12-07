@@ -37,6 +37,7 @@ mod damage_callback;
 mod effects;
 mod encode;
 mod encode_games;
+mod encode_policy;
 mod encbench;
 mod encoded_node;
 mod fixedpoint;

@@ -324,7 +324,14 @@ def _grown_onto(
     return qhead.grown_onto(blob, encoder, path)
 
 
-def load_vpq(path: str | Path, device: str = "cpu", *, encoder: Any = None) -> Any:  # noqa: ANN401
+def load_vpq(  # noqa: C901
+    path: str | Path,
+    device: str = "cpu",
+    *,
+    encoder: Any = None,  # noqa: ANN401
+    grow_mon: bool = False,
+    mon_at: int | None = None,
+) -> Any:  # noqa: ANN401
     """A saved VPQ in eval mode on `device`, for `encoder`'s vocabulary (the file's own
     regulation's when omitted).
 
@@ -333,11 +340,17 @@ def load_vpq(path: str | Path, device: str = "cpu", *, encoder: Any = None) -> A
     order extends the file's (`encoder` for M-D, an M-C file) -- loads grown (`_grown_onto`)
     with `meta["vocab_grown_from"]` (and `["vocab_extended_from"]` across regulations). Any
     other vocabulary is refused. ``net.vocab_fingerprint`` is the encoder's.
+
+    `grow_mon` (Phase D-1): when the encoder's per-Pokemon block is wider than the file's, the
+    trunk's first layer is widened with zero columns (`value.widen_mon_state`, inserted before
+    the file's column `mon_at`, default after its last) and ``meta["mon_inputs_grown_from"]``
+    is the file's per-Pokemon width; every other weight must fit as it is. Without it a wider
+    encoder is refused.
     """
     torch = _torch()
     from .encode import Encoder
     from .regulation import load_regulation
-    from .value import ValueConfig
+    from .value import ValueConfig, mon_layer_index, widen_mon_state
 
     blob = torch.load(Path(path), map_location="cpu", weights_only=False)
     if blob.get("kind") != KIND:
@@ -351,6 +364,20 @@ def load_vpq(path: str | Path, device: str = "cpu", *, encoder: Any = None) -> A
         encoder, VPQConfig(**blob["config"]), ValueConfig(**blob["value_config"]), move_table
     )
     net.trunk._active_feature = int(blob["active_feature"])  # noqa: SLF001
+    key = "trunk.mon_mlp.0.weight"
+    have = int(state[key].shape[1]) if key in state else None
+    want = int(net.state_dict()[key].shape[1])
+    if have is not None and have != want:
+        if not grow_mon or have > want:
+            raise ValueError(
+                f"{path}: the trunk's per-Pokemon layer reads {have} columns and this encoder's "
+                f"net {want}: the encoder gained or lost a per-Pokemon feature"
+                + ("" if have > want else " (load with grow_mon to widen it with zero columns)")
+            )
+        mon_width = net.trunk.in_widths["mon"] - (want - have)
+        at = None if mon_at is None else mon_layer_index(net.value_config, mon_width, mon_at)
+        state, _added = widen_mon_state(net, state, at=at)
+        meta = {**(meta or {}), "mon_inputs_grown_from": mon_width}
     missing, unexpected = net.load_state_dict(state, strict=False)
     allowed = {"move_props"}
     if unexpected or any(k not in allowed for k in missing):
@@ -368,12 +395,15 @@ def bootstrap(
     q: str | Path | None = None,
     value_config: Any = None,  # noqa: ANN401
     seed: int = 0,
+    grow_mon: bool = False,
+    mon_at: int | None = None,
 ) -> Any:  # noqa: ANN401
     """A fresh VPQ, warm where files are given: the trunk (and its value head) from the value
     net `value`, and the policy branch's layers from the Q `q` (`attend`, `context`, `kind`,
     `target`, `slot_pos`, `slot_mlp`, `act_mlp`) wherever the shapes agree. A layer whose input
     differs only by the properties' columns (a Q with them into a VPQ without) keeps the columns
-    the VPQ reads. The policy head is always fresh."""
+    the VPQ reads. The policy head is always fresh. `grow_mon` / `mon_at` widen a value net
+    narrower in its per-Pokemon block (`value.load_model`)."""
     torch = _torch()
     from . import qhead
     from .value import load_model
@@ -382,7 +412,7 @@ def bootstrap(
     vc = value_config
     leaf = None
     if value is not None:
-        leaf, _meta = load_model(value, encoder)
+        leaf, leaf_meta = load_model(value, encoder, grow_mon=grow_mon, mon_at=mon_at)
         vc = leaf.config
     table = qhead.move_table(encoder.reg, encoder.vocab) if config.properties else None
     if table is not None:
@@ -394,6 +424,8 @@ def bootstrap(
         state = {k: v for k, v in leaf.state_dict().items() if not k.startswith(("aux", "move_props"))}
         net.trunk.load_state_dict(state, strict=False)
         net.trunk._active_feature = leaf._active_feature  # noqa: SLF001
+        if leaf_meta.get("mon_inputs_grown_from") is not None:
+            net.meta = {"mon_inputs_grown_from": leaf_meta["mon_inputs_grown_from"]}
     if q is not None:
         copy_policy_layers(net, qhead.load_q(q, "cpu"))
     return net

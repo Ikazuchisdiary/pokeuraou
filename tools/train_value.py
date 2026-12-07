@@ -198,8 +198,20 @@ def learning_curve(
         )
 
 
+def mon_at(value: str | None) -> tuple[bool, int | None]:
+    """`--grow-mon-inputs`: (widen?, the file's column the new ones go before, None at the end)."""
+    if value is None:
+        return False, None
+    if value == "end":
+        return True, None
+    try:
+        return True, int(value)
+    except ValueError:
+        raise SystemExit(f"--grow-mon-inputs {value}: an integer column or `end`") from None
+
+
 def warm_start(
-    path: Path, encoder: Encoder, run: dict
+    path: Path, encoder: Encoder, run: dict, *, grow_mon: str | None = None
 ) -> tuple[torch.nn.Module, dict, ValueConfig]:
     """The model at `path`, read for `encoder`, and the config to go on training it with.
 
@@ -212,7 +224,8 @@ def warm_start(
     """
     from dataclasses import replace
 
-    net, meta = load_model(path, encoder)
+    grow, at = mon_at(grow_mon)
+    net, meta = load_model(path, encoder, grow_mon=grow, mon_at=at)
     blob = torch.load(path, map_location="cpu", weights_only=False)
     config = replace(ValueConfig(**blob["config"]), **run)
     if config.move_properties and not net.config.move_properties:
@@ -344,6 +357,18 @@ def main() -> None:
         "Read through load_model, so an M-B model starts an M-C run with zero rows for "
         "the ids M-C appended, and the architecture (sizes, dropout, weight decay) is the "
         "model's. --epochs 0 saves it unchanged: the null control.",
+    )
+    ap.add_argument(
+        "--grow-mon-inputs",
+        nargs="?",
+        const="end",
+        default=None,
+        metavar="AT",
+        help="Phase D-1: a warm start whose per-Pokemon block is narrower than this encoder's "
+        "loads widened, the new columns with zero weights (value.grow_mon_inputs), so the net "
+        "answers as the file did wherever they are 0. AT: the file's per-Pokemon column the new "
+        "ones go before (an integer), or `end` (the default) after its last. Without the flag "
+        "such a file is refused",
     )
     ap.add_argument("--keep", choices=("best", "last"), default=None,
                     help="default: ValueConfig's. best = early stopping at the best epoch; "
@@ -614,7 +639,7 @@ def main() -> None:
     device = torch.device(args.device)
     init_meta: dict = {}
     if args.init_from is not None:
-        net, init_meta, config = warm_start(args.init_from, encoder, run)
+        net, init_meta, config = warm_start(args.init_from, encoder, run, grow_mon=args.grow_mon_inputs)
         if args.widen != 1:
             from dataclasses import replace
 
@@ -630,7 +655,13 @@ def main() -> None:
         net = net.to(device)
         print(
             f"warm start from {args.init_from} ({init_meta.get('format_id')}, grown "
-            f"{init_meta.get('vocab_grown_from') or 'none'})"
+            f"{init_meta.get('vocab_grown_from') or 'none'}"
+            + (
+                f", per-Pokemon inputs widened from {init_meta['mon_inputs_grown_from']} columns"
+                if init_meta.get("mon_inputs_grown_from") is not None
+                else ""
+            )
+            + ")"
         )
     else:
         config = ValueConfig(**run)
