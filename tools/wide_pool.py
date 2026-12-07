@@ -223,6 +223,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:  # noqa: C901, PLR0912, PLR0915
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.near_dup < 0:
+        ap.error("--near-dup must be >= 0")
     if args.holdout_fraction > 0 and not args.holdout_out:
         ap.error("--holdout-fraction needs --holdout-out")
     if not 0.0 <= args.perturb_rate <= 1.0:

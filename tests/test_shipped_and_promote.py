@@ -524,3 +524,50 @@ def test_the_checkpoint_reader_runs_no_code_from_the_file(tmp_path: Path) -> Non
     info = inspect_checkpoint(path)
     assert info.kind == "vpq" and info.regulation == MD
     assert not marker.exists()
+
+
+def test_ckptinfo_rejects_corrupt_zip_cyclic_dict_and_mixed_keys(tmp_path: Path) -> None:
+    """SF1: malformed zips, cyclic dicts and mixed-type keys all raise CheckpointError."""
+    import pickle
+    import zipfile
+
+    from pokeuraou.ckptinfo import CheckpointError, inspect_checkpoint
+
+    # Corrupt zip payload (valid central directory, corrupted deflate stream).
+    bad_zip = tmp_path / "corrupt.pt"
+    with zipfile.ZipFile(bad_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("m/data.pkl", b"hello world " * 100)
+    raw = bytearray(bad_zip.read_bytes())
+    raw[40:60] = b"\xff" * 20
+    bad_zip.write_bytes(bytes(raw))
+    with pytest.raises(CheckpointError):
+        inspect_checkpoint(bad_zip)
+
+    # Cyclic config dict must not hit RecursionError.
+    cyclic_cfg: dict[str, object] = {}
+    cyclic_cfg["self"] = cyclic_cfg
+    cyc = tmp_path / "cyclic.pt"
+    with zipfile.ZipFile(cyc, "w") as archive:
+        archive.writestr("m/data.pkl", pickle.dumps({
+            "kind": "vpq", "regulation": MD, "vocab_fingerprint": "v1", "config": cyclic_cfg,
+        }))
+    with pytest.raises(CheckpointError, match="cyclic|deep"):
+        inspect_checkpoint(cyc)
+
+    # Mixed-type top-level keys on an unknown checkpoint must not crash sorted(blob).
+    mixed = tmp_path / "mixed.pt"
+    with zipfile.ZipFile(mixed, "w") as archive:
+        archive.writestr("m/data.pkl", pickle.dumps({1: "a", "b": 2}))
+    with pytest.raises(CheckpointError):
+        inspect_checkpoint(mixed)
+
+
+def test_promote_refuses_default_regulation_override_even_without_flag(promote) -> None:  # noqa: ANN001
+    """SF2: omitting --regulation still refuses when regulations[<default>] exists."""
+    import copy
+
+    reg = copy.deepcopy(shipped.load_shipped())
+    default_fmt = reg["regulation"]
+    reg.setdefault("regulations", {})[default_fmt] = {"value": ["data/models/override.pt"]}
+    with pytest.raises(promote.Refused, match="ambiguous"):
+        promote.target_scope(reg, None)

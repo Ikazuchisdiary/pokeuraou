@@ -17,9 +17,14 @@ from __future__ import annotations
 import io
 import pickle
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+#: Cap on uncompressed `data.pkl` size read from a zip checkpoint (zip-bomb guard).
+MAX_PICKLE_BYTES = 64 * 1024 * 1024
+_MAX_PLAIN_DEPTH = 64
 
 
 class CheckpointError(ValueError):
@@ -70,11 +75,25 @@ def read_skeleton(path: str | Path) -> dict[str, Any]:
         raise CheckpointError(f"no such file: {path}")
     if not zipfile.is_zipfile(path):
         raise CheckpointError(f"{path}: not a torch zip checkpoint")
-    with zipfile.ZipFile(path) as archive:
-        names = [n for n in archive.namelist() if n.endswith("/data.pkl") or n == "data.pkl"]
-        if not names:
-            raise CheckpointError(f"{path}: no data.pkl in the archive")
-        raw = archive.read(sorted(names, key=len)[0])
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = [n for n in archive.namelist() if n.endswith("/data.pkl") or n == "data.pkl"]
+            if not names:
+                raise CheckpointError(f"{path}: no data.pkl in the archive")
+            target = sorted(names, key=len)[0]
+            info = archive.getinfo(target)
+            if info.file_size > MAX_PICKLE_BYTES:
+                raise CheckpointError(
+                    f"{path}: {target} exceeds {MAX_PICKLE_BYTES} bytes ({info.file_size})"
+                )
+            with archive.open(target) as stream:
+                raw = stream.read(MAX_PICKLE_BYTES + 1)
+            if len(raw) > MAX_PICKLE_BYTES:
+                raise CheckpointError(f"{path}: {target} exceeds {MAX_PICKLE_BYTES} bytes")
+    except CheckpointError:
+        raise
+    except (zipfile.BadZipFile, OSError, EOFError, ValueError, RuntimeError, zlib.error) as error:
+        raise CheckpointError(f"{path}: unreadable zip checkpoint ({error!r})") from error
     try:
         blob = _SkeletonUnpickler(io.BytesIO(raw)).load()
     except Exception as error:  # noqa: BLE001 -- any malformed pickle is "not a checkpoint"
@@ -94,11 +113,37 @@ class CheckpointInfo:
     config: dict[str, Any] = field(default_factory=dict)
 
 
-def _plain(value: Any) -> Any:  # noqa: ANN401
+def _plain(value: Any, *, seen: set[int] | None = None, depth: int = 0) -> Any:  # noqa: ANN401
+    if depth > _MAX_PLAIN_DEPTH:
+        raise CheckpointError("checkpoint config is nested too deeply")
     if isinstance(value, dict):
-        return {str(k): _plain(v) for k, v in value.items() if not isinstance(v, _Stub)}
+        obj_id = id(value)
+        seen = set() if seen is None else seen
+        if obj_id in seen:
+            raise CheckpointError("checkpoint config contains a cyclic reference")
+        seen.add(obj_id)
+        try:
+            return {
+                str(k): _plain(v, seen=seen, depth=depth + 1)
+                for k, v in value.items()
+                if not isinstance(v, _Stub)
+            }
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, (list, tuple)):
-        return [_plain(v) for v in value if not isinstance(v, _Stub)]
+        obj_id = id(value)
+        seen = set() if seen is None else seen
+        if obj_id in seen:
+            raise CheckpointError("checkpoint config contains a cyclic reference")
+        seen.add(obj_id)
+        try:
+            return [
+                _plain(v, seen=seen, depth=depth + 1)
+                for v in value
+                if not isinstance(v, _Stub)
+            ]
+        finally:
+            seen.discard(obj_id)
     return value
 
 
@@ -119,7 +164,8 @@ def inspect_checkpoint(path: str | Path) -> CheckpointInfo:
     blob = read_skeleton(path)
     kind = checkpoint_kind(blob)
     if kind is None:
-        raise CheckpointError(f"{path}: not a value, q or vpq checkpoint (keys {sorted(blob)[:12]})")
+        keys = sorted(map(str, blob))[:12]
+        raise CheckpointError(f"{path}: not a value, q or vpq checkpoint (keys {keys})")
     config: dict[str, Any] = {}
     for key in ("config", "value_config", "widths", "active_feature"):
         if key in blob:

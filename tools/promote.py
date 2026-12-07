@@ -185,11 +185,12 @@ def target_scope(registry: dict[str, Any], regulation: str | None) -> tuple[str,
     """``(format id, regulations key or None for the top level)``."""
     default = str(registry["regulation"])
     if regulation is None:
-        return default, None
-    try:
-        fmt = shipped.resolve_format_id(regulation, registry)
-    except ValueError as error:
-        raise Refused(str(error)) from error
+        fmt = default
+    else:
+        try:
+            fmt = shipped.resolve_format_id(regulation, registry)
+        except ValueError as error:
+            raise Refused(str(error)) from error
     if fmt == default:
         if fmt in (registry.get("regulations") or {}):
             raise Refused(f"{fmt} is the registry's default and also has an override entry; "
