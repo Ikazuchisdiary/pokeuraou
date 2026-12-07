@@ -850,6 +850,73 @@ def narrow_spreads(
     return out, notes, lines
 
 
+def cts_observations(
+    reg: Regulation, board: Board, built_for: Callable[[int], Built],
+) -> dict[str, list[Any]]:
+    """The board's events as Phase B-2A's speed and damage observations, per opposing species.
+
+    The same events `narrow_spreads` reads (who moved first between the person's Pokemon and
+    the opponent's, and the exact damage the person's Pokemon took), in the position of the
+    turn before, for `cts_belief.build_species_belief`'s ``evidence``: the Rust engine scores
+    them per (item, ability, nature, SP archetype). A Pokemon whose item is gone is scored
+    holding nothing."""
+    from .cts_likelihood import DamageObservation, SpeedObservation
+
+    out: dict[str, list[Any]] = {}
+    for t in range(1, len(board.turns)):
+        events = board.turns[t]["events"]
+        if not (events["order"] or events["damage"]):
+            continue
+        built = built_for(t - 1)
+        pos = built.position
+        pos_json = pos.to_json()
+        prev = board.turns[t - 1]["theirs"]
+
+        def override(sid: str, prev: dict[str, Any] = prev) -> tuple[bool, str | None]:
+            return (True, None) if (prev.get(sid) or {}).get("itemGone") else (False, None)
+
+        for raw in events["order"]:
+            if {raw["first"][:2], raw["second"][:2]} != {"m:", "t:"}:
+                continue
+            mine_ref = raw["first"] if raw["first"][:2] == "m:" else raw["second"]
+            their_ref = raw["first"] if raw["first"][:2] == "t:" else raw["second"]
+            sid = their_ref[2:]
+            if sid not in built.opp_slots or int(mine_ref[2:]) not in built.mine_slots:
+                continue
+            their_slot = _slot(pos, 1, built.opp_slots[sid])
+            mine_slot = _slot(pos, 0, built.mine_slots[int(mine_ref[2:])])
+            if their_slot is None or mine_slot is None:
+                continue
+            mine_first = raw["first"] == mine_ref
+            out.setdefault(sid, []).append(SpeedObservation(
+                turn=t - 1, species=sid, unknown=(1, built.opp_slots[sid]),
+                first=(0, mine_slot) if mine_first else (1, their_slot),
+                second=(1, their_slot) if mine_first else (0, mine_slot),
+                first_move=to_id(raw.get("firstMove") or "") or None,
+                second_move=to_id(raw.get("secondMove") or "") or None,
+                position=pos_json, item_override=override(sid),
+                label=f"turn {t}: {sid} {'after' if mine_first else 'before'} {mine_ref}",
+            ))
+        for raw in events["damage"]:
+            sid, move, idx = raw["attacker"], raw["move"], raw["target"]
+            if sid not in built.opp_slots or idx not in built.mine_slots or move not in reg.moves:
+                continue
+            their_slot = _slot(pos, 1, built.opp_slots[sid])
+            mine_slot = _slot(pos, 0, built.mine_slots[idx])
+            if their_slot is None or mine_slot is None:
+                continue
+            before = pos.sides[0].pokemon[built.mine_slots[idx]].hp
+            out.setdefault(sid, []).append(DamageObservation(
+                turn=t - 1, species=sid, unknown=(1, built.opp_slots[sid]),
+                attacker=(1, their_slot), defender=(0, mine_slot), move=move, position=pos_json,
+                spread=_spread_hit(reg, pos, mine_slot, move), crit=bool(raw["crit"]),
+                dealt=int(raw["amount"]), hp_before=int(before),
+                ko=board.turns[t]["mine"][str(idx)]["hp"] == 0, item_override=override(sid),
+                label=f"turn {t}: {sid}'s {move} took {raw['amount']} HP",
+            ))
+    return out
+
+
 # ----------------------------------------------------------------------------- deriving
 
 

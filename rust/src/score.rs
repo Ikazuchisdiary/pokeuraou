@@ -108,7 +108,7 @@ fn expected_fraction(
 /// What is missing is only what a turn in progress knows -- whether the target has already
 /// been hurt, whether it damaged the attacker first -- and those are false for a scorer
 /// looking at a position before anyone has moved.
-fn move_context(pos: &Position, side: usize, slot: usize) -> MoveContext {
+pub(crate) fn move_context(pos: &Position, side: usize, slot: usize) -> MoveContext {
     let mon = pos.mon_at(side, slot);
     MoveContext {
         weather: pos.field.weather,

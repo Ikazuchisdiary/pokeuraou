@@ -677,3 +677,30 @@ def test_a_lead_with_a_different_dex_base_is_the_lead_the_belief_names(world) ->
     assert game.leads[1] <= bodies
     # The comparison can fail: the old base-species form is in no body.
     assert not frozenset({"floette", "meowstic"}) <= bodies
+
+
+def test_the_board_events_become_engine_scored_observations(world) -> None:  # noqa: ANN001
+    """Phase B-2A: the same order the spread grid reads, scored per joint set by the engine.
+
+    Tyranitar moved before a Jolly 32-Speed Garchomp (169). With the neutral 32-Speed spread
+    Tyranitar is 113, so only a Choice Scarf (169, a tie: 0.5) explains it."""
+    from pokeuraou import cts_belief
+
+    reg = world.reg
+    board = _two_turns(world, mine_active=(0, 1))
+    board.turns[1]["events"]["order"].append(
+        {"first": "t:tyranitar", "second": "m:0", "firstMove": "rockslide", "secondMove": "earthquake"})
+    sets = {s: o.set for s, o in world.base.items()}
+
+    def built_for(t: int) -> rp.Built:
+        return rp.build_position(reg, board, board.turns[t], sets,
+                                 prev=board.turns[t - 1] if t > 0 else None)
+
+    seen = rp.cts_observations(reg, board, built_for)
+    assert list(seen) == ["tyranitar"] and [o.kind for o in seen["tyranitar"]] == ["speed"]
+    before = cts_belief.build_species_belief(reg, world.prior, "tyranitar", OPP)
+    after = cts_belief.build_species_belief(reg, world.prior, "tyranitar", OPP, evidence=seen["tyranitar"])
+    p_before = {r["id"]: r["prob"] for r in before.item_probs}.get("choicescarf", 0.0)
+    p_after = {r["id"]: r["prob"] for r in after.item_probs}["choicescarf"]
+    assert after.evidence[0]["likelihood"] == [0.0, 0.5]
+    assert p_after > 0.8 > p_before

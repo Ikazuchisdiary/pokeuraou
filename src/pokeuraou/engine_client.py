@@ -989,6 +989,11 @@ class RustNode:
         the replacement fills it replaces were (`rust.replacements`)."""
         return self._exchange(request)
 
+    def cts_likelihood(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Phase B-2A: each candidate set's probability of a seen order or hit
+        (`ctsLikelihood`, `rust/src/ctslike.rs`), in one crossing."""
+        return self._exchange(request)
+
     def selection_solve(self, request: dict[str, Any]) -> dict[str, Any]:
         """IKA-463: a selection game (`selectionSolve`) in one crossing: the matrices filled and
         scored on the inference server, and the Bayesian game solved."""

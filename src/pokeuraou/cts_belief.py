@@ -11,6 +11,12 @@ The per-species read is `SetBelief.posterior` (overlap-weighted, species-smoothe
 factorised marginal component), so an opponent whose set no field team played still gets a
 set carrying everything seen. Observations exclude only what the rules guarantee: a status
 move rules out Assault Vest, two different moves in one stay rule out the Choice items.
+
+Phase B-2A adds soft evidence: who moved first and how much a hit took off
+(`cts_likelihood`), scored per (item, ability, nature, SP archetype) by the Rust engine and
+folded in with a likelihood floor (`rankedentry.joint_posterior`), so the sets, the item and
+spread reads and the worlds built from them all carry it. `cts_belief_summary` is the
+JSON the screen and the kifu read.
 """
 
 from __future__ import annotations
@@ -22,16 +28,20 @@ from typing import Any
 
 import numpy as np
 
+from .cts_likelihood import evidence_json
 from .equilibrium import BayesianEquilibrium, solve_bayesian
 from .position import MoveSlot, Position
 from .priors import SampledSet
 from .rankedentry import (
     Candidate,
     FieldPrior,
+    JointPosterior,
     Observation,
     RankedError,
     Smoothing,
     UnknownSpecies,
+    joint_candidates,
+    joint_posterior,
     neutral_spread,
 )
 from .regulation import STAT_IDS, Regulation, to_id
@@ -455,6 +465,13 @@ class SpeciesCtsBelief:
     #: stay: the Choice items; and any named outright).
     excluded_items: list[str] = field(default_factory=list)
     excluded_abilities: list[str] = field(default_factory=list)
+    #: Phase B-2A: SP archetype labels' probability over every set, the heaviest joint
+    #: (item, ability, nature, archetype) reads, and each speed / damage observation applied
+    #: (`cts_likelihood.evidence_json`) or skipped as ambiguous.
+    sp_probs: list[dict[str, Any]] = field(default_factory=list)
+    joint: list[dict[str, Any]] = field(default_factory=list)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    evidence_skipped: list[dict[str, Any]] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -490,6 +507,10 @@ class SpeciesCtsBelief:
             "moveProbs": self.move_probs,
             "itemProbs": self.item_probs,
             "abilityProbs": self.ability_probs,
+            "spProbs": list(self.sp_probs),
+            "joint": list(self.joint),
+            "evidence": list(self.evidence),
+            "evidenceSkipped": list(self.evidence_skipped),
         }
 
 
@@ -618,13 +639,22 @@ def build_species_belief(
     fallback_sheet_mon: dict[str, Any] | None = None,
     max_candidates: int = 4,
     smoothing: Smoothing | None = None,
+    evidence: Sequence[Any] | None = None,
+    evidence_skipped: Sequence[dict[str, Any]] = (),
+    node: Any = None,  # noqa: ANN401
 ) -> SpeciesCtsBelief:
     """Build posterior CTS belief and top-K candidate sets for one opponent species.
 
     The candidates are `SetBelief.posterior`'s sets (``smoothing`` overrides the prior's):
     field sets consistent with what was seen and, at a small share, sets built from the
     species' marginals that carry every observation; their probabilities and ``other_prob``
-    sum to 1."""
+    sum to 1.
+
+    ``evidence`` (`cts_likelihood.SpeedObservation` / `DamageObservation`) reweights those
+    sets by the Rust engine's likelihoods over (item, ability, nature, SP archetype)
+    (`rankedentry.joint_posterior`); each candidate's ``spreads`` then carry the posterior
+    archetype weights and its ``sp`` the heaviest archetype. ``node`` is the Rust node to
+    ask (default `engine_client.require_node`)."""
     base_sid = _base_species(reg, to_id(species_id))
     obs_d = obs_dict or {}
     obs_moves = [to_id(str(m)) for m in (obs_d.get("moves") or []) if to_id(str(m)) in reg.moves]
@@ -666,6 +696,8 @@ def build_species_belief(
     consistent_count = 0
     ranked: list[tuple[Candidate, float, str]] = []
     posterior = None
+    joint: JointPosterior | None = None
+    scored = None
 
     if prior is not None and base_sid in prior.entries:
         try:
@@ -673,6 +705,11 @@ def build_species_belief(
             overlap_tier = sb.overlap
             prior_count = len(sb.field)
             posterior = sb.observe(obs_obj).posterior()
+            if evidence and posterior.sets:
+                joint, scored = _apply_evidence(
+                    reg, prior, base_sid, posterior, evidence, obs_ability, node
+                )
+                posterior = joint.posterior
             consistent_count = posterior.consistent
             ranked = _cluster_sets(posterior.sets)
             if posterior.sets and posterior.field_mass <= 0.0:
@@ -693,14 +730,26 @@ def build_species_belief(
                 reg, prior, base_sid, cand, obs_moves, obs_ability, obs_item, obs_mega, mega_form,
                 ruled_out_items=cand_ruled_out,
             )
-            spreads = (
-                [
-                    {"label": a.label, "sp": dict(a.sp), "weight": round(a.weight, 4), "count": a.count}
-                    for a in prior.spread_archetypes(base_sid, sampled.nature)
+            key = (cand.item, cand.ability, cand.nature)
+            if joint is not None and key in joint.spreads:
+                rows = joint.spreads[key]
+                spreads = [
+                    {"label": jc.label, "sp": dict(zip(STAT_IDS, jc.sp, strict=True)),
+                     "weight": round(w, 4), "count": jc.count, "prior": round(jc.prior, 4)}
+                    for jc, w in rows
                 ]
-                if prior is not None
-                else []
-            )
+                best = joint.best_spread(key)
+                if best is not None and _evidence_applied(joint):
+                    sampled = replace(sampled, sp=dict(zip(STAT_IDS, best.sp, strict=True)))
+            else:
+                spreads = (
+                    [
+                        {"label": a.label, "sp": dict(a.sp), "weight": round(a.weight, 4), "count": a.count}
+                        for a in prior.spread_archetypes(base_sid, sampled.nature)
+                    ]
+                    if prior is not None
+                    else []
+                )
             candidates.append(
                 CtsCandidateSet(
                     index=idx,
@@ -847,7 +896,51 @@ def build_species_belief(
         notes=notes,
         excluded_items=ruled_out_items,
         excluded_abilities=sorted(obs_obj.excluded_abilities),
+        sp_probs=(
+            [{"label": k, "prob": round(v, 4)} for k, v in joint.sp_probs().items()]
+            if joint is not None else []
+        ),
+        joint=_joint_json(joint) if joint is not None else [],
+        evidence=(
+            evidence_json(list(evidence), scored, joint.ranges if joint is not None else ())
+            if evidence else []
+        ),
+        evidence_skipped=list(evidence_skipped),
     )
+
+
+def _apply_evidence(
+    reg: Regulation,
+    prior: FieldPrior,
+    base_sid: str,
+    posterior: Any,  # noqa: ANN401
+    evidence: Sequence[Any],
+    obs_ability: str | None,
+    node: Any,  # noqa: ANN401
+) -> tuple[JointPosterior, Any]:
+    """The posterior reweighted by the speed / damage evidence, and the raw scores."""
+    from .cts_likelihood import score
+
+    fallback = obs_ability or prior._ability_mode(base_sid) or (  # noqa: SLF001
+        to_id(reg.species[base_sid].abilities[0]) if reg.species[base_sid].abilities else None
+    )
+    cands = joint_candidates(
+        posterior, lambda nature: prior.spread_archetypes(base_sid, nature or None), fallback
+    )
+    scored = score(reg, list(evidence), cands, node)
+    return joint_posterior(posterior, cands, scored.raw, scored.eps, scored.noise), scored
+
+
+def _evidence_applied(joint: JointPosterior) -> bool:
+    return any(r is not None and r[1] - r[0] > 1e-9 for r in joint.ranges)
+
+
+def _joint_json(joint: JointPosterior, top: int = 8) -> list[dict[str, Any]]:
+    return [
+        {"item": c.item, "ability": c.ability, "nature": c.nature, "spLabel": c.label,
+         "sp": dict(zip(STAT_IDS, c.sp, strict=True)), "prob": round(p, 4)}
+        for c, p in joint.joint[:top]
+    ]
 
 
 def build_match_cts_belief(
@@ -856,12 +949,15 @@ def build_match_cts_belief(
     dec_idx: int,
     *,
     prior: FieldPrior | None = None,
+    evidence: bool = True,
+    node: Any = None,  # noqa: ANN401
 ) -> dict[str, SpeciesCtsBelief]:
     """Build per-species CTS belief for all 6 opponent species at turn ``dec_idx``.
 
     Only what was seen before the turn is used. The opponent's sheet in the record is
     built from the whole match, so the parts of it seen only later are cut out
-    (`_sheet_as_of`) before it stands in for a species the tournament data lacks."""
+    (`_sheet_as_of`) before it stands in for a species the tournament data lacks.
+    ``evidence`` reads the earlier turns' orders and hits (`cts_likelihood`) into the sets."""
     missing: str | None = None
     if prior is not None:
         fp: FieldPrior | None = prior
@@ -870,6 +966,12 @@ def build_match_cts_belief(
     foe_six = [to_id(s) for s in (match.get("foeSix") or [])]
     obs_map = extract_turn_observations(match, reg, dec_idx)
     obs_end = _match_observations(match, reg)
+    seen_ev: dict[str, list[Any]] = {}
+    skipped_ev: list[dict[str, Any]] = []
+    if evidence:
+        from .cts_likelihood import extract_match_evidence
+
+        seen_ev, skipped_ev = extract_match_evidence(match, reg, dec_idx)
     overrides = match.get("ctsOverrides") or {}
     sheet_by_sp = {
         _base_species(reg, to_id(str(m.get("species") or ""))): m
@@ -893,6 +995,9 @@ def build_match_cts_belief(
                 if sheet_mon is not None
                 else None
             ),
+            evidence=seen_ev.get(sid),
+            evidence_skipped=[s for s in skipped_ev if s["species"] == sid],
+            node=node,
         )
         if missing:
             out[sid].notes.append(missing)
@@ -1521,6 +1626,7 @@ def apply_cts_override_to_match(
     if not decs:
         last_beliefs = build_match_cts_belief(match, reg, 0)
     match["ctsBelief"] = {k: v.to_json() for k, v in last_beliefs.items()}
+    match["ctsBeliefSummary"] = cts_belief_summary(last_beliefs)
 
     # The latest belief's primary sets go beside the record's sheet, never over it:
     # `teamSheets[1]` stays what the record was built with, so a later turn's belief cannot
@@ -1539,6 +1645,56 @@ def apply_cts_override_to_match(
     return match
 
 
+def cts_belief_summary(
+    beliefs: dict[str, SpeciesCtsBelief],
+    worlds: Sequence[CtsWorld] = (),
+) -> dict[str, Any]:
+    """The ``ctsBelief`` summary the screen and the ``pokeuraou-match-v2`` record read.
+
+    Per species: the item, ability and move reads, the SP archetype read, what the rules
+    ruled out, the heaviest joint reads and the speed / damage evidence (applied and
+    skipped); then the worlds' labels and weights. Plain JSON, keys in a fixed order."""
+    species: dict[str, Any] = {}
+    for sid in sorted(beliefs):
+        b = beliefs[sid]
+        applied = [e for e in b.evidence if e.get("applied")]
+        species[sid] = {
+            "items": list(b.item_probs),
+            "abilities": list(b.ability_probs),
+            "moves": list(b.move_probs),
+            "spArchetypes": list(b.sp_probs),
+            "ruledOutItems": list(b.excluded_items),
+            "ruledOutAbilities": list(b.excluded_abilities),
+            "joint": list(b.joint),
+            "evidence": {
+                "speed": sum(1 for e in applied if e["kind"] == "speed"),
+                "damage": sum(1 for e in applied if e["kind"] == "damage"),
+                "skipped": len(b.evidence_skipped) + len(b.evidence) - len(applied),
+                "items": list(b.evidence),
+                "skippedItems": list(b.evidence_skipped),
+            },
+        }
+    return {
+        "schema": "pokeuraou-cts-belief-v1",
+        "species": species,
+        "worlds": [
+            {
+                "label": w.label,
+                "weight": round(float(w.weight), 4),
+                "tags": list(w.diff_tags),
+                "sets": {
+                    _base_species(w.foe_roster.reg, s.species): {
+                        "item": s.item, "ability": s.ability, "nature": s.nature,
+                        "sp": dict(s.sp), "moves": list(s.moves),
+                    }
+                    for s in w.foe_roster.sets
+                },
+            }
+            for w in worlds
+        ],
+    }
+
+
 __all__ = [
     "CtsCandidateSet",
     "CtsWorld",
@@ -1549,6 +1705,7 @@ __all__ = [
     "build_match_cts_belief",
     "build_species_belief",
     "combine_world_results",
+    "cts_belief_summary",
     "extract_turn_observations",
     "get_field_prior",
     "load_field_prior",

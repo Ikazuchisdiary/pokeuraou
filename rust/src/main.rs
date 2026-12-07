@@ -25,6 +25,7 @@ mod beliefplan;
 mod bind;
 #[cfg(feature = "count-allocations")]
 mod counting_alloc;
+mod ctslike;
 mod deepen;
 #[cfg(feature = "count-resolves")]
 mod dupcount;

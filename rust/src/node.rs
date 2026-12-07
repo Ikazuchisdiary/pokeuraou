@@ -765,6 +765,8 @@ fn answer<R: BufRead, W: Write>(
         }
         Ok(value) if value["kind"].as_str() == Some("resolve") => resolve_one(reg, &value),
         Ok(value) if value["kind"].as_str() == Some("score") => score_pool(reg, &value),
+        // Phase B-2A: how well each candidate set of a hidden Pokemon explains a seen order or hit.
+        Ok(value) if value["kind"].as_str() == Some("ctsLikelihood") => crate::ctslike::cts_likelihood(reg, &value),
         Ok(value)
             if value["kind"].as_str() == Some("qfeatures")
                 && value.get("binary").and_then(Value::as_bool) == Some(true) =>

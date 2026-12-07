@@ -1052,6 +1052,169 @@ class FieldPrior:
         return out, problems
 
 
+# ----------------------------------------------------------------------------- joint item x spread
+
+
+#: Likelihood floors (Phase B-2A): an observation's probability ``p`` under a candidate is
+#: read as ``eps * u + (1 - eps) * p``, a mixture with an observation the model cannot
+#: explain (an unmodelled effect, a misread bar): ``eps`` of observations are taken to be such
+#: noise, and ``u`` is the chance of the outcome under it (uniform over the outcomes the
+#: observation could have had). No single observation zeroes a candidate.
+SPEED_EPS = 0.01
+DAMAGE_EPS = 0.02
+
+#: (item, ability, nature): what a speed or damage observation can tell sets apart by.
+SetKey = tuple[str | None, str | None, str]
+
+
+@dataclass(frozen=True, slots=True)
+class JointCandidate:
+    """One (item, ability, nature, SP archetype) the observations are scored against.
+
+    ``ability`` is the set's (None for a field record that kept only the Mega's ability);
+    ``eval_ability`` is the one the engine is given for it. ``prior`` is the archetype's
+    weight within its (item, ability, nature)."""
+
+    item: str | None
+    ability: str | None
+    nature: str
+    sp: tuple[int, ...]
+    label: str
+    prior: float
+    eval_ability: str | None = None
+    #: Pool spreads behind the archetype (`SpreadArchetype.count`).
+    count: int = 0
+
+    @property
+    def set_key(self) -> SetKey:
+        return (self.item, self.ability, self.nature)
+
+    def request(self) -> dict[str, Any]:
+        """The candidate as `ctsLikelihood` reads it."""
+        return {"item": self.item, "ability": self.eval_ability or self.ability or "",
+                "nature": self.nature or "Serious", "sp": list(self.sp)}
+
+
+@dataclass(frozen=True, slots=True)
+class JointPosterior:
+    """`SetPosterior` reweighted by speed and damage likelihoods, with the spread read.
+
+    ``posterior`` holds the same sets, each scaled by its (item, ability, nature)'s
+    likelihood marginalised over SP archetypes and renormalised. ``spreads`` gives, per
+    (item, ability, nature), every archetype with its posterior weight within the key;
+    ``joint`` every (candidate, probability) over all sets, heaviest first."""
+
+    species: str
+    posterior: SetPosterior
+    spreads: dict[SetKey, tuple[tuple[JointCandidate, float], ...]]
+    joint: tuple[tuple[JointCandidate, float], ...]
+    #: Per observation: (lowest, highest) raw probability over the candidates it was read for,
+    #: or None when no candidate could read it.
+    ranges: tuple[tuple[float, float] | None, ...] = ()
+
+    def sp_probs(self) -> dict[str, float]:
+        """The archetype labels' posterior probability over every set."""
+        out: dict[str, float] = {}
+        for cand, prob in self.joint:
+            out[cand.label] = out.get(cand.label, 0.0) + prob
+        return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    def best_spread(self, key: SetKey) -> JointCandidate | None:
+        found = self.spreads.get(key)
+        return max(found, key=lambda kv: (kv[1], kv[0].prior))[0] if found else None
+
+
+def joint_candidates(
+    posterior: SetPosterior,
+    archetypes_for: Callable[[str], Sequence[SpreadArchetype]],
+    ability_fallback: str | None = None,
+) -> list[JointCandidate]:
+    """Every (item, ability, nature) of ``posterior``'s sets crossed with its nature's SP
+    archetypes, each key once (moves do not change a Speed or a damage roll)."""
+    out: list[JointCandidate] = []
+    seen: set[SetKey] = set()
+    for one in posterior.sets:
+        c = one.candidate
+        key = (c.item, c.ability, c.nature)
+        if key in seen:
+            continue
+        seen.add(key)
+        for arch in archetypes_for(c.nature):
+            out.append(JointCandidate(
+                c.item, c.ability, c.nature, tuple(int(arch.sp.get(s, 0)) for s in STAT_IDS),
+                arch.label, float(arch.weight), eval_ability=c.ability or ability_fallback,
+                count=int(arch.count),
+            ))
+    return out
+
+
+def joint_posterior(
+    posterior: SetPosterior,
+    candidates: Sequence[JointCandidate],
+    raw: np.ndarray,
+    eps: Sequence[float],
+    noise: Sequence[float] | None = None,
+) -> JointPosterior:
+    """``posterior`` updated by the observations' raw probabilities.
+
+    ``raw`` is ``(observations, candidates)``; NaN where an observation could not be read for
+    a candidate (it then says nothing of it). Each observation's probability is mixed with
+    noise, ``eps * u + (1 - eps) * p`` (``u`` from ``noise``, 1 when not given), the mixed
+    values multiply across observations, the archetypes of one (item, ability, nature) are
+    summed under their prior weights, and each set's probability is scaled by its key's sum
+    and renormalised."""
+    n = len(candidates)
+    raw = np.asarray(raw, dtype=np.float64).reshape(-1, n) if n else np.zeros((0, 0))
+    floors = np.asarray(list(eps), dtype=np.float64).reshape(-1, 1)
+    if raw.shape[0] != floors.shape[0]:
+        raise ValueError(f"{raw.shape[0]} observations but {floors.shape[0]} floors")
+    noise_u = (np.ones_like(floors) if noise is None
+               else np.asarray(list(noise), dtype=np.float64).reshape(-1, 1))
+    ranges: list[tuple[float, float] | None] = []
+    for row in raw:
+        ok = row[~np.isnan(row)]
+        ranges.append((float(ok.min()), float(ok.max())) if ok.size else None)
+    floored = np.where(np.isnan(raw), 1.0,
+                       floors * noise_u + (1.0 - floors) * np.clip(raw, 0.0, 1.0))
+    log_like = np.log(floored).sum(axis=0) if raw.shape[0] else np.zeros(n)
+    log_like -= log_like.max(initial=0.0) if n else 0.0
+    like = np.exp(log_like)
+
+    by_key: dict[SetKey, list[int]] = {}
+    for i, cand in enumerate(candidates):
+        by_key.setdefault(cand.set_key, []).append(i)
+    key_like: dict[SetKey, float] = {}
+    spreads: dict[SetKey, tuple[tuple[JointCandidate, float], ...]] = {}
+    for key, idx in by_key.items():
+        weights = np.array([candidates[i].prior for i in idx]) * like[idx]
+        total = float(weights.sum())
+        key_like[key] = total
+        share = weights / total if total > 0 else np.full(len(idx), 1.0 / len(idx))
+        spreads[key] = tuple(sorted(((candidates[i], float(s)) for i, s in zip(idx, share, strict=True)),
+                                    key=lambda kv: (-kv[1], kv[0].label)))
+    scaled = [(one, one.prob * key_like.get((one.candidate.item, one.candidate.ability,
+                                              one.candidate.nature), 1.0))
+              for one in posterior.sets]
+    total = sum(v for _o, v in scaled)
+    if total <= 0.0:
+        scaled = [(one, one.prob) for one in posterior.sets]
+        total = sum(v for _o, v in scaled) or 1.0
+    # Stable on ties: sets the evidence cannot tell apart keep the prior's order.
+    ranked = sorted(scaled, key=lambda kv: -kv[1])
+    sets = tuple(replace(one, prob=v / total) for one, v in ranked)
+    field_mass = sum(one.prob for one in sets if one.source == "field")
+    new_post = replace(posterior, sets=sets, field_mass=field_mass, marginal_mass=1.0 - field_mass)
+    key_prob: dict[SetKey, float] = {}
+    for one in sets:
+        k = (one.candidate.item, one.candidate.ability, one.candidate.nature)
+        key_prob[k] = key_prob.get(k, 0.0) + one.prob
+    joint = sorted(
+        ((cand, key_prob.get(key, 0.0) * share) for key, rows in spreads.items() for cand, share in rows),
+        key=lambda kv: (-kv[1], str(kv[0].item), str(kv[0].ability), kv[0].nature, kv[0].label),
+    )
+    return JointPosterior(posterior.species, new_post, spreads, tuple(joint), tuple(ranges))
+
+
 def blank_set(reg: Regulation, species_id: str) -> OpponentSet:
     """A species the field does not show: its first ability, no item, neutral spread, no moves.
 
