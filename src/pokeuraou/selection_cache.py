@@ -1,20 +1,26 @@
-"""Cached selection equilibria, one per opponent team sheet.
+"""Solved selection games, kept per pair of team sheets and drawn from on both seats.
 
-Self-play used to pick four of six uniformly on both sides. That is a fine way to cover
-the state space and a bad way to model an opponent: the win rate across our own fifteen
-sets of four ranged 43.4%-87.3%, so a uniform draw spends most of its games in selections
-neither player would ever make. This module lets generation draw from the *solved* 6->4
-equilibrium instead -- for both sides -- without paying the 12 seconds a solve costs per
-game, by solving once per opponent team and keying the answer on their team sheet.
+A `BookEntry` is one solved 90 x 90 selection game (ordered four of six on each side): the
+row strategy, the column strategy of each spread class, both EV-loss vectors and the value.
+M-C plays two pool teams against each other, so the entry is keyed on the *pair* of sheets
+(`poolplay.SolvedSelections`, IKA-81) and either seating reads one solve -- the other chair
+is the same entry transposed (`poolplay.transposed`; the row and column strategies swap, the
+value becomes one minus it). `row_strategy` / `col_strategy` name the two chairs without the
+"our / their" of the M-B book.
 
-Solving per game would cost 7,000 x 12s ~ 23 hours. There are 394 distinct teams in the
-field, so solving per team costs 394 x 12s ~ 80 minutes, once.
+**Keys.** The store the Rust workers share names a pair by pool index
+(``selection-solved/<lo>-<hi>.json``, `rust/src/selection.rs`) and checks the pool's sha256 in
+its tag, so any change to a pool voids every pair. `team_content_hash` and `pair_cache_key`
+key a pair on the two sheets' contents and the leaf instead: the unordered pair of 16-hex
+hashes plus a flag that says whether the caller's seating is the transposed one. Adding,
+reordering or perturbing other teams leaves an unchanged pair's key unchanged; changing a
+team's item, move, ability, nature or SP changes only the keys of the pairs it is in.
 
 Four ways a cache like this leaks the opponent's private choice back into ours -- the
 後出しジャンケン the whole design has to avoid -- and what stops each:
 
-1. **The key is their six, never their four.** :func:`key_for_team` reads the team sheet,
-   which is public before selection. Keying on the four they brought would make every
+1. **The key is their six, never their four.** The pair key reads the two team sheets,
+   which are public before selection. Keying on the four they brought would make every
    cached row a best response to a decision we are not allowed to have seen.
 
 2. **The two draws are independent.** :meth:`BookEntry.draw` takes our uniform *first*,
@@ -27,29 +33,39 @@ Four ways a cache like this leaks the opponent's private choice back into ours -
    and we do not. ``our_strategy`` is therefore a single vector, and the only per-class
    arrays here are the opponent's. Indexing ours by ``class_index`` would hand us their
    private information; the shape of the data makes that impossible to do by accident.
+   (M-C solves one class -- every spread is public -- so `col_strategy` is that class's.)
 
 4. **The bench still leaks in battle, and this does not fix it.** We select without seeing
    their four, but the search then reads their full bench from turn one, so the cells of
-   the selection game come from a value function that assumes in-battle omniscience. That
-   is a known, separate gap (the belief layer over their hidden two), and the numbers here
-   inherit it. Stated rather than quietly ignored.
+   the selection game come from a value function that assumes in-battle omniscience. The
+   belief over their hidden two (`BenchPrior`, `bench_weights`) prices it from this very
+   entry; the selection cells themselves still inherit the gap.
 
 And one reporting rule: generation draws from a *softened* mixture, not from the
 equilibrium, so the win rate it observes is not the equilibrium value. Two different
 quantities; :class:`BookEntry` keeps both the equilibrium and the mixture actually drawn
 from so a reader can never confuse them.
+
+History: this module began as the M-B book, one entry per opponent sheet against our one
+fixed team (394 field teams solved once, ~80 minutes, instead of ~7,000 x 12 s per
+generation). M-C has no own side (IKA-77), so the key became the pair.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .priors import SampledSet
+
+if TYPE_CHECKING:
+    from .teams import Roster
 
 #: Exploration defaults. `epsilon` is the share of games drawn from the softened
 #: distribution instead of the equilibrium; `temperature` shapes that share towards
@@ -106,6 +122,43 @@ def set_from_json(data: dict[str, Any]) -> SampledSet:
         sp=dict(data.get("sp", {})),
         moves=list(data["moves"]),
     )
+
+
+def team_content_hash(roster: Roster) -> str:
+    """16 hex digits of SHA-256 over what a selection solve reads from one team sheet.
+
+    The six sets in party order (a selection is a tuple of party indices, so a reordered six
+    is a different game), each as species, ability, item, nature, nonzero SP and moves, plus
+    the regulation's format and level. Not ``roster.id``, its name or its pool index: the
+    same sheet in another pool, or at another index, hashes the same. A `SampledSet` holds
+    no gender; a field it gains must be added here.
+    """
+    meta = roster.reg.meta
+    sets = []
+    for s in roster.sets:
+        data = set_to_json(s)
+        data["sp"] = {stat: int(v) for stat, v in data["sp"].items() if int(v) != 0}
+        sets.append(data)
+    sheet = {"format": meta.format_id, "level": meta.level, "sets": sets}
+    blob = json.dumps(sheet, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def pair_cache_key(team_a: Roster, team_b: Roster, leaf_tag: str) -> tuple[str, bool]:
+    """The content key of the pair's selection game, and whether ``team_a`` is its column.
+
+    ``(A, B)`` and ``(B, A)`` give the same key, ``"<lower hash>-<higher hash>"``; the flag is
+    True when ``team_a`` holds the higher hash, so a caller holding the entry solved with the
+    lower hash as the row reads it `poolplay.transposed`. ``leaf_tag`` names the leaf the
+    answer depends on; it is checked inside the stored file rather than spelled into the key,
+    so it may not be empty.
+    """
+    if not leaf_tag:
+        raise ValueError("a content key needs the leaf it was solved with (leaf_tag)")
+    ha, hb = team_content_hash(team_a), team_content_hash(team_b)
+    if ha <= hb:
+        return f"{ha}-{hb}", False
+    return f"{hb}-{ha}", True
 
 
 def explore_mixture(
@@ -218,6 +271,29 @@ class BookEntry:
     seconds: float = 0.0
     model: str = ""
     notes: tuple[str, ...] = field(default_factory=tuple)
+
+    # Chair names for symmetric (M-C) code: the row is the "our" side of the M-B book.
+    @property
+    def row_selections(self) -> tuple[tuple[int, ...], ...]:
+        return self.selections
+
+    @property
+    def col_selections(self) -> tuple[tuple[int, ...], ...]:
+        # Both sides bring four of six, so the two chairs index the same list.
+        return self.selections
+
+    @property
+    def row_strategy(self) -> np.ndarray:
+        return self.our_strategy
+
+    @property
+    def col_strategy(self) -> np.ndarray:
+        """The column strategy of a one-class game (M-C); several classes have no single one."""
+        if len(self.their_strategies) != 1:
+            raise ValueError(
+                f"{len(self.their_strategies)} spread classes: read their_strategies[k]"
+            )
+        return self.their_strategies[0]
 
     def our_mixture(
         self, *, epsilon: float = DEFAULT_EPSILON, temperature: float = DEFAULT_TEMPERATURE
@@ -499,7 +575,9 @@ __all__ = [
     "bench_weights",
     "entry_bench_weights",
     "explore_mixture",
+    "pair_cache_key",
     "perplexity",
     "set_from_json",
     "set_to_json",
+    "team_content_hash",
 ]

@@ -36,14 +36,25 @@ What is solved, exactly:
 Both seats' bench beliefs come from the same solve (IKA-128: `bench_prior` for both sides
 from the pair-keyed selection): seat ``s``'s belief about its opponent is the opponent's own
 drawn mixture, which is what `BenchPrior.of` returns for the other index.
+
+**Two stores.** ``store`` is the directory the Rust workers read and write themselves
+(`rust/src/selection.rs`, `rust/src/prep.rs`): ``<lo:03d>-<hi:03d>.json`` by pool index, its
+tag holding the pool's sha256, so it is valid for one pool only and its layout is fixed until
+the Rust side changes with it. ``content_store`` (opt-in, with ``leaf_tag``) keys the same
+solves on the two sheets' contents and the leaf (`selection_cache.pair_cache_key`), so a
+pool that adds, drops, reorders or perturbs teams finds every unchanged pair already solved.
+A pair found there is also written to the index store, which is how the Rust workers of the
+new pool see it (`SolvedSelections.seed_index_from_content` does that for a whole pool before
+a run starts).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,7 +64,7 @@ import numpy as np
 from . import timing
 from .regulation import Regulation
 from .search import resolve_rank_fill
-from .selection_cache import BookEntry
+from .selection_cache import BookEntry, pair_cache_key, team_content_hash
 from .selfplay import LeafEvaluator
 from .teams import Roster
 
@@ -92,6 +103,13 @@ class SolvedSelections:
     against 2,145 shared (TODO.md, IKA-81). ``tag`` names what the answers depend on --
     the pool's sha256 and the leaf -- and a stored file with another tag stops the run
     rather than being re-solved or trusted.
+
+    ``content_store`` with ``leaf_tag`` adds the content-keyed store of the module docstring:
+    read after the index store misses (and copied into it), written beside it on a solve, and
+    filled from an index file that it lacks. ``leaf_tag`` names the leaf only -- no pool sha --
+    and a content file of another leaf stops the run like an index file of another tag. A
+    content file keeps the chair it was solved in (``rowHash``) and is transposed on reading
+    only when the other chair asks, so a pair read back is bit-identical to the pair solved.
     """
 
     reg: Regulation
@@ -113,7 +131,17 @@ class SolvedSelections:
     #: The pairs this process solved itself (IKA-458 stage 3.5: the port reads the files, and
     #: counts a pair read from one of them as loaded only if another process wrote it).
     solved_pairs: set[tuple[int, int]] = field(default_factory=set)
+    #: The content-keyed store (opt-in) and the leaf its files are checked against.
+    content_store: Path | None = None
+    leaf_tag: str = ""
+    #: Pairs read from `content_store` (solved for another pool, or another index).
+    content_loaded: int = 0
     _kept: dict[tuple[int, int], BookEntry] = field(default_factory=dict)
+    _hashes: dict[int, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.content_store is not None and not self.leaf_tag:
+            raise ValueError("a content store needs the leaf_tag its answers depend on")
 
     @timing.timed("selection.solve")
     def _solve(self, lo: int, hi: int) -> BookEntry:
@@ -150,14 +178,94 @@ class SolvedSelections:
             self.reused += 1
             return self._kept[(lo, hi)]
         entry = self._read(lo, hi) if self.memo else None
-        if entry is None:
+        if entry is not None:
+            self._backfill_content(lo, hi, entry)
+        elif self.memo and (found := self._read_content(lo, hi)) is not None:
+            entry, seconds = found
+            self._write(lo, hi, entry, seconds)
+        else:
             entry = self._solve(lo, hi)
             self.solved_pairs.add((lo, hi))
             if self.memo:
-                self._write(lo, hi, entry)
+                self._write(lo, hi, entry, self.per_solve[-1])
+                self._write_content(lo, hi, entry, self.per_solve[-1])
         if self.memo:
             self._kept[(lo, hi)] = entry
         return entry
+
+    def seed_index_from_content(self, pairs: Iterable[tuple[int, int]]) -> int:
+        """Writes the index file of every pair the content store holds and the index store
+        lacks, so the Rust workers of this pool read it instead of solving; the count written."""
+        if self.store is None or self.content_store is None:
+            return 0
+        written = 0
+        for a, b in pairs:
+            lo, hi = min(a, b), max(a, b)
+            path = self._path(lo, hi)
+            if path is None or path.exists():
+                continue
+            found = self._read_content(lo, hi)
+            if found is not None:
+                self._write(lo, hi, *found)
+                written += 1
+        return written
+
+    def _hash(self, index: int) -> str:
+        if index not in self._hashes:
+            self._hashes[index] = team_content_hash(self.teams[index])
+        return self._hashes[index]
+
+    def _content_path(self, lo: int, hi: int) -> Path | None:
+        if self.content_store is None:
+            return None
+        key, _ = pair_cache_key(self.teams[lo], self.teams[hi], self.leaf_tag)
+        return self.content_store / f"{key}.json"
+
+    def _read_content(self, lo: int, hi: int) -> tuple[BookEntry, float] | None:
+        """The pair from the content store with ``lo`` as the row, and its solve's seconds."""
+        path = self._content_path(lo, hi)
+        if path is None or not path.exists():
+            return None
+        data = json.loads(_read_shared(path).decode("utf-8"))
+        hashes = sorted((self._hash(lo), self._hash(hi)))
+        if data.get("leaf") != self.leaf_tag or data.get("hashes") != hashes:
+            raise ValueError(
+                f"{path} was solved for leaf {data.get('leaf')!r} and sheets "
+                f"{data.get('hashes')}, not {self.leaf_tag!r} and {hashes}: another leaf. "
+                "Give this leaf its own content store."
+            )
+        stored = BookEntry.from_json(data["entry"])
+        row, col = self.teams[lo], self.teams[hi]
+        if data.get("rowHash") == self._hash(lo):
+            # The stored row is this row's sheet; only the names are this pool's.
+            entry = dataclasses.replace(
+                stored, key=f"{row.id}|{col.id}", player=col.name,
+                class_sets=(tuple(col.sets),),
+            )
+        else:
+            entry = transposed(stored, col.sets, key=f"{row.id}|{col.id}", player=col.name)
+        self.content_loaded += 1
+        return entry, float(data.get("seconds", 0.0))
+
+    def _write_content(self, lo: int, hi: int, entry: BookEntry, seconds: float) -> None:
+        path = self._content_path(lo, hi)
+        if path is None:
+            return
+        payload = {
+            "leaf": self.leaf_tag,
+            "hashes": sorted((self._hash(lo), self._hash(hi))),
+            "rowHash": self._hash(lo),
+            "teams": [self.teams[lo].id, self.teams[hi].id],
+            "seconds": seconds,
+            "entry": entry.to_json(),
+        }
+        _replace_atomically(path, payload)
+
+    def _backfill_content(self, lo: int, hi: int, entry: BookEntry) -> None:
+        """An index file (another worker's, or the Rust worker's) the content store lacks."""
+        path = self._content_path(lo, hi)
+        if path is not None and not path.exists():
+            self._write_content(lo, hi, entry, float(entry.seconds))
 
     def _path(self, lo: int, hi: int) -> Path | None:
         return None if self.store is None else self.store / f"{lo:03d}-{hi:03d}.json"
@@ -177,33 +285,18 @@ class SolvedSelections:
         self.loaded += 1
         return BookEntry.from_json(data["entry"])
 
-    def _write(self, lo: int, hi: int, entry: BookEntry) -> None:
+    def _write(self, lo: int, hi: int, entry: BookEntry, seconds: float | None = None) -> None:
         path = self._path(lo, hi)
         if path is None:
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "tag": self.tag,
             "pair": [lo, hi],
             "teams": [self.teams[lo].id, self.teams[hi].id],
-            "seconds": self.per_solve[-1],
+            "seconds": self.per_solve[-1] if seconds is None else seconds,
             "entry": entry.to_json(),
         }
-        # Another worker may be writing the same pair: both write the same answer, and the
-        # rename makes whichever lands last whole rather than interleaved.
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temporary.write_bytes(json.dumps(payload).encode("utf-8"))
-        try:
-            os.replace(temporary, path)
-        except PermissionError:
-            # Windows refuses to replace a file another process has open -- the other
-            # worker that solved the same pair, reading or replacing it. A match deals
-            # both seats of a game at once, so two workers meet the same new pair in the
-            # same second every game (IKA-259). Its file is the same answer (same pool,
-            # same leaf), so ours is dropped; anything else is still an error.
-            if not path.exists():
-                raise
-            temporary.unlink(missing_ok=True)
+        _replace_atomically(path, payload)
 
     def entry(self, seat0: int, seat1: int) -> BookEntry:
         """The pair's selection game with ``seat0``'s team as the row player."""
@@ -212,6 +305,26 @@ class SolvedSelections:
             return entry
         return transposed(entry, self.teams[seat1].sets, key=f"{self.teams[seat0].id}|"
                           f"{self.teams[seat1].id}", player=self.teams[seat1].name)
+
+
+def _replace_atomically(path: Path, payload: dict[str, Any]) -> None:
+    """Writes a store file whole, keeping another worker's copy of the same pair."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Another worker may be writing the same pair: both write the same answer, and the
+    # rename makes whichever lands last whole rather than interleaved.
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary.write_bytes(json.dumps(payload).encode("utf-8"))
+    try:
+        os.replace(temporary, path)
+    except PermissionError:
+        # Windows refuses to replace a file another process has open -- the other
+        # worker that solved the same pair, reading or replacing it. A match deals
+        # both seats of a game at once, so two workers meet the same new pair in the
+        # same second every game (IKA-259). Its file is the same answer (same pool,
+        # same leaf), so ours is dropped; anything else is still an error.
+        if not path.exists():
+            raise
+        temporary.unlink(missing_ok=True)
 
 
 def transposed(
