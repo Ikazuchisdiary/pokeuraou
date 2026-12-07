@@ -935,7 +935,7 @@ class LiveCaptureSession:
 
 #: Decision keys that carry an analysis and survive rebuilding the record from the kifu.
 _ANALYSIS_KEYS = ("searchValue", "ownActions", "ownPolicy", "foeActions", "foePolicy", "analysis")
-_MATCH_CTS_KEYS = ("ctsOverrides", "ctsBelief", "ctsBeliefSheet")
+_MATCH_CTS_KEYS = ("ctsOverrides", "ctsBelief", "ctsBeliefSheet", "ctsBeliefSummary")
 
 
 __all__ = ["LiveCaptureSession", "decode_image_rgb"]

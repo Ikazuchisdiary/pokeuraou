@@ -756,17 +756,20 @@ class RustNode:
         self._forget_owed = False
         #: IKA-350: the slot-action numbers this process has been given (`_defined`).
         self._acts: set[int] = set()
+        #: Serializes stdin/stdout pipe crossings when HTTP threads share a node with analysis.
+        self._lock = threading.RLock()
 
     def close(self) -> None:
-        if self._process.poll() is None:
-            self._process.stdin.close()
-            self._process.wait(timeout=5)
-        PORT_PIDS.discard(self._process.pid)
-        self._reader.shutdown(wait=False)
-        self._errors.close()
-        # After the child is gone, so nothing is reading it when the pages go away.
-        _release(self._shm)
-        self._shm = None
+        with self._lock:
+            if self._process.poll() is None:
+                self._process.stdin.close()
+                self._process.wait(timeout=5)
+            PORT_PIDS.discard(self._process.pid)
+            self._reader.shutdown(wait=False)
+            self._errors.close()
+            # After the child is gone, so nothing is reading it when the pages go away.
+            _release(self._shm)
+            self._shm = None
 
     def _stderr_text(self) -> str:
         """Whatever the child has written to stderr so far. Never blocks."""
@@ -850,25 +853,26 @@ class RustNode:
         if timing.DUPES:
             _note_repeat(request)
         timing.count("port.qfeatures.binary")
-        self._process.stdin.write(self._defined((request,)) + payload + b"\n")
-        self._process.stdin.flush()
-        line = self._with_deadline(self._process.stdout.readline, "header")
-        if not line:
-            raise RuntimeError(f"the Rust node process stopped: {self._stderr_text()}")
-        with timing.stage("rust.header"):
-            header = json.loads(line.decode("utf-8"))
-        if "error" in header:
-            raise RuntimeError(f"the Rust node refused the request: {header['error']}")
-        if header.get("refused"):
-            return None
-        if int(header["width"]) != width:
-            raise ValueError(f"the port answers {header['width']} features, this reads {width}")
-        first, second = (int(n) for n in header["rows"])
-        if (first, second) != (len(pools[0]), len(pools[1])):
-            raise RuntimeError(f"`qfeatures` answered {first}+{second} rows for "
-                               f"{len(pools[0])}+{len(pools[1])} candidates")
-        count = int(header["bytes"])
-        body = self._read_exactly(count)
+        with self._lock:
+            self._process.stdin.write(self._defined((request,)) + payload + b"\n")
+            self._process.stdin.flush()
+            line = self._with_deadline(self._process.stdout.readline, "header")
+            if not line:
+                raise RuntimeError(f"the Rust node process stopped: {self._stderr_text()}")
+            with timing.stage("rust.header"):
+                header = json.loads(line.decode("utf-8"))
+            if "error" in header:
+                raise RuntimeError(f"the Rust node refused the request: {header['error']}")
+            if header.get("refused"):
+                return None
+            if int(header["width"]) != width:
+                raise ValueError(f"the port answers {header['width']} features, this reads {width}")
+            first, second = (int(n) for n in header["rows"])
+            if (first, second) != (len(pools[0]), len(pools[1])):
+                raise RuntimeError(f"`qfeatures` answered {first}+{second} rows for "
+                                   f"{len(pools[0])}+{len(pools[1])} candidates")
+            count = int(header["bytes"])
+            body = self._read_exactly(count)
         timing.count("port.qfeatures.bytes", count)
         rows = np.frombuffer(body, dtype="<f4").reshape(first + second, width)
         return rows[:first], rows[first:]
@@ -1051,18 +1055,19 @@ class RustNode:
             return kept
         if timing.DUPES:
             _note_repeat(request)
-        self._process.stdin.write(self._defined((request,)) + payload + b"\n")
-        self._process.stdin.flush()
-        line = self._with_deadline(self._process.stdout.readline, "header")
-        if not line:
-            raise RuntimeError(f"the Rust node process stopped: {self._stderr_text()}")
-        with timing.stage("rust.header"):
-            response = json.loads(line.decode("utf-8"))
-        _raise_unknown_kind(response)
-        if "error" in response:
-            raise RuntimeError(f"the Rust node refused the request: {response['error']}")
-        _keep(request, payload, response)
-        return response
+        with self._lock:
+            self._process.stdin.write(self._defined((request,)) + payload + b"\n")
+            self._process.stdin.flush()
+            line = self._with_deadline(self._process.stdout.readline, "header")
+            if not line:
+                raise RuntimeError(f"the Rust node process stopped: {self._stderr_text()}")
+            with timing.stage("rust.header"):
+                response = json.loads(line.decode("utf-8"))
+            _raise_unknown_kind(response)
+            if "error" in response:
+                raise RuntimeError(f"the Rust node refused the request: {response['error']}")
+            _keep(request, payload, response)
+            return response
 
     def _exchange_many(self, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Many requests down the pipe while their answers come back, in order (IKA-209).
@@ -1074,8 +1079,6 @@ class RustNode:
         writer thread feeds the child while this one reads, so neither pipe can fill with
         both ends waiting on it.
         """
-        import threading
-
         with timing.stage("rust.ask"):
             payloads = [
                 json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n"
@@ -1094,24 +1097,25 @@ class RustNode:
             except BaseException as exc:  # noqa: BLE001 - reported by the reader
                 failure.append(exc)
 
-        writer = threading.Thread(target=feed, daemon=True)
-        writer.start()
-        answers: list[dict[str, Any]] = []
-        for _request in requests:
-            line = self._with_deadline(self._process.stdout.readline, "header")
-            if not line:
-                raise RuntimeError(
-                    f"the Rust node process stopped: {failure or ''} {self._stderr_text()}"
-                )
-            with timing.stage("rust.header"):
-                response = json.loads(line.decode("utf-8"))
-            if "error" in response:
-                raise RuntimeError(f"the Rust node refused the request: {response['error']}")
-            answers.append(response)
-        writer.join()
-        if failure:
-            raise RuntimeError(f"writing to the Rust node failed: {failure[0]}")
-        return answers
+        with self._lock:
+            writer = threading.Thread(target=feed, daemon=True)
+            writer.start()
+            answers: list[dict[str, Any]] = []
+            for _request in requests:
+                line = self._with_deadline(self._process.stdout.readline, "header")
+                if not line:
+                    raise RuntimeError(
+                        f"the Rust node process stopped: {failure or ''} {self._stderr_text()}"
+                    )
+                with timing.stage("rust.header"):
+                    response = json.loads(line.decode("utf-8"))
+                if "error" in response:
+                    raise RuntimeError(f"the Rust node refused the request: {response['error']}")
+                answers.append(response)
+            writer.join()
+            if failure:
+                raise RuntimeError(f"writing to the Rust node failed: {failure[0]}")
+            return answers
 
     def _exchange_list(
         self,
@@ -1140,17 +1144,18 @@ class RustNode:
                 _note_repeat(request)
         timing.count(f"port.{kind}.lines")
         timing.count(f"port.{kind}.requests", len(requests))
-        self._process.stdin.write(self._defined(requests) + payload + b"\n")
-        self._process.stdin.flush()
-        line = self._with_deadline(self._process.stdout.readline, "header")
-        if not line:
-            raise RuntimeError(f"the Rust node process stopped: {self._stderr_text()}")
-        with timing.stage("rust.header"):
-            response = json.loads(line.decode("utf-8"))
-        _raise_unknown_kind(response)
-        if "error" in response:
-            raise RuntimeError(f"the Rust node refused the request: {response['error']}")
-        return response
+        with self._lock:
+            self._process.stdin.write(self._defined(requests) + payload + b"\n")
+            self._process.stdin.flush()
+            line = self._with_deadline(self._process.stdout.readline, "header")
+            if not line:
+                raise RuntimeError(f"the Rust node process stopped: {self._stderr_text()}")
+            with timing.stage("rust.header"):
+                response = json.loads(line.decode("utf-8"))
+            _raise_unknown_kind(response)
+            if "error" in response:
+                raise RuntimeError(f"the Rust node refused the request: {response['error']}")
+            return response
 
     def _many(
         self, requests: list[dict[str, Any]], payloads: list[bytes] | None = None
@@ -1453,15 +1458,16 @@ class RustNode:
         # What this process holds, if anything. A `shm` key with no name says "I hold
         # none, but I will make one" -- which is what the first node of every process
         # sends, and how a block ends up the size of the node that needed it.
-        if not self._shm_off:
-            request["shm"] = (
-                {"name": self._shm.name, "bytes": self._shm.size}
-                if self._shm is not None
-                else {"name": None, "bytes": 0}
-            )
-        header = self._exchange(request)
-        count = int(header["bytes"])
-        road, body = self._body(header, count)
+        with self._lock:
+            if not self._shm_off:
+                request["shm"] = (
+                    {"name": self._shm.name, "bytes": self._shm.size}
+                    if self._shm is not None
+                    else {"name": None, "bytes": 0}
+                )
+            header = self._exchange(request)
+            count = int(header["bytes"])
+            road, body = self._body(header, count)
         node = EncodedNode.unpack(header, body)
         if wants_old and node.mega_from_slots is not True:
             raise RuntimeError(
@@ -1676,18 +1682,19 @@ class RustNode:
         wants_old = bool(rules is not None and rules.mega_from_slots)
         if wants_old:
             request["encoding"] = rules.to_request()
-        if not self._shm_off:
-            request["shm"] = (
-                {"name": self._shm.name, "bytes": self._shm.size}
-                if self._shm is not None
-                else {"name": None, "bytes": 0}
-            )
-        header = self._exchange(request)
-        if header.get("refused"):
-            self.refusal = str(header["refused"])
-            return None
-        count = int(header["bytes"])
-        _road, body = self._body(header, count)
+        with self._lock:
+            if not self._shm_off:
+                request["shm"] = (
+                    {"name": self._shm.name, "bytes": self._shm.size}
+                    if self._shm is not None
+                    else {"name": None, "bytes": 0}
+                )
+            header = self._exchange(request)
+            if header.get("refused"):
+                self.refusal = str(header["refused"])
+                return None
+            count = int(header["bytes"])
+            _road, body = self._body(header, count)
         node = EncodedNode.unpack(header, body)
         if wants_old and node.mega_from_slots is not True:
             raise RuntimeError(
@@ -1770,18 +1777,19 @@ class RustNode:
         wants_old = bool(rules is not None and rules.mega_from_slots)
         if wants_old:
             request["encoding"] = rules.to_request()
-        if not self._shm_off:
-            request["shm"] = (
-                {"name": self._shm.name, "bytes": self._shm.size}
-                if self._shm is not None
-                else {"name": None, "bytes": 0}
-            )
-        header = self._exchange(request)
-        if header.get("refused"):
-            self.refusal = str(header["refused"])
-            return None
-        count = int(header["bytes"])
-        road, body = self._body(header, count)
+        with self._lock:
+            if not self._shm_off:
+                request["shm"] = (
+                    {"name": self._shm.name, "bytes": self._shm.size}
+                    if self._shm is not None
+                    else {"name": None, "bytes": 0}
+                )
+            header = self._exchange(request)
+            if header.get("refused"):
+                self.refusal = str(header["refused"])
+                return None
+            count = int(header["bytes"])
+            road, body = self._body(header, count)
         node = EncodedNode.unpack(header, body)
         if wants_old and node.mega_from_slots is not True:
             raise RuntimeError(

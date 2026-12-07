@@ -46,10 +46,17 @@ CALLING_MOVES = frozenset(
 #: Moves whose damage is not the calculator's roll of the attacker against the defender.
 FIXED_DAMAGE_MOVES = frozenset({"ruination", "naturesmadness", "endeavor", "counter",
                                 "mirrorcoat", "metalburst", "comeuppance", "bide"})
-#: Field effects that change Speed or damage for the rest of the turn.
-ITEM_MOVING_MOVES = frozenset(
-    {"trick", "switcheroo", "knockoff", "thief", "covet", "bestow", "fling", "corrosivegas"}
-)
+#: Moves that alter field/speed conditions (even if OCR misses the field banner).
+FIELD_MOVES = frozenset({
+    "tailwind", "trickroom", "sunnyday", "raindance", "sandstorm", "snowscape", "hail",
+    "electricterrain", "grassyterrain", "mistyterrain", "psychicterrain", "gravity",
+    "magicroom", "wonderroom",
+})
+#: Moves that remove the target's item only (opponent using them does not move its own item).
+TARGET_ONLY_ITEM_MOVES = frozenset({"knockoff", "corrosivegas"})
+#: Moves that may move the user's own item as well as the target's.
+ACTOR_ITEM_MOVES = frozenset({"trick", "switcheroo", "thief", "covet", "bestow", "fling"})
+ITEM_MOVING_MOVES = TARGET_ONLY_ITEM_MOVES | ACTOR_ITEM_MOVES
 ITEM_MOVING_ABILITIES = frozenset({"pickpocket", "magician"})
 
 
@@ -204,7 +211,11 @@ def score(
             rows = list(response["speed"]) + list(response["damage"])
             hits = [[] for _ in response["speed"]] + [list(u) for u in response.get("unmodelled", [])]
             for i, row, err, notes in zip(order, rows, response["errors"], hits, strict=True):
-                raw[i] = [np.nan if v is None else float(v) for v in row]
+                # Do not apply hits the damage calculator flagged as unmodelled.
+                if notes:
+                    raw[i] = np.nan
+                else:
+                    raw[i] = [np.nan if v is None else float(v) for v in row]
                 errors[i] = err
                 unmodelled[i] = notes
     return Scored(raw, errors, unmodelled, [float(o.eps) for o in observations],
@@ -266,14 +277,31 @@ def _move_skip(reg: Regulation, move_id: str) -> str | None:
     return None
 
 
-def _spread_hit(reg: Regulation, pos: dict[str, Any], attacker_side: int, move_id: str) -> bool:
-    """Whether the move hits more than one Pokemon in this position (the 0.75x)."""
+def _spread_hit(
+    reg: Regulation,
+    pos: dict[str, Any],
+    attacker_side: int,
+    move_id: str,
+    fainted_in_turn: set[tuple[str, str]] | None = None,
+) -> bool:
+    """Whether the move hits more than one live Pokemon in this position (the 0.75x)."""
     target = reg.moves[move_id].target
-    alive = [
-        sum(1 for party in (side.get("active") or [])
-            if isinstance(party, int) and not (side["pokemon"][party] or {}).get("fainted"))
-        for side in pos["sides"]
-    ]
+    fainted = fainted_in_turn or set()
+    alive = []
+    for s, sname in ((0, "ally"), (1, "opponent")):
+        side = pos["sides"][s]
+        count = 0
+        for party in side.get("active") or []:
+            if not isinstance(party, int):
+                continue
+            mon = side["pokemon"][party] or {}
+            if mon.get("fainted"):
+                continue
+            sid = _base(reg, mon.get("baseSpecies") or mon.get("species"))
+            if (sname, sid) in fainted:
+                continue
+            count += 1
+        alive.append(count)
     if target == "allAdjacentFoes":
         return alive[1 - attacker_side] > 1
     if target == "allAdjacent":
@@ -283,6 +311,21 @@ def _spread_hit(reg: Regulation, pos: dict[str, Any], attacker_side: int, move_i
 
 def _label_speed(first: str, second: str, turn: int) -> str:
     return f"turn {turn + 1}: {first} moved before {second}"
+
+
+def _board_opp_percents(reg: Regulation, decision: dict[str, Any]) -> dict[str, int]:
+    """Displayed opponent HP per cents at the start of a decision, from ``boardDisplay``."""
+    out: dict[str, int] = {}
+    slots = (decision.get("boardDisplay") or {}).get("slots") or {}
+    for slot_key, val in slots.items():
+        if not isinstance(val, dict) or not val.get("species"):
+            continue
+        if not str(slot_key).startswith("opp"):
+            continue
+        pct = val.get("hpPercent")
+        if pct is not None:
+            out[_base(reg, val["species"])] = int(pct)
+    return out
 
 
 def extract_match_evidence(
@@ -301,6 +344,8 @@ def extract_match_evidence(
     #: Per opponent species: ("orig",) its team-sheet item, ("known", item) what it holds now,
     #: ("uncertain",) possibly moved by an item-moving move or ability.
     item_state: dict[str, tuple[Any, ...]] = {}
+    #: Last observed displayed HP per cent per opponent species across earlier turns.
+    last_opp_pct: dict[str, int] = {}
 
     def skip(turn: int, kind: str, sid: str, reason: str) -> None:
         skipped.append({"turn": turn + 1, "kind": kind, "species": sid, "reason": reason})
@@ -329,14 +374,21 @@ def extract_match_evidence(
         order_broken = len(timeline) + 1
         megas: set[str] = set()
         helped: dict[str, int] = {}  # side name -> index of a Helping Hand
+        fainted_in_turn: set[tuple[str, str]] = set()
+        acted_this_turn: set[tuple[str, str]] = set()
         actions: list[tuple[int, str, str, str]] = []
         hp_now: dict[tuple[str, str], int] = {}
+        board_pct = _board_opp_percents(reg, d)
         if pos:
             for (side_name, sid), (s, _slot, party) in actives.items():
                 mon = _mon(pos, s, party)
                 hp, maxhp = int(mon.get("hp") or 0), int(mon.get("maxhp") or 0)
                 if side_name == "ally":
                     hp_now[(side_name, sid)] = hp
+                elif sid in board_pct:
+                    hp_now[(side_name, sid)] = board_pct[sid]
+                elif sid in last_opp_pct:
+                    hp_now[(side_name, sid)] = last_opp_pct[sid]
                 elif maxhp > 0:
                     hp_now[(side_name, sid)] = displayed_percent(hp, maxhp, floor_rule=floor_rule)
 
@@ -352,8 +404,8 @@ def extract_match_evidence(
                 continue
             if kind == "switch":
                 # A switch-in puts abilities on the field the position does not have (a Ruin,
-                # Friend Guard): hits after it are not the position's. Its Intimidate, weather
-                # or Sticky Web arrive as their own effects and dirty what they change.
+                # Friend Guard, weather/terrain surge): hits and later speed pairs are not the
+                # start-of-turn position's.
                 switch_at = min(switch_at, i)
                 continue
             if kind != "action" and "effects" not in node:
@@ -369,14 +421,18 @@ def extract_match_evidence(
                     helped.setdefault(str(side_name), i)
                 if node.get("from"):
                     order_broken = min(order_broken, i)
-                actions.append((i, str(side_name), actor, move))
+                actor_pair = (str(side_name), actor)
+                # Keep only the first action per Pokemon for speed pairs (Dancer/Instruct copies).
+                if actor_pair not in acted_this_turn:
+                    acted_this_turn.add(actor_pair)
+                    actions.append((i, str(side_name), actor, move))
                 # ---- damage observations on this action's hits
-                attacker_key = (str(side_name), actor)
-                if pos and attacker_key in actives:
-                    _hits(reg, t, i, node, pos, actives, attacker_key, move, effects, hp_now,
+                if pos and actor_pair in actives:
+                    _hits(reg, t, i, node, pos, actives, actor_pair, move, effects, hp_now,
                           speed_dirty, dmg_dirty, min(field_dirty, switch_at), megas, helped,
-                          override_for,
-                          floor_rule, out, skip)
+                          fainted_in_turn, override_for, floor_rule, out, skip)
+                if move in FIELD_MOVES:
+                    field_dirty = min(field_dirty, i)
             for eff in effects:
                 ek = eff.get("kind")
                 tgt = _base(reg, eff.get("target")) if eff.get("target") else ""
@@ -399,12 +455,24 @@ def extract_match_evidence(
                     if "hp" in eff and tside == "ally":
                         hp_now[key] = int(eff["hp"])
                     elif "hpPercent" in eff:
-                        hp_now[key] = int(eff["hpPercent"])
-                elif ek in ("faint", "switch-out"):
+                        pct = int(eff["hpPercent"])
+                        hp_now[key] = pct
+                        if tside == "opponent":
+                            last_opp_pct[tgt] = pct
+                elif ek == "faint":
+                    mark(dmg_dirty, tside, tgt, i)
+                    fainted_in_turn.add((str(tside), tgt))
+                    if tside == "opponent":
+                        last_opp_pct[tgt] = 0
+                elif ek == "switch-out":
                     mark(dmg_dirty, tside, tgt, i)
             # ---- item state for later turns (after this node's hits were read)
             if kind == "action" and move in ITEM_MOVING_MOVES:
-                if node.get("targetSide") == "opponent" and node.get("target"):
+                if side_name == "opponent":
+                    if move in ACTOR_ITEM_MOVES and actor:
+                        item_state[actor] = ("uncertain",)
+                    # Opponent's own Knock Off / Corrosive Gas does not move the user's item.
+                elif node.get("targetSide") == "opponent" and node.get("target"):
                     item_state[_base(reg, node["target"])] = ("uncertain",)
                 else:
                     for (sname, sid), _v in actives.items():
@@ -437,6 +505,8 @@ def extract_match_evidence(
                     why = "an actor was not active at the turn's start"
                 elif order_broken < ia:
                     why = "the order was rearranged earlier in the turn"
+                elif switch_at < ia:
+                    why = "a switch-in occurred earlier in the turn"
                 elif field_dirty < ia:
                     why = "the field changed earlier in the turn"
                 elif any(speed_dirty.get(f"{s}:{x}", 1 << 30) < ia
@@ -473,7 +543,8 @@ def _hits(  # noqa: PLR0913
     actives: dict[tuple[str, str], tuple[int, int, int]], attacker_key: tuple[str, str],
     move: str, effects: list[dict[str, Any]], hp_now: dict[tuple[str, str], int],
     speed_dirty: dict[str, int], dmg_dirty: dict[str, int], field_dirty: int, megas: set[str],
-    helped: dict[str, int], override_for: Any, floor_rule: bool,  # noqa: ANN401
+    helped: dict[str, int], fainted_in_turn: set[tuple[str, str]],
+    override_for: Any, floor_rule: bool,  # noqa: ANN401
     out: dict[str, list[CtsObservation]], skip: Any,  # noqa: ANN401
 ) -> None:
     """The damage observations of one action node (one per opposing target it hit)."""
@@ -488,6 +559,14 @@ def _hits(  # noqa: PLR0913
         return
     unknown_sid = actor if side_name == "opponent" else None
     why_move = _move_skip(reg, move)
+    mv_obj = reg.moves.get(move)
+    is_single_target = mv_obj is not None and mv_obj.target not in (
+        "allAdjacentFoes", "allAdjacent", "all", "foeSide",
+    )
+    if why_move is None and is_single_target and len(targets) > 1:
+        for tgt in targets:
+            skip(t, "damage", unknown_sid or tgt, "multiple foe HP effects on a single-target move")
+        return
     for tgt in targets:
         opp_sid = unknown_sid or tgt
         key = (foe, tgt)
@@ -528,7 +607,7 @@ def _hits(  # noqa: PLR0913
         common = dict(
             turn=t, species=opp_sid, unknown=(unknown[0], unknown[2]),
             attacker=(s_a, slot_a), defender=(s_t, slot_t), move=move, position=pos,
-            spread=_spread_hit(reg, pos, s_a, move), crit=None,
+            spread=_spread_hit(reg, pos, s_a, move, fainted_in_turn), crit=None,
             attacker_volatiles=volatiles, item_override=override,
         )
         if foe == "ally":
@@ -569,16 +648,17 @@ def evidence_json(
     rows = []
     for k, obs in enumerate(observations):
         err = scored.errors[k] if scored is not None else None
+        unmod = scored.unmodelled[k] if scored is not None else []
         rng = ranges[k] if k < len(ranges) else None
         rows.append({
             "kind": obs.kind,
             "turn": obs.turn + 1,
             "label": obs.label,
-            "applied": err is None and rng is not None,
+            "applied": err is None and not unmod and rng is not None,
             "informative": bool(rng is not None and rng[1] - rng[0] > 1e-9),
             "likelihood": [round(rng[0], 4), round(rng[1], 4)] if rng is not None else None,
             **({"error": err} if err else {}),
-            **({"unmodelled": scored.unmodelled[k]} if scored is not None and scored.unmodelled[k] else {}),
+            **({"unmodelled": unmod} if unmod else {}),
         })
     return rows
 

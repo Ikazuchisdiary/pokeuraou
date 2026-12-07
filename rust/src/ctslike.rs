@@ -108,6 +108,9 @@ pub fn with_candidate(
         .species
         .get(mon.species.as_str())
         .ok_or_else(|| format!("unknown species {}", mon.species))?;
+    if mon.transformed {
+        return Err("transformed Pokemon cannot be scored".to_string());
+    }
     let stats = reg.stats_from_sp(species, cand.nature.as_str(), &cand.sp)?;
     if !mon.is_mega {
         if !cand.ability.as_str().is_empty() {
@@ -128,7 +131,8 @@ pub fn with_candidate(
         mon.hp = if mon.hp >= mon.maxhp || mon.maxhp <= 0 {
             new_max
         } else {
-            ((mon.hp as f64 / mon.maxhp as f64 * new_max as f64).round() as i64).clamp(1, new_max)
+            let cap = new_max.saturating_sub(1).max(1);
+            ((mon.hp as f64 / mon.maxhp as f64 * new_max as f64).round() as i64).clamp(1, cap)
         };
     } else {
         mon.hp = 0;

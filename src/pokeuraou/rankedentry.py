@@ -1171,13 +1171,19 @@ def joint_posterior(
     noise_u = (np.ones_like(floors) if noise is None
                else np.asarray(list(noise), dtype=np.float64).reshape(-1, 1))
     ranges: list[tuple[float, float] | None] = []
-    for row in raw:
-        ok = row[~np.isnan(row)]
-        ranges.append((float(ok.min()), float(ok.max())) if ok.size else None)
-    floored = np.where(np.isnan(raw), 1.0,
-                       floors * noise_u + (1.0 - floors) * np.clip(raw, 0.0, 1.0))
+    valid_rows = np.zeros(raw.shape[0], dtype=bool)
+    for k, row in enumerate(raw):
+        if n and not np.isnan(row).any():
+            valid_rows[k] = True
+            ranges.append((float(row.min()), float(row.max())))
+        else:
+            ranges.append(None)
+    # Any partially-failed row is skipped for every candidate so summary and posterior agree.
+    clean = np.where(valid_rows[:, None], raw, np.nan) if raw.shape[0] else raw
+    floored = np.where(np.isnan(clean), 1.0,
+                       floors * noise_u + (1.0 - floors) * np.clip(clean, 0.0, 1.0))
     log_like = np.log(floored).sum(axis=0) if raw.shape[0] else np.zeros(n)
-    log_like -= log_like.max(initial=0.0) if n else 0.0
+    log_like -= float(log_like.max()) if n else 0.0
     like = np.exp(log_like)
 
     by_key: dict[SetKey, list[int]] = {}

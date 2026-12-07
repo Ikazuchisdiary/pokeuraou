@@ -897,6 +897,10 @@ def cts_observations(
                 position=pos_json, item_override=override(sid),
                 label=f"turn {t}: {sid} {'after' if mine_first else 'before'} {mine_ref}",
             ))
+        running_hp: dict[int, int] = {
+            idx: int(pos.sides[0].pokemon[party].hp)
+            for idx, party in built.mine_slots.items()
+        }
         for raw in events["damage"]:
             sid, move, idx = raw["attacker"], raw["move"], raw["target"]
             if sid not in built.opp_slots or idx not in built.mine_slots or move not in reg.moves:
@@ -905,14 +909,17 @@ def cts_observations(
             mine_slot = _slot(pos, 0, built.mine_slots[idx])
             if their_slot is None or mine_slot is None:
                 continue
-            before = pos.sides[0].pokemon[built.mine_slots[idx]].hp
+            before = running_hp[idx]
+            amount = int(raw["amount"])
+            ko = amount >= before
+            running_hp[idx] = max(0, before - amount)
             out.setdefault(sid, []).append(DamageObservation(
                 turn=t - 1, species=sid, unknown=(1, built.opp_slots[sid]),
                 attacker=(1, their_slot), defender=(0, mine_slot), move=move, position=pos_json,
                 spread=_spread_hit(reg, pos, mine_slot, move), crit=bool(raw["crit"]),
-                dealt=int(raw["amount"]), hp_before=int(before),
-                ko=board.turns[t]["mine"][str(idx)]["hp"] == 0, item_override=override(sid),
-                label=f"turn {t}: {sid}'s {move} took {raw['amount']} HP",
+                dealt=amount, hp_before=before,
+                ko=ko, item_override=override(sid),
+                label=f"turn {t}: {sid}'s {move} took {amount} HP",
             ))
     return out
 

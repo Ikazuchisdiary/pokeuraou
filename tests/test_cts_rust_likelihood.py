@@ -383,3 +383,95 @@ def test_the_summary_is_plain_deterministic_json(md, prior) -> None:  # noqa: AN
     refreshed = cts_belief.apply_cts_override_to_match(match, md, "rillaboom", None)
     assert refreshed["ctsBeliefSummary"]["schema"] == "pokeuraou-cts-belief-v1"
     assert set(refreshed["ctsBeliefSummary"]["species"]) == set(refreshed["ctsBelief"])
+
+
+def test_review_fixes_percent_seed_spread_faint_and_guards(md, prior) -> None:  # noqa: ANN001
+    """Regression checks for Phase B-2A review findings."""
+    from pokeuraou import live_capture
+    from pokeuraou.rankedentry import joint_candidates, joint_posterior
+
+    # SF8: live_capture preserves ctsBeliefSummary across rebuilds.
+    assert "ctsBeliefSummary" in live_capture._MATCH_CTS_KEYS  # noqa: SLF001
+
+    # M2: boardDisplay hpPercent avoids round(M*p/100) floor off-by-one (M=157, 71% -> 111 HP -> 70%).
+    match = _match(md, [[
+        _action("ally", "garchomp", "dracometeor", [_hp("opponent", "heatran", hpPercent=40)]),
+    ]])
+    match["decisions"][0]["position"]["sides"][1]["pokemon"][1]["maxhp"] = 157
+    match["decisions"][0]["position"]["sides"][1]["pokemon"][1]["hp"] = 111
+    match["decisions"][0]["boardDisplay"] = {
+        "slots": {"opp1": {"species": "Heatran", "hpPercent": 71}}, "field": [],
+    }
+    seen, _ = extract_match_evidence(match, md, 1)
+    dmg = [o for o in seen["heatran"] if o.kind == "damage"]
+    assert len(dmg) == 1 and dmg[0].pct_before == 71 and dmg[0].pct_after == 40
+
+    # M3: spread move after earlier faint in same turn is no longer 0.75x spread.
+    match_faint = _match(md, [[
+        _action("ally", "incineroar", "fakeout", [
+            _hp("opponent", "rillaboom", hpPercent=0),
+            {"kind": "faint", "side": "opponent", "target": "rillaboom"},
+        ]),
+        _action("ally", "garchomp", "rockslide", [_hp("opponent", "heatran", hpPercent=70)]),
+    ]])
+    seen_f, _ = extract_match_evidence(match_faint, md, 1)
+    rs = [o for o in seen_f["heatran"] if o.kind == "damage"]
+    assert len(rs) == 1 and rs[0].spread is False
+
+    # SF4: second action by same Pokemon in a turn does not create a reverse speed pair.
+    match_copy = _match(md, [[
+        _action("opponent", "rillaboom", "woodhammer"),
+        _action("ally", "garchomp", "earthquake"),
+        _action("opponent", "rillaboom", "woodhammer"),
+    ]])
+    seen_c, _ = extract_match_evidence(match_copy, md, 1)
+    sp_c = [o for o in seen_c["rillaboom"] if o.kind == "speed"]
+    assert len(sp_c) == 1 and sp_c[0].first[0] == 1
+
+    # SF5: switch-in earlier in turn voids later speed pairs.
+    match_sw = _match(md, [[
+        {"kind": "switch", "side": "ally", "actor": "incineroar"},
+        _action("opponent", "rillaboom", "woodhammer"),
+        _action("ally", "garchomp", "earthquake"),
+    ]])
+    seen_sw, skipped_sw = extract_match_evidence(match_sw, md, 1)
+    assert not any(o.kind == "speed" for o in seen_sw.get("rillaboom", []))
+    assert any(s["reason"] == "a switch-in occurred earlier in the turn" for s in skipped_sw)
+
+    # SF6: opponent's own Knock Off does not mark opponent's item uncertain.
+    match_ko = _match(md, [
+        [_action("opponent", "rillaboom", "knockoff")],
+        [_action("opponent", "rillaboom", "woodhammer"), _action("ally", "garchomp", "earthquake")],
+    ])
+    seen_ko, _ = extract_match_evidence(match_ko, md, 2)
+    assert any(o.kind == "speed" and o.turn == 1 for o in seen_ko.get("rillaboom", []))
+
+    # SF1 & SF2: partial-NaN row skipped for all candidates, and deep log-likelihood shifts cleanly.
+    post = prior.belief("rillaboom", FOE_SIX).posterior()
+    cands = joint_candidates(post, lambda nat: prior.spread_archetypes("rillaboom", nat))
+    row_nan = np.full((1, len(cands)), 0.5)
+    row_nan[0, 0] = np.nan
+    jp = joint_posterior(post, cands, row_nan, [0.02], [0.5])
+    assert jp.ranges == (None,)
+    assert [s.prob for s in jp.posterior.sets] == pytest.approx([s.prob for s in post.sets])
+    # 500 strong observations (log_like ~ -2000 << -745) must not underflow to prior.
+    deep_raw = np.zeros((500, len(cands)))
+    deep_raw[:, 0] = 1.0
+    jp_deep = joint_posterior(post, cands, deep_raw, [0.01] * 500, [0.5] * 500)
+    assert jp_deep.joint[0][0] == cands[0] and jp_deep.joint[0][1] > 0.99
+
+
+def test_rust_node_lock_survives_concurrent_cts_requests(md, prior) -> None:  # noqa: ANN001
+    """M1: concurrent threads sharing one RustNode serialize pipe exchanges safely."""
+    import concurrent.futures
+
+    match = _match(md, [[
+        _action("opponent", "rillaboom", "woodhammer"),
+        _action("ally", "garchomp", "earthquake"),
+    ]])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(cts_belief.build_match_cts_belief, match, md, 1, prior=prior)
+                for _ in range(8)]
+        results = [f.result() for f in futs]
+    first = results[0]["rillaboom"].item_probs
+    assert all(r["rillaboom"].item_probs == first for r in results)
