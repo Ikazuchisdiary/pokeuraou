@@ -13,10 +13,10 @@
 | Rust エンジン | `rust/`（`pokeuraou-engine`） | 1 ターン解決、ノード評価、HiGHS LP 均衡、追探索、選出、自己対戦・対戦評価ワーカー、GPU 推論サーバ |
 | Python ソルバ・UI・ツール | `src/pokeuraou/`, `tools/` | 局面表現、エンジン IPC（`engine_client.py` / `engine.py`）、対人戦進行（`humanplay.HumanGame`）、検討 UI、Studio API、学習・評価・運用ツール |
 
-### Rust エンジンが扱わない規則とプロトコル v2
+### Rust エンジンが扱わない規則とプロトコル v3
 - **注記:** 答えを返しつつ unmodelled の注記を出す。
-- **統一エラーエンベロープとプロトコル v2（`rust/src/protocol.rs`, `src/pokeuraou/engine_client.py`）:** `RustNode` は起動時に `{"kind": "handshake"}` で `protocolVersion >= 2` を検証し、古いバイナリを `EngineUnavailable` で止める（Python から過去バイナリを比較する `tools/diff_turn.py --exes` 等は Phase E-3a 以降のビルドが必要。Rust の対戦ワーカー `candidate_exe.rs` は旧バイナリ互換を維持する）。
-- **例外への写像:** エンジンのエラー応答は `{"err": {"class", "msg", ...}}` に統一され、`raise_for_reply` が `protocol`（`EngineProtocolError` / `EngineUnavailable`）・`refused`（`EngineRefused`、`reason` と `cells` を保持）・`fault`（`EngineFault`）・`tooBig`（`EngineTooBig`）・`invalid`（`EngineInvalid`）・`server`（`ServerOutOfMemory` / `RuntimeError`）へ変換する。スレッド競合の原因だった `node.refusal` は削除し、拒否理由は例外で返す。決定論的エラーで `engine.ask` は再起動しない。
+- **統一エラーエンベロープとプロトコル v3（`rust/src/protocol.rs`, `src/pokeuraou/engine_client.py`）:** `RustNode` は起動時に `{"kind": "handshake"}` で `protocolVersion >= 3` を検証し、古いバイナリを `EngineUnavailable` で止める（Python から過去バイナリを比較する `tools/diff_turn.py --exes` 等は Phase F-1a 以降のビルドが必要。Rust の対戦ワーカー `candidate_exe.rs` は `protocol::error_of` のフォールバックにより旧バイナリ互換を維持する）。
+- **例外への写像:** エンジンのエラー応答は `{"err": {"class", "msg", ...}}` のみで送信され（旧トップレベルエラーキーは撤去済み）、全 Python 読取経路が `raise_for_reply` / `refusal_of` を通じて `protocol`（`EngineProtocolError` / `EngineUnavailable`）・`refused`（`EngineRefused`、`reason` と `cells` を保持）・`fault`（`EngineFault`）・`tooBig`（`EngineTooBig`）・`invalid`（`EngineInvalid`）・`server`（`ServerOutOfMemory` / `RuntimeError`）へ変換する。スレッド競合の原因だった `node.refusal` は削除し、拒否理由は例外で返す。決定論的エラーで `engine.ask` は再起動しない。
 - **対応ガード:** `rust/src/resolve.rs` の `UNHANDLED_MOVE_FIELDS` はレギュレーションダンプに出ているフィールドしか検査できない。ダンプに無いフィールドは素通りする（IKA-235・IKA-246）。
 - **生成表:** `rust/src/inert.rs`（名前を出さず通してよい id）と `rust/src/modelled.rs`（注記を出さない id）は、dex の `customHooks` とエンジンのソースから `tools/engine_coverage.py` で生成する。
 
@@ -40,7 +40,7 @@
 - Python 側の `equilibrium.solve` / `solve_bayesian` を呼ぶのは `search.search`、1 手番解析 CLI（`pokeuraou` / `cli.py`）、`tools/q_train.py`、`tools/why_action.py` のみ。
 
 ### 追探索（対人戦・検討・時間制対戦評価）
-- Rust エンジンの `deepenStart` / `deepenRun` / `deepenEnd` のみを使う（`engine_deepen.py`, `rust/src/deepen.rs`）。探索木はエンジンプロセス内に保持し、Python は区切りごとに計算予算を管理する。
+- Rust エンジンの `deepenStart` / `deepenRun` / `deepenEnd` のみを使う（`engine_deepen.py`, `rust/src/deepen/`）。探索木はエンジンプロセス内に保持し、Python は区切りごとに計算予算を管理する。
 - **バッチ展開:** 1 手で広げるセル数は `engine_deepen.BATCH`（既定 8）。K 個のセルの子ノードの利得行列計算をスレッドで並列実行し、根を 1 回解き直す。
 - **子ノードの候補手:** 推論サーバの Q モデル上位 8 手を使うため、追探索には Q モデルが必須（未設定なら起動時に停止。`--width-only` は追探索しない）。テスト時はスタブ Q（`stubs.stub_q`、`tests/conftest.py`）を使う。
 - **ひんし後の交代（`engine_deepen.REPLACE`、既定 on）:** 広げたセルの枝がひんし後の交代を残す場合、交代局面を Value モデルで解き、均衡が選ぶ交代後の局面を子ノードにする（IKA-476）。
@@ -48,7 +48,7 @@
 - `deepen.py` に残る責務は型付き探索予算 `SearchBudget`（`WallBudget` / `CountedBudget` / `SimBudget` / `EndlessBudget`、`Price`・`PonderGate`・`Tally`・`Halt`）、報告型（`Deepened` / `_lost_options` / `Step` / `Root` / `Grow`）、定数（`MAX_LEVELS` / `ALL_ACTIONS` / `DEFAULT_DEEPEN`）。画面の主な手の組は根の組のみで、追探索した根のセルに `deep` が付く。
 
 ### M-SM（同時手番 MCTS）・VPQ・ランクマ CTS 推論
-- **M-SM（`rust/src/smmcts.rs`, `smnode.rs`）:** VPQ モデル（Value＋Policy 統合ネットワーク）を事前分布・価値評価に用いる同時手番 MCTS。VP 要求をターン解決と重ねて実行し（`overlap=true`）、バッチ内の中間交代評価は GPU バケット単位でまとめて 1 要求にパックする（`POKEURAOU_REPLACEMENT_PACK`、固定シードで完全一致）。
+- **M-SM（`rust/src/deepen/sm/`, `rust/src/smnode/`）:** VPQ モデル（Value＋Policy 統合ネットワーク）を事前分布・価値評価に用いる同時手番 MCTS。VP 要求をターン解決と重ねて実行し（`overlap=true`）、バッチ内の中間交代評価は GPU バケット単位でまとめて 1 要求にパックする（`POKEURAOU_REPLACEMENT_PACK`、固定シードで完全一致）。
 - **メモリ共有とノード上限:** 子局面は未変更のポケモン・リストを親と `Rc` 共有し（`Position::share_from`、約 10.7 KB/node）、カウント時計は既定 400k 上限、実時間読みは `clamp(seconds × 30k, 400k, 2M)` で自動拡張する。
 - **ルート候補手の `vp` 事前ランキング（`sm_root=vp`、オプトイン）:** Q モデルなしで VPQ の Policy ロジットから直接ルート候補手を組める（既定は `sm_root=q`）。
 - **CTS 信念推定と単一 Bayesian M-SM ルート（`cts_belief.py`, `cts_likelihood.py`, `rust/src/ctslike.rs`）:**
@@ -64,7 +64,7 @@
 - **K-シート 2 段階 M-SM 選出（`rust/src/selsm.rs`, `ctsSelectionSolve`、オプトイン `--cts-sheets K`）:** `FieldPrior.worlds` で重み付き K 枚の相手シートを生成し、Stage 1 で全シートを評価、Stage 2 で残り実時間予算に応じてコア深化と矩形拡大を交互に行う。失敗時や予算不足時は Stage 1 へ安全にフォールバックする。
 - **対人戦の選出追探索（`selection_deep.py`）:** 90 秒・全コアで答えに関わるセルを深さ 1 で読み直す（`humanplay.PLAY_SELECTION_READING`、`--selection-reading default`）。
 - 自己対戦データ生成と対戦評価の選出は、事前に解いたキャッシュ（`selection-solved/`）を使う。
-- **内容ハッシュ選択キャッシュ（`selection_cache.py`, `poolplay.py`）:** Rust ワーカー共有の `{lo:03d}-{hi:03d}.json` 形式を保ったまま、6 体の編成内容（種族・特性・持ち物・性格・努力値・技・パーティ順・レギュレーション・レベル）から 16 桁 SHA-256 を算出する `team_content_hash` / `pair_cache_key` と、オプトインの `SolvedSelections(content_store=..., leaf_tag=...)` を備える。プール改変時は未変更シート組のみ再利用し、`seed_index_from_content`（ワーカー起動前）と `backfill_content_from_index`（完了後）で Rust 側キャッシュと同期できる。`BookEntry` は対称な `row_*` / `col_*` 読み取りプロパティを提供する。
+- **内容ハッシュ選択キャッシュ（`selection_cache.py`, `poolplay.py`）:** Rust ワーカー共有の `{lo:03d}-{hi:03d}.json` 形式を保ったまま、6 体の編成内容（種族・特性・持ち物・性格・努力値・技・パーティ順・レギュレーション・レベル）から 16 桁 SHA-256 を算出する `team_content_hash` / `pair_cache_key` と、オプトインの `SolvedSelections(content_store=..., leaf_tag=...)` を備える。`selfplay.py`・`generate_queue.py`・`pool_match.py`・`match_queue.py` は共通フラグ `--selection-content-store <dir>` に対応し、モデル別のサブディレクトリ（`content_store_for_leaf`）へ自動分離しつつワーカー起動前の事前展開（`seed_index_from_content`）と完了後の還元（`backfill_content_from_index`）を行う。`BookEntry` は対称な `row_*` / `col_*` 読み取りプロパティを提供する。
 
 ---
 

@@ -26,7 +26,7 @@ M-C 本番モデルの管理、自己対戦から学習・Q モデル更新・SP
    - `tools/selfplay.py --rust-config` が設定を 1 回読み取り、`<out>/worker-config.json` を書き出す（`rustworker.py`）。
    - 生成ワーカーは生成の形（`q-nocover`・深さ 1）のみ実行し、研究用フラグや未対応設定は `argparse` または `rustworker.unsupported` で止める。
    - 乱数シードは対局番号で決まるため、中断後の再開は `tools/queue_restart.py` を使う（`merge` 時は両ディレクトリの `run.json` の pool / seed / モデル SHA-256 一致を自動検証する）。
-   - 両サイドを構築プールから引き、選出はその場で Value モデルにより解いて `selection-solved/` に共有する。
+   - 両サイドを構築プールから引き、選出はその場で Value モデルにより解いて `selection-solved/` に共有する。プール改変をまたいで未変更構築の選出を再利用する場合は、オプトインの `--selection-content-store <dir>` を `generate_queue.py`・`match_queue.py`（および `selfplay.py`・`pool_match.py`）に渡すと、モデル別のサブディレクトリ単位でワーカー起動前に事前展開し、完了後に新規解決分を自動保存する。
    - **過学習対策のワイドプール構築（`tools/wide_pool.py` / `src/pokeuraou/widepool.py`）:** Limitless 等の実大会データから近似重複クラスタ単位で重複排除・評価プール分離（`--exclude-pool`）・シード固定のチーム単位ホールドアウト分割（`--holdout-fraction`）・オプトインの構造摂動（`--perturb`、学習側 `FieldPrior` のみ使用）を行い、書き出し前にリーク 0 件を検証する。
 3. **推論サーバ:** Rust エンジンの `pokeuraou-engine inference-server`（CUDA 必須）。Value モデル・Q モデル・VPQ モデルを `.rnet` に書き出し、`cudarc` で GPU 推論する。
    - CUDA 12 の `cublas64_12`・`nvrtc64_120_0`（Toolkit または `.venv` の `torch/lib`）が必要で、起動時に版を検証する。
