@@ -64,6 +64,42 @@ def _check(data: dict[str, Any]) -> None:
                 raise ValueError(f"shipped regulations[{fmt!r}]['vpq'] must be a non-empty list")
             if "q" in entry and (not isinstance(entry["q"], str) or not entry["q"]):
                 raise ValueError(f"shipped regulations[{fmt!r}]['q'] must be one model path")
+            for key in ("pool", "expandedPool"):
+                if key in entry and (not isinstance(entry[key], str) or not entry[key]):
+                    raise ValueError(f"shipped regulations[{fmt!r}][{key!r}] must be a pool name")
+    if "vpq" in data and (not isinstance(data["vpq"], list) or not data["vpq"]):
+        raise ValueError("shipped 'vpq' must be a non-empty list of model paths")
+
+
+#: The model kinds the registry names, and the shape each takes: an ensemble list or one path.
+MODEL_KINDS: dict[str, type] = {"value": list, "vpq": list, "q": str}
+
+
+def known_format_ids(data: dict[str, Any] | None = None) -> list[str]:
+    """Every format id the registry or `configs/regulations/` knows, sorted."""
+    data = _SHIPPED if data is None else data
+    found = {str(data["regulation"]), *(data.get("regulations") or {})}
+    found |= {p.stem for p in (repo_root() / "configs" / "regulations").glob("*.json")}
+    return sorted(found)
+
+
+def resolve_format_id(name: str, data: dict[str, Any] | None = None) -> str:
+    """A format id from itself or a short alias (`regmd`, `md`, `M-D`, `reg-md`).
+
+    An alias matches the known format ids ending in ``reg<letters>``; an unknown or
+    ambiguous name raises `ValueError` rather than guessing."""
+    known = known_format_ids(data)
+    if name in known:
+        return name
+    norm = "".join(ch for ch in name.lower() if ch.isalnum())
+    if not norm:
+        raise ValueError(f"empty regulation name {name!r}")
+    tail = norm if norm.startswith("reg") else f"reg{norm}"
+    hits = [fid for fid in known if fid == norm or fid.endswith(tail)]
+    if len(hits) != 1:
+        why = "is ambiguous" if hits else "matches no known regulation"
+        raise ValueError(f"regulation {name!r} {why}: {hits or known}")
+    return hits[0]
 
 
 def data_relative(path: str) -> str:
@@ -129,6 +165,9 @@ __all__ = [
     "data_relative",
     "for_regulation",
     "gate_params",
+    "MODEL_KINDS",
+    "known_format_ids",
     "load_shipped",
+    "resolve_format_id",
     "save_shipped",
 ]

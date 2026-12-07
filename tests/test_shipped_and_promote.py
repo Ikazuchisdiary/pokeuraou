@@ -140,6 +140,35 @@ def test_no_tool_keeps_its_own_copy_of_the_shipped_paths() -> None:
 # ------------------------------------------------------------------ promote
 
 
+MC = "gen9championsvgc2026regmc"
+MD = "gen9championsvgc2026regmd"
+
+
+def _ckpt(path: Path, kind: str, regulation: str, *, seed: int = 0, vocab: str = "v1",
+          head_dim: int = 256) -> Path:
+    """A file shaped as `torch.save` writes one: a zip holding ``<stem>/data.pkl``.
+
+    The blob carries the keys each writer sets, so `pokeuraou.ckptinfo` reads its kind
+    without torch; ``seed`` is a training key (ensembles may differ), ``head_dim`` is not."""
+    import pickle
+    import zipfile
+
+    config = {"seed": seed, "head_dim": head_dim, "mon_dim": 160}
+    if kind == "value":
+        blob = {"weights": {}, "config": config, "format_id": regulation,
+                "vocab_fingerprint": vocab, "widths": {"mon": 100}}
+    elif kind == "q":
+        blob = {"state": {}, "config": {"rank": 32}, "regulation": regulation,
+                "vocab_fingerprint": vocab, "widths": {"mon": 100}}
+    else:
+        blob = {"kind": kind, "regulation": regulation, "vocab_fingerprint": vocab,
+                "config": {"act_dim": 128}, "value_config": config, "state": {}}
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{path.stem}/data.pkl", pickle.dumps(blob, protocol=2))
+        archive.writestr(f"{path.stem}/version", "3\n")
+    return path
+
+
 @pytest.fixture
 def promote():  # noqa: ANN201
     return load_tool("promote")
@@ -154,9 +183,9 @@ def world(tmp_path: Path) -> dict[str, Path]:
     models.mkdir()
     cand = tmp_path / "cand"
     cand.mkdir()
-    (cand / "a.pt").write_bytes(b"seed zero")
-    (cand / "b.pt").write_bytes(b"seed one")
-    (cand / "q.pt").write_bytes(b"a q")
+    _ckpt(cand / "a.pt", "value", MC, seed=0)
+    _ckpt(cand / "b.pt", "value", MC, seed=1)
+    _ckpt(cand / "q.pt", "q", MC)
     match = tmp_path / "match"
     match.mkdir()
     _sprt(match, "H1", shipped.GATES["value"])
@@ -192,8 +221,8 @@ def test_apply_copies_the_seeds_and_rewrites_the_registry(promote, world, capsys
     code = promote.main(_argv(world, "--sprt", str(world["match"] / "sprt.json"),
                               "--name", "value-mc8", "--apply"))
     assert code == 0, capsys.readouterr().err
-    assert (world["models"] / "value-mc8.pt").read_bytes() == b"seed zero"
-    assert (world["models"] / "value-mc8-s1.pt").read_bytes() == b"seed one"
+    assert (world["models"] / "value-mc8.pt").read_bytes() == (world["cand"] / "a.pt").read_bytes()
+    assert (world["models"] / "value-mc8-s1.pt").read_bytes() == (world["cand"] / "b.pt").read_bytes()
     data = shipped.load_shipped(world["registry"])
     assert [Path(p).name for p in data["value"]] == ["value-mc8.pt", "value-mc8-s1.pt"]
     assert data["q"] == shipped.DEFAULT_Q, "a value promotion touched the Q"
@@ -286,8 +315,8 @@ def test_a_backup_holds_the_models_and_the_old_registry(promote, world) -> None:
     before = world["registry"].read_bytes()
     assert promote.main(_argv(world, "--sprt", str(world["match"]), "--name", "value-mc8",
                               "--backup-dir", str(backup), "--apply")) == 0
-    assert (backup / "value-mc8.pt").read_bytes() == b"seed zero"
-    assert (backup / "value-mc8-s1.pt").read_bytes() == b"seed one"
+    assert (backup / "value-mc8.pt").read_bytes() == (world["cand"] / "a.pt").read_bytes()
+    assert (backup / "value-mc8-s1.pt").read_bytes() == (world["cand"] / "b.pt").read_bytes()
     assert (backup / "shipped.before.json").read_bytes() == before
 
 
@@ -297,3 +326,201 @@ def test_multi_seed_names(promote, tmp_path: Path) -> None:
     assert names == ["value-mc9.pt", "value-mc9-s1.pt", "value-mc9-s2.pt"]
     names = [p.name for p in promote.destinations("value", models[:1], tmp_path, "value-mc9.pt")]
     assert names == ["value-mc9.pt"]
+
+
+# ------------------------------------------------------------------ vpq, regulations, checks
+
+
+def _md_world(world: dict[str, Path]) -> dict[str, Path]:
+    _ckpt(world["cand"] / "v0.pt", "vpq", MD, seed=0)
+    _ckpt(world["cand"] / "v1.pt", "vpq", MD, seed=1)
+    _ckpt(world["cand"] / "v2.pt", "vpq", MD, seed=2)
+    return world
+
+
+@pytest.mark.parametrize("alias", ["regmd", "md", "M-D", "reg-md", MD])
+def test_regulation_aliases_resolve(alias: str) -> None:
+    assert shipped.resolve_format_id(alias) == MD
+
+
+@pytest.mark.parametrize("bad", ["", "zz", "reg"])
+def test_an_unknown_or_ambiguous_regulation_is_refused(bad: str) -> None:
+    with pytest.raises(ValueError):
+        shipped.resolve_format_id(bad)
+
+
+def test_a_vpq_ensemble_is_promoted_under_a_regulation(promote, world, capsys) -> None:  # noqa: ANN001
+    _md_world(world)
+    before = shipped.load_shipped(world["registry"])
+    code = promote.main(_argv(world, "--regulation", "regmd", "--sprt", str(world["match"]),
+                              "--name", "vpq-md3", "--apply", kind="vpq",
+                              models=("v0.pt", "v1.pt", "v2.pt")))
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert f"regulations[{MD}]" in out.out and "value gate" in out.out
+    data = shipped.load_shipped(world["registry"])
+    assert [Path(p).name for p in data["regulations"][MD]["vpq"]] == [
+        "vpq-md3.pt", "vpq-md3-s1.pt", "vpq-md3-s2.pt"]
+    # Only that one key moved: the defaults and the regulation's other entries stay.
+    expect = json.loads(json.dumps(before))
+    expect["regulations"][MD]["vpq"] = data["regulations"][MD]["vpq"]
+    assert data == expect
+    merged = shipped.for_regulation(MD, world["registry"])
+    assert merged["vpq"] == data["regulations"][MD]["vpq"]
+    assert merged["value"] == before["regulations"][MD]["value"]
+    assert shipped.for_regulation(MC, world["registry"])["value"] == before["value"]
+    for i, name in enumerate(("vpq-md3.pt", "vpq-md3-s1.pt", "vpq-md3-s2.pt")):
+        assert (world["models"] / name).read_bytes() == (world["cand"] / f"v{i}.pt").read_bytes()
+    assert b"\r\n" not in world["registry"].read_bytes()
+
+
+def test_a_vpq_dry_run_writes_nothing(promote, world, capsys) -> None:  # noqa: ANN001
+    _md_world(world)
+    before = world["registry"].read_bytes()
+    assert promote.main(_argv(world, "--regulation", "M-D", "--force", "--dry-run",
+                              kind="vpq", models=("v0.pt", "v1.pt"))) == 0
+    out = capsys.readouterr().out
+    assert "dry run" in out and "checked v0.pt: vpq" in out
+    assert world["registry"].read_bytes() == before
+    assert list(world["models"].iterdir()) == []
+
+
+def test_apply_and_dry_run_contradict(promote, world) -> None:  # noqa: ANN001
+    with pytest.raises(SystemExit):
+        promote.main(_argv(world, "--force", "--apply", "--dry-run"))
+
+
+def test_a_vpq_gate_of_its_own_is_used_when_present(promote, world, capsys) -> None:  # noqa: ANN001
+    _md_world(world)
+    data = shipped.load_shipped(world["registry"])
+    data["gates"]["vpq"] = {"elo0": 0.0, "elo1": 20.0, "alpha": 0.05, "beta": 0.05}
+    shipped.save_shipped(data, world["registry"])
+    # The value gate's run is weaker than this registry's vpq gate.
+    assert promote.main(_argv(world, "--regulation", "regmd", "--sprt", str(world["match"]),
+                              kind="vpq", models=("v0.pt",))) == 1
+    assert "weaker than the vpq gate" in capsys.readouterr().err
+
+
+def test_a_value_promotion_under_a_regulation_keeps_its_vpq(promote, world) -> None:  # noqa: ANN001
+    _ckpt(world["cand"] / "m0.pt", "value", MD, seed=0)
+    _ckpt(world["cand"] / "m1.pt", "value", MD, seed=1)
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force", "--name", "value-md3",
+                              "--apply", models=("m0.pt", "m1.pt"))) == 0
+    data = shipped.load_shipped(world["registry"])
+    assert [Path(p).name for p in data["regulations"][MD]["value"]] == [
+        "value-md3.pt", "value-md3-s1.pt"]
+    assert data["regulations"][MD]["vpq"] == shipped.load_shipped()["regulations"][MD]["vpq"]
+    assert data["value"] == list(shipped.DEFAULT_VALUE)
+
+
+def test_the_default_regulation_is_the_top_level(promote, world) -> None:  # noqa: ANN001
+    assert promote.main(_argv(world, "--regulation", "regmc", "--force", "--name", "value-mc9",
+                              "--apply")) == 0
+    data = shipped.load_shipped(world["registry"])
+    assert [Path(p).name for p in data["value"]] == ["value-mc9.pt", "value-mc9-s1.pt"]
+    assert MC not in data["regulations"]
+
+
+def test_a_new_regulation_entry_is_created_and_merges_over_defaults(promote, world, capsys) -> None:  # noqa: ANN001
+    _ckpt(world["cand"] / "vb.pt", "vpq", "gen9championsvgc2026regmb")
+    assert promote.main(_argv(world, "--regulation", "regmb", "--force", "--apply",
+                              kind="vpq", models=("vb.pt",))) == 0
+    assert "new regulation entry" in capsys.readouterr().out
+    merged = shipped.for_regulation("gen9championsvgc2026regmb", world["registry"])
+    assert [Path(p).name for p in merged["vpq"]] == ["vb.pt"]
+    assert merged["value"] == list(shipped.DEFAULT_VALUE)
+
+
+def test_the_wrong_kind_of_checkpoint_is_refused(promote, world, capsys) -> None:  # noqa: ANN001
+    _md_world(world)
+    # A vpq file promoted as a value ensemble, and a value file promoted as a vpq.
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force",
+                              models=("v0.pt", "v1.pt"))) == 1
+    assert "is a 'vpq' checkpoint, not 'value'" in capsys.readouterr().err
+    _ckpt(world["cand"] / "m0.pt", "value", MD)
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force", kind="vpq",
+                              models=("m0.pt",))) == 1
+    assert "not 'vpq'" in capsys.readouterr().err
+    # --no-check-model is the escape hatch, and says so.
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force", "--no-check-model",
+                              kind="vpq", models=("m0.pt",))) == 0
+    assert "model check skipped" in capsys.readouterr().out
+
+
+def test_a_file_that_is_not_a_checkpoint_is_refused(promote, world, capsys) -> None:  # noqa: ANN001
+    (world["cand"] / "junk.pt").write_bytes(b"not a zip")
+    assert promote.main(_argv(world, "--force", kind="q", models=("junk.pt",))) == 1
+    assert "not a torch zip checkpoint" in capsys.readouterr().err
+    assert list(world["models"].iterdir()) == []
+
+
+def test_a_missing_vpq_member_is_refused(promote, world, capsys) -> None:  # noqa: ANN001
+    _md_world(world)
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force", kind="vpq",
+                              models=("v0.pt", "gone.pt"))) == 1
+    assert "no such model" in capsys.readouterr().err
+
+
+def test_a_model_of_another_regulation_needs_the_flag(promote, world, capsys) -> None:  # noqa: ANN001
+    # q-mc6 ships under M-D: an M-C vocabulary the M-D one extends.
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force", kind="q",
+                              models=("q.pt",))) == 1
+    assert "trained on gen9championsvgc2026regmc" in capsys.readouterr().err
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force", "--apply",
+                              "--allow-regulation-mismatch", kind="q", models=("q.pt",))) == 0
+    assert Path(shipped.load_shipped(world["registry"])["regulations"][MD]["q"]).name == "q.pt"
+
+
+@pytest.mark.parametrize(("other", "why"), [
+    ({"vocab": "v2"}, "vocabularies differ"),
+    ({"head_dim": 128}, "architectures differ"),
+])
+def test_an_ensemble_of_mixed_models_is_refused(promote, world, capsys, other, why) -> None:  # noqa: ANN001
+    _md_world(world)
+    _ckpt(world["cand"] / "odd.pt", "vpq", MD, seed=5, **other)
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force", kind="vpq",
+                              models=("v0.pt", "odd.pt"))) == 1
+    assert why in capsys.readouterr().err
+
+
+def test_the_default_regulation_with_its_own_override_is_ambiguous(promote, world, capsys) -> None:  # noqa: ANN001
+    data = shipped.load_shipped(world["registry"])
+    data["regulations"][MC] = {"pool": "regmc-matchupweb"}
+    shipped.save_shipped(data, world["registry"])
+    assert promote.main(_argv(world, "--regulation", "regmc", "--force")) == 1
+    assert "ambiguous" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("broken", [
+    {"vpq": []},
+    {"regulations": {MD: {"pool": ""}}},
+])
+def test_new_schema_fields_are_checked(tmp_path: Path, broken: dict) -> None:
+    data = {**shipped.load_shipped(), **broken}
+    with pytest.raises(ValueError):
+        shipped.save_shipped(data, tmp_path / "s.json")
+
+
+def test_the_checkpoint_reader_runs_no_code_from_the_file(tmp_path: Path) -> None:
+    """A pickle naming `os.system` comes back as a stub; nothing is imported or called."""
+    import collections
+    import pickle
+    import zipfile
+
+    from pokeuraou.ckptinfo import inspect_checkpoint
+
+    marker = tmp_path / "ran"
+
+    class Evil:
+        def __reduce__(self):  # noqa: ANN204
+            import os
+            return (os.system, (f"echo x > {marker}",))
+
+    blob = {"kind": "vpq", "regulation": MD, "vocab_fingerprint": "v1",
+            "config": collections.OrderedDict(a=1), "state": Evil()}
+    path = tmp_path / "evil.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("evil/data.pkl", pickle.dumps(blob, protocol=2))
+    info = inspect_checkpoint(path)
+    assert info.kind == "vpq" and info.regulation == MD
+    assert not marker.exists()

@@ -1,14 +1,26 @@
 """Promote a model that passed its adoption gate into `data/models/` and `configs/shipped.json`.
 
 The gate is the SPRT of `configs/shipped.json` for the model's kind (`gates.value` or
-`gates.q`), run by `tools/match_queue.py --gate KIND`. A promotion needs that run's
-`sprt.json` to say H1 under a test at least as strict as the gate (elo0 and elo1 no lower,
-alpha no higher), and the run not to have been stopped by a failed worker (`workers.json`).
-A run whose stop the AIVAT test drove (``aivat.drive`` "aivat") is refused; a shadow is not.
+`gates.q`; a `vpq` model replaces the value net, so it takes `gates.vpq` when the registry
+has one and `gates.value` otherwise), run by `tools/match_queue.py --gate KIND`. A promotion
+needs that run's `sprt.json` to say H1 under a test at least as strict as the gate (elo0 and
+elo1 no lower, alpha no higher), and the run not to have been stopped by a failed worker
+(`workers.json`). A run whose stop the AIVAT test drove (``aivat.drive`` "aivat") is
+refused; a shadow is not.
 
     uv run python tools/promote.py --kind value --model a.pt a-s1.pt --name value-mc8 \\
         --sprt data/matches/gate-mc8                # dry run: prints what it would do
     uv run python tools/promote.py ... --apply      # copies and rewrites configs/shipped.json
+    uv run python tools/promote.py --kind vpq --regulation regmd \\
+        --model vpq-a.pt vpq-b.pt --name vpq-md3 --sprt data/matches/gate-md3 --apply
+
+`--regulation` (a format id or an alias such as `regmd` / `M-D`) writes the entry under
+``regulations[<format id>]`` instead of the top level; the registry's own default
+regulation is the top level. Each model file is read (torch-free, `pokeuraou.ckptinfo`)
+and must be a checkpoint of `--kind`, trained on the target regulation's vocabulary, and,
+for an ensemble, of one architecture; `--no-check-model` skips that, and
+`--allow-regulation-mismatch` takes a model trained on another regulation (one whose
+vocabulary the target extends, as `q-mc6` under M-D).
 
 `--force` skips the gate (for a registry repair, not a promotion). Nothing is overwritten: a
 destination that exists with other bytes stops the promotion.
@@ -17,6 +29,7 @@ destination that exists with other bytes stops the promotion.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -29,9 +42,20 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from pokeuraou import shipped  # noqa: E402
+from pokeuraou.ckptinfo import CheckpointError, CheckpointInfo, inspect_checkpoint  # noqa: E402
 from pokeuraou.workqueue import RUN_RECORD  # noqa: E402
 
-KINDS = ("value", "q")
+KINDS = ("value", "q", "vpq")
+#: Kinds shipped as an ensemble list (`NAME.pt`, `NAME-s1.pt`, ...); the rest are one file.
+ENSEMBLE_KINDS = ("value", "vpq")
+#: The gate a kind falls back to when the registry has none of its own.
+GATE_FALLBACK = {"vpq": "value"}
+#: Config keys that are training settings, not architecture: an ensemble's seeds may differ.
+TRAINING_KEYS = frozenset({
+    "seed", "split_seed", "lr", "epochs", "batch_size", "patience", "ema_decay", "swa_from",
+    "pct_start", "weight_decay", "keep", "average", "dropout", "encoder_dropout",
+    "aux_weight", "aux_targets",
+})
 
 
 class Refused(Exception):
@@ -47,8 +71,8 @@ def sha256(path: Path) -> str:
 
 
 def destinations(kind: str, models: list[Path], models_dir: Path, name: str | None) -> list[Path]:
-    """Where each model goes: `NAME.pt`, then `NAME-s1.pt`, `NAME-s2.pt`... for the seeds of a
-    value ensemble; the source file names when no name is given."""
+    """Where each model goes: `NAME.pt`, then `NAME-s1.pt`, `NAME-s2.pt`... for the seeds of an
+    ensemble; the source file names when no name is given."""
     if name is None:
         targets = [models_dir / model.name for model in models]
     else:
@@ -72,6 +96,15 @@ def registry_path(path: Path) -> str:
 def sprt_record(path: Path) -> Path:
     path = Path(path)
     return path / "sprt.json" if path.is_dir() else path
+
+
+def gate_for(kind: str, gates: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """``(gate name, gate)`` for `kind`: its own, else its fallback (`GATE_FALLBACK`)."""
+    for name in (kind, GATE_FALLBACK.get(kind)):
+        if name is not None and name in gates:
+            return name, gates[name]
+    raise Refused(f"the registry has no {kind!r} gate"
+                  + (f" nor a {GATE_FALLBACK[kind]!r} one" if kind in GATE_FALLBACK else ""))
 
 
 def check_gate(kind: str, gate: dict[str, Any], record_path: Path) -> dict[str, Any]:
@@ -113,27 +146,87 @@ def check_gate(kind: str, gate: dict[str, Any], record_path: Path) -> dict[str, 
     return state
 
 
+def architecture(info: CheckpointInfo) -> dict[str, Any]:
+    """The checkpoint's config without training settings (`TRAINING_KEYS`)."""
+    out: dict[str, Any] = {}
+    for key, value in info.config.items():
+        out[key] = ({k: v for k, v in value.items() if k not in TRAINING_KEYS}
+                    if isinstance(value, dict) else value)
+    return out
+
+
+def check_models(kind: str, models: list[Path], format_id: str,
+                 allow_mismatch: bool) -> list[CheckpointInfo]:
+    """Each model read as a checkpoint of `kind`; one architecture and vocabulary across an
+    ensemble; trained on `format_id` unless `allow_mismatch`."""
+    infos: list[CheckpointInfo] = []
+    for model in models:
+        try:
+            info = inspect_checkpoint(model)
+        except CheckpointError as error:
+            raise Refused(f"{model}: {error}") from error
+        if info.kind != kind:
+            raise Refused(f"{model} is a {info.kind!r} checkpoint, not {kind!r}")
+        if info.regulation != format_id and not allow_mismatch:
+            raise Refused(f"{model} was trained on {info.regulation}, not {format_id} "
+                          "(pass --allow-regulation-mismatch for a vocabulary the target extends)")
+        infos.append(info)
+    first = infos[0]
+    for info in infos[1:]:
+        if info.vocab_fingerprint != first.vocab_fingerprint:
+            raise Refused(f"ensemble vocabularies differ: {first.path} {first.vocab_fingerprint}, "
+                          f"{info.path} {info.vocab_fingerprint}")
+        if architecture(info) != architecture(first):
+            raise Refused(f"ensemble architectures differ: {first.path} and {info.path}")
+    return infos
+
+
+def target_scope(registry: dict[str, Any], regulation: str | None) -> tuple[str, str | None]:
+    """``(format id, regulations key or None for the top level)``."""
+    default = str(registry["regulation"])
+    if regulation is None:
+        return default, None
+    try:
+        fmt = shipped.resolve_format_id(regulation, registry)
+    except ValueError as error:
+        raise Refused(str(error)) from error
+    if fmt == default:
+        if fmt in (registry.get("regulations") or {}):
+            raise Refused(f"{fmt} is the registry's default and also has an override entry; "
+                          "which one a promotion means is ambiguous -- edit by hand")
+        return fmt, None
+    return fmt, fmt
+
+
+def current_entry(registry: dict[str, Any], kind: str, scope: str | None) -> Any:  # noqa: ANN401
+    if scope is None:
+        return registry.get(kind)
+    return ((registry.get("regulations") or {}).get(scope) or {}).get(kind)
+
+
 def plan(args: argparse.Namespace) -> dict[str, Any]:
     """Everything the promotion would do, checked; nothing written."""
     models = [Path(m) for m in args.model]
     missing = [str(m) for m in models if not m.is_file()]
     if missing:
         raise Refused(f"no such model file: {missing}")
-    if args.kind == "q" and len(models) != 1:
-        raise Refused(f"a q promotion is one model, got {len(models)}")
+    if args.kind not in ENSEMBLE_KINDS and len(models) != 1:
+        raise Refused(f"a {args.kind} promotion is one model, got {len(models)}")
     registry = shipped.load_shipped(args.shipped_file)
-    gates = registry["gates"]
-    if args.kind not in gates:
-        raise Refused(f"{args.shipped_file or shipped.SHIPPED_PATH} has no {args.kind!r} gate")
+    format_id, scope = target_scope(registry, args.regulation)
+    gate_name, gate = gate_for(args.kind, registry["gates"])
+    infos = ([] if args.no_check_model
+             else check_models(args.kind, models, format_id, args.allow_regulation_mismatch))
     state = None
     if args.force:
         verdict = "skipped (--force)"
     else:
         if args.sprt is None:
             raise Refused("--sprt is required unless --force")
-        state = check_gate(args.kind, gates[args.kind], sprt_record(args.sprt))
+        state = check_gate(gate_name, gate, sprt_record(args.sprt))
         verdict = (f"H1 after {state.get('pairs')} pairs, LLR {float(state.get('llr', 0.0)):+.3f}, "
-                   f"registered ({state['registered']['elo0']:+g}, {state['registered']['elo1']:+g})")
+                   f"registered ({state['registered']['elo0']:+g}, {state['registered']['elo1']:+g})"
+                   f", {gate_name} gate")
     targets = destinations(args.kind, models, Path(args.models_dir), args.name)
     copies = []
     for source, target in zip(models, targets, strict=True):
@@ -146,13 +239,16 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
                               "choose another --name")
         copies.append({"source": source, "target": target, "sha256": digest,
                        "copy": not target.exists()})
-    entry: str | list[str]
     paths = [registry_path(c["target"]) for c in copies]
-    entry = paths if args.kind == "value" else paths[0]
-    updated = dict(registry)
-    updated[args.kind] = entry
+    entry: str | list[str] = paths if args.kind in ENSEMBLE_KINDS else paths[0]
+    updated = copy.deepcopy(registry)
+    if scope is None:
+        updated[args.kind] = entry
+    else:
+        updated.setdefault("regulations", {}).setdefault(scope, {})[args.kind] = entry
     return {"registry": registry, "updated": updated, "copies": copies, "verdict": verdict,
-            "state": state}
+            "state": state, "format_id": format_id, "scope": scope, "infos": infos,
+            "new_entry": scope is not None and scope not in (registry.get("regulations") or {})}
 
 
 def _copy(source: Path, target: Path) -> None:
@@ -168,25 +264,33 @@ def apply(args: argparse.Namespace, done: dict[str, Any]) -> None:
         backup = Path(args.backup_dir)
         backup.mkdir(parents=True, exist_ok=True)
         shutil.copy2(shipped_file, backup / f"{shipped_file.stem}.before.json")
-        for copy in done["copies"]:
-            _copy(copy["source"], backup / copy["target"].name)
-    for copy in done["copies"]:
-        if copy["copy"]:
-            _copy(copy["source"], copy["target"])
-        if sha256(copy["target"]) != copy["sha256"]:
-            raise Refused(f"{copy['target']}: the copy's sha256 differs from its source")
+        for item in done["copies"]:
+            _copy(item["source"], backup / item["target"].name)
+    for item in done["copies"]:
+        if item["copy"]:
+            _copy(item["source"], item["target"])
+        if sha256(item["target"]) != item["sha256"]:
+            raise Refused(f"{item['target']}: the copy's sha256 differs from its source")
     shipped.save_shipped(done["updated"], shipped_file)
 
 
 def report(args: argparse.Namespace, done: dict[str, Any]) -> str:
-    lines = [f"promote {args.kind}: SPRT {done['verdict']}"]
-    for copy in done["copies"]:
-        action = "copy" if copy["copy"] else "already there"
-        lines.append(f"  {copy['source']} -> {copy['target']} ({action})")
-        lines.append(f"    sha256 {copy['sha256']}")
-    before = done["registry"][args.kind]
-    lines.append(f"  shipped {args.kind}: {json.dumps(before)} -> "
-                 f"{json.dumps(done['updated'][args.kind])}")
+    where = (f"regulations[{done['scope']}]" if done["scope"] is not None else "top level")
+    lines = [f"promote {args.kind} ({done['format_id']}, {where}): SPRT {done['verdict']}"]
+    if done["new_entry"]:
+        lines.append(f"  new regulation entry {done['scope']} (other kinds fall back to the defaults)")
+    for info in done["infos"]:
+        lines.append(f"  checked {Path(info.path).name}: {info.kind}, {info.regulation}, "
+                     f"vocab {info.vocab_fingerprint}")
+    if args.no_check_model:
+        lines.append("  model check skipped (--no-check-model)")
+    for item in done["copies"]:
+        action = "copy" if item["copy"] else "already there"
+        lines.append(f"  {item['source']} -> {item['target']} ({action})")
+        lines.append(f"    sha256 {item['sha256']}")
+    before = current_entry(done["registry"], args.kind, done["scope"])
+    after = current_entry(done["updated"], args.kind, done["scope"])
+    lines.append(f"  shipped {args.kind}: {json.dumps(before)} -> {json.dumps(after)}")
     if args.backup_dir is not None:
         lines.append(f"  backup: {args.backup_dir}")
     lines.append("  applied" if args.apply else "  dry run: nothing written (pass --apply)")
@@ -198,6 +302,9 @@ def build_parser() -> argparse.ArgumentParser:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--kind", choices=KINDS, required=True)
     ap.add_argument("--model", nargs="+", required=True, help="the model file(s) to promote")
+    ap.add_argument("--regulation", default=None,
+                    help="write under regulations[<format id>] (format id or alias: regmd, M-D); "
+                    "default: the top level")
     ap.add_argument("--sprt", type=Path, default=None,
                     help="the gate match's directory (or its sprt.json); required unless --force")
     ap.add_argument("--name", default=None,
@@ -207,7 +314,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also copy the models and the previous registry here")
     ap.add_argument("--apply", action="store_true",
                     help="copy and rewrite the registry; without it this is a dry run")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="the default; refuses together with --apply")
     ap.add_argument("--force", action="store_true", help="skip the SPRT gate check")
+    ap.add_argument("--no-check-model", action="store_true",
+                    help="do not read the model files as checkpoints of --kind")
+    ap.add_argument("--allow-regulation-mismatch", action="store_true",
+                    help="accept a model trained on another regulation's vocabulary")
     ap.add_argument("--shipped-file", type=Path, default=None,
                     help="the registry (default configs/shipped.json)")
     ap.add_argument("--models-dir", type=Path, default=ROOT / "data" / "models")
@@ -215,7 +328,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.apply and args.dry_run:
+        ap.error("--apply and --dry-run contradict each other")
     try:
         done = plan(args)
         if args.apply:
