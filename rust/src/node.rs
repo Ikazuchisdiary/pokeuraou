@@ -816,6 +816,11 @@ fn answer<R: BufRead, W: Write>(
         Ok(value) if value["kind"].as_str() == Some("playGame") => {
             crate::playgame::play_game(reg, encoder, &value)
         }
+        // Phase C-1: the selection game over K weighted opponent sheets, depth 1 then an M-SM
+        // rectangle, in one request.
+        Ok(value) if value["kind"].as_str() == Some("ctsSelectionSolve") => {
+            crate::playgame::cts_selection_solve(reg, encoder, &value)
+        }
         // Phase S1: selection cells, each turn-1 position read by M-SM on the vp prior.
         Ok(value) if value["kind"].as_str() == Some("selectionSm") => {
             crate::playgame::selection_sm(reg, encoder, &value)

@@ -1253,6 +1253,101 @@ impl Position {
     }
 }
 
+/// Phase C-1, CTS public states: the fields of a Pokemon's set the other side has not seen
+/// (`Pokemon::public_view`'s `hide` bits).
+pub const HIDE_ITEM: u8 = 1;
+pub const HIDE_ABILITY: u8 = 2;
+pub const HIDE_NATURE: u8 = 4;
+pub const HIDE_SP: u8 = 8;
+pub const HIDE_MOVES: u8 = 16;
+
+/// Phase C-1: the set fields of `a` and `b` (one species) that differ (`HIDE_*` bits): what
+/// two CTS worlds may disagree on.
+pub fn set_fields_differ(a: &Pokemon, b: &Pokemon) -> u8 {
+    let mut out = 0;
+    if a.item != b.item || a.base_item != b.base_item {
+        out |= HIDE_ITEM;
+    }
+    if a.ability != b.ability {
+        out |= HIDE_ABILITY;
+    }
+    if a.nature != b.nature {
+        out |= HIDE_NATURE;
+    }
+    if a.sp != b.sp || a.maxhp != b.maxhp {
+        out |= HIDE_SP;
+    }
+    fn ids(p: &Pokemon) -> Vec<&str> {
+        let mut v: Vec<&str> = p.moves.iter().map(|m| m.id.as_str()).collect();
+        v.sort_unstable();
+        v
+    }
+    if ids(a) != ids(b) {
+        out |= HIDE_MOVES;
+    }
+    out
+}
+
+impl Pokemon {
+    /// Phase C-1: the Pokemon as the other side sees it under a closed team sheet, its unseen set
+    /// fields `hide` put to one value: no item (`HIDE_ITEM`), no ability nor its state
+    /// (`HIDE_ABILITY`), no nature (`HIDE_NATURE`), no SP (`HIDE_SP`), and with either of those
+    /// two its HP as the percentage a screen shows (its max HP 100); only the moves it has used,
+    /// sorted (`HIDE_MOVES`). `hide` 0 is the Pokemon itself.
+    pub fn public_view(&self, hide: u8) -> Pokemon {
+        let mut p = self.clone();
+        if hide == 0 {
+            return p;
+        }
+        if hide & HIDE_ITEM != 0 {
+            p.item = None;
+            p.base_item = None;
+        }
+        if hide & HIDE_ABILITY != 0 {
+            p.ability = Id::EMPTY;
+            p.ability_state = Blob::default();
+        }
+        if hide & HIDE_NATURE != 0 {
+            p.nature = Id::EMPTY;
+        }
+        if hide & HIDE_SP != 0 {
+            p.sp = None;
+        }
+        if hide & (HIDE_NATURE | HIDE_SP) != 0 {
+            let pct = if p.hp <= 0 || p.maxhp <= 0 { 0 } else { ((p.hp * 100 + p.maxhp - 1) / p.maxhp).clamp(1, 100) };
+            p.hp = pct;
+            p.maxhp = 100;
+        }
+        if hide & HIDE_MOVES != 0 {
+            let mut used: Vec<MoveSlot> = self.moves.iter().filter(|m| m.used).cloned().collect();
+            used.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+            let mut moves = Moves::default();
+            for m in used {
+                moves.push(m);
+            }
+            p.moves = moves;
+        }
+        p
+    }
+}
+
+impl Position {
+    /// Phase C-1: the position with side `side`'s Pokemon at party index i as
+    /// `Pokemon::public_view(hide[i])` (an index past `hide` shown whole). `public_hash` and
+    /// `public_same` of views are a CTS public state's.
+    pub fn public_view(&self, side: usize, hide: &[u8]) -> Position {
+        let mut out = self.clone();
+        let mons = &mut out.sides[side].pokemon;
+        for (i, m) in mons.iter_mut().enumerate() {
+            let h = hide.get(i).copied().unwrap_or(0);
+            if h != 0 {
+                *m = Rc::new(m.public_view(h));
+            }
+        }
+        out
+    }
+}
+
 /// Two Pokemon equal but for their party index (`Pokemon::slot`).
 fn same_unslotted(p: &Pokemon, q: &Pokemon) -> bool {
     if p.slot == q.slot {

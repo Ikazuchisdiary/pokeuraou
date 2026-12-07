@@ -1487,6 +1487,7 @@ def solve_move(
     child_cache: bool | None = None,
     search: str | None = None,
     sm: dict[str, Any] | None = None,
+    other_by_world: list[list[SideAction]] | None = None,
 ) -> SolvedMove:
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
@@ -1500,13 +1501,17 @@ def solve_move(
     ``payoff`` matrix in ``me``'s [0, 1] units (used by analysis mode; skipped by default
     so live play and timed matches pay no extra work). What `HumanGame` asks at each move,
     and what the analysis mode asks with no budget (IKA-337). Raises `EquilibriumError` as
-    the solves do."""
+    the solves do. ``other_by_world`` (Phase C-1, with ``search="sm"`` and ``cells`` > 0) is
+    the other side's own menu in each completion of ``spreads`` (CTS worlds,
+    `cts_belief.solve_cts_move`): the root's type k plays only its own menu."""
     you = 1 - me
     if exact:
         # IKA-463: the open node is the port's `beliefNode` on one exact completion a side
         # (fills, leaf and LP in one request), as the hidden one.
         spreads = open_spreads(pos)
     assert spreads is not None
+    if other_by_world is not None and not cells:
+        raise ValueError("per-world menus (a CTS root) are read by M-SM: give cells (a budget)")
     if cells:
         from . import engine_deepen
 
@@ -1516,7 +1521,7 @@ def solve_move(
             cost=cost, levels=levels, discount=discount, outside=outside, progress=progress,
             hidden=not exact, grow=grow, batch=batch, replace=replace, knockouts=knockouts,
             iterative=iterative, decided=decided, child_oracle=child_oracle,
-            child_cache=child_cache, search=search, sm=sm,
+            child_cache=child_cache, search=search, sm=sm, other_by_world=other_by_world,
         )
         ev_loss: list[float] | None = None
         foe_ev_loss: list[float] | None = None
@@ -1539,8 +1544,16 @@ def solve_move(
                 foe_ev_loss = [float(x) for x in col_acc]
             if prices:
                 p_acc = np.zeros((len(mine_now), len(other_now)), dtype=np.float64)
+                # A CTS root's column is the mixture of the worlds that play it (``avail``).
+                avail = got.snapshot.get("avail")
+                held = np.zeros(len(other_now), dtype=np.float64)
                 for k, p_mat in enumerate(prices):
-                    p_acc += w_arr[k] * np.asarray(p_mat, dtype=np.float64)
+                    on = (np.asarray(avail[k], dtype=np.float64) if avail is not None
+                          else np.ones(len(other_now), dtype=np.float64))
+                    p_acc += w_arr[k] * on * np.asarray(p_mat, dtype=np.float64)
+                    held += w_arr[k] * on
+                if avail is not None:
+                    p_acc = p_acc / np.maximum(held, 1e-12)
                 payoff_me = p_acc if me == 0 else (1.0 + p_acc)
         return SolvedMove(
             strategy=got.strategy, model=_averaged(got.replies, [item.weight for item in items]),

@@ -103,6 +103,29 @@ fn reaches(rows: &[Feat], cols: &[Feat], hidden: [&[usize]; 2], carded: [bool; 2
     mask
 }
 
+/// Phase C-1: where completion `comp` (of side `side`, its hidden party indices `slots`) holds
+/// the root's species at a party index outside `slots` with another set (item, ability, moves,
+/// nature or SP: a CTS world), why. The node reads such a completion's cells off the root's
+/// reference fill wherever no hidden Pokemon can enter, which is right only where the two
+/// agree outside the hidden slots; a CTS world is filled on its own (`smStart`'s
+/// `theirsByWorld`), never borrowed.
+pub(crate) fn differs_outside(root: &crate::position::Position, comp: &crate::position::Position, side: usize, slots: &[usize]) -> Option<String> {
+    let (r, c) = (&root.sides[side].pokemon, &comp.sides[side].pokemon);
+    for i in 0..r.len().min(c.len()) {
+        if slots.contains(&i) || r[i].base_species != c[i].base_species {
+            continue;
+        }
+        let d = crate::position::set_fields_differ(&r[i], &c[i]);
+        if d != 0 {
+            return Some(format!(
+                "a completion holds {} at party index {i} with another set than the root (fields {d:#x}): a CTS world is not read off the root's fill",
+                r[i].base_species.as_str()
+            ));
+        }
+    }
+    None
+}
+
 /// `_choosers`: the sides that choose a replacement anywhere in a fold tree.
 fn choosers(tree: &Value, found: &mut BTreeSet<i64>) {
     let mut stack = vec![tree];
@@ -490,9 +513,16 @@ fn node(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
     let mut reference_block: Option<usize> = None;
     let mut jobs: Vec<Job> = Vec::with_capacity(jobs_in.len());
     let (f, mons) = (widths.mon, widths.mons_per_side);
+    let root_position = crate::held::position(&value["position"]);
     for (jidx, jd) in jobs_in.iter().enumerate() {
         let side = jd["side"].as_u64().ok_or_else(|| error("a job without side".into()))? as usize;
         let slots = slot_list(&jd["slots"], "a job's slots").map_err(error)?;
+        if side < 2 && !value[format!("p{jidx}")].is_null() {
+            let comp = crate::held::position(&value[format!("p{jidx}")]);
+            if let Some(why) = differs_outside(&root_position, &comp, side, &slots) {
+                return Err(error(format!("beliefNode job {jidx}: {why}")));
+            }
+        }
         let pk = jd["pk"].as_array().ok_or_else(|| error("a job without pk".into()))?;
         let party = Party {
             mons: pk
@@ -796,5 +826,29 @@ mod tests {
         let read = Spans::read(&bytes, count, total).unwrap();
         assert_eq!((read.rows[0], read.cols[0], read.indices.clone(), read.weights.clone()), (0, 1, vec![2, 0], vec![0.25, 0.75]));
         assert!(packed(&[(0, 0, vec![], vec![])]).is_none());
+    }
+
+    /// Phase C-1: the root node's guard against reading a CTS world off the root's fill.
+    #[test]
+    fn a_completion_with_another_set_outside_its_hidden_slots_is_refused() {
+        let mon = |slot: usize, species: &str, item: &str, active: Option<usize>| {
+            json!({ "slot": slot, "species": species, "types": ["water"], "ability": "intimidate", "item": item,
+                    "nature": "Adamant", "hp": 150, "maxhp": 150, "level": 50,
+                    "moves": [{ "id": "protect", "pp": 16, "maxpp": 16 }], "activeIndex": active })
+        };
+        let pos = |theirs: Vec<Value>| {
+            let side = |id: &str, pokemon: Vec<Value>| json!({ "id": id, "active": [0, 1], "pokemon": pokemon });
+            crate::position::Position::from_json(&json!({ "format": "f", "turn": 1, "field": {},
+                "sides": [side("p1", vec![mon(0, "a", "x", Some(0)), mon(1, "b", "x", Some(1))]), side("p2", theirs)] }))
+        };
+        let root = pos(vec![mon(0, "c", "focussash", Some(0)), mon(1, "d", "x", Some(1)), mon(2, "e", "x", None)]);
+        let same = root.clone();
+        let item = pos(vec![mon(0, "c", "lifeorb", Some(0)), mon(1, "d", "x", Some(1)), mon(2, "e", "x", None)]);
+        let bench = pos(vec![mon(0, "c", "focussash", Some(0)), mon(1, "d", "x", Some(1)), mon(2, "e", "lifeorb", None)]);
+        assert!(differs_outside(&root, &same, 1, &[]).is_none());
+        assert!(differs_outside(&root, &item, 1, &[]).is_some(), "an active Pokemon's item differs");
+        assert!(differs_outside(&root, &bench, 1, &[2]).is_none(), "a hidden slot may differ");
+        assert!(differs_outside(&root, &bench, 1, &[]).is_some());
+        assert!(differs_outside(&root, &item, 0, &[]).is_none(), "side 0 agrees");
     }
 }

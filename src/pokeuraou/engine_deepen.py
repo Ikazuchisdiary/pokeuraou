@@ -212,6 +212,35 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
     return out
 
 
+def world_key(action: SideAction) -> tuple:
+    """Phase C-1: an action's identity across CTS worlds (`rust/src/deepen.rs` ``world_key``):
+    each slot's move by id, target and Mega (not by its move slot, which another world's set
+    fills with another move), its switch by species, or its pass."""
+    out = []
+    for slot in action.slots:
+        if isinstance(slot, MoveAction):
+            out.append(("m", slot.slot, slot.move_id, slot.target, bool(slot.mega)))
+        elif isinstance(slot, SwitchAction):
+            out.append(("s", slot.slot, slot.species))
+        else:
+            out.append(("p", slot.slot))
+    return tuple(out)
+
+
+def union_menus(menus: Sequence[Sequence[SideAction]]) -> list[SideAction]:
+    """Phase C-1: the union of per-world menus by `world_key`, first seen first: the column
+    order of a CTS root (`rust/src/deepen.rs` ``union_menus``)."""
+    out: list[SideAction] = []
+    seen: set[tuple] = set()
+    for menu in menus:
+        for action in menu:
+            key = world_key(action)
+            if key not in seen:
+                seen.add(key)
+                out.append(action)
+    return out
+
+
 def _vp_server() -> dict[str, Any]:
     """The installed VPQ arm (`vpq.install`) as M-SM's vp prior reads it (`smmcts.rs`)."""
     from . import vpq
@@ -350,6 +379,12 @@ class Answer:
     deepened: Deepened
     unmodelled: set[str]
     snapshot: dict[str, Any]
+    #: Phase C-1, a CTS root (`deepen_move`'s ``other_by_world``): the other side's reply in
+    #: each world on that world's own menu, the menus, and the replies' weighted mixture over
+    #: the union of the menus (the other side's list in ``ours``/``theirs``). None otherwise.
+    replies_by_world: list[np.ndarray] | None = None
+    other_by_world: list[list[SideAction]] | None = None
+    other_marginal: np.ndarray | None = None
 
 
 def _equilibrium(
@@ -365,10 +400,14 @@ def _equilibrium(
     ys = tuple(np.asarray(y, dtype=np.float64) for y in snap["ys"])
     value = float(snap["value"])
     row_ev = sum(w * (p @ y) for w, p, y in zip(weights, prices, ys, strict=True))
+    # Phase C-1: a CTS root's completion k plays only its own menu's columns (``avail``).
+    avail = snap.get("avail")
     col_loss = []
-    for p in prices:
+    for k, p in enumerate(prices):
         per = x @ p
-        col_loss.append(np.maximum(per - per.min(), 0.0))
+        on = np.asarray(avail[k], dtype=bool) if avail is not None else np.ones(len(per), dtype=bool)
+        low = per[on].min()
+        col_loss.append(np.where(on, np.maximum(per - low, 0.0), 0.0))
     return BayesianEquilibrium(
         value=value, row_strategy=x, col_strategies=ys, col_marginal=None,
         row_ev=np.asarray(row_ev), row_ev_loss=np.maximum(value - np.asarray(row_ev), 0.0),
@@ -403,6 +442,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     batch: int | None = None,
     search: str | None = None,
     sm: dict[str, Any] | None = None,
+    other_by_world: Sequence[Sequence[SideAction]] | None = None,
 ) -> Answer:
     """Side ``me``'s deepened answer on the menus ``ours`` (side 0's) x ``theirs`` over the
     other side's completions ``items`` (one exact item for an open node), the budget
@@ -412,7 +452,15 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     child oracle (None: `CHILD_ORACLE`, off by default; False: off); ``child_cache`` H5's child
     cache (None: `CHILD_CACHE`, off by default; False: off). See `child_settings`.
     ``search`` is the search below the root (None: `SEARCH`, ``deepen``); ``sm`` M-SM's
-    settings (`sm_settings`; None: its defaults)."""
+    settings (`sm_settings`; None: its defaults).
+
+    Phase C-1, a CTS root: ``other_by_world`` gives the other side's menu in each completion
+    (``items[k]``, a world of `cts_belief.build_cts_worlds`: its own position, item, ability,
+    moves, nature and SP), M-SM only, no swap oracle, no ``grow``. The root is the Bayesian game
+    whose type k plays its own menu (the port's ``theirsByWorld``); each world is filled on its
+    own position (nothing borrowed from another world). The other side's list in the answer is
+    the union of the menus (by choice text, first seen first; the side's menu in ``ours`` or
+    ``theirs`` is ignored), and the answer carries each world's reply on its own menu."""
     from .beliefnode import _encoder_for, node_request, served_leaf  # noqa: PLC2701
     from .deepen import MAX_LEVELS
     from .encode import rules_of
@@ -422,6 +470,18 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     if search not in SEARCHES:
         raise ValueError(f"search is one of {SEARCHES}, not {search!r}")
     with_sm = search == "sm"
+    if other_by_world is not None:
+        if not with_sm:
+            raise ValueError("per-world menus (a CTS root) are M-SM's: search='sm'")
+        if outside is not None or grow is not None:
+            raise ValueError("a CTS root has no swap oracle (outside) and does not grow")
+        if len(other_by_world) != len(items) or any(not menu for menu in other_by_world):
+            raise ValueError(f"{len(other_by_world)} per-world menus for {len(items)} worlds, each non-empty")
+        union = union_menus(other_by_world)
+        if me == 0:
+            theirs = union
+        else:
+            ours = union
     served = served_leaf(leaf, "the port's deepening")
     rules = rules_of(served)
     encoder = getattr(served, "encoder", None) or _encoder_for(reg)
@@ -449,6 +509,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         "batch": max(1, int(BATCH if batch is None else batch)),
         **_q_server(reg, vp=vp_prior),
     }
+    if other_by_world is not None:
+        start["theirsByWorld"] = [_codes(list(menu)) for menu in other_by_world]
     children = {} if with_sm else child_settings(child_oracle, child_cache)
     start.update(children)
     if settings is not None:
@@ -467,11 +529,20 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         and (settings or {}).get("overlap", True)
     )
     try:
-        return _run(reg, ident, answer, me, ours, theirs, items, weights, cells=cells, cost=cost,
-                    levels=levels, outside=outside, progress=progress, hidden=hidden, grow=grow,
-                    child_cells=CHILD_WIDTH ** 2 if oracle is None else oracle.child_cells(),
-                    run_kind="smRun" if with_sm else "deepenRun",
-                    use_sm_prices=use_sm_prices)
+        got = _run(reg, ident, answer, me, ours, theirs, items, weights, cells=cells, cost=cost,
+                   levels=levels, outside=outside, progress=progress, hidden=hidden, grow=grow,
+                   child_cells=CHILD_WIDTH ** 2 if oracle is None else oracle.child_cells(),
+                   run_kind="smRun" if with_sm else "deepenRun",
+                   use_sm_prices=use_sm_prices)
+        if other_by_world is not None:
+            snap = got.snapshot
+            if "ysByWorld" not in snap:
+                raise engine_lp.EngineFault(
+                    "smRun", "a CTS root's snapshot has no ysByWorld (rebuild the port)")
+            got.replies_by_world = [np.asarray(y, dtype=np.float64) for y in snap["ysByWorld"]]
+            got.other_by_world = [list(menu) for menu in other_by_world]
+            got.other_marginal = np.asarray(snap["otherMarginal"], dtype=np.float64)
+        return got
     finally:
         # Whatever stopped the read, the port lets it go (`deepenCounts.held` back to 0).
         engine.ask(reg, lambda node: node._exchange({"kind": "deepenEnd", "id": ident}))  # noqa: SLF001
@@ -640,4 +711,4 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
            "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_ROOT", "SM_ROOTS", "Answer",
            "ChildOracle", "ChildOracleSetting", "child_oracle_label", "child_settings", "deepen_move",
-           "sm_root", "sm_settings"]
+           "sm_root", "sm_settings", "union_menus", "world_key"]

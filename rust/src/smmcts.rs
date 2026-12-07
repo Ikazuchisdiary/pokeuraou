@@ -215,7 +215,22 @@ struct EarlyVp {
 pub(super) struct Hidden {
     opp: usize,
     species: Vec<Vec<crate::id::Id>>,
+    /// Phase C-1, CTS public states (None: off, the read before it to the bit): the set fields
+    /// the completions do not agree on, by base species (`position::HIDE_*` bits). A field is
+    /// one mark bit of every type, after its hidden Pokemon's (`fields_at`).
+    fields: Option<Vec<(crate::id::Id, u8)>>,
 }
+
+/// The `HIDE_*` bits, one at a time.
+const HIDE_BITS: [u8; 5] = [
+    crate::position::HIDE_ITEM,
+    crate::position::HIDE_ABILITY,
+    crate::position::HIDE_NATURE,
+    crate::position::HIDE_SP,
+    crate::position::HIDE_MOVES,
+];
+
+use crate::position::set_fields_differ;
 
 impl Hidden {
     /// The completions' hidden Pokemon (None where there is one completion).
@@ -233,17 +248,104 @@ impl Hidden {
             .iter()
             .map(|c| at.iter().filter_map(|&i| c.sides[opp].pokemon.get(i).map(|m| m.base_species)).collect())
             .collect();
-        Some(Hidden { opp, species })
+        Some(Hidden { opp, species, fields: None })
     }
 
-    /// The marks' bits completion k has (one per hidden Pokemon).
+    /// Phase C-1, CTS worlds (completions that differ in a Pokemon's set: item, ability, nature,
+    /// SP, moves): a Pokemon is hidden whole only where the completions put another species at
+    /// its party index; where they hold one species with other sets, only the set fields they do
+    /// not agree on are masked, each until the path shows it (`reveal`). None: one completion.
+    fn of_cts(comps: &[Position], side: usize) -> Option<Hidden> {
+        if comps.len() < 2 {
+            return None;
+        }
+        let opp = 1 - side;
+        let first = &comps[0].sides[opp].pokemon;
+        let at: Vec<usize> = (0..first.len())
+            .filter(|&i| comps.iter().any(|c| c.sides[opp].pokemon.get(i).is_none_or(|m| m.base_species != first[i].base_species)))
+            .take(32)
+            .collect();
+        let species: Vec<Vec<crate::id::Id>> = comps
+            .iter()
+            .map(|c| at.iter().filter_map(|&i| c.sides[opp].pokemon.get(i).map(|m| m.base_species)).collect())
+            .collect();
+        // Each species' fields the completions do not agree on (over every pair that holds it).
+        let mut fields: Vec<(crate::id::Id, u8)> = Vec::new();
+        let mut seen: Vec<(crate::id::Id, &crate::position::Pokemon)> = Vec::new();
+        for c in comps {
+            for m in c.sides[opp].pokemon.iter() {
+                match seen.iter().find(|(sp, _)| *sp == m.base_species) {
+                    None => seen.push((m.base_species, m)),
+                    Some((_, base)) => {
+                        let d = set_fields_differ(base, m);
+                        if d == 0 {
+                            continue;
+                        }
+                        match fields.iter_mut().find(|(sp, _)| *sp == m.base_species) {
+                            Some(f) => f.1 |= d,
+                            None => fields.push((m.base_species, d)),
+                        }
+                    }
+                }
+            }
+        }
+        // The mark holds at most 64 bits: species first, then one a field.
+        let mut room = 64usize.saturating_sub(species.iter().map(Vec::len).max().unwrap_or(0));
+        let mut kept = Vec::new();
+        for (sp, f) in fields {
+            let bits = f.count_ones() as usize;
+            if bits > room {
+                break;
+            }
+            room -= bits;
+            kept.push((sp, f));
+        }
+        Some(Hidden { opp, species, fields: Some(kept) })
+    }
+
+    /// The field bits after the hidden Pokemon's of completion k: (bit, species, `HIDE_*` bit).
+    fn fields_at(&self, k: usize) -> Vec<(usize, crate::id::Id, u8)> {
+        let mut out = Vec::new();
+        let mut bit = self.species[k].len();
+        for (sp, f) in self.fields.iter().flatten() {
+            for h in HIDE_BITS {
+                if f & h != 0 {
+                    out.push((bit, *sp, h));
+                    bit += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// The marks' bits completion k has (one per hidden Pokemon, then one per CTS field).
     fn full(&self, k: usize) -> u64 {
-        let n = self.species[k].len();
+        let n = self.species[k].len() + self.fields.iter().flatten().map(|(_, f)| f.count_ones() as usize).sum::<usize>();
         if n >= 64 {
             !0
         } else {
             (1u64 << n) - 1
         }
+    }
+
+    /// Phase C-1: each party index's set fields still masked under `mark` (`HIDE_*` bits; all 0
+    /// without CTS fields). Used moves always show (`Pokemon::public_view`).
+    fn hide(&self, k: usize, mark: u64, s: &Position) -> Vec<u8> {
+        let mons = &s.sides[self.opp].pokemon;
+        let mut out = vec![0u8; mons.len()];
+        if self.fields.is_none() {
+            return out;
+        }
+        for (bit, sp, h) in self.fields_at(k) {
+            if bit < 64 && mark & (1u64 << bit) != 0 {
+                for (i, m) in mons.iter().enumerate() {
+                    if m.base_species == sp {
+                        out[i] |= h;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The sets' audit (the snapshot's `is*` beside `smnode::IsStats`): the sets one of whose
@@ -327,6 +429,28 @@ impl Hidden {
             }
             if s.sides[self.opp].pokemon.iter().any(|m| m.base_species == *sp && crate::hiddenbench::shows_itself(m)) {
                 mark &= !(1u64 << i);
+            }
+        }
+        if self.fields.is_some() {
+            // Phase C-1: an item is seen once it is used up, lost or changed (from a known base
+            // item), or Mega Evolves; an ability once it Mega Evolves. Nature and SP stay masked
+            // (the HP shows as a percentage), as do the moves not used (the used ones show).
+            use crate::position::{HIDE_ABILITY, HIDE_ITEM};
+            for (bit, sp, h) in self.fields_at(k) {
+                if bit >= 64 || mark & (1u64 << bit) == 0 {
+                    continue;
+                }
+                let shown = s.sides[self.opp].pokemon.iter().any(|m| {
+                    m.base_species == sp
+                        && match h {
+                            HIDE_ITEM => (m.base_item.is_some() && m.item != m.base_item) || m.is_mega,
+                            HIDE_ABILITY => m.is_mega,
+                            _ => false,
+                        }
+                });
+                if shown {
+                    mark &= !(1u64 << bit);
+                }
             }
         }
         mark
@@ -773,6 +897,7 @@ impl Env for Real<'_, '_> {
     fn public_key(&mut self, k: usize, mark: u64, s: &Position) -> u64 {
         match self.hidden {
             None => position_key(s),
+            Some(h) if h.fields.is_some() => s.public_view(h.opp, &h.hide(k, mark, s)).public_hash(h.opp, &h.masked(k, mark, s)),
             Some(h) => s.public_hash(h.opp, &h.masked(k, mark, s)),
         }
     }
@@ -780,6 +905,11 @@ impl Env for Real<'_, '_> {
     fn public_same(&self, a: (&Position, usize, u64), b: (&Position, usize, u64)) -> bool {
         match self.hidden {
             None => a.0 == b.0,
+            Some(h) if h.fields.is_some() => {
+                let va = a.0.public_view(h.opp, &h.hide(a.1, a.2, a.0));
+                let vb = b.0.public_view(h.opp, &h.hide(b.1, b.2, b.0));
+                va.public_same(&h.masked(a.1, a.2, a.0), &vb, &h.masked(b.1, b.2, b.0), h.opp)
+            }
             Some(h) => a.0.public_same(&h.masked(a.1, a.2, a.0), b.0, &h.masked(b.1, b.2, b.0), h.opp),
         }
     }
@@ -1204,7 +1334,9 @@ impl Read {
             self.root.prices[k][i * n + j] = if side == 0 { v } else { v - 1.0 };
             self.root.children.insert((k, i, j), Vec::new());
         }
-        self.root.refused.extend(refused);
+        // A CTS root's cells off a world's menu are masked, not refused.
+        let avail = self.root.avail.clone();
+        self.root.refused.extend(refused.into_iter().filter(|&(k, _, j)| avail.as_ref().is_none_or(|a| a[k][j])));
         sm.solved = self.root.solve();
         sm.phases.solve += clock.elapsed().as_secs_f64() * 1e6;
     }
@@ -1456,8 +1588,19 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
     };
     debug_assert_eq!(exp.first.len(), kn * m * n);
     let state = read.root.comps[0].clone();
-    let hidden = if params.info_set { Hidden::of(&read.root.comps, read.root.side) } else { None };
-    let tree = Tree::new(params, state, 0, f64::NAN, exp, read.root.w.clone(), read.root.side == 1);
+    // Phase C-1: a CTS root (`theirsByWorld`), or `"cts": true`, masks the completions' unseen
+    // set fields one by one; otherwise their unseen bench, as before.
+    let cts = read.root.avail.is_some() || settings.get("cts").and_then(Value::as_bool).unwrap_or(false);
+    let hidden = match (params.info_set, cts) {
+        (false, _) => None,
+        (true, false) => Hidden::of(&read.root.comps, read.root.side),
+        (true, true) => Hidden::of_cts(&read.root.comps, read.root.side),
+    };
+    let mut tree = Tree::new(params, state, 0, f64::NAN, exp, read.root.w.clone(), read.root.side == 1);
+    if let Some(avail) = &read.root.avail {
+        // Phase C-1: each world's type plays only its own menu's columns.
+        tree.mask_root_columns(avail.clone());
+    }
     read.sm = Some(Box::new(Sm {
         tree,
         leaf_server,
@@ -1933,5 +2076,163 @@ mod tests {
         let detached = time(&|p| p.detached().turn as u64);
         let wire = time(&|p| Position::from_json(&p.to_json()).turn as u64);
         eprintln!("{n} positions: debug key {debug:.0} ns, structural key {structural:.0} ns ({:.1}x), detached copy {detached:.0} ns, wire round trip {wire:.0} ns", debug / structural);
+    }
+
+    fn md() -> Reg {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../configs/regulations/gen9championsvgc2026regmd.json");
+        Reg::load(path).expect("the committed M-D regulation dump")
+    }
+
+    /// Phase C-1: a CTS world of Reg M-D: our Garchomp and Incineroar against Tatsugiri holding
+    /// `item` and Rillaboom, everyone at full HP (each max HP from its own set).
+    fn cts_world(reg: &Reg, item: &str) -> Position {
+        let mon = |slot: usize, species: &str, ability: &str, item: &str, nature: &str, sp: [i64; 6], moves: &[&str]| {
+            let spec = &reg.species[species];
+            let max = reg.stats_from_sp(spec, nature, &sp).unwrap()[0];
+            json!({
+                "slot": slot, "species": species, "ability": ability, "item": item, "nature": nature,
+                "sp": {"hp": sp[0], "atk": sp[1], "def": sp[2], "spa": sp[3], "spd": sp[4], "spe": sp[5]},
+                "moves": moves.iter().map(|m| json!({"id": m, "pp": 8, "maxpp": 8})).collect::<Vec<_>>(),
+                "hp": max, "maxhp": max, "level": 50, "activeIndex": slot,
+            })
+        };
+        let side = |id: &str, pokemon: Vec<Value>| json!({ "id": id, "active": [0, 1], "pokemon": pokemon });
+        Position::from_json(&json!({
+            "format": reg.format_id.as_str(), "turn": 2, "field": {},
+            "sides": [
+                side("p1", vec![
+                    mon(0, "garchomp", "roughskin", "lifeorb", "Jolly", [2, 32, 0, 0, 0, 32], &["dragonclaw"]),
+                    mon(1, "incineroar", "intimidate", "sitrusberry", "Careful", [32, 0, 2, 0, 32, 0], &["fakeout"]),
+                ]),
+                side("p2", vec![
+                    mon(0, "tatsugiri", "commander", item, "Timid", [2, 0, 0, 32, 0, 32], &["dracometeor"]),
+                    mon(1, "rillaboom", "grassysurge", "miracleseed", "Adamant", [32, 32, 0, 0, 2, 0], &["woodhammer"]),
+                ]),
+            ],
+        }))
+    }
+
+    /// The probability each of side 1's Pokemon has fainted after the turn of side 0's Dragon Claw
+    /// on `target` (1: Tatsugiri, 2: Rillaboom) and Fake Out on Rillaboom.
+    fn fainted_after(reg: &Reg, pos: &Position, target: i64) -> [f64; 2] {
+        let mv = |slot: usize, id: &str, target: i64| SlotAction::Move { slot, move_id: crate::id::Id::new(id), target: Some(target), mega: false };
+        let actions = [vec![mv(0, "dragonclaw", target), mv(1, "fakeout", 2)], vec![mv(0, "dracometeor", 1), mv(1, "woodhammer", 1)]];
+        let got = resolve_turn(reg, pos, &actions, Budget::from_json(&json!({}))).expect("the turn resolves");
+        assert!(got.suspended.is_empty());
+        let mut out = [0.0; 2];
+        for b in &got.branches {
+            for (i, o) in out.iter_mut().enumerate() {
+                if b.position.sides[1].pokemon[i].fainted {
+                    *o += b.probability;
+                }
+            }
+        }
+        out
+    }
+
+    /// Phase C-1: two CTS worlds with the same species and everything else alike but the active
+    /// Tatsugiri's item (Focus Sash or Life Orb) are two positions: their keys differ (no child
+    /// is shared), the root node's guard refuses to read one off the other's fill, and each
+    /// world's turn resolves on its own item -- Dragon Claw knocks the Life Orb Tatsugiri out and
+    /// the Focus Sash one survives -- so the two worlds' payoffs and best rows differ, and the
+    /// Bayesian root over them hedges as neither world alone does.
+    #[test]
+    fn cts_worlds_that_differ_in_an_active_item_resolve_apart() {
+        use crate::position::{set_fields_differ, HIDE_ITEM};
+        let reg = md();
+        let (sash, orb) = (cts_world(&reg, "focussash"), cts_world(&reg, "lifeorb"));
+        assert_eq!(set_fields_differ(&sash.sides[1].pokemon[0], &orb.sides[1].pokemon[0]), HIDE_ITEM);
+        assert_eq!(sash.sides[0], orb.sides[0]);
+        assert_ne!(position_key(&sash), position_key(&orb));
+        let (on_sash, on_orb) = (fainted_after(&reg, &sash, 1), fainted_after(&reg, &orb, 1));
+        eprintln!("Dragon Claw on Tatsugiri: fainted {on_sash:?} (sash) vs {on_orb:?} (life orb)");
+        assert!(on_sash[0] < 0.01, "Focus Sash holds at full HP: {on_sash:?}");
+        assert!(on_orb[0] > 0.9, "Life Orb Tatsugiri falls to Dragon Claw: {on_orb:?}");
+        // Prices: side 0's expected knock-outs, rows Dragon Claw on Tatsugiri or on Rillaboom; world
+        // k's columns its own menu (the Focus Sash world has a second column the other lacks).
+        let price = |pos: &Position| {
+            let (t, r) = (fainted_after(&reg, pos, 1), fainted_after(&reg, pos, 2));
+            [t[0] + t[1], r[0] + r[1]]
+        };
+        let (ps, po) = (price(&sash), price(&orb));
+        eprintln!("rows (KOs): sash {ps:?}, life orb {po:?}");
+        assert!(ps[1] > ps[0], "in the Focus Sash world Rillaboom is the better target: {ps:?}");
+        assert!(po[0] > po[1], "in the Life Orb world Tatsugiri is: {po:?}");
+        let codes = |list: Value| read_codes(&list, "t").unwrap();
+        let worlds = vec![
+            codes(json!([[["m", 0, 0, "dracometeor", 1, false], ["m", 1, 0, "woodhammer", 1, false]], [["p", 0], ["p", 1]]])),
+            codes(json!([[["m", 0, 0, "dracometeor", 1, false], ["m", 1, 0, "woodhammer", 1, false]]])),
+        ];
+        let (union, avail, cols) = union_menus(&worlds);
+        assert_eq!((union.len(), avail.clone(), cols.clone()), (2, vec![vec![true, true], vec![true, false]], vec![vec![0, 1], vec![0]]));
+        // Column 1 (the Sash world's own) is no better for side 1 there; off the Life Orb world's
+        // menu it holds side 0's best, 1, which the masked LP never lets that world play.
+        let prices = vec![vec![ps[0], ps[0] + 0.1, ps[1], ps[1] + 0.1], vec![po[0], 1.0, po[1], 1.0]];
+        let solve = |w: &[f64]| solve_bayes_masked(&prices, 2, 2, w, &avail).expect("solved");
+        let (alone_sash, alone_orb, both) = (solve(&[1.0, 0.0]), solve(&[0.0, 1.0]), solve(&[0.5, 0.5]));
+        assert!(alone_sash.x[1] > 0.99 && alone_orb.x[0] > 0.99, "{:?} {:?}", alone_sash.x, alone_orb.x);
+        assert_eq!(both.ys[1][1], 0.0, "the Life Orb world never plays the Sash world's column");
+        assert!((both.value - (0.5 * ps[0] + 0.5 * po[0]).max(0.5 * ps[1] + 0.5 * po[1])).abs() < 1e-6, "{}", both.value);
+        // The root node's guard: a world is not read off another's fill (the control: a
+        // completion that differs only in a hidden slot is).
+        assert!(crate::beliefplan::differs_outside(&sash, &orb, 1, &[]).is_some());
+        assert!(crate::beliefplan::differs_outside(&sash, &orb, 1, &[0]).is_none());
+    }
+
+    /// Phase C-1: CTS public states. Two worlds that differ only in Tatsugiri's unseen item are
+    /// one public state under `Hidden::of_cts` (its item masked), and two once it is seen (used
+    /// up). The control: `Hidden::of`, the bench masking, keeps them apart from the first.
+    #[test]
+    fn cts_public_states_mask_an_unseen_item_until_it_shows() {
+        use crate::position::HIDE_ITEM;
+        let reg = md();
+        let (sash, orb) = (cts_world(&reg, "focussash"), cts_world(&reg, "lifeorb"));
+        let comps = [sash.clone(), orb.clone()];
+        let h = Hidden::of_cts(&comps, 0).expect("two worlds");
+        assert!(h.species.iter().all(Vec::is_empty), "no Pokemon is hidden whole");
+        assert_eq!(h.fields.as_deref().unwrap().iter().map(|(s, f)| (s.as_str().to_string(), *f)).collect::<Vec<_>>(), vec![("tatsugiri".to_string(), HIDE_ITEM)]);
+        let key = |k: usize, mark: u64, s: &Position| s.public_view(h.opp, &h.hide(k, mark, s)).public_hash(h.opp, &h.masked(k, mark, s));
+        let same = |a: (&Position, usize, u64), b: (&Position, usize, u64)| {
+            let va = a.0.public_view(h.opp, &h.hide(a.1, a.2, a.0));
+            let vb = b.0.public_view(h.opp, &h.hide(b.1, b.2, b.0));
+            va.public_same(&h.masked(a.1, a.2, a.0), &vb, &h.masked(b.1, b.2, b.0), h.opp)
+        };
+        let (ma, mb) = (h.reveal(0, !0, &sash), h.reveal(1, !0, &orb));
+        assert_eq!((ma, mb), (1, 1));
+        assert_eq!(key(0, ma, &sash), key(1, mb, &orb));
+        assert!(same((&sash, 0, ma), (&orb, 1, mb)));
+        // The Focus Sash used up: seen, so the states part.
+        let mut used = sash.clone();
+        {
+            let t = mon_mut(&mut used, 1, 0);
+            t.base_item = Some(crate::id::Id::new("focussash"));
+            t.item = None;
+            t.hp = 1;
+        }
+        let mu = h.reveal(0, ma, &used);
+        assert_eq!(mu, 0);
+        let mut hurt = orb.clone();
+        mon_mut(&mut hurt, 1, 0).hp = 1;
+        assert_ne!(key(0, mu, &used), key(1, mb, &hurt));
+        assert!(!same((&used, 0, mu), (&hurt, 1, mb)));
+        // The control: the bench masking sees two different Pokemon on the field.
+        let old = Hidden::of(&comps, 0).expect("two");
+        let (oa, ob) = (old.reveal(0, !0, &sash), old.reveal(1, !0, &orb));
+        assert_ne!(sash.public_hash(1, &old.masked(0, oa, &sash)), orb.public_hash(1, &old.masked(1, ob, &orb)));
+    }
+
+    /// Phase C-1: two worlds whose sets put other moves in move slot 1 offer two columns, not
+    /// one: the union keys an action by its move, not its move slot (whose choice text,
+    /// `move 1 1`, the two share). One move in two slots is one column.
+    #[test]
+    fn a_cts_union_keys_moves_by_id_not_by_move_slot() {
+        let codes = |list: Value| read_codes(&list, "t").unwrap();
+        let scarf = codes(json!([[["m", 0, 1, "earthpower", 1, false], ["p", 1]], [["m", 0, 2, "protect", null, false], ["p", 1]]]));
+        let stone = codes(json!([[["m", 0, 1, "magmastorm", 1, false], ["p", 1]], [["m", 0, 4, "protect", null, false], ["p", 1]]]));
+        assert_eq!(choice(&scarf[0][..].to_vec()), choice(&stone[0][..].to_vec()), "the choice texts collide");
+        let (union, avail, cols) = union_menus(&[scarf, stone]);
+        assert_eq!(union.len(), 3, "Earth Power, Protect, Magma Storm");
+        assert_eq!(cols, vec![vec![0, 1], vec![2, 1]]);
+        assert_eq!(avail, vec![vec![true, true, false], vec![false, true, true]]);
     }
 }

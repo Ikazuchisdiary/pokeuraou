@@ -1017,6 +1017,50 @@ class FieldPrior:
             whole_n=one.alternatives[index].count, alternatives=one.alternatives, notes=[],
         )
 
+    def worlds(
+        self, species_ids: Sequence[str], *, k: int = 4, per_species: int = 3,
+        composition: Sequence[str] | None = None, fixed: dict[int, SampledSet] | None = None,
+        tier_min: int = TIER_MIN,
+    ) -> list[tuple[float, list[SampledSet]]]:
+        """Phase C-1: up to ``k`` whole opposing sheets with their weights, heaviest first,
+        summing to 1: each species' ``per_species`` likeliest sets of its smoothed posterior
+        (`SetBelief.posterior`, renormalised), crossed, the sheets the Item Clause forbids left
+        out, weighed by the product. ``fixed`` holds the sets of the six given by hand (an
+        override or a typed set), each its species' only set. K-sheet selection
+        (`selection.solve_selection_cts`) reads the game over them."""
+        import itertools
+
+        six = list(composition if composition is not None else species_ids)
+        options: list[list[tuple[float, SampledSet]]] = []
+        for index, species_id in enumerate(species_ids):
+            if fixed is not None and index in fixed:
+                options.append([(1.0, fixed[index])])
+                continue
+            belief = self.belief(species_id, six, tier_min=tier_min)
+            ranked = sorted(belief.posterior().sets, key=lambda s: -s.prob)[: max(1, per_species)]
+            picked = [
+                (float(one.prob), self._build(species_id, one.candidate, "candidate", belief=belief,
+                                              whole_n=one.candidate.count, alternatives=(), notes=[]).set)
+                for one in ranked
+            ]
+            mass = sum(p for p, _ in picked) or 1.0
+            options.append([(p / mass, s) for p, s in picked])
+        clause = self.reg.meta.item_clause is not None
+        sheets: list[tuple[float, list[SampledSet]]] = []
+        for combo in itertools.product(*options):
+            items = [s.item for _p, s in combo if s.item]
+            if clause and len(items) != len(set(items)):
+                continue
+            weight = float(np.prod([p for p, _s in combo]))
+            if weight > 0.0:
+                sheets.append((weight, [s for _p, s in combo]))
+        if not sheets:
+            raise RankedError("持ち物の重複しない型の組み合わせがありません（上書きしてください）")
+        sheets.sort(key=lambda kv: -kv[0])
+        sheets = sheets[: max(1, k)]
+        total = sum(w for w, _ in sheets)
+        return [(w / total, s) for w, s in sheets]
+
     def fill_team(self, species_ids: Sequence[str], composition: Sequence[str] | None = None,
                   *, tier_min: int = TIER_MIN) -> tuple[list[OpponentSet], list[str]]:
         """The species' estimates and what is wrong with them as a team (clauses; the count
@@ -1311,6 +1355,25 @@ def solve_ranked(
     return solve_entry(reg, (mine, opponent), evaluate, model, **kwargs)
 
 
+def solve_ranked_cts(
+    reg: Regulation, mine: Roster, sheets: Sequence[tuple[float, Sequence[SampledSet]]],
+    evaluate: Callable[..., Any], model: str, *, stage: str = "sm", seconds: float | None = None,
+    key: str = "cts", player: str = "", **kwargs: Any,  # noqa: ANN401
+) -> tuple[BookEntry, Any]:
+    """Phase C-1: the selection of the pasted team against K weighted opposing sheets
+    (`FieldPrior.worlds`), Bayesian over them, in the port (`selection.solve_selection_cts`:
+    depth 1, then with ``stage="sm"`` an M-SM rectangle on the VPQ arm; no worker process). The
+    entry's classes are the sheets; its ``model`` names the read. Also the read's report."""
+    from .selection import SpreadClass, book_entry, solve_selection_cts
+
+    classes = [SpreadClass(weight=float(w), sets=tuple(s), label=f"sheet{k}")
+               for k, (w, s) in enumerate(sheets)]
+    analysis, read = solve_selection_cts(reg, mine.sets, classes, evaluate, stage=stage, seconds=seconds,
+                                         **kwargs)
+    label = f"{model}+cts[{len(classes)}x{read.stage}]"
+    return book_entry(analysis, key=key, player=player, model=label), read
+
+
 def selection_summary(entry: BookEntry, reg: Regulation, mine: Sequence[SampledSet],
                       theirs: Sequence[SampledSet], loc: Any = None, *, top: int = 8) -> dict[str, Any]:  # noqa: ANN401
     """What the screen shows of a solved selection: both sides' selections by probability, how
@@ -1340,10 +1403,16 @@ def selection_summary(entry: BookEntry, reg: Regulation, mine: Sequence[SampledS
             ],
         }
 
+    # Several sheets (Phase C-1): the other side's selections at the sheets' weights.
+    theirs_strategy = entry.their_strategies[0]
+    if len(entry.their_strategies) > 1:
+        w = np.asarray(entry.class_weights, dtype=np.float64)
+        theirs_strategy = sum(float(wk) / float(w.sum()) * np.asarray(y, dtype=np.float64)
+                              for wk, y in zip(w, entry.their_strategies, strict=True))
     return {
         "value": float(entry.value),
         "mine": side(mine, entry.our_strategy),
-        "theirs": side(theirs, entry.their_strategies[0]),
+        "theirs": side(theirs, theirs_strategy),
         "seconds": float(entry.seconds),
         "model": entry.model,
         "notes": list(entry.notes),

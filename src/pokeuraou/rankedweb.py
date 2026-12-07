@@ -61,8 +61,9 @@ FILES = {
 }
 
 #: ``(mine, opponent, report) -> (entry, model)``: the selection read. ``report`` is told
-#: ``{"seconds": budget}`` when the read starts.
-Solver = Callable[[Roster, Roster, Callable[[dict[str, Any]], None]], tuple[BookEntry, str]]
+#: ``{"seconds": budget}`` when the read starts. Phase C-1: with `RankedApp`'s ``cts_sheets``
+#: the solver is also given ``sheets=`` (`FieldPrior.worlds`: K weighted opposing sheets).
+Solver = Callable[..., tuple[BookEntry, str]]
 
 
 def _kind_label(one: OpponentSet) -> str:
@@ -124,8 +125,10 @@ class RankedApp:
     def __init__(self, reg: Regulation, prior: FieldPrior, learned: LearnedIds | None, loc: Any,  # noqa: ANN401
                  solver: Solver, *, seconds: float | None = None, model: str = "",
                  reader: Reader | None = None, read_seconds: float = 40.0,
-                 match_target: Path | None = None) -> None:
+                 match_target: Path | None = None, cts_sheets: int = 0) -> None:
         self.reg = reg
+        #: Phase C-1: how many weighted opposing sheets the selection reads (0: the one estimate).
+        self.cts_sheets = int(cts_sheets)
         self.prior = prior
         self.learned = learned
         self.loc = loc
@@ -138,6 +141,8 @@ class RankedApp:
         self.lock = threading.RLock()
         self._job: dict[str, Any] = {"state": "idle"}
         self._jobs: queue.Queue[tuple[Roster, Roster, list[OpponentSet]]] = queue.Queue()
+        #: The sheets the last read was given (Phase C-1), for the summary.
+        self._sheets: list[tuple[float, list[Any]]] | None = None
         self._names = self._species_names()
         self._worker = threading.Thread(target=self._work, daemon=True)
         self._worker.start()
@@ -411,9 +416,22 @@ class RankedApp:
             assert self.mine is not None
             sets = [o for o in self.opponent if o is not None]
             roster = opponent_roster(self.reg, [o.set for o in sets], event=self.prior.event_file)
+            self._sheets = self._cts_sheets(sets)
             self._job = {"state": "running", "startedAt": time.perf_counter(), "seconds": self.seconds}
             self._jobs.put((self.mine, roster, sets))
         return self.job()
+
+    def _cts_sheets(self, sets: list[OpponentSet]) -> list[tuple[float, list[Any]]] | None:
+        """Phase C-1: the K weighted opposing sheets the selection reads (`FieldPrior.worlds`),
+        a set given by hand fixed; None without ``cts_sheets`` or where the field has no read
+        (the one estimate is read instead)."""
+        if self.cts_sheets <= 0:
+            return None
+        fixed = {i: o.set for i, o in enumerate(sets) if o.kind in ("override", "manual")}
+        try:
+            return self.prior.worlds([o.set.species for o in sets], k=self.cts_sheets, fixed=fixed)
+        except RankedError:
+            return None
 
     def job(self) -> dict[str, Any]:
         with self.lock:
@@ -432,8 +450,19 @@ class RankedApp:
                     self._job.update(info)
 
             try:
-                entry, model = self.solver(mine, roster, report)
+                sheets = self._sheets
+                if sheets is not None:
+                    entry, model = self.solver(mine, roster, report, sheets=sheets)
+                else:
+                    entry, model = self.solver(mine, roster, report)
                 summary = selection_summary(entry, self.reg, mine.sets, roster.sets, self.loc)
+                if sheets is not None:
+                    summary["sheets"] = [
+                        {"weight": float(w), "sets": [{"species": self._name("species", s.species),
+                                                        "item": s.item, "nature": s.nature,
+                                                        "moves": list(s.moves)} for s in six]}
+                        for w, six in sheets
+                    ]
                 summary["model"] = model
                 summary["estimated"] = [
                     {"species": self._name("species", o.set.species), "kind": _kind_label(o),

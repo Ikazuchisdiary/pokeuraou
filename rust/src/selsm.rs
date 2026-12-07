@@ -23,6 +23,26 @@
 //! so two reads at once on one block would write over each other; reads in parallel are worker
 //! processes, each with its own blocks (`selection_deep.PoolReader`). The positions are written
 //! out in the read's requests (not kept in this thread's store), so a read leaves nothing held.
+//!
+//! **Phase C-1: K opponent sheets** (`ctsSelectionSolve`). Under closed team sheets the other
+//! side's six are known by species but not by set: K weighted sheets (`FieldPrior.worlds`, K = 1
+//! the open sheet). The selection game is Bayesian over them: our one strategy against each
+//! sheet's own, `max_x sum_k w_k min_{y_k} x' M_k y_k`. Two stages in one request, no worker
+//! process: (1) every sheet's 90 x 90 depth-1 matrix (`selection::fill`, `selectionSolve`'s) and
+//! the Bayesian game; (2) the cells that matter read by M-SM as `selectionSm` reads them -- our
+//! `rect` best rows (the support first, then the rows best against the replies) against each
+//! sheet's `rect` best columns (its support, then its best replies) -- in order of the larger of
+//! the two ranks (the core first, the sheets in turn), until `deadlineMs`; every sheet's unread
+//! cells shifted by the mean its read cells moved (`shift=add`), and the game solved again.
+//!
+//! ```text
+//! { "kind": "ctsSelectionSolve", "ours": [set], "classes": [[set], ...], "weights": [w, ...],
+//!   "server": S, "encoding": E?,
+//!   "node": N?, "sm": {...}?, "sims": n?, "rect": 8?, "seed": s?, "deadlineMs": t? }
+//! -> { "selections", "value", "x", "ys", "stage1": { "value", "x", "ys" }, "read": {...},
+//!      "shift": [..], "evaluated", "antisymmetry", "seconds", "stage": "d1" | "sm" }
+//! ```
+//! Without `node` (or with `rect` 0) the answer is stage 1's.
 
 use super::*;
 
@@ -47,7 +67,9 @@ fn fault(e: impl Into<String>) -> Value {
     json!({ "fault": e.into() })
 }
 
-fn cells_of(value: &Value) -> Result<(Cells<'_>, &Vec<Value>), Value> {
+/// What every branch is read with (`node`, `sm`, `sims` of a `selectionSm` request, or of a
+/// `ctsSelectionSolve` request's second stage).
+fn how_of(value: &Value) -> Result<Cells<'_>, Value> {
     let base = value.get("node").filter(|n| n.is_object()).ok_or_else(|| fault("selectionSm without a node"))?;
     if base.get("sm").is_some_and(|s| !s.is_null()) {
         return Err(fault("selectionSm: the node's settings carry no sm (it is the request's)"));
@@ -61,6 +83,11 @@ fn cells_of(value: &Value) -> Result<(Cells<'_>, &Vec<Value>), Value> {
         .map_err(|e| fault(format!("selectionSm's vp prior needs a vpServer: {e}")))?;
     let properties = settings.get("vpProperties").and_then(Value::as_bool).unwrap_or(true);
     let sims = value.get("sims").and_then(Value::as_u64).filter(|s| *s >= 1).ok_or_else(|| fault("selectionSm's sims is a positive count"))?;
+    Ok(Cells { base, args, settings, vp, properties, sims })
+}
+
+fn cells_of(value: &Value) -> Result<(Cells<'_>, &Vec<Value>), Value> {
+    let how = how_of(value)?;
     let cells = value.get("cells").and_then(Value::as_array).ok_or_else(|| fault("selectionSm without cells"))?;
     for (c, cell) in cells.iter().enumerate() {
         let branches = cell.as_array().filter(|b| !b.is_empty()).ok_or_else(|| fault(format!("cell {c} has no branch")))?;
@@ -76,7 +103,215 @@ fn cells_of(value: &Value) -> Result<(Cells<'_>, &Vec<Value>), Value> {
             }
         }
     }
-    Ok((Cells { base, args, settings, vp, properties, sims }, cells))
+    Ok((how, cells))
+}
+
+/// Phase C-1: a Bayesian selection game's answer (`max_x sum_k w_k min_{y_k} x' M_k y_k`).
+pub(crate) struct Bayes {
+    pub(crate) value: f64,
+    pub(crate) x: Vec<f64>,
+    pub(crate) ys: Vec<Vec<f64>>,
+}
+
+/// The Bayesian game over the sheets' n x n matrices (side 0's win probability).
+pub(crate) fn solve_sheets(matrices: &[Vec<f64>], n: usize, w: &[f64]) -> Result<Bayes, String> {
+    let mats: Vec<(Vec<f64>, usize, usize)> = matrices.iter().map(|m| (m.clone(), n, n)).collect();
+    let s = crate::lp::solve_bayesian(&mats, w, 1e-9).map_err(|e| format!("the selection game: {e:?}"))?;
+    Ok(Bayes { value: s.value(), x: s.x.clone(), ys: s.ys.clone() })
+}
+
+/// Phase C-1: stage 2's rectangle: our `rect` rows (the support by probability, then the rows
+/// best against the replies) and each sheet's `rect` columns (its support, then its best
+/// replies: the lowest `x' M_k`), each list in rank order.
+pub(crate) fn rectangle(matrices: &[Vec<f64>], n: usize, w: &[f64], eq: &Bayes, rect: usize) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let rect = rect.min(n);
+    let row_ev: Vec<f64> = (0..n)
+        .map(|i| matrices.iter().enumerate().map(|(k, m)| w[k] * (0..n).map(|j| m[i * n + j] * eq.ys[k][j]).sum::<f64>()).sum())
+        .collect();
+    let ranked = |support: &[f64], score: &dyn Fn(usize) -> f64| -> Vec<usize> {
+        let mut on: Vec<usize> = (0..n).filter(|&i| support[i] > 1e-9).collect();
+        on.sort_by(|a, b| support[*b].total_cmp(&support[*a]).then(a.cmp(b)));
+        let mut rest: Vec<usize> = (0..n).filter(|&i| support[i] <= 1e-9).collect();
+        rest.sort_by(|a, b| score(*b).total_cmp(&score(*a)).then(a.cmp(b)));
+        on.extend(rest);
+        on.truncate(rect);
+        on
+    };
+    let rows = ranked(&eq.x, &|i| row_ev[i]);
+    let cols = matrices
+        .iter()
+        .enumerate()
+        .map(|(k, m)| {
+            let col_ev: Vec<f64> = (0..n).map(|j| (0..n).map(|i| eq.x[i] * m[i * n + j]).sum()).collect();
+            ranked(&eq.ys[k], &|j| -col_ev[j])
+        })
+        .collect();
+    (rows, cols)
+}
+
+/// Phase C-1: the order stage 2 reads its cells in: (sheet, row, column) by the larger of the
+/// row's and the column's rank (the core first), then the sheet, then the two ranks.
+pub(crate) fn read_order(rows: &[usize], cols: &[Vec<usize>]) -> Vec<(usize, usize, usize)> {
+    let mut out: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    for (k, ck) in cols.iter().enumerate() {
+        for (ri, &i) in rows.iter().enumerate() {
+            for (cj, &j) in ck.iter().enumerate() {
+                out.push((ri.max(cj), k, ri, cj, i * 1_000_000 + j));
+            }
+        }
+    }
+    out.sort();
+    out.into_iter().map(|(_, k, ri, cj, _)| (k, rows[ri], cols[k][cj])).collect()
+}
+
+/// Phase C-1: each sheet's matrix with the cells read deeper (`read[k]`: (cell, value)) put in
+/// and its other cells moved by the mean the read ones moved (`shift=add`), clamped to [0, 1];
+/// the shifts.
+pub(crate) fn shifted(matrices: &[Vec<f64>], read: &[Vec<(usize, f64)>]) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let mut out = Vec::with_capacity(matrices.len());
+    let mut shifts = Vec::with_capacity(matrices.len());
+    for (m, cells) in matrices.iter().zip(read) {
+        let shift = if cells.is_empty() { 0.0 } else { cells.iter().map(|(c, v)| v - m[*c]).sum::<f64>() / cells.len() as f64 };
+        let mut p: Vec<f64> = m.iter().map(|v| (v + shift).clamp(0.0, 1.0)).collect();
+        for (c, v) in cells {
+            p[*c] = *v;
+        }
+        out.push(p);
+        shifts.push(shift);
+    }
+    (out, shifts)
+}
+
+/// splitmix64 of a stage-2 branch's (seed, sheet, row, column, branch): its tree's seed.
+fn branch_seed(seed: u64, parts: [u64; 4]) -> u64 {
+    let mut h = seed;
+    for p in parts {
+        h ^= p.wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_add(h << 6).wrapping_add(h >> 2);
+        let mut z = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h = z ^ (z >> 31);
+    }
+    h
+}
+
+fn bayes_json(b: &Bayes) -> Value {
+    json!({ "value": b.value, "x": b.x, "ys": b.ys })
+}
+
+/// `ctsSelectionSolve` (Phase C-1; the module's docstring).
+pub fn cts_selection_solve(reg: &Reg, encoder: &Encoder, value: &Value) -> Value {
+    match cts_selection(reg, encoder, value) {
+        Ok(answer) | Err(answer) => answer,
+    }
+}
+
+fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
+    use crate::hiddenbench::SheetSet;
+    let started = Instant::now();
+    let sets = |v: &Value| -> Vec<SheetSet> { v.as_array().map(|a| a.iter().map(crate::hiddenbench::sheet_set).collect()).unwrap_or_default() };
+    let server = crate::served::Server::from_json(&value["server"]).map_err(fault)?;
+    let rules = crate::encode::EncodeRules {
+        mega_from_slots: value.get("encoding").and_then(|e| e.get("megaFromSlots")).and_then(Value::as_bool).unwrap_or(false),
+    };
+    let ours = sets(&value["ours"]);
+    let classes: Vec<Vec<SheetSet>> = value["classes"].as_array().map(|a| a.iter().map(sets).collect()).unwrap_or_default();
+    if classes.is_empty() {
+        return Err(fault("ctsSelectionSolve without a sheet"));
+    }
+    let w: Vec<f64> = match value.get("weights").and_then(Value::as_array) {
+        None => vec![1.0; classes.len()],
+        Some(list) => list.iter().map(|v| v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)).collect::<Option<Vec<_>>>().ok_or_else(|| fault("a sheet's weight is a number >= 0"))?,
+    };
+    if w.len() != classes.len() || w.iter().sum::<f64>() <= 0.0 {
+        return Err(fault(format!("{} weights for {} sheets, summing above 0", w.len(), classes.len())));
+    }
+    let total: f64 = w.iter().sum();
+    let w: Vec<f64> = w.iter().map(|v| v / total).collect();
+    // Stage 2's settings are read before stage 1 is paid for.
+    let rect = value.get("rect").and_then(Value::as_u64).unwrap_or(8) as usize;
+    let how = if value.get("node").is_some_and(|n| !n.is_null()) && rect > 0 { Some(how_of(value)?) } else { None };
+    let seed = value.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    let deadline = value.get("deadlineMs").and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0);
+
+    // Stage 1: every sheet's depth-1 matrix and the Bayesian game.
+    let refs: Vec<&[SheetSet]> = classes.iter().map(Vec::as_slice).collect();
+    let mut stats = crate::served::Stats::default();
+    let (matrices, antisymmetry, evaluated) = match crate::selection::fill(reg, encoder, &server, rules, &ours, &refs, &mut stats) {
+        Ok(filled) => filled,
+        Err(crate::selection::FillFailed::Refused(why)) => return Err(fault(format!("the selection game: {why}"))),
+        Err(crate::selection::FillFailed::Server(why)) => return Err(crate::beliefnode::server_failed(why)),
+    };
+    let selections = crate::selection::all_selections(ours.len(), reg.picked_team_size);
+    let n = selections.len();
+    let first = solve_sheets(&matrices, n, &w).map_err(fault)?;
+    let stage1_seconds = started.elapsed().as_secs_f64();
+    let mut answer = json!({
+        "kind": "ctsSelectionSolve",
+        "selections": selections,
+        "weights": w,
+        "stage1": bayes_json(&first),
+        "evaluated": evaluated,
+        "antisymmetry": antisymmetry,
+        "stage1Seconds": stage1_seconds,
+        "served": { "requests": stats.requests, "rows": stats.rows, "waitUs": stats.wait_ns as f64 / 1e3 },
+    });
+    let Some(how) = how else {
+        answer["stage"] = json!("d1");
+        answer["matrices"] = json!(crate::lp::f64s_text(&matrices.iter().flatten().copied().collect::<Vec<_>>()));
+        answer["value"] = json!(first.value);
+        answer["x"] = json!(first.x);
+        answer["ys"] = json!(first.ys);
+        answer["seconds"] = json!(started.elapsed().as_secs_f64());
+        return Ok(answer);
+    };
+
+    // Stage 2: the rectangle read by M-SM, core first, until the deadline.
+    let (rows, cols) = rectangle(&matrices, n, &w, &first, rect);
+    let order = read_order(&rows, &cols);
+    let pick = |sheet: &[SheetSet], sel: &[usize]| -> Vec<SheetSet> { sel.iter().map(|i| sheet[*i].clone()).collect() };
+    let mut read: Vec<Vec<(usize, f64)>> = vec![Vec::new(); classes.len()];
+    let (mut branches, mut sims, mut cut) = (0u64, 0u64, false);
+    for &(k, i, j) in &order {
+        if deadline.is_some_and(|t| started.elapsed().as_secs_f64() * 1e3 >= t) {
+            cut = true;
+            break;
+        }
+        let (mine, theirs) = (pick(&ours, &selections[i]), pick(&classes[k], &selections[j]));
+        let (mine, theirs): (Vec<&SheetSet>, Vec<&SheetSet>) = (mine.iter().collect(), theirs.iter().collect());
+        let opening = crate::prep::opening(reg, [&mine, &theirs]).map_err(fault)?;
+        let led = crate::resolve::commands::lead_branches(reg, &opening).map_err(fault)?;
+        let (mut total, mut weight) = (0.0, 0.0);
+        for (b, (bw, pos)) in led.iter().enumerate() {
+            let (v, row) = read_branch(reg, encoder, &how, pos, branch_seed(seed, [k as u64, i as u64, j as u64, b as u64]))?;
+            total += bw * v;
+            weight += bw;
+            branches += 1;
+            sims += row["read"]["sims"].as_u64().unwrap_or(0);
+        }
+        read[k].push((i * n + j, total / weight));
+    }
+    let (deep, shifts) = shifted(&matrices, &read);
+    let second = solve_sheets(&deep, n, &w).map_err(fault)?;
+    answer["matrices"] = json!(crate::lp::f64s_text(&deep.iter().flatten().copied().collect::<Vec<_>>()));
+    answer["stage"] = json!("sm");
+    answer["value"] = json!(second.value);
+    answer["x"] = json!(second.x);
+    answer["ys"] = json!(second.ys);
+    answer["shift"] = json!(shifts);
+    answer["read"] = json!({
+        "cells": read.iter().map(Vec::len).sum::<usize>(),
+        "planned": order.len(),
+        "perSheet": read.iter().map(Vec::len).collect::<Vec<_>>(),
+        "rows": rows,
+        "cols": cols,
+        "branches": branches,
+        "sims": sims,
+        "cut": cut,
+        "seconds": started.elapsed().as_secs_f64() - stage1_seconds,
+    });
+    answer["seconds"] = json!(started.elapsed().as_secs_f64());
+    Ok(answer)
 }
 
 fn run_cells(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
@@ -187,5 +422,60 @@ mod tests {
         refused(&|v| v["cells"][0][0]["weight"] = json!(0.0), "weight");
         refused(&|v| v["cells"][0][0]["seed"] = Value::Null, "without a seed");
         refused(&|v| v["cells"][0][0]["position"] = json!({ "held": 7 }), "written out");
+    }
+
+    /// Phase C-1: one sheet (K = 1) is the open selection game: `solve_sheets` answers the
+    /// one-class LP's value and strategies, and a second stage that read nothing changes nothing.
+    #[test]
+    fn one_sheet_is_the_open_selection_game() {
+        let mut rng = crate::smnode::Rng::new(7);
+        let n = 6;
+        let m: Vec<f64> = (0..n * n).map(|_| rng.unit()).collect();
+        let open = crate::lp::solve(&m, n, n, 1e-9).unwrap();
+        let one = solve_sheets(&[m.clone()], n, &[1.0]).unwrap();
+        assert!((one.value - open.value()).abs() < 1e-9);
+        assert!(one.x.iter().zip(&open.x).all(|(a, b)| (a - b).abs() < 1e-7), "{:?} {:?}", one.x, open.x);
+        let (same, shift) = shifted(&[m.clone()], &[Vec::new()]);
+        assert_eq!((same[0].clone(), shift), (m.clone(), vec![0.0]));
+        let again = solve_sheets(&same, n, &[1.0]).unwrap();
+        assert_eq!(again.x, one.x);
+    }
+
+    /// Phase C-1: two sheets, a Trick Room one (weight 0.6, the likeliest) and a fast Choice
+    /// Scarf one. Row 0 beats Trick Room and loses to the Scarf sheet, row 1 the other way round,
+    /// row 2 holds against both. Read against the likeliest sheet alone the answer is row 0; the
+    /// Bayesian game hedges with row 2 and is worth more under the true mixture.
+    #[test]
+    fn two_sheets_hedge_instead_of_fitting_the_likeliest() {
+        let n = 3;
+        let trick_room = vec![0.8, 0.8, 0.9, 0.3, 0.3, 0.4, 0.6, 0.6, 0.7];
+        let scarf = vec![0.1, 0.1, 0.2, 0.8, 0.8, 0.9, 0.6, 0.6, 0.7];
+        let w = [0.6, 0.4];
+        let map = solve_sheets(&[trick_room.clone()], n, &[1.0]).unwrap();
+        let both = solve_sheets(&[trick_room.clone(), scarf.clone()], n, &w).unwrap();
+        assert!(map.x[0] > 0.99, "{:?}", map.x);
+        assert!(both.x[2] > 0.99, "{:?}", both.x);
+        // Under the mixture: the likeliest sheet's answer is worth 0.52, the Bayesian one 0.6.
+        let worth = |x: &[f64]| -> f64 {
+            [&trick_room, &scarf].iter().zip(w).map(|(m, wk)| {
+                wk * (0..n).map(|j| (0..n).map(|i| x[i] * m[i * n + j]).sum::<f64>()).fold(f64::INFINITY, f64::min)
+            }).sum()
+        };
+        assert!((worth(&map.x) - 0.52).abs() < 1e-6 && (worth(&both.x) - 0.6).abs() < 1e-6, "{} {}", worth(&map.x), worth(&both.x));
+        assert!((both.value - 0.6).abs() < 1e-6);
+        // Stage 2's rectangle: the support first, then the best rows/replies; read core first.
+        let (rows, cols) = rectangle(&[trick_room.clone(), scarf.clone()], n, &w, &both, 2);
+        assert_eq!(rows[0], 2);
+        assert_eq!(rows.len(), 2);
+        assert!(cols.iter().all(|c| c.len() == 2));
+        let order = read_order(&rows, &cols);
+        assert_eq!(order.len(), 8);
+        assert_eq!(order[0], (0, rows[0], cols[0][0]));
+        assert_eq!(order[1], (1, rows[0], cols[1][0]));
+        // A deeper read that finds row 2 weaker against the Scarf sheet moves the whole sheet by
+        // the mean it moved, the read cell to its own value.
+        let (deep, shift) = shifted(&[trick_room.clone(), scarf.clone()], &[Vec::new(), vec![(2 * n, 0.4)]]);
+        assert!(shift[0] == 0.0 && (shift[1] + 0.2).abs() < 1e-12, "{shift:?}");
+        assert!((deep[1][2 * n] - 0.4).abs() < 1e-12 && (deep[1][n] - 0.6).abs() < 1e-12);
     }
 }

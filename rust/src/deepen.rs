@@ -176,6 +176,104 @@ fn solve_bayes(prices: &[Vec<f64>], m: usize, n: usize, w: &[f64]) -> Option<Eq>
     Some(Eq { value, row_loss: row_ev.iter().map(|r| (value - r).max(0.0)).collect(), col_loss, x: s.x, ys: s.ys })
 }
 
+/// Phase C-1: `solve_bayes` where completion k plays only the columns `avail[k]` marks (its own
+/// menu): each completion's game is its own m x n_k matrix, and its reply is put back on the
+/// union's columns (0 off its menu, where its column loss is 0 too).
+fn solve_bayes_masked(prices: &[Vec<f64>], m: usize, n: usize, w: &[f64], avail: &[Vec<bool>]) -> Option<Eq> {
+    let cols: Vec<Vec<usize>> = avail.iter().map(|a| (0..n).filter(|&j| a[j]).collect()).collect();
+    if cols.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let mats: Vec<(Vec<f64>, usize, usize)> = prices
+        .iter()
+        .zip(&cols)
+        .map(|(p, c)| ((0..m).flat_map(|i| c.iter().map(move |&j| p[i * n + j])).collect(), m, c.len()))
+        .collect();
+    let s = lp::solve_bayesian(&mats, w, EPS).ok()?;
+    let value = s.value();
+    let ys: Vec<Vec<f64>> = s
+        .ys
+        .iter()
+        .zip(&cols)
+        .map(|(y, c)| {
+            let mut full = vec![0.0; n];
+            for (q, &j) in y.iter().zip(c) {
+                full[j] = *q;
+            }
+            full
+        })
+        .collect();
+    let mut row_ev = vec![0.0; m];
+    for (k, p) in prices.iter().enumerate() {
+        for (i, r) in row_ev.iter_mut().enumerate() {
+            *r += w[k] * cols[k].iter().map(|&j| p[i * n + j] * ys[k][j]).sum::<f64>();
+        }
+    }
+    let col_loss = prices
+        .iter()
+        .zip(&cols)
+        .map(|(p, c)| {
+            let ev: Vec<f64> = (0..n).map(|j| (0..m).map(|i| s.x[i] * p[i * n + j]).sum()).collect();
+            let low = c.iter().map(|&j| ev[j]).fold(f64::INFINITY, f64::min);
+            let mut loss = vec![0.0; n];
+            for &j in c {
+                loss[j] = (ev[j] - low).max(0.0);
+            }
+            loss
+        })
+        .collect();
+    Some(Eq { value, row_loss: row_ev.iter().map(|r| (value - r).max(0.0)).collect(), col_loss, x: s.x, ys })
+}
+
+/// Phase C-1: an action's identity across CTS worlds: each slot's move by id (not by its move
+/// slot, which another world's set fills with another move), target and Mega, its switch by
+/// species, or its pass. Two worlds' actions of one key are one column of a CTS root.
+fn world_key(a: &SideAct) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for act in a {
+        let _ = match act {
+            Act::Move { slot, move_id, target, mega, .. } => write!(out, "m{slot} {} {target:?} {mega};", move_id.as_str()),
+            Act::Switch { slot, species, .. } => write!(out, "s{slot} {};", species.as_str()),
+            Act::Pass { slot } => write!(out, "p{slot};"),
+        };
+    }
+    out
+}
+
+/// Phase C-1: the union of the worlds' menus (`theirsByWorld`, by `world_key`, first seen
+/// first), each column's availability per world, and each world's menu as union columns.
+fn union_menus(worlds: &[Vec<SideAct>]) -> (Vec<SideAct>, Vec<Vec<bool>>, Vec<Vec<usize>>) {
+    let mut union: Vec<SideAct> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut world_cols = Vec::with_capacity(worlds.len());
+    for list in worlds {
+        let mut mine = Vec::with_capacity(list.len());
+        for a in list {
+            let key = world_key(a);
+            let j = *at.entry(key).or_insert_with(|| {
+                union.push(a.clone());
+                union.len() - 1
+            });
+            if !mine.contains(&j) {
+                mine.push(j);
+            }
+        }
+        world_cols.push(mine);
+    }
+    let avail = world_cols
+        .iter()
+        .map(|c| {
+            let mut a = vec![false; union.len()];
+            for &j in c {
+                a[j] = true;
+            }
+            a
+        })
+        .collect();
+    (union, avail, world_cols)
+}
+
 /// A branch of a refined cell: a child node (its index), or a finished game's value.
 #[derive(Clone, Copy)]
 enum Kid {
@@ -235,6 +333,13 @@ struct Root {
     refused: BTreeSet<(usize, usize, usize)>,
     /// The root's LPs solved (`rootSolves`, IKA-467's positive control).
     solves: u64,
+    /// Phase C-1, a CTS root (`theirsByWorld`): `other` is the union of the worlds' own menus
+    /// (by choice text), `avail[k][j]` whether column j is in world k's menu, and `world_cols[k]`
+    /// world k's menu as union columns, in its own order. None: one menu for every completion.
+    avail: Option<Vec<Vec<bool>>>,
+    world_cols: Option<Vec<Vec<usize>>>,
+    /// Each world's own menu as given (its move slots its own set's): what its fill reads.
+    world_menus: Option<Vec<Vec<SideAct>>>,
 }
 
 impl Root {
@@ -254,13 +359,23 @@ impl Root {
         }
     }
 
-    /// ``bern/gap`` of every cell (k, i, j), times w_k, flat in that order.
+    /// Whether column j is in completion k's menu (always, without per-world menus).
+    fn has(&self, k: usize, j: usize) -> bool {
+        self.avail.as_ref().is_none_or(|a| a[k][j])
+    }
+
+    /// ``bern/gap`` of every cell (k, i, j), times w_k, flat in that order (0 where column j
+    /// is not in completion k's menu).
     fn signal(&self) -> Vec<f64> {
         let (m, n) = (self.m(), self.n());
         let mut out = Vec::with_capacity(self.prices.len() * m * n);
         for (k, p) in self.prices.iter().enumerate() {
             for i in 0..m {
                 for j in 0..n {
+                    if !self.has(k, j) {
+                        out.push(0.0);
+                        continue;
+                    }
                     let won = if self.side == 0 { p[i * n + j] } else { -p[i * n + j] };
                     let gap = self.eq.row_loss[i] + self.eq.col_loss[k][j] + GAP_FLOOR;
                     out.push(won * (1.0 - won) / gap * self.w[k]);
@@ -273,7 +388,11 @@ impl Root {
     /// Re-solve at today's prices; the last answer stands where the LP fails.
     fn solve(&mut self) -> bool {
         self.solves += 1;
-        match solve_bayes(&self.prices, self.m(), self.n(), &self.w) {
+        let solved = match &self.avail {
+            None => solve_bayes(&self.prices, self.m(), self.n(), &self.w),
+            Some(avail) => solve_bayes_masked(&self.prices, self.m(), self.n(), &self.w, avail),
+        };
+        match solved {
             Some(eq) => {
                 self.eq = eq;
                 true
@@ -1261,6 +1380,9 @@ impl Read {
         rows: &[SideAct],
         cols: &[SideAct],
     ) -> Result<Vec<Vec<f64>>, Value> {
+        if self.root.world_cols.is_some() {
+            return self.root_fill_worlds(reg, encoder, rows, cols);
+        }
         let side = self.root.side;
         let (ours, theirs) = if side == 0 { (rows, cols) } else { (cols, rows) };
         let mut request = self.base.clone();
@@ -1290,6 +1412,62 @@ impl Read {
                 }
             })
             .collect())
+    }
+
+    /// Phase C-1, a CTS root: each world filled on its own position as an open node (one exact
+    /// completion, nothing borrowed from another world: worlds differ in the active Pokemon's
+    /// item, ability, moves, nature or SP), on its own menu `world_cols[k]` of the union's
+    /// `cols`, and put on the union's columns. A cell off world k's menu holds the reading side's
+    /// best price (1 for side 0, 0 for side 1): never played (the LP and M-SM mask it), and a
+    /// column no reply would pick wherever it is read unmasked.
+    fn root_fill_worlds(
+        &mut self,
+        reg: &Reg,
+        encoder: &crate::encode::Encoder,
+        rows: &[SideAct],
+        cols: &[SideAct],
+    ) -> Result<Vec<Vec<f64>>, Value> {
+        let side = self.root.side;
+        let world_cols = self.root.world_cols.clone().expect("a CTS root");
+        let world_menus = self.root.world_menus.clone().expect("a CTS root");
+        let (m, n) = (rows.len(), cols.len());
+        let best = if side == 0 { 1.0 } else { 0.0 };
+        let mut out = Vec::with_capacity(world_cols.len());
+        for (k, mine) in world_cols.iter().enumerate() {
+            // The world's own actions (its move slots), one per union column of its menu.
+            let mut own: HashMap<usize, SideAct> = HashMap::new();
+            for a in &world_menus[k] {
+                if let Some(j) = cols.iter().position(|c| world_key(c) == world_key(a)) {
+                    own.entry(j).or_insert_with(|| a.clone());
+                }
+            }
+            let theirs: Vec<SideAct> = mine.iter().map(|&j| own.get(&j).cloned().unwrap_or_else(|| cols[j].clone())).collect();
+            let (ours0, theirs1) = if side == 0 { (rows, theirs.as_slice()) } else { (theirs.as_slice(), rows) };
+            let pos = self.root.comps[k].clone();
+            let request = child_request(&self.child_base, reg, &pos, ours0, theirs1, true);
+            let held = crate::held::held_id(&request["position"]);
+            let got = self.absorb(filled(reg, encoder, &request));
+            if let Some(id) = held {
+                crate::held::drop_kept(&[id]);
+            }
+            let flat = match got? {
+                Ok(flat) => flat,
+                Err(why) => return Err(json!({ "fault": format!("world {k}'s root fill: {why}") })),
+            };
+            let (a, b) = (ours0.len(), theirs1.len());
+            if flat.len() != a * b {
+                return Err(json!({ "fault": format!("world {k}'s root fill answered another size") }));
+            }
+            let mut p = vec![best; m * n];
+            for (c, &j) in mine.iter().enumerate() {
+                for i in 0..m {
+                    // Side 0's matrix is ours (rows) x theirs; side 1's reads it transposed, negated.
+                    p[i * n + j] = if side == 0 { flat[i * b + c] } else { -flat[c * b + i] };
+                }
+            }
+            out.push(p);
+        }
+        Ok(out)
     }
 
     /// The best unrefined cell with a positive priority, or None (`deepen._best`); the cells in
@@ -2527,6 +2705,9 @@ impl Read {
     /// again. Every refined cell keeps its index and its tree. A root the LP cannot solve is put
     /// back whole. Returns the actions added.
     fn grow(&mut self, reg: &Reg, encoder: &crate::encode::Encoder, add: [Vec<SideAct>; 2]) -> Result<usize, Value> {
+        if self.root.avail.is_some() {
+            return Err(json!({ "fault": "a CTS root (theirsByWorld) does not grow its menus" }));
+        }
         let [a0, a1] = add;
         let (mine, theirs) = if self.root.side == 0 { (a0, a1) } else { (a1, a0) };
         let fresh = |list: Vec<SideAct>, menu: &[SideAct]| -> Vec<SideAct> {
@@ -2741,6 +2922,26 @@ impl Read {
             "deep": root.children.keys().map(|&(k, i, j)| [k, i, j]).collect::<Vec<_>>(),
             "refusedCells": root.refused.iter().map(|&(k, i, j)| [k, i, j]).collect::<Vec<_>>(),
         });
+        if let (Some(avail), Some(world_cols)) = (&root.avail, &root.world_cols) {
+            // Phase C-1: each world's reply on its own menu (its order), and the replies' mixture
+            // over the union's columns (`other`) at the worlds' weights.
+            let by_world: Vec<Vec<f64>> = world_cols
+                .iter()
+                .enumerate()
+                .map(|(k, c)| c.iter().map(|&j| root.eq.ys.get(k).and_then(|y| y.get(j)).copied().unwrap_or(0.0)).collect())
+                .collect();
+            let n = root.n();
+            let mut marginal = vec![0.0; n];
+            for (k, y) in root.eq.ys.iter().enumerate() {
+                for (m, q) in marginal.iter_mut().zip(y) {
+                    *m += root.w[k] * q;
+                }
+            }
+            out["avail"] = json!(avail);
+            out["worldCols"] = json!(world_cols);
+            out["ysByWorld"] = json!(by_world);
+            out["otherMarginal"] = json!(marginal);
+        }
         out["liveBranches"] = json!(self.live_branches);
         out["owedBranches"] = json!(self.owed_branches);
         out["replaced"] = json!(self.replaced_count);
@@ -3017,7 +3218,40 @@ fn make_read(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value, with_sm
         child_base["encoding"] = e.clone();
     }
     let [l0, l1] = lists;
-    let (own, other) = if side == 0 { (l0, l1) } else { (l1, l0) };
+    let (own, mut other) = if side == 0 { (l0, l1) } else { (l1, l0) };
+    // Phase C-1: per-world menus of the other side (a CTS root). Without them every completion
+    // plays `other`, as before.
+    let (avail, world_cols) = match value.get("theirsByWorld").filter(|t| !t.is_null()) {
+        None => (None, None),
+        Some(given) => {
+            if !with_sm {
+                return Err(fault("theirsByWorld is M-SM's (smStart), not deepenStart's".into()));
+            }
+            if value.get("outside").is_some_and(|o| !o.is_null()) {
+                return Err(fault("a CTS root (theirsByWorld) has no swap oracle (outside)".into()));
+            }
+            let lists = given.as_array().ok_or_else(|| fault("theirsByWorld is a list of menus".into()))?;
+            if lists.len() != comps.len() {
+                return Err(fault(format!("{} menus in theirsByWorld for {} completions", lists.len(), comps.len())));
+            }
+            let worlds: Vec<Vec<SideAct>> = lists
+                .iter()
+                .enumerate()
+                .map(|(k, l)| read_codes(l, &format!("theirsByWorld[{k}]")))
+                .collect::<Result<_, _>>()
+                .map_err(fault)?;
+            if worlds.iter().any(Vec::is_empty) {
+                return Err(fault("a world's menu in theirsByWorld is empty".into()));
+            }
+            let (union, avail, world_cols) = union_menus(&worlds);
+            other = union;
+            (Some(avail), Some((world_cols, worlds)))
+        }
+    };
+    let (world_cols, world_menus) = match world_cols {
+        Some((c, m)) => (Some(c), Some(m)),
+        None => (None, None),
+    };
     let oracle = match value.get("outside").filter(|o| !o.is_null()) {
         None => None,
         Some(outside) => {
@@ -3074,6 +3308,9 @@ fn make_read(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value, with_sm
             children: BTreeMap::new(),
             refused: BTreeSet::new(),
             solves: 0,
+            avail,
+            world_cols,
+            world_menus,
         },
         nodes: Vec::new(),
         oracle,

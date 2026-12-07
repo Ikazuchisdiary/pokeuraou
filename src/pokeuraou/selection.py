@@ -223,6 +223,158 @@ def solve_selection(
     )
 
 
+#: Phase C-1: the K-sheet selection's defaults (`solve_selection_cts`): stage 2's rectangle side
+#: (our rows, each sheet's columns), its M-SM read (`selection_deep`'s ``stage=sm`` settings), and
+#: the most sheets a ranked selection reads (`rankedentry.FieldPrior.worlds`).
+CTS_RECT = 8
+CTS_SIMS = 256
+CTS_WIDTH = 16
+CTS_SM_BATCH = 64
+CTS_SM_K0 = 6
+CTS_VP_TEMP = 0.5
+CTS_SHEETS = 4
+
+
+@dataclass(frozen=True, slots=True)
+class CtsRead:
+    """What stage 2 of a K-sheet selection read (`solve_selection_cts`)."""
+
+    stage: str
+    cells: int
+    planned: int
+    branches: int
+    sims: int
+    cut: bool
+    seconds: float
+    stage1_seconds: float
+    shifts: tuple[float, ...]
+    #: Stage 1's (depth-1) answer: value, our strategy, each sheet's.
+    stage1_value: float
+    stage1_x: np.ndarray
+    stage1_ys: tuple[np.ndarray, ...]
+
+
+def _bayesian(matrices: Sequence[np.ndarray], weights: np.ndarray, x: np.ndarray,
+              ys: Sequence[np.ndarray], value: float) -> BayesianEquilibrium:
+    """The equilibrium the port answered, with its losses read off the matrices."""
+    w = weights / weights.sum()
+    row_ev = sum(wk * (m @ y) for wk, m, y in zip(w, matrices, ys, strict=True))
+    col_loss = []
+    for m in matrices:
+        per = x @ m
+        col_loss.append(np.maximum(per - per.min(), 0.0))
+    marginal = sum(wk * y for wk, y in zip(w, ys, strict=True))
+    return BayesianEquilibrium(
+        value=value, row_strategy=x, col_strategies=tuple(ys), col_marginal=np.asarray(marginal),
+        row_ev=np.asarray(row_ev), row_ev_loss=np.maximum(value - np.asarray(row_ev), 0.0),
+        col_ev_loss=tuple(col_loss), weights=w, duality_gap=0.0,
+    )
+
+
+def solve_selection_cts(  # noqa: PLR0913 - the sheets, the leaf and stage 2's settings
+    reg: Regulation,
+    our_six: Sequence[SampledSet],
+    classes: Sequence[SpreadClass],
+    evaluate: Callable[[list[Position]], np.ndarray],
+    *,
+    stage: str = "sm",
+    rect: int = CTS_RECT,
+    sims: int = CTS_SIMS,
+    width: int = CTS_WIDTH,
+    sm_batch: int = CTS_SM_BATCH,
+    sm_k0: int = CTS_SM_K0,
+    vp_temp: float = CTS_VP_TEMP,
+    seed: int = 0,
+    seconds: float | None = None,
+) -> tuple[SelectionAnalysis, CtsRead]:
+    """Phase C-1: the selection game over K weighted opponent sheets (``classes``: CTS worlds of
+    the opposing six, `rankedentry.FieldPrior.worlds`; one class is the open sheet), solved in
+    one port request (`ctsSelectionSolve`, `rust/src/selsm.rs`): every sheet's depth-1 matrix
+    and the Bayesian game, then with ``stage="sm"`` the ``rect`` x ``rect`` core of every sheet
+    read by M-SM on the installed VPQ arm (``sims`` simulations a turn-1 position, as
+    `selection_deep`'s ``stage=sm`` reads a cell), core first until ``seconds``, the unread
+    cells shifted by the mean the read ones moved, and the game solved again. No worker process.
+    ``stage="d1"`` is `solve_selection` over the same classes (no VPQ needed)."""
+    import base64
+    import time
+
+    from . import engine, engine_deepen, engine_lp
+    from .beliefnode import served_leaf
+    from .chance import ChanceConfig
+    from .encode import rules_of
+    from .inference import request_failed
+
+    if not classes:
+        raise ValueError("no sheets to solve over")
+    if stage not in ("sm", "d1"):
+        raise ValueError(f"a K-sheet selection's stage is sm or d1, not {stage!r}")
+    selections = tuple(all_selections(reg.meta.team_size, reg.meta.picked_team_size))
+    started = time.perf_counter()
+    owner = served_leaf(evaluate, "the K-sheet selection game")
+    weights = np.array([c.weight for c in classes], dtype=np.float64)
+    request: dict[str, Any] = {
+        "kind": "ctsSelectionSolve",
+        "ours": [_sheet(s) for s in our_six],
+        "classes": [[_sheet(s) for s in c.sets] for c in classes],
+        "weights": [float(w) for w in weights],
+        "server": {
+            "address": owner.address, "model": owner.model,
+            "shm": owner._block.name,  # noqa: SLF001 - the leaf's own block, idle while the port asks
+            "bytes": int(owner._block.size), "batch": int(owner.batch_size),  # noqa: SLF001
+        },
+        "rect": int(rect) if stage == "sm" else 0,
+        "seed": int(seed),
+    }
+    rules = rules_of(owner)
+    if rules.mega_from_slots:
+        request["encoding"] = rules.to_request()
+    if stage == "sm" and rect > 0:
+        from . import vpq
+        from .rustworker import static_node
+
+        vp = vpq.installed()
+        menus = {"widths": [int(width), int(width)], "properties": bool(vp.properties),
+                 "megaFromSlots": bool(vp.encoder.rules.mega_from_slots)}
+        request["node"] = static_node(menus, owner, owner.encoder, rules, ChanceConfig.matrix())
+        sm = engine_deepen.sm_settings(batch=sm_batch, k0=sm_k0, prior="vp", vp_temp=vp_temp, info_set=False)
+        sm["vpServer"] = vp.server_json()
+        sm["vpProperties"] = bool(vp.properties)
+        request["sm"] = sm
+        request["sims"] = int(sims)
+        if seconds is not None:
+            request["deadlineMs"] = max(1.0, float(seconds) * 1000.0)
+    answer = engine.ask(reg, lambda port: port._exchange(request))  # noqa: SLF001
+    engine_lp.COUNTS["crossings"] += 1
+    if "fault" in answer:
+        raise engine_lp.EngineFault("ctsSelectionSolve", str(answer["fault"]))
+    if "serverError" in answer:
+        raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
+                              "capGb": answer.get("capGb")}, "inference failed")
+    n = len(selections)
+    flat = np.frombuffer(base64.b64decode(answer["matrices"]), dtype="<f8")
+    matrices = [flat[k * n * n:(k + 1) * n * n].reshape(n, n).astype(np.float64) for k in range(len(classes))]
+    x = np.asarray(answer["x"], dtype=np.float64)
+    ys = [np.asarray(y, dtype=np.float64) for y in answer["ys"]]
+    equilibrium = _bayesian(matrices, weights, x, ys, float(answer["value"]))
+    first = answer["stage1"]
+    read = answer.get("read") or {}
+    info = CtsRead(
+        stage=str(answer.get("stage", stage)), cells=int(read.get("cells", 0)),
+        planned=int(read.get("planned", 0)), branches=int(read.get("branches", 0)),
+        sims=int(read.get("sims", 0)), cut=bool(read.get("cut", False)),
+        seconds=float(answer.get("seconds", 0.0)), stage1_seconds=float(answer.get("stage1Seconds", 0.0)),
+        shifts=tuple(float(s) for s in answer.get("shift", ())),
+        stage1_value=float(first["value"]), stage1_x=np.asarray(first["x"], dtype=np.float64),
+        stage1_ys=tuple(np.asarray(y, dtype=np.float64) for y in first["ys"]),
+    )
+    return SelectionAnalysis(
+        reg=reg, our_six=tuple(our_six), their_six=tuple(classes[0].sets), ours=selections,
+        theirs=selections, matrices=tuple(matrices), classes=tuple(classes), equilibrium=equilibrium,
+        positions_evaluated=int(answer.get("evaluated", 0)), seconds=time.perf_counter() - started,
+        antisymmetry_error=float(answer.get("antisymmetry", 0.0)), notes=NOTES,
+    ), info
+
+
 #: What every solve's entry says of itself (`SelectionAnalysis.notes`); the Rust worker writes
 #: the same into the entries it solves (`rustworker`).
 NOTES = (

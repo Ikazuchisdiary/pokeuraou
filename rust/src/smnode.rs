@@ -333,11 +333,32 @@ pub struct Exp<M> {
     /// Information sets, the root: each type's selections of each column (its exploration's
     /// counts; empty elsewhere).
     tact: Vec<Vec<u32>>,
+    /// Phase C-1, the root of a CTS read: `col_avail[k][b]` whether type k's own menu holds
+    /// column b (its strategy, regrets and draws are on those columns only; the others' cells
+    /// are refused). None: every type plays every column.
+    col_avail: Option<Vec<Vec<bool>>>,
 }
 
 impl<M> Exp<M> {
     fn kn(&self) -> usize {
         self.w.len()
+    }
+
+    /// Whether type k plays column b (`col_avail`).
+    #[inline]
+    fn col_ok(&self, k: usize, b: usize) -> bool {
+        self.col_avail.as_ref().is_none_or(|a| a.get(k).and_then(|r| r.get(b)).copied().unwrap_or(false))
+    }
+
+    /// Type k's uniform strategy over the columns it plays.
+    fn col_uniform(&self, k: usize, w1: usize) -> Vec<f64> {
+        match &self.col_avail {
+            None => vec![1.0 / w1 as f64; w1],
+            Some(a) => {
+                let on = (0..w1).filter(|&b| a[k].get(b).copied().unwrap_or(false)).count().max(1);
+                (0..w1).map(|b| if a[k].get(b).copied().unwrap_or(false) { 1.0 / on as f64 } else { 0.0 }).collect()
+            }
+        }
     }
 
     #[inline]
@@ -464,7 +485,14 @@ impl<M> Exp<M> {
                 for (r, u) in self.r1[k].iter_mut().zip(&u_col) {
                     *r = (*r + vk - u).max(0.0);
                 }
-                self.y[k] = normalised(&self.r1[k]).unwrap_or_else(|| vec![1.0 / w1 as f64; w1]);
+                if let Some(avail) = &self.col_avail {
+                    for (r, on) in self.r1[k].iter_mut().zip(&avail[k]) {
+                        if !on {
+                            *r = 0.0;
+                        }
+                    }
+                }
+                self.y[k] = normalised(&self.r1[k]).unwrap_or_else(|| self.col_uniform(k, w1));
             }
             let t = if power == 1.0 { self.t } else if power == 2.0 { self.t * self.t } else { self.t.powf(power) };
             for (s, x) in self.s0.iter_mut().zip(&self.x) {
@@ -889,6 +917,7 @@ impl<S, M> Tree<S, M> {
             widens,
             own_map,
             tact: Vec::new(),
+            col_avail: None,
         };
         let member = e.own_map.is_some();
         let mut cells = Vec::with_capacity(kn * width[0] * width[1]);
@@ -1044,6 +1073,39 @@ impl<S, M> Tree<S, M> {
 
     pub fn root(&self) -> &Exp<M> {
         self.nodes[ROOT as usize].exp.as_ref().expect("an expanded root")
+    }
+
+    /// Phase C-1, a CTS root: type k plays only the columns `avail[k]` marks (its world's own
+    /// menu; a Bayesian game whose types have menus of their own). The other cells are refused
+    /// (never drawn, never resolved, weightless in every type's strategy), and RM+ starts again
+    /// on the masked game. Called on a new tree, before its first batch.
+    pub fn mask_root_columns(&mut self, avail: Vec<Vec<bool>>) {
+        let iters = self.params.rm_iters.max(1);
+        let power = self.params.avg_power;
+        let e = self.nodes[ROOT as usize].exp.as_mut().expect("an expanded root");
+        let (w0, w1, kn) = (e.width[0], e.width[1], e.kn());
+        assert!(avail.len() == kn && avail.iter().all(|a| a.len() == w1), "a column mask per type, the root's width");
+        assert!(avail.iter().all(|a| a.iter().any(|on| *on)), "every type plays a column");
+        for (k, a) in avail.iter().enumerate() {
+            for i in 0..w0 {
+                for (b, on) in a.iter().enumerate() {
+                    if !on {
+                        let idx = e.at(k, i, b);
+                        e.cells[idx].refused = true;
+                    }
+                }
+            }
+        }
+        e.col_avail = Some(avail);
+        e.r0 = vec![0.0; w0];
+        e.s0 = vec![0.0; w0];
+        e.x = vec![1.0 / w0 as f64; w0];
+        e.r1 = vec![vec![0.0; w1]; kn];
+        e.s1 = vec![vec![0.0; w1]; kn];
+        e.y = (0..kn).map(|k| e.col_uniform(k, w1)).collect();
+        e.t = 0.0;
+        e.rm_plus(iters, power);
+        self.refresh_value(ROOT);
     }
 
     /// A node's value as its parents read it (side 0's for a node below the root).
@@ -1401,11 +1463,19 @@ impl<S, M> Tree<S, M> {
 
     /// Samples an index of `x`'s `(1 - g) x + g e` mixture.
     fn sample(rng: &mut Rng, x: &[f64], prior: &[f64], act: &[u32], n: f64, gamma: f64) -> usize {
+        Self::sample_masked(rng, x, prior, act, n, gamma, None)
+    }
+
+    /// `sample` over the indices `mask` allows (all: None); `x` is 0 off them.
+    fn sample_masked(rng: &mut Rng, x: &[f64], prior: &[f64], act: &[u32], n: f64, gamma: f64, mask: Option<&[bool]>) -> usize {
         let w = x.len();
         let root = n.max(1.0).sqrt();
         let mut e = vec![0.0; w];
         let mut total = 0.0;
         for a in 0..w {
+            if mask.is_some_and(|m| !m.get(a).copied().unwrap_or(false)) {
+                continue;
+            }
             let p = prior.get(a).copied().unwrap_or(0.0).max(1e-6);
             e[a] = p * root / (1.0 + act[a] as f64);
             total += e[a];
@@ -1523,7 +1593,10 @@ impl<S, M> Tree<S, M> {
             e.types[k] += 1;
             let (a, b) = if node.set == NONE {
                 let a = Self::sample(&mut self.rng, &e.x, &e.prior[0], &e.act[0], big_n, gamma);
-                let b = Self::sample(&mut self.rng, &e.y[k], &e.prior[1], &e.act[1], big_n, gamma);
+                let b = match &e.col_avail {
+                    None => Self::sample(&mut self.rng, &e.y[k], &e.prior[1], &e.act[1], big_n, gamma),
+                    Some(avail) => Self::sample_masked(&mut self.rng, &e.y[k], &e.prior[1], &e.act[1], big_n, gamma, Some(&avail[k])),
+                };
                 (a, b)
             } else {
                 // A member: the reading side samples its set's strategy (the set's counts and
@@ -1639,10 +1712,12 @@ impl<S, M> Tree<S, M> {
             }
         }
         let mix = normalised(&mix).unwrap_or_else(|| vec![1.0 / n as f64; n]);
-        let b = Self::sample(rng, &mix, &e.prior[1], &e.act[1], big_n, gamma);
+        // A CTS root: the columns some type with weight plays.
+        let any: Option<Vec<bool>> = e.col_avail.as_ref().map(|a| (0..n).map(|j| (0..kn).any(|k| e.w[k] > 0.0 && a[k][j])).collect());
+        let b = Self::sample_masked(rng, &mix, &e.prior[1], &e.act[1], big_n, gamma, any.as_deref());
         let mass: Vec<f64> = (0..kn)
             .map(|k| {
-                if e.w[k] <= 0.0 {
+                if e.w[k] <= 0.0 || !e.col_ok(k, b) {
                     return 0.0;
                 }
                 let root = (e.types[k] as f64).max(1.0).sqrt();
@@ -1675,8 +1750,13 @@ impl<S, M> Tree<S, M> {
             left.retain(|&k| mass[k] >= ALIGN_MIN * top);
         }
         if picked.is_empty() {
-            let heaviest = (0..kn).fold(0, |best, k| if e.w[k] > e.w[best] { k } else { best });
-            picked.push(heaviest);
+            // The heaviest type that plays column b (any type where none does).
+            let plays = |k: usize| e.col_ok(k, b);
+            let heaviest = (0..kn).filter(|&k| plays(k)).fold(None, |best: Option<usize>, k| match best {
+                Some(h) if e.w[h] >= e.w[k] => Some(h),
+                _ => Some(k),
+            });
+            picked.push(heaviest.unwrap_or_else(|| (0..kn).fold(0, |best, k| if e.w[k] > e.w[best] { k } else { best })));
         }
         (picked, a, b)
     }
@@ -3235,5 +3315,88 @@ ys {ys:?}");
             assert_eq!(bits(&off), bits(&on), "flip={flip}");
             assert_eq!((off.counts.sims, off.counts.cells_made, off.nodes.len()), (on.counts.sims, on.counts.cells_made, on.nodes.len()));
         }
+    }
+
+    /// Phase C-1: a Bayesian root whose types have menus of their own (`mask_root_columns`) reads
+    /// the ragged game's value: each type's strategy on its own columns only, the LP's value and
+    /// replies. The cells off a type's menu hold the column player's best (0); the control, the
+    /// same tree unmasked, reads them and is fooled.
+    #[test]
+    fn a_bayesian_root_of_per_type_menus_reads_its_ragged_game() {
+        let mut rng = Rng::new(33);
+        let (kn, m, n) = (2usize, 3usize, 4usize);
+        let avail = vec![vec![true, true, true, false], vec![false, true, true, true]];
+        let mut mats: Vec<Vec<f64>> = (0..kn).map(|_| random_matrix(&mut rng, m, n)).map(|p| p.iter().map(|v| 0.3 + 0.7 * v).collect()).collect();
+        for (k, p) in mats.iter_mut().enumerate() {
+            for i in 0..m {
+                for j in 0..n {
+                    if !avail[k][j] {
+                        p[i * n + j] = 0.0;
+                    }
+                }
+            }
+        }
+        let w = vec![0.6, 0.4];
+        let game = Game {
+            nodes: vec![GNode {
+                m,
+                n,
+                cells: Vec::new(),
+                by_type: mats.iter().map(|p| p.iter().map(|v| vec![(1.0, None, *v)]).collect()).collect(),
+                leaf: 0.5,
+                prior: [uniform(m), uniform(n)],
+                first: None,
+            }],
+        };
+        let read = |masked: bool| {
+            let params = Params { k0: n, ..Params::default() };
+            let mut exp = expansion(&game.nodes[0]);
+            exp.value = None;
+            let mut tree = Tree::new(params.clone(), 0usize, 0, 0.5, exp, w.clone(), false);
+            tree.table.insert(0, vec![0]);
+            if masked {
+                tree.mask_root_columns(avail.clone());
+            }
+            let mut env = GEnv { game: &game, leaves: 0 };
+            for _ in 0..40_000usize.div_ceil(params.batch) {
+                tree.batch(&mut env).unwrap();
+            }
+            tree
+        };
+        let ragged: Vec<(Vec<f64>, usize, usize)> = (0..kn)
+            .map(|k| {
+                let cols: Vec<usize> = (0..n).filter(|&j| avail[k][j]).collect();
+                let p = &mats[k];
+                ((0..m).flat_map(|i| cols.iter().map(move |&j| p[i * n + j])).collect(), m, cols.len())
+            })
+            .collect();
+        let solved = crate::lp::solve_bayesian(&ragged, &w, 1e-9).unwrap();
+        let tree = read(true);
+        let e = tree.root();
+        let ys: Vec<Vec<f64>> = (0..kn).map(|k| e.avg_y(k)).collect();
+        for k in 0..kn {
+            for j in 0..n {
+                if !avail[k][j] {
+                    assert_eq!(ys[k][j], 0.0, "type {k} plays column {j} off its menu");
+                }
+            }
+        }
+        let v = e.avg_value();
+        eprintln!("ragged: value {v:.5} lp {:.5}, TV x {:.4}", solved.value(), tv(&e.avg_x(), &solved.x));
+        assert!((v - solved.value()).abs() < 0.004, "{v} {}", solved.value());
+        assert!(tv(&e.avg_x(), &solved.x) < 0.06, "{:?} {:?}", e.avg_x(), solved.x);
+        // No masked cell was ever resolved.
+        for k in 0..kn {
+            for i in 0..m {
+                for j in 0..n {
+                    if !avail[k][j] {
+                        assert_eq!(e.cell(k, i, j).chance, 0);
+                    }
+                }
+            }
+        }
+        // The control: unmasked, the replies take the 0 cells and the value falls below the LP's.
+        let open = read(false);
+        assert!(open.root().avg_value() < solved.value() - 0.05, "{} {}", open.root().avg_value(), solved.value());
     }
 }

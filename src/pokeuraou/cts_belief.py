@@ -1206,6 +1206,99 @@ def build_cts_worlds(
     return worlds
 
 
+#: Phase C-1: each side's root menu width a CTS move read ranks per world (`world_menus`).
+CTS_MENU_WIDTH = 16
+
+
+def _default_menus(reg: Regulation, limits: tuple[int, int], leaf: Any) -> Any:  # noqa: ANN401
+    """Both sides' menus of a world position: the served VPQ arm's policy ranking
+    (`rootmenus.vp_menus`) where one is installed, else the Q's ``q-nocover`` (`selfplay._menus`)."""
+    from . import vpq
+
+    try:
+        vpq.installed()
+        have_vp = True
+    except RuntimeError:
+        have_vp = False
+    if have_vp:
+        from .rootmenus import vp_menus
+
+        return lambda pos: vp_menus(reg, pos, (pos, pos), limits)
+    from .chance import ChanceConfig
+    from .selfplay import _menus
+
+    return lambda pos: _menus(reg, pos, limits, leaf, ChanceConfig.matrix(), True, rank_fill="q-nocover")
+
+
+def world_menus(
+    reg: Regulation,
+    worlds: Sequence[CtsWorld],
+    me: int,
+    limits: tuple[int, int] = (CTS_MENU_WIDTH, CTS_MENU_WIDTH),
+    *,
+    leaf: Any = None,  # noqa: ANN401 - an inference.RemoteValue
+    menus: Any = None,  # noqa: ANN401 - Position -> (side 0's menu, side 1's menu)
+) -> tuple[list[Any], list[list[Any]]]:
+    """Phase C-1: our one menu and the other side's menu in each world. Each world is ranked on
+    its own position (`_default_menus`, or ``menus``), so a world whose Pokemon holds another
+    item or other moves offers the other side its own actions (a Choice Scarf world's attacks, a
+    Heatranite world's Magma Storm). Our legal pool is the same in every world; our menu is the
+    heaviest world's ranking of it (``worlds`` come heaviest first)."""
+    if not worlds:
+        raise ValueError("no CTS world to read")
+    rank = menus if menus is not None else _default_menus(reg, limits, leaf)
+    per = [rank(w.position) for w in worlds]
+    you = 1 - me
+    ours = list(per[0][me])
+    other = [list(p[you]) for p in per]
+    if not ours or any(not o for o in other):
+        raise ValueError("a CTS world has an empty menu")
+    return ours, other
+
+
+def solve_cts_move(  # noqa: PLR0913 - the worlds, the leaf and the read's settings
+    reg: Regulation,
+    pos: Position,
+    worlds: Sequence[CtsWorld],
+    me: int,
+    leaf: Any,  # noqa: ANN401 - an inference.RemoteValue
+    *,
+    budget: Any,  # noqa: ANN401 - ChanceConfig
+    cells: float,
+    cost: Any = None,  # noqa: ANN401 - deepen.Cost, humanplay.WallCost, ...
+    sm: dict[str, Any] | None = None,
+    limits: tuple[int, int] = (CTS_MENU_WIDTH, CTS_MENU_WIDTH),
+    menus: Any = None,  # noqa: ANN401
+    progress: Any = None,  # noqa: ANN401
+    include_payoff: bool = False,
+    levels: int | None = None,
+    decided: float | None = None,
+) -> Any:  # noqa: ANN401 - humanplay.SolvedMove
+    """Phase C-1: side ``me``'s move read by M-SM over the CTS worlds ``worlds`` (from
+    `build_cts_worlds`): one Bayesian root whose type k is world k at its weight, playing world
+    k's own menu (`world_menus`; the port's ``theirsByWorld``), each world filled and resolved on
+    its own position. One world is the plain read of that world. ``cost``/``cells`` are the
+    budget as `humanplay.solve_move` reads it; ``sm`` M-SM's settings (`engine_deepen.sm_settings`
+    keys). The answer is `humanplay.SolvedMove`; its ``q_source`` snapshot holds each world's
+    reply on its own menu (``ysByWorld``) and their mixture (``otherMarginal``)."""
+    from . import humanplay
+    from .hidden import Determinization
+
+    ours, other = world_menus(reg, worlds, me, limits, leaf=leaf, menus=menus)
+    you = 1 - me
+    total = sum(float(w.weight) for w in worlds) or 1.0
+    items = [Determinization(position=w.position, species=(), slots=(), weight=float(w.weight) / total,
+                             exact=True) for w in worlds]
+    spreads = {you: items}
+    side0, side1 = (ours, other[0]) if me == 0 else (other[0], ours)
+    return humanplay.solve_move(
+        reg, worlds[0].position if len(worlds) == 1 else pos, me, side0, side1, spreads, leaf,
+        budget=budget, exact=False, cells=cells, cost=cost, search="sm", sm=sm,
+        other_by_world=other if len(worlds) > 1 else None, progress=progress,
+        include_payoff=include_payoff, levels=levels, decided=decided,
+    )
+
+
 @dataclass
 class WorldGame:
     """The game over every world, solved once (`solve_world_game`).

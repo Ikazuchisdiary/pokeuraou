@@ -55,7 +55,7 @@ use std::time::Instant;
 /// Phase S1: selection cells read by M-SM (`selectionSm`), with this module's node pieces.
 #[path = "selsm.rs"]
 mod selsm;
-pub use selsm::selection_sm;
+pub use selsm::{cts_selection_solve, selection_sm};
 
 /// The move nodes this process played in a game's loop, the positive control of the stage.
 pub static MOVES: AtomicU64 = AtomicU64::new(0);
