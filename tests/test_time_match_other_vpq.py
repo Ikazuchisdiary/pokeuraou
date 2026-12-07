@@ -286,3 +286,62 @@ def test_one_leaf_is_dealt_over_two_servers_of_the_same_arms(tmp_path: Path, mon
     assert all(set(s["q_arms"]) == {"q"} for s in started) and started[0]["slots"] == 4
     assert [_flag(c, "--inference") for c in commands] == ["127.0.0.1:10", "127.0.0.1:11"]
     assert all("--other-inference" not in c for c in commands)
+
+
+def test_selection_pool_scales_slots_by_server_share(tmp_path: Path) -> None:
+    """--selection-pool caps total slots across servers so two servers do not double VRAM."""
+    tm = _load_time_match()
+    value, vp, q = _files(tmp_path, "v.pt", "a.pt", "q.pt")
+    args = tm.parse_args([
+        "--arm", f"cand:{ARM_SPEC}", "--arm", f"base:{ARM_SPEC}", "--value", str(value),
+        "--vpq-model", str(vp), "--q-model", str(q), "--served", "--selection-pool",
+        "--pairs", "1", "--parallel", "4", "--out", str(tmp_path / "out"),
+    ])
+    assert tm.served_slots(args, 1.0) == tm.MAX_SERVED_SLOTS
+    assert tm.served_slots(args, 0.5) == 4
+    plan, mode = tm.served_plan(args, [value])
+    assert mode == "dealt" and [s["slots"] for s in plan] == [4, 4]
+
+
+def test_a_second_server_failure_ends_the_first(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    """If the second inference server fails to start, the first server is terminated."""
+    from pokeuraou import inference
+
+    from .test_poolplay import _variants, _write_pool
+
+    tm = _load_time_match()
+    pool = _write_pool(tmp_path / "pool.json", _variants())
+    argv = _vpq_vs_vpq_argv(tmp_path, "--parallel", "4", "--pool", str(pool))
+
+    class Process:
+        terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    first = Process()
+    calls = 0
+
+    def fake_start(_arms, **_kwargs):  # noqa: ANN001, ANN003, ANN202
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return first, "127.0.0.1:10"
+        raise SystemExit("inference server exited before naming an address")
+
+    monkeypatch.setattr(inference, "start_server", fake_start)
+    with pytest.raises(SystemExit, match="before naming an address"):
+        tm.driver(tm.parse_args(argv), argv)
+    assert first.terminated is True
+
+
+def test_served_rejects_other_inference(tmp_path: Path) -> None:
+    from .test_poolplay import _variants, _write_pool
+
+    tm = _load_time_match()
+    pool = _write_pool(tmp_path / "pool.json", _variants())
+    argv = _vpq_vs_vpq_argv(
+        tmp_path, "--parallel", "2", "--pool", str(pool), "--other-inference", "127.0.0.1:9999",
+    )
+    with pytest.raises(SystemExit, match="do not combine with --other-inference"):
+        tm.driver(tm.parse_args(argv), argv)

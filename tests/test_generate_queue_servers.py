@@ -79,7 +79,6 @@ def test_a_server_that_names_no_address_ends_the_ones_before_it(
     _ended(started)
 
 
-
 @pytest.mark.parametrize("tool", ["generate_queue", "match_queue"])
 def test_slots_reach_every_server(tmp_path, monkeypatch, pool_file, tool) -> None:  # noqa: ANN001
     """IKA-FJ: --slots is each server's pool size (`inference-server --slots`); without it the

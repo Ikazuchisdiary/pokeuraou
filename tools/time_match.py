@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -142,10 +143,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="start the inference servers holding every leaf, VPQ and Q the run "
                     "reads; the processes hold no model (IKA-363)")
     ap.add_argument("--servers", type=int, choices=(1, 2), default=2,
-                    help="IKA-FJ: --served's server processes: 2 (one a condition, or two of the "
-                    "same arms with the processes dealt between them; about 13%% more requests "
-                    "a second than one on an RTX 5070 under WDDM) or 1 (every arm on one "
-                    "process: less memory). The games do not depend on it")
+                    help="IKA-FJ: --served's server processes: 2 (one a condition with Q on the "
+                    "tested server, or two of the same arms with the processes dealt between them; "
+                    "about 13%% more requests a second than one on an RTX 5070 under WDDM) or 1 "
+                    "(every arm on one process: less memory). Count-clock games do not depend on "
+                    "it; wall-clock timing can differ slightly")
     ap.add_argument("--inference", default=None, metavar="HOST:PORT",
                     help="an inference server already running (its arms value and q must be the "
                     "leaf's and the Q's files); --served starts one")
@@ -403,9 +405,9 @@ def served_slots(args: argparse.Namespace, share: float = 1.0) -> int:
     """Each pool's slots on a --served server that gets ``share`` of the processes' requests:
     the requests that can be in flight there at once. A game process asks one thing at a time
     (its leaf, VPQ and AIVAT calls are one thread's); a selection pool's readers ask at once, so
-    it gets the bound."""
+    it gets the share's portion of the bound (capped across servers to fit a 12 GB card)."""
     if args.selection_pool:
-        return MAX_SERVED_SLOTS
+        return max(2, math.ceil(MAX_SERVED_SLOTS * share))
     return max(2, min(MAX_SERVED_SLOTS, -(-int(args.parallel * share * 2) // 2)))
 
 
@@ -1017,6 +1019,8 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
     if not (args.served or args.inference):
         raise SystemExit("a leaf is the inference server's (IKA-460): --served starts one, or "
                          "--inference names one that is running")
+    if args.served and args.other_inference:
+        raise SystemExit("--served starts the servers; do not combine with --other-inference")
 
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
@@ -1026,60 +1030,61 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
     q_inference = args.q_inference
     layout: dict | None = None
     started: list[list[str]] = []
-    if args.served:
-        from pokeuraou.inference import start_server
-        from pokeuraou.pool import load_pool
-
-        regulation = load_pool(args.pool).reg.meta.format_id
-        plan, mode = served_plan(args, values)
-        addresses = []
-        for one in plan:
-            process, address = start_server(
-                one["arms"], q_arms={"q": q_path} if one["q"] else None, vpq_arms=one["vpq"] or None,
-                regulation=regulation, log=out / "logs" / one["log"], env=env, slots=one["slots"],
-            )
-            servers.append(process)
-            addresses.append(address)
-        if mode == "one":
-            arms, vpq_arms = plan[0]["arms"], plan[0]["vpq"]
-            other = (["--other-inference", addresses[0], "--other-arm",
-                      OTHER_ARM if OTHER_ARM in arms else "value", "--other-vpq-arm", OTHER_VPQ_ARM]
-                     if OTHER_ARM in arms or OTHER_VPQ_ARM in vpq_arms else [])
-            started = [["--inference", addresses[0], *other]]
-        elif mode == "split":
-            started = [["--inference", addresses[0], "--other-inference", addresses[1]]]
-        else:
-            started = [["--inference", address] for address in addresses]
-        layout = {
-            "processes": len(plan), "mode": mode,
-            "servers": [{
-                "address": address, "slots": one["slots"], "log": one["log"],
-                "arms": {name: [Path(f).name for f in files] for name, files in one["arms"].items()},
-                "vpqArms": {name: [Path(f).name for f in files] for name, files in one["vpq"].items()},
-                **({"qArms": {"q": Path(q_path).name}} if one["q"] else {}),
-                "shared": server_shared(address),
-            } for one, address in zip(plan, addresses, strict=True)],
-        }
-        for one in layout["servers"]:
-            print(f"  inference server {one['address']} ({mode}): arms {', '.join(one['arms']) or 'none'}, "
-                  f"VPQ arms {', '.join(one['vpqArms']) or 'none'}"
-                  + (", Q arm q" if "qArms" in one else "") + f", {one['slots']} slots"
-                  + (f"; riding another arm's graphs: {one['shared']}" if one["shared"] else ""),
-                  file=sys.stderr, flush=True)
-        print("  (the processes hold no model)", file=sys.stderr, flush=True)
-
-    def command(k: int, address: str) -> list[str]:
-        mine = started[k % len(started)] if started and not args.inference else []
-        return [sys.executable, str(Path(__file__).resolve()), *argv, "--worker", str(k),
-                "--address", address, "--cpus", ",".join(str(c) for c in sets[k]),
-                *(["--inference", inference] if inference and not args.inference and not mine else []),
-                *mine,
-                *(["--other-inference", other_inference]
-                  if other_inference and not args.other_inference and not mine else []),
-                *(["--q-inference", q_inference] if q_inference and not args.q_inference else [])]
-
     outcome: dict = {}
     try:
+        if args.served:
+            from pokeuraou.inference import start_server
+            from pokeuraou.pool import load_pool
+
+            regulation = load_pool(args.pool).reg.meta.format_id
+            plan, mode = served_plan(args, values)
+            addresses = []
+            for one in plan:
+                process, address = start_server(
+                    one["arms"], q_arms={"q": q_path} if one["q"] else None, vpq_arms=one["vpq"] or None,
+                    regulation=regulation, log=out / "logs" / one["log"], env=env, slots=one["slots"],
+                )
+                servers.append(process)
+                addresses.append(address)
+            if mode == "one":
+                arms, vpq_arms = plan[0]["arms"], plan[0]["vpq"]
+                other = (["--other-inference", addresses[0], "--other-arm",
+                          OTHER_ARM if OTHER_ARM in arms else "value", "--other-vpq-arm", OTHER_VPQ_ARM]
+                         if OTHER_ARM in arms or OTHER_VPQ_ARM in vpq_arms else [])
+                started = [["--inference", addresses[0], *other]]
+            elif mode == "split":
+                started = [["--inference", addresses[0], "--other-inference", addresses[1]]]
+            else:
+                started = [["--inference", address] for address in addresses]
+            layout = {
+                "processes": len(plan), "mode": mode,
+                "servers": [{
+                    "address": address, "slots": one["slots"], "log": one["log"],
+                    "arms": {name: [Path(f).name for f in files] for name, files in one["arms"].items()},
+                    "vpqArms": {name: [Path(f).name for f in files] for name, files in one["vpq"].items()},
+                    **({"qArms": {"q": Path(q_path).name}} if one["q"] else {}),
+                    "shared": server_shared(address),
+                } for one, address in zip(plan, addresses, strict=True)],
+            }
+            for one in layout["servers"]:
+                arms_s = ", ".join(one["arms"]) or "none"
+                vpq_s = ", ".join(one["vpqArms"]) or "none"
+                print(f"  inference server {one['address']} ({mode}): arms {arms_s}, VPQ arms {vpq_s}"
+                      + (", Q arm q" if "qArms" in one else "") + f", {one['slots']} slots"
+                      + (f"; riding another arm's graphs: {one['shared']}" if one["shared"] else ""),
+                      file=sys.stderr, flush=True)
+            print("  (the processes hold no model)", file=sys.stderr, flush=True)
+
+        def command(k: int, address: str) -> list[str]:
+            mine = started[k % len(started)] if started and not args.inference else []
+            return [sys.executable, str(Path(__file__).resolve()), *argv, "--worker", str(k),
+                    "--address", address, "--cpus", ",".join(str(c) for c in sets[k]),
+                    *(["--inference", inference] if inference and not args.inference and not mine else []),
+                    *mine,
+                    *(["--other-inference", other_inference]
+                      if other_inference and not args.other_inference and not mine else []),
+                    *(["--q-inference", q_inference] if q_inference and not args.q_inference else [])]
+
         code = run_workers(
             range(args.start, args.start + args.pairs), command, workers=args.parallel,
             out_dir=out, env=env, label="time match", monitor=monitor,
@@ -1095,8 +1100,8 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
                      bounds=None if args.sprt is None else (args.sprt[0], args.sprt[1]),
                      alpha=args.sprt_alpha, beta=args.sprt_beta)
     if layout is not None:
-        # Where the forward passes ran: not a setting (the answers do not depend on it), so it is
-        # this invocation's, beside the games' summary.
+        # Where the forward passes ran (count-clock answers do not depend on it; wall-clock timing
+        # can differ slightly), so it is recorded beside this invocation's summary.
         result["inference"] = layout
     (out / "summary.json").write_bytes((json.dumps(result, indent=1) + "\n").encode("utf-8"))
     e = result["elo"]

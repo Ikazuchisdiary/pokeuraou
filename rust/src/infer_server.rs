@@ -930,11 +930,12 @@ fn stats_json(server: &Server) -> Value {
     })
 }
 
-/// IKA-FJ: slots a pool holds where `--slots` is not given. Each holds its buffers and graphs on
-/// the card (about 0.4 GB for a 2-net VPQ-Base value slot and as much for its VP slot), so a
-/// launcher passes the concurrency it expects; this is the bound for one that does not.
+/// IKA-FJ: slots a pool holds where `--slots` is not given. Each value+VP slot pair holds its
+/// buffers and graphs on the card (about 0.56 GB together for a 2-net VPQ-Base arm with
+/// fork-join), so a launcher passes the concurrency it expects; this is the bound for one that
+/// does not.
 const DEFAULT_SLOTS: usize = 4;
-/// The most slots a pool may hold: 12 GB is about 14 slots of a 2-net VPQ-Base arm.
+/// The most slots a pool may hold: 12 GB is about 16 value+VP slot pairs of a 2-net VPQ-Base arm.
 const MAX_SLOTS: usize = 16;
 
 fn usage() -> ! {

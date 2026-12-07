@@ -361,7 +361,7 @@ pub const VP_FORK_MAX_ACTS: usize = 4096;
 impl ForkJoin {
     pub fn from_env() -> Result<ForkJoin, String> {
         match std::env::var("POKEURAOU_FORK_JOIN").as_deref() {
-            Err(_) | Ok("auto") => Ok(ForkJoin::Auto),
+            Err(_) | Ok("") | Ok("auto") => Ok(ForkJoin::Auto),
             Ok("1") => Ok(ForkJoin::On),
             Ok("0") => Ok(ForkJoin::Off),
             Ok(other) => Err(format!("POKEURAOU_FORK_JOIN is {other:?}; it takes auto, 0 or 1")),
@@ -847,10 +847,17 @@ impl Slot {
             }
             let lanes = &self.lanes[..nets.len() - 1];
             fork_lanes(&self.stream, &self.fork, lanes)?;
+            let mut first_err: Option<String> = None;
             for (index, net) in nets.iter().enumerate() {
-                self.run_net(k, net, rows, index, index, |_, _, _, _| {})?;
+                if let Err(e) = self.run_net(k, net, rows, index, index, |_, _, _, _| {}) {
+                    first_err.get_or_insert(e);
+                }
             }
-            join_lanes(&self.stream, lanes)?;
+            let join = join_lanes(&self.stream, lanes);
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            join?;
         } else {
             for (index, net) in nets.iter().enumerate() {
                 self.run_net(k, net, rows, index, 0, |_, _, _, _| {})?;
@@ -905,8 +912,9 @@ impl Slot {
             let graph = self
                 .stream
                 .end_capture(dsys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string());
             result?;
+            let graph = graph?;
             graphs.push(graph.ok_or("the capture came back empty")?);
         }
         let at = self.graphs.iter().position(|g| g.is_empty()).ok_or("more arms than slots were built for")?;
@@ -2156,11 +2164,20 @@ impl VpSlot {
         if n > 1 && self.lanes.len() + 1 >= n && acts <= VP_FORK_MAX_ACTS {
             let lanes = &self.lanes[..n - 1];
             fork_lanes(&self.stream, &self.fork, lanes)?;
+            let mut first_err: Option<String> = None;
             for (j, net) in vp.members.iter().enumerate() {
-                self.trunk(k, net, rows, j, j)?;
-                self.policy(k, vp, j, rows, acts, j)?;
+                let r = self
+                    .trunk(k, net, rows, j, j)
+                    .and_then(|()| self.policy(k, vp, j, rows, acts, j));
+                if let Err(e) = r {
+                    first_err.get_or_insert(e);
+                }
             }
-            join_lanes(&self.stream, lanes)?;
+            let join = join_lanes(&self.stream, lanes);
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            join?;
         } else {
             for (j, net) in vp.members.iter().enumerate() {
                 self.trunk(k, net, rows, j, 0)?;
@@ -2275,8 +2292,9 @@ impl VpSlot {
         let graph = self
             .stream
             .end_capture(dsys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
         result?;
+        let graph = graph?;
         VP_CAPTURED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         graph.ok_or_else(|| "a VP capture came back empty".to_string())
     }

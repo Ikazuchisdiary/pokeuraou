@@ -421,7 +421,13 @@ def test_fork_join_gives_the_serial_roads_bits(served, encoder, asks, tmp_path):
             same = np.array_equal(got.view(np.uint64), want.view(np.uint64))
             assert got.shape == (rows,) and same, (mode, rows)
         for (a, b0, b1), (c, d0, d1) in zip(vp, serial_vp, strict=True):
-            assert a == c and np.array_equal(b0, d0) and np.array_equal(b1, d1), mode
+            assert np.float64(a).view(np.uint64) == np.float64(c).view(np.uint64), mode
+            assert np.array_equal(
+                np.asarray(b0, np.float64).view(np.uint64), np.asarray(d0, np.float64).view(np.uint64)
+            ), mode
+            assert np.array_equal(
+                np.asarray(b1, np.float64).view(np.uint64), np.asarray(d1, np.float64).view(np.uint64)
+            ), mode
     with contextlib.closing(RemoteValue(server.address, "vp", encoder)) as leaf:
         alone = leaf.from_encoded(_rows_of(encoded, 300))
     assert np.abs(alone - serial_values[FORK_ROWS.index(300)]).max() > 1e-3
