@@ -13,9 +13,10 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from urllib.parse import parse_qs, urlsplit
 
+from .http_server import json_error
 from .kifu_to_record import _party_entries_to_roster, parse_pokepaste
 from .kifu_v2 import match_from_game_record
 from .match_store import (
@@ -34,6 +35,9 @@ from .video_kifu import (
     extract_video,
     resolve_anthropic_auth,
 )
+
+if TYPE_CHECKING:
+    from .live_capture import LiveCaptureSession
 
 
 def _data_root(store: MatchStore) -> Path:
@@ -297,8 +301,36 @@ class VideoImportManager:
         return job
 
 
+@runtime_checkable
+class StudioHost(Protocol):
+    """What `handle_studio_http` reads of the service it serves (`analysis.Service`)."""
+
+    @property
+    def reg(self) -> Regulation: ...
+
+    @property
+    def loc(self) -> Localiser | None: ...
+
+    @property
+    def match_store(self) -> MatchStore: ...
+
+    @property
+    def capture(self) -> LiveCaptureSession: ...
+
+    @property
+    def video_importer(self) -> VideoImportManager: ...
+
+    @property
+    def auto_seconds(self) -> float: ...
+
+    @property
+    def latest_live_summary(self) -> dict[str, Any] | None:
+        """The summary of the last live-capture read (None before the first)."""
+        ...
+
+
 def handle_studio_http(
-    service: Any,
+    host: StudioHost,
     method: str,
     raw_path: str,
     body: bytes,
@@ -307,18 +339,17 @@ def handle_studio_http(
     parsed = urlsplit(raw_path)
     path = parsed.path
     qs = parse_qs(parsed.query)
-    reg = service.analyzer.reg
-    loc = service.analyzer.loc or localiser(reg, "ja")
-    data_dir = _data_root(service.match_store)
+    reg = host.reg
+    loc = host.loc or localiser(reg, "ja")
+    data_dir = _data_root(host.match_store)
 
     # 1. Latest live analysis readout for PokéStudio Live HUD
     if method == "GET" and path == "/api/live/latest":
-        latest = getattr(service, "_latest_live_summary", None)
-        return 200, {"ok": True, "latest": latest, "capture": service.capture.status()}
+        return 200, {"ok": True, "latest": host.latest_live_summary, "capture": host.capture.status()}
 
     # 2. Video import endpoints
     if method == "GET" and path == "/api/videos/jobs":
-        return 200, {"ok": True, "jobs": service.video_importer.list_jobs()}
+        return 200, {"ok": True, "jobs": host.video_importer.list_jobs()}
 
     if method == "POST" and path == "/api/videos/import":
         # JSON naming a video file under ``data/`` (a path elsewhere is refused unread, so a
@@ -327,19 +358,19 @@ def handle_studio_http(
         payload = json.loads(body.decode("utf-8")) if body else {}
         named = str(payload.get("videoPath") or "")
         if not named:
-            return 400, {"ok": False, "error": "videoPath が必要です"}
+            return json_error(400, "videoPath が必要です")
         given = Path(named)
         vpath = _under(data_dir, given if given.is_absolute() else data_dir / given)
         if vpath is None:
-            return 400, {"ok": False, "error": "videoPath は data/ の下の動画ファイルにしてください"}
-        job = service.video_importer.start_job(
+            return json_error(400, "videoPath は data/ の下の動画ファイルにしてください")
+        job = host.video_importer.start_job(
             video_path=vpath,
             display_name=vpath.name,
             party=payload.get("party"),
             foe_ots_text=str(payload.get("foeOtsText") or ""),
             # The VLM is sent images only when asked by name.
             use_vlm=payload.get("useVlm") is True,
-            auto_seconds=float(payload.get("autoSeconds", service.auto_seconds)),
+            auto_seconds=float(payload.get("autoSeconds", host.auto_seconds)),
         )
         return 200, {"ok": True, "job": job}
 
@@ -347,14 +378,14 @@ def handle_studio_http(
         # The raw video bytes (Content-Type video/* or application/octet-stream), ?name=...
         try:
             if not body:
-                return 400, {"ok": False, "error": "動画データが空です"}
+                return json_error(400, "動画データが空です")
             name = Path((qs.get("name") or ["upload.mp4"])[0]).name
             use_vlm = (qs.get("vlm") or ["0"])[0] == "1"
-            auto_sec = float((qs.get("seconds") or [str(service.auto_seconds)])[0])
+            auto_sec = float((qs.get("seconds") or [str(host.auto_seconds)])[0])
             suffix = Path(name).suffix or ".mp4"
             tmp = Path(tempfile.gettempdir()) / f"pokestudio_{make_match_id('up')}{suffix}"
             tmp.write_bytes(body)
-            job = service.video_importer.start_job(
+            job = host.video_importer.start_job(
                 video_path=tmp,
                 display_name=name,
                 use_vlm=use_vlm,
@@ -363,7 +394,7 @@ def handle_studio_http(
             )
             return 200, {"ok": True, "job": job}
         except Exception as exc:  # noqa: BLE001
-            return 400, {"ok": False, "error": str(exc)}
+            return json_error(400, str(exc))
 
     # 3. AI self-play JSONL browser endpoints
     if method == "GET" and path == "/api/selfplay/files":
@@ -375,7 +406,7 @@ def handle_studio_http(
         limit = min(100, int((qs.get("limit") or ["30"])[0]))
         res = list_selfplay_games(data_dir, rel, offset=offset, limit=limit)
         if res is None:
-            return 404, {"ok": False, "error": "JSONL ファイルが見つかりません"}
+            return json_error(404, "JSONL ファイルが見つかりません")
         return 200, {"ok": True, **res}
 
     if method == "GET" and path == "/api/selfplay/game":
@@ -383,7 +414,7 @@ def handle_studio_http(
         idx = int((qs.get("index") or ["0"])[0])
         target = _safe_rel_jsonl(data_dir, rel)
         if target is None:
-            return 404, {"ok": False, "error": "JSONL ファイルが見つかりません"}
+            return json_error(404, "JSONL ファイルが見つかりません")
         rec = None
         with target.open("rb") as fh:
             for cur_i, raw in enumerate(fh):
@@ -391,7 +422,7 @@ def handle_studio_http(
                     rec = json.loads(raw)
                     break
         if rec is None:
-            return 404, {"ok": False, "error": f"局 {idx} が見つかりません"}
+            return json_error(404, f"局 {idx} が見つかりません")
         match = game_record_to_studio(
             rec,
             reg,

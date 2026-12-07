@@ -33,11 +33,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
-import hmac
-import html
 import json
 import queue
-import re
 import secrets
 import socket
 import struct
@@ -52,6 +49,24 @@ from typing import Any
 import numpy as np
 
 from .actions import SideAction
+from .http_server import (
+    BINARY_TYPES,
+    JSON_TYPES,
+    MAX_BODY,
+    TOKEN_HEADER,
+    HttpError,
+    add_metas,
+    check_token,
+    error_reply,
+    parse_json_object,
+    read_body,
+    request_path,
+    require_content_type,
+    send_http_error,
+    send_json,
+    send_static,
+    set_meta,
+)
 from .humanplay import MovePlan, Person, parse_choice, parse_selection
 from .priors import SampledSet
 from .progress import SLOT_SEPARATOR, PvBranch, PvNode, PvPair, Snapshot, label_parts
@@ -756,15 +771,8 @@ FILES = {
 #: mode's catalogue is sent again after each read, with the reads.
 LATEST_ONLY = frozenset({"catalogue"})
 
-#: The header that carries `LiveServer.api_token` on every ``/api/*`` request (IKA-479). A
-#: custom header also makes a browser ask first (CORS preflight), so a page on another
-#: origin cannot send it unless that origin is allowed.
-TOKEN_HEADER = "X-Pokeuraou-Token"
-#: The largest ``/api/*`` POST body read (64 MB: a frame is a few MB; a long video is
-#: imported from a file under ``data/`` instead).
-MAX_BODY = 64 * 2**20
-#: The content types a binary ``/api/*`` POST may declare (`LiveServer.binary_paths`).
-_BINARY_TYPES = ("image/", "video/")
+# `TOKEN_HEADER` carries `LiveServer.api_token` on every ``/api/*`` request (IKA-479) and
+# `MAX_BODY` is the default ``max_body``; both live in `http_server` and are re-exported here.
 
 
 class LiveServer:
@@ -847,93 +855,50 @@ class LiveServer:
             def log_message(self, *args: Any) -> None:  # noqa: ANN401
                 del args
 
-            def _send_cors(self) -> None:
+            def _cors(self) -> dict[str, str]:
                 # Only an origin named with `allow_origins` is told it may read the answer.
                 origin = self.headers.get("Origin")
                 if origin is None or origin not in server.allow_origins:
-                    return
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-                self.send_header(
-                    "Access-Control-Allow-Headers", f"Content-Type, X-Capture-Time, {TOKEN_HEADER}"
-                )
-
-            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self._send_cors()
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def _refuse(self, status: int, error: str) -> None:
-                # The body (if any) is left unread: the connection is not reused.
-                self.close_connection = True
-                self._send_json(status, {"ok": False, "error": error})
+                    return {}
+                return {
+                    "Access-Control-Allow-Origin": origin,
+                    "Vary": "Origin",
+                    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers":
+                        f"Content-Type, X-Capture-Time, Authorization, {TOKEN_HEADER}",
+                }
 
             def _api(self, method: str) -> bool:
                 """Answers an ``/api/*`` request; False when it is not one (or there is no
                 ``on_http``), for the caller's own answer."""
-                path = self.path.split("?", 1)[0]
+                path = request_path(self.path)
                 if server.on_http is None or not path.startswith("/api/"):
                     return False
-                sent = self.headers.get(TOKEN_HEADER) or ""
-                if server.api_token is None or not hmac.compare_digest(
-                    sent.encode("utf-8"), server.api_token.encode("utf-8")
-                ):
-                    self._refuse(403, f"{TOKEN_HEADER} が合いません")
-                    return True
-                body = b""
-                if method == "POST":
-                    kind = (self.headers.get("Content-Type") or "").split(";", 1)[0]
-                    kind = kind.strip().lower()
-                    binary = path in server.binary_paths
-                    if binary:
-                        fits = kind.startswith(_BINARY_TYPES) or kind == "application/octet-stream"
-                    else:
-                        fits = kind == "application/json"
-                    if not fits:
-                        want = "image/*・video/*・application/octet-stream" if binary else (
-                            "application/json")
-                        self._refuse(415, f"Content-Type は {want} にしてください")
-                        return True
-                    length = (self.headers.get("Content-Length") or "0").strip()
-                    if not length.isdigit():
-                        self._refuse(400, "Content-Length が数ではありません")
-                        return True
-                    size = int(length)
-                    if size > server.max_body:
-                        self._refuse(413, f"本文が {server.max_body} バイトを超えています")
-                        return True
-                    body = self.rfile.read(size) if size > 0 else b""
-                    if not binary:
-                        try:
-                            parsed = json.loads(body.decode("utf-8")) if body else {}
-                        except (UnicodeDecodeError, ValueError) as problem:
-                            self._send_json(400, {"ok": False, "error": f"JSON が読めません: {problem}"})
-                            return True
-                        if not isinstance(parsed, dict):
-                            self._send_json(
-                                400, {"ok": False, "error": "JSON のオブジェクトを送ってください"}
-                            )
-                            return True
+                cors = self._cors()
                 try:
-                    handled = server.on_http(method, self.path, body)
-                except (ValueError, TypeError, KeyError) as problem:
-                    server.say(f"http {method} {path}: 400 {type(problem).__name__}: {problem}")
-                    self._send_json(400, {"ok": False, "error": f"{type(problem).__name__}: {problem}"})
-                    return True
-                except Exception as problem:  # noqa: BLE001 - the answer says it, the log too
-                    server.say(f"http {method} {path}: 500 {type(problem).__name__}: {problem}")
-                    self._send_json(500, {"ok": False, "error": f"{type(problem).__name__}: {problem}"})
-                    return True
-                if handled is None:
-                    self._send_json(404, {"ok": False, "error": "その API はありません"})
-                else:
-                    self._send_json(handled[0], handled[1])
+                    # `api_token` is always set when `on_http` is; None would refuse all.
+                    check_token(self, server.api_token or "")
+                    body = b""
+                    if method == "POST":
+                        binary = path in server.binary_paths
+                        require_content_type(self, BINARY_TYPES if binary else JSON_TYPES)
+                        body = read_body(self, max_body=server.max_body)
+                        if not binary:
+                            parse_json_object(body)
+                    try:
+                        handled = server.on_http(method, self.path, body)
+                    except HttpError:
+                        raise
+                    except Exception as problem:  # noqa: BLE001 - the answer says it, the log too
+                        status, payload = error_reply(problem)
+                        server.say(f"http {method} {path}: {status} {type(problem).__name__}: {problem}")
+                        send_json(self, status, payload, headers=cors)
+                        return True
+                    if handled is None:
+                        raise HttpError(404, "その API はありません")
+                    send_json(self, handled[0], handled[1], headers=cors)
+                except HttpError as err:
+                    send_http_error(self, err, headers=cors)
                 return True
 
             def do_OPTIONS(self) -> None:  # noqa: N802
@@ -942,7 +907,8 @@ class LiveServer:
                     self.send_error(403)
                     return
                 self.send_response(204)
-                self._send_cors()
+                for name, value in self._cors().items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
@@ -960,31 +926,8 @@ class LiveServer:
                     return
                 if self._api("GET"):
                     return
-                path = self.path.split("?", 1)[0]
-                found = FILES.get(path)
-                if found is not None:
-                    body = (server.web / found[0]).read_bytes()
-                    if found[0] == "live.html" and server.links:
-                        extra = "".join(
-                            f'<meta name="{html.escape(k)}" content="{html.escape(v)}">'
-                            for k, v in server.links.items()
-                        ).encode("utf-8")
-                        body = body.replace(b"</head>", extra + b"\n</head>", 1)
-                    if found[0].endswith(".html") and server.sprite_url is not None:
-                        body = re.sub(
-                            rb'<meta name="sprite-url" content="[^"]*">',
-                            lambda _m: b'<meta name="sprite-url" content="'
-                            + html.escape(server.sprite_url).encode("utf-8") + b'">',
-                            body,
-                        )
-                    self.send_response(200)
-                    self.send_header("Content-Type", found[1])
-                    self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                self.send_error(404)
+                if not send_static(self, server.web, FILES, request_path(self.path), edit=server._edit_page):
+                    self.send_error(404)
 
         self.httpd = ThreadingHTTPServer((host, port), Handler)
         self.httpd.daemon_threads = True
@@ -994,6 +937,15 @@ class LiveServer:
     def address(self) -> tuple[str, int]:
         host, port = self.httpd.server_address[:2]
         return str(host), int(port)
+
+    def _edit_page(self, name: str, body: bytes) -> bytes:
+        """A page file as served: the other page's address (``links``) on the game page, the
+        sprite URL on every HTML page."""
+        if name == "live.html":
+            body = add_metas(body, self.links)
+        if name.endswith(".html") and self.sprite_url is not None:
+            body = set_meta(body, "sprite-url", self.sprite_url)
+        return body
 
     def _own_origin(self, origin: str) -> bool:
         """Whether ``origin`` is this server's own page (by its host or a loopback name)."""

@@ -11,10 +11,7 @@ The read runs on one thread that never exits: a thread that ran HiGHS spins on e
 
 from __future__ import annotations
 
-import html
-import json
 import queue
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +19,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .http_server import (
+    JSON_TYPES,
+    HttpError,
+    Router,
+    check_token,
+    error_reply,
+    parse_json_object,
+    read_body,
+    request_path,
+    require_content_type,
+    send_http_error,
+    send_json,
+    send_static,
+    set_meta,
+)
 from .humanplay import species_types, sprite_id
 from .rankedboard import BoardApp, Reader
 from .rankedentry import (
@@ -486,160 +498,131 @@ class RankedApp:
                     self._job = {"state": "error", "error": f"{type(exc).__name__}: {exc}"}
 
 
+def ranked_routes(app: RankedApp) -> Router:
+    """The screen's JSON routes: each takes the request's JSON object (``{}`` for a GET) and
+    returns the answer. A `RankedError` / `UnknownSpecies` / bad field answers 400."""
+    routes = Router()
+
+    def get(path: str, fn: Callable[[], Any]) -> None:
+        routes.add("GET", path, lambda _data: fn())
+
+    def board_state() -> dict[str, Any]:
+        with app.lock:
+            return app.board.state()
+
+    # Looked up per request (lambdas), so a route never holds a stale bound method.
+    get("/api/meta", lambda: app.meta())
+    get("/api/state", lambda: app.state())
+    get("/api/job", lambda: app.job())
+    get("/api/board", board_state)
+    get("/api/board/job", lambda: app.board.job())
+    get("/api/board/match", lambda: app.board.export_match())
+
+    routes.add("POST", "/api/board/save-match", lambda _data: app.save_match())
+    routes.add("POST", "/api/mine", lambda data: app.set_mine(str(data.get("text", ""))))
+    routes.add("POST", "/api/opponent",
+               lambda data: app.set_opponent([str(x) for x in data.get("species", [])]))
+    routes.add("POST", "/api/override",
+               lambda data: app.override(int(data["index"]), dict(data["patch"])))
+    routes.add("POST", "/api/choose",
+               lambda data: app.choose(int(data["index"]), int(data["alternative"])))
+    routes.add("POST", "/api/solve", lambda _data: app.start())
+
+    def board_start(data: dict[str, Any]) -> dict[str, Any]:
+        return app.board.start([int(x) for x in data["brought"]], [str(x) for x in data["leads"]],
+                               [str(x) for x in data.get("seen", [])])
+
+    routes.add("POST", "/api/board/start", board_start)
+    routes.add("POST", "/api/board/save",
+               lambda data: app.board.save(int(data["index"]), dict(data["form"])))
+    routes.add("POST", "/api/board/choose",
+               lambda data: app.board.choose(str(data["species"]), int(data["alternative"])))
+    routes.add("POST", "/api/board/next", lambda _data: app.board.next_turn())
+    routes.add("POST", "/api/board/drop", lambda _data: app.board.drop_last())
+    routes.add("POST", "/api/board/reset", lambda _data: app.board.reset())
+    routes.add("POST", "/api/board/read", lambda data: app.board.start_read(int(data["index"])))
+    return routes
+
+
 class RankedServer:
-    """The page and its JSON routes on ``host:port`` (the game page's server is separate)."""
+    """The page and its JSON routes on ``host:port`` (the game page's server is separate).
+
+    ``token``: when set, every POST and DELETE must carry it (`http_server.TOKEN_HEADER` or
+    ``Authorization: Bearer``), else 403; GETs stay open. None (the default): no token."""
 
     def __init__(self, app: RankedApp, host: str = "127.0.0.1", port: int = 0,
-                 *, sprite_url: str | None = None, web: Path = WEB) -> None:
+                 *, sprite_url: str | None = None, web: Path = WEB, token: str | None = None) -> None:
+        if token is not None and not token:
+            raise ValueError("token must not be empty (None for no token)")
         self.app = app
         self.web = web
         self.sprite_url = SPRITE_URL if sprite_url is None else sprite_url
+        self.token = token
+        self.routes = ranked_routes(app)
         server = self
+
+        def edit_page(name: str, body: bytes) -> bytes:
+            return set_meta(body, "sprite-url", server.sprite_url) if name.endswith(".html") else body
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args: Any) -> None:  # noqa: ANN401
                 del args
 
-            def _json(self, code: int, payload: Any) -> None:  # noqa: ANN401
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _matches(self, method: str, body: bytes) -> bool:
+            def _matches(self, method: str, body: bytes) -> None:
                 """The viewer's routes (`kifu_v2.handle_match_api`) over the saved matches."""
-                if not self.path.startswith("/api/matches"):
-                    return False
                 from .kifu_v2 import handle_match_api
 
                 store = app.match_store()
                 if store is None:
-                    self._json(404, {"ok": False, "error": "棋譜の保存先がありません（--save-match）"})
-                    return True
+                    raise HttpError(404, "棋譜の保存先がありません（--save-match）")
                 try:
                     answered = handle_match_api(store, app.reg, app.loc, method, self.path, body)
-                except (KeyError, ValueError, TypeError) as exc:
-                    self._json(400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-                    return True
-                except Exception as exc:  # noqa: BLE001 - never drop socket without response
-                    self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-                    return True
+                except Exception as exc:  # noqa: BLE001 - never drop the socket without an answer
+                    send_json(self, *error_reply(exc))
+                    return
                 if answered is None:
-                    self._json(404, {"ok": False, "error": "その API はありません"})
-                else:
-                    self._json(*answered)
-                return True
+                    raise HttpError(404, "その API はありません")
+                send_json(self, *answered)
+
+            def _handle(self, method: str) -> None:
+                path = request_path(self.path)
+                try:
+                    if method != "GET":
+                        check_token(self, server.token)
+                    raw = b""
+                    if method == "POST":
+                        require_content_type(self, JSON_TYPES)
+                        raw = read_body(self)
+                    if path.startswith("/api/matches"):
+                        parse_json_object(raw)
+                        self._matches(method, raw)
+                        return
+                    fn = server.routes.find(method, path)
+                    if fn is None:
+                        if method == "GET" and send_static(self, server.web, FILES, path, edit=edit_page):
+                            return
+                        if not path.startswith("/api/"):
+                            self.send_error(404)
+                            return
+                        raise HttpError(404, "その API はありません")
+                    send_json(self, 200, fn(parse_json_object(raw)))
+                except HttpError as err:
+                    send_http_error(self, err)
+                except (RankedError, UnknownSpecies) as exc:
+                    send_http_error(self, HttpError(400, str(exc)))
+                except (KeyError, ValueError, TypeError) as exc:
+                    send_http_error(self, HttpError(400, f"入力を読めません: {exc}"))
+                except Exception as exc:  # noqa: BLE001 - the page shows it
+                    send_http_error(self, HttpError(500, f"{type(exc).__name__}: {exc}"))
 
             def do_DELETE(self) -> None:  # noqa: N802
-                if not self._matches("DELETE", b""):
-                    self.send_error(404)
+                self._handle("DELETE")
 
             def do_GET(self) -> None:  # noqa: N802
-                path = self.path.split("?", 1)[0]
-                if self._matches("GET", b""):
-                    return
-                if path == "/api/board/match":
-                    try:
-                        self._json(200, app.board.export_match())
-                    except RankedError as exc:
-                        self._json(400, {"error": str(exc)})
-                    except Exception as exc:  # noqa: BLE001 - the page shows it
-                        self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
-                    return
-                if path == "/api/meta":
-                    self._json(200, app.meta())
-                elif path == "/api/state":
-                    self._json(200, app.state())
-                elif path == "/api/job":
-                    self._json(200, app.job())
-                elif path == "/api/board":
-                    with app.lock:
-                        self._json(200, app.board.state())
-                elif path == "/api/board/job":
-                    self._json(200, app.board.job())
-                elif path in FILES:
-                    name, kind = FILES[path]
-                    body = (server.web / name).read_bytes()
-                    if name.endswith(".html"):
-                        body = re.sub(
-                            rb'<meta name="sprite-url" content="[^"]*">',
-                            lambda _m: b'<meta name="sprite-url" content="'
-                            + html.escape(server.sprite_url).encode("utf-8") + b'">', body)
-                    self.send_response(200)
-                    self.send_header("Content-Type", kind)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
-                    self.send_error(404)
+                self._handle("GET")
 
             def do_POST(self) -> None:  # noqa: N802
-                from .liveview import MAX_BODY
-
-                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                if ctype != "application/json":
-                    self._json(415, {"ok": False, "error": "Content-Type は application/json にしてください"})
-                    return
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    self._json(400, {"ok": False, "error": "Content-Length が不正です"})
-                    return
-                if length < 0:
-                    self._json(400, {"ok": False, "error": "Content-Length が負です"})
-                    return
-                if length > MAX_BODY:
-                    self._json(413, {"ok": False, "error": "送信データが大きすぎます"})
-                    return
-                raw = self.rfile.read(length) if length > 0 else b""
-                if self._matches("POST", raw):
-                    return
-                try:
-                    data = json.loads(raw or b"{}")
-                    path = self.path.split("?", 1)[0]
-                    if path == "/api/board/save-match":
-                        try:
-                            self._json(200, app.save_match())
-                        except RankedError:
-                            raise
-                        except Exception as exc:  # noqa: BLE001 - the page shows it
-                            self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
-                    elif path == "/api/mine":
-                        self._json(200, app.set_mine(str(data.get("text", ""))))
-                    elif path == "/api/opponent":
-                        self._json(200, app.set_opponent([str(x) for x in data.get("species", [])]))
-                    elif path == "/api/override":
-                        self._json(200, app.override(int(data["index"]), dict(data["patch"])))
-                    elif path == "/api/choose":
-                        self._json(200, app.choose(int(data["index"]), int(data["alternative"])))
-                    elif path == "/api/solve":
-                        self._json(200, app.start())
-                    elif path == "/api/board/start":
-                        self._json(200, app.board.start(
-                            [int(x) for x in data["brought"]], [str(x) for x in data["leads"]],
-                            [str(x) for x in data.get("seen", [])]))
-                    elif path == "/api/board/save":
-                        self._json(200, app.board.save(int(data["index"]), dict(data["form"])))
-                    elif path == "/api/board/choose":
-                        self._json(200, app.board.choose(str(data["species"]), int(data["alternative"])))
-                    elif path == "/api/board/next":
-                        self._json(200, app.board.next_turn())
-                    elif path == "/api/board/drop":
-                        self._json(200, app.board.drop_last())
-                    elif path == "/api/board/reset":
-                        self._json(200, app.board.reset())
-                    elif path == "/api/board/read":
-                        self._json(200, app.board.start_read(int(data["index"])))
-                    else:
-                        self.send_error(404)
-                except (RankedError, UnknownSpecies) as exc:
-                    self._json(400, {"error": str(exc)})
-                except (KeyError, ValueError, TypeError) as exc:
-                    self._json(400, {"error": f"入力を読めません: {exc}"})
+                self._handle("POST")
 
         self.httpd = ThreadingHTTPServer((host, port), Handler)
         self.httpd.daemon_threads = True

@@ -74,6 +74,7 @@ from .humanplay import (
     solve_entry,
     solve_move,
 )
+from .names import Localiser
 from .notes_ja import notes_ja
 from .payoff import HP_SHARE
 from .position import Position
@@ -1613,6 +1614,20 @@ class Service:
         self.results.append(result)
         return result
 
+    # -- `studio_api.StudioHost`: what the studio endpoints read
+    @property
+    def reg(self) -> Regulation:
+        return self.analyzer.reg
+
+    @property
+    def loc(self) -> Localiser | None:
+        return self.analyzer.loc
+
+    @property
+    def latest_live_summary(self) -> dict[str, Any] | None:
+        """The summary of the last live-capture read (None before the first)."""
+        return self._latest_live_summary
+
     def handle_http(self, method: str, path: str, body: bytes) -> tuple[int, dict[str, Any]] | None:
         """HTTP bridge endpoints for external live clients (e.g. pokemon_cam / PokéStudio).
 
@@ -1622,6 +1637,7 @@ class Service:
         None (no ``/api/*`` without ``live`` or a ``matches_dir``): 404."""
         if not self.http:
             return None
+        from .http_server import json_error
         from .live_capture import decode_image_rgb
         from .studio_api import handle_studio_http
         from .video_kifu import _find_ant_cli
@@ -1658,13 +1674,13 @@ class Service:
                 payload = json.loads(body.decode("utf-8"))
                 side = int(payload.get("side", 0))
                 if side not in (0, 1):
-                    return 400, {"ok": False, "error": f"side は 0 か 1 です: {side}"}
+                    return json_error(400, f"side は 0 か 1 です: {side}")
                 record = pokecam_live_to_record(payload, self.analyzer.reg)
                 game = game_from_record(record, 0, self.pools, reg=self.analyzer.reg)
                 if not game.points:
-                    return 400, {"ok": False, "error": "局面が空です"}
+                    return json_error(400, "局面が空です")
             except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError) as exc:
-                return 400, {"ok": False, "error": str(exc)}
+                return json_error(400, str(exc))
             live_idx = next((i for i, s in enumerate(self.sources) if s.live), None)
             if live_idx is None:
                 self.sources.append(Source("PokéCam ライブ", live=True))
@@ -1700,12 +1716,12 @@ class Service:
                     use_vlm=payload.get("useVlm") is True,
                 )
             except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError) as exc:
-                return 400, {"ok": False, "error": str(exc)}
+                return json_error(400, str(exc))
             return 200, {"ok": True, **st}
 
         if method == "POST" and path == "/api/capture/frame":
             if not body:
-                return 400, {"ok": False, "error": "フレームが空です"}
+                return json_error(400, "フレームが空です")
             from .engine_client import EngineUnavailable
 
             try:
@@ -1714,7 +1730,7 @@ class Service:
             except EngineUnavailable as exc:
                 return 503, {"ok": False, "error": str(exc), "portError": str(exc)}
             except (ValueError, TypeError, OSError, RuntimeError) as exc:
-                return 400, {"ok": False, "error": str(exc)}
+                return json_error(400, str(exc))
             return 200, {"ok": True, **st}
 
         if method == "POST" and path == "/api/capture/finish":
@@ -1749,7 +1765,7 @@ class Service:
                 TypeError,
                 RuntimeError,
             ) as exc:
-                return 400, {"ok": False, "error": str(exc)}
+                return json_error(400, str(exc))
             return 200, {"ok": True, **res}
 
         # -- Unified MatchStore endpoints: list, read, import and delete (`kifu_v2`), then the
@@ -1772,7 +1788,7 @@ class Service:
                 payload = json.loads(body.decode("utf-8")) if body else {}
                 species = str(payload.get("species") or "")
                 if not species:
-                    return 400, {"ok": False, "error": "species が必要です"}
+                    return json_error(400, "species が必要です")
                 # The set's fields only: the request's own keys (species, reanalyzeDecision,
                 # seconds) are not an override, and no field is no override (IKA-479 review).
                 fields = {k: payload[k] for k in CTS_OVERRIDE_FIELDS if k in payload}
@@ -1796,7 +1812,7 @@ class Service:
                 except KeyError:
                     if failed:
                         raise
-                    return 404, {"ok": False, "error": "試合が見つかりません"}
+                    return json_error(404, "試合が見つかりません")
                 from .kifu_v2 import add_belief_names
 
                 add_belief_names(self.analyzer.reg, match, self.analyzer.loc)
@@ -1814,7 +1830,7 @@ class Service:
             if method == "POST" and len(parts) == 2 and parts[1] == "analyze":
                 match = self.match_store.get(match_id)
                 if match is None:
-                    return 404, {"ok": False, "error": "試合が見つかりません"}
+                    return json_error(404, "試合が見つかりません")
                 payload = json.loads(body.decode("utf-8")) if body else {}
                 seconds = float(payload.get("seconds") or self.auto_seconds)
                 turn_only = payload.get("decision")
@@ -1825,7 +1841,7 @@ class Service:
                     else list(range(len(decs)))
                 )
                 if any(not 0 <= idx < len(decs) for idx in indices):
-                    return 400, {"ok": False, "error": f"decision は 0 から {len(decs) - 1} です"}
+                    return json_error(400, f"decision は 0 から {len(decs) - 1} です")
                 if not indices:
                     return 200, {"ok": True, "queued": 0}
                 self.match_store.set_status(match_id, "running")
