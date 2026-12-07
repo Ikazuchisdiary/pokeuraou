@@ -68,35 +68,99 @@ def read_header(path: str | Path) -> tuple[dict[str, Any], int]:
     return header, _align(16 + length)
 
 
+#: Expected little-endian dtypes for known policy-file columns.
+EXPECTED_DTYPES: dict[str, str] = {
+    "species": "<i8",
+    "ability": "<i8",
+    "item": "<i8",
+    "moves": "<i8",
+    "mon": "<f4",
+    "mask": "<f4",
+    "side": "<f4",
+    "field": "<f4",
+    "acts0": "<i2",
+    "acts1": "<i2",
+    "feats0": "<f4",
+    "feats1": "<f4",
+    "n0": "<i4",
+    "n1": "<i4",
+    "x": "<f8",
+    "y": "<f8",
+    "r0": "<f8",
+    "r1": "<f8",
+    "v0": "<f8",
+    "v1": "<f8",
+    "game_id": "<i8",
+    "value_row": "<i8",
+    "turn": "<i2",
+    "shared": "|b1",
+}
+
+
 def read(path: str | Path, *, mmap: bool = True) -> dict[str, Any]:
     """The arrays of `path` under the `.npz`'s names: read-only memory maps (`mmap`) or
     arrays in memory; the header's ``meta`` as ``meta_json`` (a 0-d str array) and the
-    scalars it names as 0-d arrays."""
-    header, start = read_header(path)
+    scalars it names as 0-d arrays. On Windows, a mapped file holds an open handle and cannot
+    be overwritten in place while the returned memmaps are alive."""
+    import os
+
+    target = Path(path)
+    file_size = target.stat().st_size
+    header, start = read_header(target)
+    if start > file_size:
+        raise ValueError(f"{path}: header ends at {start} past file size {file_size}")
     out: dict[str, Any] = {}
-    raw = None if mmap else Path(path).read_bytes()
+    spans: list[tuple[int, int, str]] = []
+    raw = None if mmap else target.read_bytes()
     for entry in header["arrays"]:
+        name = str(entry["name"])
         dtype = np.dtype(entry["dtype"])
+        if name in EXPECTED_DTYPES and dtype != np.dtype(EXPECTED_DTYPES[name]):
+            want = EXPECTED_DTYPES[name]
+            raise ValueError(f"{path}: array {name!r} has dtype {dtype.str}, expected {want}")
         shape = tuple(int(n) for n in entry["shape"])
-        offset = start + int(entry["offset"])
+        if any(n < 0 for n in shape):
+            raise ValueError(f"{path}: array {name!r} has negative shape {shape}")
+        rel_offset = int(entry["offset"])
+        if rel_offset < 0 or rel_offset % _ALIGN != 0:
+            raise ValueError(f"{path}: array {name!r} offset {rel_offset} is not {_ALIGN}-byte aligned")
         count = int(np.prod(shape, dtype=np.int64))
+        expected_bytes = count * dtype.itemsize
+        if "bytes" in entry and int(entry["bytes"]) != expected_bytes:
+            raise ValueError(
+                f"{path}: array {name!r} bytes {entry['bytes']} != {expected_bytes} "
+                f"for shape {shape} {dtype.str}"
+            )
+        offset = start + rel_offset
+        end = offset + expected_bytes
+        if end > file_size:
+            raise ValueError(f"{path}: array {name!r} [{offset}, {end}) exceeds file size {file_size}")
+        if expected_bytes > 0:
+            spans.append((offset, end, name))
         if count == 0:
-            out[entry["name"]] = np.zeros(shape, dtype=dtype)
+            out[name] = np.zeros(shape, dtype=dtype)
         elif mmap:
-            out[entry["name"]] = np.memmap(path, dtype=dtype, mode="r", offset=offset, shape=shape)
+            out[name] = np.memmap(target, dtype=dtype, mode="r", offset=offset, shape=shape)
         else:
             assert raw is not None
-            out[entry["name"]] = np.frombuffer(raw, dtype=dtype, count=count, offset=offset).reshape(shape)
+            out[name] = np.frombuffer(raw, dtype=dtype, count=count, offset=offset).reshape(shape)
+    spans.sort()
+    for (_s0, e0, n0), (s1, _e1, n1) in zip(spans, spans[1:], strict=False):
+        if s1 < e0:
+            raise ValueError(f"{path}: arrays {n0!r} and {n1!r} overlap ({e0} > {s1})")
     meta = dict(header["meta"])
     for key in SCALARS:
         if key in meta:
             out[key] = np.asarray(meta[key])
     out["meta_json"] = np.asarray(json.dumps(meta))
+    del os
     return out
 
 
 def write(path: str | Path, arrays: dict[str, np.ndarray], meta: dict[str, Any]) -> None:
     """Write `arrays` (in their order) and `meta` as a policy file, through a temporary name."""
+    import os
+
     listed = []
     offset = 0
     prepared = []
@@ -122,15 +186,21 @@ def write(path: str | Path, arrays: dict[str, np.ndarray], meta: dict[str, Any])
     start = _align(16 + len(text))
     target = Path(path)
     tmp = target.with_name(target.name + ".tmp")
-    with tmp.open("wb") as handle:
-        handle.write(MAGIC + struct.pack("<Q", len(text)) + text)
-        handle.write(b"\0" * (start - 16 - len(text)))
-        at = 0
-        for where, array in prepared:
-            handle.write(b"\0" * (where - at))
-            handle.write(array.tobytes())
-            at = where + array.nbytes
-    tmp.replace(target)
+    try:
+        with tmp.open("wb") as handle:
+            handle.write(MAGIC + struct.pack("<Q", len(text)) + text)
+            handle.write(b"\0" * (start - 16 - len(text)))
+            at = 0
+            for where, array in prepared:
+                handle.write(b"\0" * (where - at))
+                handle.write(array.tobytes())
+                at = where + array.nbytes
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def from_npz(npz: str | Path, out: str | Path) -> None:

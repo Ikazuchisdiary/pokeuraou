@@ -52,19 +52,31 @@ def _first_format(paths: list[Path]) -> str | None:
                 except json.JSONDecodeError:
                     continue
                 if record.get("outcome") is not None:
-                    return record["decisions"][0]["position"]["format"]
+                    decisions = record.get("decisions") or []
+                    if decisions:
+                        return decisions[0]["position"]["format"]
     return None
 
 
 def encode(args: argparse.Namespace) -> dict[str, Any]:
     started = time.perf_counter()
     dirs: list[Path] = args.dir or []
-    paths = sources(dirs, args.jsonl or [])
     shard = len(dirs) == 1 and not args.jsonl and args.out_value is None
+    if shard:
+        directory = dirs[0]
+        shard_sources = encode_dataset.sources_of(directory)
+        paths = [directory / name for name, _size in shard_sources]
+        if not paths:
+            raise SystemExit(f"no jsonl files under {directory}")
+    else:
+        shard_sources = None
+        paths = sources(dirs, args.jsonl or [])
     if args.out_value is None and not shard:
         raise SystemExit("--out-value is needed unless one --dir is given (then it is the dir's shard)")
     if shard and args.limit:
         raise SystemExit("a --limit run is not a shard: give --out-value")
+    # Snapshot sizes once BEFORE reading so files appended/added mid-run never mark a stale shard current.
+    pre_sources = [[str(p), p.stat().st_size] for p in paths]
     format_id = args.regulation or _first_format(paths)
     if format_id is None:
         raise SystemExit(f"no finished games in {len(paths)} file(s)")
@@ -79,7 +91,7 @@ def encode(args: argparse.Namespace) -> dict[str, Any]:
         "format_id": encoder.vocab.format_id,
         "encoding_revision": ENCODING_REVISION,
         "vocab_fingerprint": encoder.vocab.fingerprint(),
-        "sources": [[str(p), p.stat().st_size] for p in paths],
+        "sources": pre_sources,
         "limit": args.limit,
         "encoder": "encode-games --policy-out",
     }
@@ -99,13 +111,20 @@ def encode(args: argparse.Namespace) -> dict[str, Any]:
     port_seconds = float((games.port or {}).get("seconds", float("nan")))
     read_seconds = time.perf_counter() - started
 
+    header, _start = policy_file.read_header(out_policy)
+    views = int(header["meta"]["views"])
+    if views == 0:
+        out_policy.unlink(missing_ok=True)
+        raise SystemExit(f"no full-search policy views in {len(paths)} file(s)")
+
     if shard:
+        assert shard_sources is not None
         directory = dirs[0]
-        want = encode_dataset.shard_want(encode_dataset.sources_of(directory), run)
+        want = encode_dataset.shard_want(shard_sources, run)
         meta = encode_dataset.shard_meta(directory, want, games)
         out_value = encode_dataset.shard_path(directory)
     else:
-        want = encode_dataset.shard_want([[str(p), p.stat().st_size] for p in paths], run)
+        want = encode_dataset.shard_want(pre_sources, run)
         meta = encode_dataset.shard_meta(dirs[0] if dirs else paths[0].parent, want, games)
         meta["source_dir"] = [str(d) for d in dirs] + [str(p) for p in args.jsonl or []]
         out_value = args.out_value
@@ -113,8 +132,6 @@ def encode(args: argparse.Namespace) -> dict[str, Any]:
     save_dataset(out_value, games.dataset, meta=meta)
     seconds = time.perf_counter() - started
 
-    header, _start = policy_file.read_header(out_policy)
-    views = int(header["meta"]["views"])
     small = {k: getattr(games.dataset, k) for k in encode_dataset._SMALL_ARRAYS}  # noqa: SLF001
     encode_dataset._summary(  # noqa: SLF001
         [meta], small, games.dataset.foe_names, games.dataset.encoded.unknown_volatiles

@@ -494,7 +494,7 @@ pub fn write(
     let data_start = align(16 + header.len());
 
     let tmp = format!("{path}.tmp");
-    {
+    let res: std::io::Result<()> = (|| {
         let file = std::fs::File::create(&tmp)?;
         let mut out = std::io::BufWriter::with_capacity(1 << 22, file);
         out.write_all(MAGIC)?;
@@ -504,11 +504,27 @@ pub fn write(
         let mut at = 0usize;
         for (c, start) in columns.iter().zip(&offsets) {
             out.write_all(&vec![0u8; start - at])?;
+            let expected = c.shape.iter().product::<usize>() * c.size;
             (c.write)(&mut out)?;
-            at = start + c.shape.iter().product::<usize>() * c.size;
+            out.flush()?;
+            let pos = std::io::Seek::stream_position(&mut out)? as usize;
+            let want_pos = data_start + start + expected;
+            if pos != want_pos {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("policy column {} wrote to byte {pos}, expected {want_pos}", c.name),
+                ));
+            }
+            at = start + expected;
         }
         out.flush()?;
-        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        let file = out.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    res
 }

@@ -2065,8 +2065,15 @@ def load_model(
         added = int(net.mon_mlp[0].in_features) - have
         if added:
             mon_from = expected["mon"] - added
+            if stored and stored.get("mon") is not None and int(stored["mon"]) != mon_from:
+                raise ValueError(
+                    f"per-Pokemon layer grew by {added} inputs but widths['mon'] grew from "
+                    f"{stored['mon']} to {expected['mon']} (non-1:1 feature widening is not supported)"
+                )
             at = None if mon_at is None else mon_layer_index(config, mon_from, mon_at)
             weights, _added = widen_mon_state(net, weights, at=at)
+            if mon_at is not None and mon_at <= net._active_feature:
+                net._active_feature += added
             blob["meta"] = {**(blob.get("meta") or {}), "mon_inputs_grown_from": mon_from}
     net.load_state_dict(weights)
     net.eval()

@@ -374,9 +374,12 @@ def load_vpq(  # noqa: C901
                 f"net {want}: the encoder gained or lost a per-Pokemon feature"
                 + ("" if have > want else " (load with grow_mon to widen it with zero columns)")
             )
-        mon_width = net.trunk.in_widths["mon"] - (want - have)
+        added = want - have
+        mon_width = net.trunk.in_widths["mon"] - added
         at = None if mon_at is None else mon_layer_index(net.value_config, mon_width, mon_at)
         state, _added = widen_mon_state(net, state, at=at)
+        if mon_at is not None and mon_at <= net.trunk._active_feature:  # noqa: SLF001
+            net.trunk._active_feature += added  # noqa: SLF001
         meta = {**(meta or {}), "mon_inputs_grown_from": mon_width}
     missing, unexpected = net.load_state_dict(state, strict=False)
     allowed = {"move_props"}

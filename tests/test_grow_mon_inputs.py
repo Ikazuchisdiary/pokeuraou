@@ -80,8 +80,12 @@ def requests(reg, encoder):
 
 
 def _at(encoder: Encoder, where: str) -> int | None:
-    """None (append) or the column of ``volatile_other`` (where a new volatile would go)."""
-    return None if where == "end" else encoder.mon_names.index("volatile_other")
+    """None (append), 0 (before ``is_active``), or the column of ``volatile_other``."""
+    if where == "end":
+        return None
+    if where == "start":
+        return 0
+    return encoder.mon_names.index("volatile_other")
 
 
 def _wide(requests: list[dict], at: int | None, fill: float = 0.0) -> list[dict]:
@@ -145,7 +149,7 @@ def test_mon_layer_index_maps_block_columns_to_the_first_layer(encoder) -> None:
 # a VPQ
 
 
-@pytest.mark.parametrize("where", ["end", "volatile"])
+@pytest.mark.parametrize("where", ["end", "volatile", "start"])
 @pytest.mark.parametrize("properties", [True, False])
 def test_a_narrower_vpq_loads_widened_and_answers_the_same(
     reg, encoder, requests, tmp_path, where, properties
@@ -159,6 +163,7 @@ def test_a_narrower_vpq_loads_widened_and_answers_the_same(
     with pytest.raises(ValueError, match="per-Pokemon"):
         vpq.load_vpq(path, encoder=wide_encoder)
     wide = vpq.load_vpq(path, encoder=wide_encoder, grow_mon=True, mon_at=at)
+    assert wide.trunk._active_feature == wide_encoder.mon_names.index("is_active")  # noqa: SLF001
     assert wide.meta["mon_inputs_grown_from"] == encoder.widths["mon"]
     assert wide.trunk.mon_mlp[0].in_features == narrow.trunk.mon_mlp[0].in_features + EXTRA
     here = vpq.vp_outputs(narrow, asked, "cpu")
@@ -220,7 +225,7 @@ def test_only_the_per_pokemon_layer_may_differ(reg, encoder) -> None:
 # a value net (train_value.py --init-from, train_vpq.py --init-value)
 
 
-@pytest.mark.parametrize("where", ["end", "volatile"])
+@pytest.mark.parametrize("where", ["end", "volatile", "start"])
 def test_a_narrower_value_net_loads_widened(reg, encoder, requests, tmp_path, where) -> None:
     torch.manual_seed(5)
     config = ValueConfig(state_inputs=True, bind_inputs=True)
@@ -236,6 +241,7 @@ def test_a_narrower_value_net_loads_widened(reg, encoder, requests, tmp_path, wh
     with pytest.raises(ValueError, match="feature widths"):
         load_model(path, wide_encoder)
     wide, meta = load_model(path, wide_encoder, grow_mon=True, mon_at=at)
+    assert wide._active_feature == wide_encoder.mon_names.index("is_active")  # noqa: SLF001
     assert meta["mon_inputs_grown_from"] == encoder.widths["mon"]
     batch = {k: torch.from_numpy(np.concatenate([r[k] for r in requests])) for k in qhead.POSITION_ARRAYS}
     wide_batch = {

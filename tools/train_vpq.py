@@ -205,6 +205,8 @@ class PolicyData:
         n = len(data["game_id"])
         if limit:
             n = min(n, limit)
+        if n == 0:
+            raise ValueError(f"{path} holds 0 policy views")
         n0 = np.asarray(data["n0"][:n]).astype(np.int64)
         n1 = np.asarray(data["n1"][:n]).astype(np.int64)
         s0 = np.concatenate([[0], np.cumsum(n0)]).astype(np.int64)
@@ -515,14 +517,12 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--init-vpq", type=Path, default=None, help="every weight from this VPQ (a continuation)")
     ap.add_argument(
         "--grow-mon-inputs",
-        nargs="?",
-        const="end",
         default=None,
         metavar="AT",
         help="Phase D-1: a warm start whose per-Pokemon block is narrower than this encoder's "
         "loads widened, the new columns with zero weights (value.grow_mon_inputs), so the net "
-        "answers as the file did wherever they are 0. AT: the file's per-Pokemon column the new "
-        "ones go before (an integer), or `end` (the default) after its last. Without the flag "
+        "answers as the file did wherever they are 0. AT is required: the file's per-Pokemon "
+        "column the new ones go before (an integer), or `end` after its last. Without the flag "
         "such a file is refused",
     )
     ap.add_argument(

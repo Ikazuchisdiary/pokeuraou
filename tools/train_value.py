@@ -360,14 +360,12 @@ def main() -> None:
     )
     ap.add_argument(
         "--grow-mon-inputs",
-        nargs="?",
-        const="end",
         default=None,
         metavar="AT",
         help="Phase D-1: a warm start whose per-Pokemon block is narrower than this encoder's "
         "loads widened, the new columns with zero weights (value.grow_mon_inputs), so the net "
-        "answers as the file did wherever they are 0. AT: the file's per-Pokemon column the new "
-        "ones go before (an integer), or `end` (the default) after its last. Without the flag "
+        "answers as the file did wherever they are 0. AT is required: the file's per-Pokemon "
+        "column the new ones go before (an integer), or `end` after its last. Without the flag "
         "such a file is refused",
     )
     ap.add_argument("--keep", choices=("best", "last"), default=None,

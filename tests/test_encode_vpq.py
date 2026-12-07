@@ -339,3 +339,87 @@ def test_train_vpq_on_the_mapped_file_is_the_npz_run(pool, both, tmp_path) -> No
     keys = ("trainValue", "trainPolicy", "policySteps", "policyCE", "top8", "valueLoss")
     for a, b in zip(runs["npz"], runs["vpqp"], strict=True):
         assert all(a[k] == b[k] for k in keys), (a, b)
+
+
+def test_policy_file_read_validates_schema_bounds_and_overlaps(tmp_path) -> None:  # noqa: ANN001
+    """SF5: policy_file.read rejects mismatched dtypes, truncated data, and overlapping spans."""
+    import json
+    import struct
+
+    def _write_raw(p, header_dict: dict, body: bytes) -> None:  # noqa: ANN001
+        text = json.dumps(header_dict).encode("utf-8")
+        start = policy_file._align(16 + len(text))  # noqa: SLF001
+        p.write_bytes(
+            policy_file.MAGIC + struct.pack("<Q", len(text)) + text + b"\0" * (start - 16 - len(text)) + body
+        )
+
+    # Wrong dtype for known column acts0 (expects <i2).
+    bad_dtype = tmp_path / "bad_dtype.vpqp"
+    _write_raw(
+        bad_dtype,
+        {
+            "format": policy_file.FORMAT,
+            "version": policy_file.VERSION,
+            "arrays": [{"name": "acts0", "dtype": "<f8", "shape": [2], "offset": 0, "bytes": 16}],
+            "meta": {},
+        },
+        b"\0" * 16,
+    )
+    with pytest.raises(ValueError, match="dtype"):
+        policy_file.read(bad_dtype, mmap=False)
+
+    # Truncated file (OOB end).
+    trunc = tmp_path / "trunc.vpqp"
+    _write_raw(
+        trunc,
+        {
+            "format": policy_file.FORMAT,
+            "version": policy_file.VERSION,
+            "arrays": [{"name": "n0", "dtype": "<i4", "shape": [4], "offset": 0, "bytes": 16}],
+            "meta": {},
+        },
+        b"\0" * 8,
+    )
+    with pytest.raises(ValueError, match="exceeds file size"):
+        policy_file.read(trunc, mmap=False)
+
+    # Overlapping arrays.
+    overlap = tmp_path / "overlap.vpqp"
+    _write_raw(
+        overlap,
+        {
+            "format": policy_file.FORMAT,
+            "version": policy_file.VERSION,
+            "arrays": [
+                {"name": "n0", "dtype": "<i4", "shape": [32], "offset": 0, "bytes": 128},
+                {"name": "n1", "dtype": "<i4", "shape": [16], "offset": 64, "bytes": 64},
+            ],
+            "meta": {},
+        },
+        b"\0" * 128,
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        policy_file.read(overlap, mmap=False)
+
+
+def test_policy_data_refuses_zero_views(pool, tmp_path) -> None:  # noqa: ANN001, F811
+    """SF4: PolicyData rejects an empty 0-view policy file cleanly."""
+    from pokeuraou.encode import ENCODING_REVISION
+
+    encoder = Encoder(pool.reg)
+    empty = tmp_path / "empty.vpqp"
+    policy_file.write(
+        empty,
+        {
+            "game_id": np.zeros(0, dtype=np.int64),
+            "n0": np.zeros(0, dtype=np.int32),
+            "n1": np.zeros(0, dtype=np.int32),
+        },
+        {
+            "encoding_revision": ENCODING_REVISION,
+            "vocab_fingerprint": encoder.vocab.fingerprint(),
+            "properties": False,
+        },
+    )
+    with pytest.raises(ValueError, match="0 policy views"):
+        train_vpq.PolicyData(empty, encoder, features=False)
