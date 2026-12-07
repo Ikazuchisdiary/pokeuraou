@@ -53,7 +53,7 @@ from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.encode import Encoder  # noqa: E402
 from pokeuraou.payoff import HP_SHARE  # noqa: E402
 from pokeuraou.pool import load_pool  # noqa: E402
-from pokeuraou.poolplay import PoolArm, SolvedSelections  # noqa: E402
+from pokeuraou.poolplay import PoolArm, SolvedSelections, content_store_for_leaf  # noqa: E402
 from pokeuraou.rustworker import AIVAT_SAMPLES  # noqa: E402
 from pokeuraou.search import (  # noqa: E402
     SHIPPED_RANK_FILL,
@@ -178,6 +178,23 @@ def board_pairs(args: argparse.Namespace, pool: object, error: Callable[[str], o
     return pairs
 
 
+def seed_selection_content(
+    arms: Sequence[PoolArm], pairs: Sequence[tuple[int, int]]
+) -> int:
+    """Phase F-3a: each arm's index store filled from its content store (`--selection-content-
+    store`) for ``pairs``, once per solver (the two arms may share one) and before any worker
+    starts -- Python's index writes do not hold the Rust workers' lock. The count written."""
+    seen: list[SolvedSelections] = []
+    written = 0
+    for arm in arms:
+        solver = arm.solver
+        if solver is None or solver.content_store is None or any(solver is s for s in seen):
+            continue
+        seen.append(solver)
+        written += solver.seed_index_from_content(pairs)
+    return written
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--pool", required=True, help="data/pool/<id>.json, e.g. regmc-matchupweb")
@@ -225,6 +242,12 @@ def main(argv: list[str] | None = None) -> None:
                     help="the tested arm's shared solves. Default <games-out dir>/"
                     "selection-<leaf>")
     ap.add_argument("--baseline-selection-store", type=Path, default=None)
+    ap.add_argument("--selection-content-store", type=Path, default=None,
+                    help="Phase F-3a: a root of content-keyed selection solves that outlives "
+                    "the pool (each leaf in its own subdirectory). Before any worker starts, "
+                    "every pair it holds is copied into the arms' stores, so a changed pool "
+                    "solves only its new pairs; tools/match_queue.py fills it back after the "
+                    "run. Default: none, as before")
     ap.add_argument("--explore-epsilon", type=float, default=0.0,
                     help="selection exploration in the draw and the belief alike. 0: the "
                     "pure equilibrium, as a rating wants (generation plays 0.25)")
@@ -290,9 +313,12 @@ def main(argv: list[str] | None = None) -> None:
     def solver_for(leaf: object, name: str, store: Path | None) -> SolvedSelections:
         # The tag is generation's (`pool sha | value:<leaf>`), so a store generation
         # solved with the same leaf can be read, and one solved with another cannot.
+        root = args.selection_content_store
         return SolvedSelections(
             reg, pool.teams, leaf, model=f"value:{name}",
             store=store or home / f"selection-{name}", tag=f"{pool.sha256}|value:{name}",
+            content_store=None if root is None else content_store_for_leaf(root, f"value:{name}"),
+            leaf_tag="" if root is None else f"value:{name}",
         )
 
     tested = PoolArm(
@@ -348,6 +374,10 @@ def main(argv: list[str] | None = None) -> None:
     if tested.rust_binary != other.rust_binary:
         tags += "@port" if tested.rust_binary is not None else "@ownport"
     arm_label = f"{tested.name}{tags}"
+    if args.selection_content_store is not None:
+        seeded = seed_selection_content(arms, pairs if pairs is not None else pool.pairs)
+        print(f"  selection content store {args.selection_content_store}: {seeded} pair(s) "
+              "seeded into the arms' stores", file=sys.stderr)
     rustworker.write_config(
         rustworker.board_config(args, pool, arms, arm_label, q_record, pairs), args.rust_config
     )

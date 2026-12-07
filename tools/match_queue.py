@@ -80,6 +80,36 @@ from pokeuraou.workqueue import (  # noqa: E402
 WORKER_GAMES = "games-worker*.jsonl"
 
 
+def backfill_selection_content(config: Path, pool_name: str, root: Path) -> int:
+    """Phase F-3a: the pairs the board's workers solved into each arm's index store copied to
+    that arm's leaf's content store under ``root``; the count written. Arms sharing a store
+    and tag are read once; an arm with no selection (hp-share), no store yet (no game ran) or
+    a pool that changed since writes nothing."""
+    from pokeuraou.pool import load_pool
+    from pokeuraou.poolplay import backfill_content_store
+
+    if not config.exists():
+        return 0
+    data = json.loads(config.read_bytes().decode("utf-8"))
+    stores: list[tuple[str, str]] = []
+    for arm in data.get("arms") or []:
+        block = arm.get("selection") or arm
+        store, tag = block.get("store"), block.get("tag")
+        if store and tag and (store, tag) not in stores:
+            stores.append((store, tag))
+    if not stores:
+        return 0
+    pool = load_pool(pool_name)
+    if data.get("pool", {}).get("sha256") not in (None, pool.sha256):
+        print(f"  selection content store: {pool_name} changed since the board's config; "
+              "nothing copied", file=sys.stderr)
+        return 0
+    return sum(
+        backfill_content_store(pool.reg, pool.teams, Path(store), tag, root, pool.pairs)
+        for store, tag in stores
+    )
+
+
 class LineCounter:
     """Complete non-blank lines in a directory's game files, read incrementally.
 
@@ -362,6 +392,16 @@ def main() -> None:
         "leaf and believes the opponent's bench from that solve, so there is no book; "
         "--baseline-hp-share makes the other arm hp-share (the M-C origin). The servers load "
         "the pool's vocabulary.",
+    )
+    ap.add_argument(
+        "--selection-content-store",
+        type=Path,
+        default=None,
+        help="Phase F-3a: a root of content-keyed selection solves that outlives the pool, "
+        "each leaf in its own subdirectory, so the two arms may share it whatever their "
+        "leaves. Its pairs are copied into each arm's selection store before the workers "
+        "start (tools/pool_match.py), and the pairs they solve are copied back after. "
+        "Default: none, as before",
     )
     ap.add_argument(
         "--q-model",
@@ -720,6 +760,8 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
         *(["--q-arm", "q"] if args.q_model is not None else []),
         *[part for name, _model in args.q_model_named for part in ("--q-arm-named", name, name)],
         *bench_argv(args.hide_bench),
+        *(["--selection-content-store", str(args.selection_content_store)]
+          if getattr(args, "selection_content_store", None) is not None else []),
         *extra,
         *(["--aivat", "--aivat-samples", str(args.aivat_samples), "--aivat-chance", args.aivat_chance]
           if getattr(args, "aivat", False) else []),
@@ -826,6 +868,17 @@ def _serve_and_run(  # noqa: PLR0913 - main's state
                 file=sys.stderr,
                 flush=True,
             )
+    root = getattr(args, "selection_content_store", None)
+    if root is not None:
+        try:
+            copied = backfill_selection_content(config, args.pool, root)
+        except (OSError, ValueError) as problem:
+            # The games are written either way; the store only misses this board's pairs.
+            print(f"  selection content store: NOT filled back: {problem}",
+                  file=sys.stderr, flush=True)
+        else:
+            print(f"  selection content store {root}: {copied} new pair(s) from this board",
+                  file=sys.stderr, flush=True)
     return status
 
 if __name__ == "__main__":

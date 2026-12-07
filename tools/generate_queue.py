@@ -72,8 +72,34 @@ def config_command(
         *(["--q-arm", "q"] if args.q_model else []),
         *(["--vp-arm", rustworker.SM_VP_ARM] if args.vp_model else []),
         *rustworker.sm_argv(args),
+        *(["--selection-content-store", str(args.selection_content_store)]
+          if getattr(args, "selection_content_store", None) is not None else []),
         *extra,
     ]
+
+
+def backfill_selection_content(config: Path, pool_name: str, root: Path) -> int:
+    """Phase F-3a: the pairs the workers solved into the run's index store (``store`` and
+    ``tag`` of the worker config) copied to the leaf's content store under ``root``; the count
+    written. No config, no store (no game ran) or a pool that changed since writes nothing."""
+    from pokeuraou.pool import load_pool
+    from pokeuraou.poolplay import backfill_content_store
+
+    if not config.exists():
+        return 0
+    data = json.loads(config.read_bytes().decode("utf-8"))
+    # Generation's config holds its store at the top (`rustworker.build_config`); a nested
+    # `selection` block is read too, should the layout move there.
+    block = data.get("selection") or data
+    store, tag = block.get("store"), block.get("tag")
+    if not store or not tag:
+        return 0
+    pool = load_pool(pool_name)
+    if data.get("pool", {}).get("sha256") not in (None, pool.sha256):
+        print(f"  selection content store: {pool_name} changed since the run's config; "
+              "nothing copied", file=sys.stderr)
+        return 0
+    return backfill_content_store(pool.reg, pool.teams, Path(store), tag, root, pool.pairs)
 
 
 def main() -> None:
@@ -208,6 +234,15 @@ def main() -> None:
         required=True,
         help="M-C generation (IKA-81): both seats from this pool (data/pool/<id>.json), "
         "a pair's selection solved with the leaf the first time a worker meets it.",
+    )
+    ap.add_argument(
+        "--selection-content-store",
+        type=Path,
+        default=None,
+        help="Phase F-3a: a root of content-keyed selection solves that outlives the pool (the "
+        "leaf in its own subdirectory): its pairs are copied into the run's selection store "
+        "before the workers start, and the pairs they solve are copied back after. "
+        "Default: none, as before",
     )
     ap.add_argument(
         "--max-worker-failures",
@@ -408,6 +443,18 @@ def main() -> None:
         )
     finally:
         stop_servers()
+    if args.selection_content_store is not None:
+        try:
+            copied = backfill_selection_content(
+                out_dir / "worker-config.json", args.pool, args.selection_content_store
+            )
+        except (OSError, ValueError) as problem:
+            # The games are written either way; the store only misses this run's pairs.
+            print(f"  selection content store: NOT filled back: {problem}",
+                  file=sys.stderr, flush=True)
+        else:
+            print(f"  selection content store {args.selection_content_store}: {copied} new "
+                  "pair(s) from this run", file=sys.stderr, flush=True)
     raise SystemExit(status)
 
 

@@ -51,8 +51,10 @@ a run starts).
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
+import re
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -347,6 +349,48 @@ class SolvedSelections:
             return entry
         return transposed(entry, self.teams[seat1].sets, key=f"{self.teams[seat0].id}|"
                           f"{self.teams[seat1].id}", player=self.teams[seat1].name)
+
+
+def content_store_for_leaf(root: Path, leaf_tag: str) -> Path:
+    """The content store of one leaf under a shared root (``--selection-content-store``).
+
+    A content store holds one leaf only (`SolvedSelections._read_content` stops on another),
+    so a root shared by two arms of a board, or by generation and a board, keeps each leaf in
+    a subdirectory of its own: a filesystem-safe slug of ``leaf_tag`` and 8 hex digits of its
+    sha256, so two leaves that slug alike still differ and the name is the same every run.
+    """
+    if not leaf_tag:
+        raise ValueError("a content store needs the leaf_tag its answers depend on")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", leaf_tag).strip("-._")[:60] or "leaf"
+    digest = hashlib.sha256(leaf_tag.encode("utf-8")).hexdigest()[:8]
+    return Path(root) / f"{slug}-{digest}"
+
+
+def leaf_of_tag(tag: str) -> str:
+    """The leaf half of an index store's tag (``<pool sha256>|<leaf>``), or ``""``."""
+    return tag.split("|", 1)[1] if "|" in tag else ""
+
+
+def backfill_content_store(  # noqa: PLR0913 - the store's identity
+    reg: Regulation,
+    teams: Sequence[Roster],
+    store: Path,
+    tag: str,
+    root: Path,
+    pairs: Iterable[tuple[int, int]],
+) -> int:
+    """Copies the index files the Rust workers wrote into ``store`` (tagged ``tag``) to the
+    leaf's content store under ``root``; the count written. Call after the workers stop.
+
+    A store that does not exist (no game ran) or a tag without a leaf writes nothing."""
+    leaf = leaf_of_tag(tag)
+    if not leaf or not Path(store).is_dir():
+        return 0
+    solver = SolvedSelections(
+        reg, teams, None, store=Path(store), tag=tag,  # type: ignore[arg-type] - never solves
+        content_store=content_store_for_leaf(root, leaf), leaf_tag=leaf,
+    )
+    return solver.backfill_content_from_index(pairs)
 
 
 def _replace_atomically(path: Path, payload: dict[str, Any]) -> None:

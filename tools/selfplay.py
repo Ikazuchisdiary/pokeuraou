@@ -65,6 +65,15 @@ def add_pool_flags(ap: argparse.ArgumentParser) -> None:
         "which is every worker's directory under tools/generate_queue.py.",
     )
     ap.add_argument(
+        "--selection-content-store",
+        type=Path,
+        default=None,
+        help="Phase F-3a: a root of content-keyed selection solves that outlives the pool "
+        "(the leaf in its own subdirectory). Every pair it holds is copied into "
+        "--selection-store before the config is written, so a changed pool solves only its "
+        "new pairs; tools/generate_queue.py fills it back after the run. Default: none",
+    )
+    ap.add_argument(
         "--rank-fill",
         default=None,
         help="with --rank-leaf: how the leaf ranking fills its cells. The Rust worker plays "
@@ -156,6 +165,25 @@ def connect_vp(args: argparse.Namespace, reg: Regulation) -> Any:  # noqa: ANN40
     return vp
 
 
+def seed_selection_content(
+    pool: Any,  # noqa: ANN401 - pool.Pool
+    store: Path,
+    leaf_label: str,
+    root: Path,
+    pairs: Any,  # noqa: ANN401 - the (lo, hi) pairs the workers will meet
+) -> int:
+    """Phase F-3a: the index store the workers share, filled from the leaf's content store
+    under ``root`` for ``pairs``, before any worker starts (Python's index writes do not hold
+    the Rust workers' lock). The count written."""
+    from pokeuraou.poolplay import SolvedSelections, content_store_for_leaf
+
+    solver = SolvedSelections(
+        pool.reg, pool.teams, None, store=Path(store), tag=f"{pool.sha256}|{leaf_label}",
+        content_store=content_store_for_leaf(root, leaf_label), leaf_tag=leaf_label,
+    )
+    return solver.seed_index_from_content(pairs)
+
+
 def write_config(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
     """The Rust worker's config for these flags, written once."""
     from pokeuraou.pool import load_pool
@@ -184,6 +212,13 @@ def write_config(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
     )
     out = args.out or selfplay_dir() / f"pool-{pool.id}-seed{args.seed}.jsonl"
     store = args.selection_store or out.parent / "selection-solved"
+    content_root = getattr(args, "selection_content_store", None)
+    if content_root is not None:
+        seeded = seed_selection_content(
+            pool, store, leaf_label, content_root, pairs if pairs is not None else pool.pairs
+        )
+        print(f"  selection content store {content_root}: {seeded} pair(s) seeded into {store}",
+              file=sys.stderr)
     rustworker.write_config(
         rustworker.build_config(args, pool, evaluate, leaf_label, q_record, pairs, store, vp=vp),
         args.rust_config,
