@@ -46,19 +46,28 @@
 - **途中交代（とんぼがえり等）:** 交代サイドが Value モデルの値で最善候補を選んで最大 4 段まで読み進める（深さ 1 の利得行列計算と同じ期待値集約。IKA-477）。割引率は既定 `0.3`（`humanplay.PLAY_DISCOUNT`）。
 - `deepen.py` に残る責務は予算管理（`Cost` / `COSTS` / `cells_for_seconds` / `_Meter`）、報告型（`Deepened` / `_lost_options` / `Step` / `Root` / `Grow`）、定数（`MAX_LEVELS` / `ALL_ACTIONS` / `DEFAULT_DEEPEN`）。画面の主な手の組は根の組のみで、追探索した根のセルに `deep` が付く。
 
+### M-SM（同時手番 MCTS）・VPQ・ランクマ CTS 推論
+- **M-SM（`rust/src/smmcts.rs`, `smnode.rs`）:** VPQ モデル（Value＋Policy 統合ネットワーク）を事前分布・価値評価に用いる同時手番 MCTS。VP 要求をターン解決と重ねて実行し（`overlap=true`）、バッチ内の中間交代評価は GPU バケット単位でまとめて 1 要求にパックする（`POKEURAOU_REPLACEMENT_PACK`、固定シードで完全一致）。
+- **メモリ共有とノード上限:** 子局面は未変更のポケモン・リストを親と `Rc` 共有し（`Position::share_from`、約 10.7 KB/node）、カウント時計は既定 400k 上限、実時間読みは `clamp(seconds × 30k, 400k, 2M)` で自動拡張する。
+- **ルート候補手の `vp` 事前ランキング（`sm_root=vp`、オプトイン）:** Q モデルなしで VPQ の Policy ロジットから直接ルート候補手を組める（既定は `sm_root=q`）。
+- **CTS 信念推定と単一 Bayesian M-SM ルート（`cts_belief.py`, `cts_likelihood.py`, `rust/src/ctslike.rs`）:**
+  - `FieldPrior`（平滑化＋大会データ由来）と決定的ルール、さらに Rust エンジン単一基準の素早さ順・ダメージ尤度（`ctsLikelihood` RPC）で相手持ち物・努力値配分の事後分布を更新する。
+  - CTS の 1 手番読みは `theirsByWorld` により単一の Rust Bayesian M-SM ルートで解く（世界別候補手ユニオン＋未公開持ち物・`choicelock` 秘匿）。`tools/analyze.py --search sm --sm-prior vp` も同経路を使用する。
+
 ---
 
 ## 3. 選出（6→4）
 
 - 順序付き 90×90 のベイズ型ゼロ和ゲームとして解く（`selection.py`、`selection_cache.py`）。
 - **Value モデルで解く選出（`selection.solve_selection`）:** Rust エンジンの `selectionSolve` 1 要求で処理し、Rust ワーカーが選出キャッシュ（`selection-solved/`）へ書き出す処理と同一の計算を行う（`rust/src/selection.rs`）。テスト時のスタブ評価器は `stubs.RowStub`。
+- **K-シート 2 段階 M-SM 選出（`rust/src/selsm.rs`, `ctsSelectionSolve`、オプトイン `--cts-sheets K`）:** `FieldPrior.worlds` で重み付き K 枚の相手シートを生成し、Stage 1 で全シートを評価、Stage 2 で残り実時間予算に応じてコア深化と矩形拡大を交互に行う。失敗時や予算不足時は Stage 1 へ安全にフォールバックする。
 - **対人戦の選出追探索（`selection_deep.py`）:** 90 秒・全コアで答えに関わるセルを深さ 1 で読み直す（`humanplay.PLAY_SELECTION_READING`、`--selection-reading default`）。
 - 自己対戦データ生成と対戦評価の選出は、事前に解いたキャッシュ（`selection-solved/`）を使う。
 
 ---
 
-## 4. 動画・ライブ取り込みと Studio API
+## 4. 動画・ライブ取り込み・統一棋譜 v2 と Studio API
 
-- `tools/analyze.py --live` は外部キャプチャツールが送るフレームと局面を `/api/*` で受信する。受信した対局は記録 v2（`match_store.py` の `pokeuraou-match-v2`）として保存し、試合後に自動分析する。
-- 記録 v2 は `GameRecord` の全項目を含むため `--record` でも読み込める。録画からの棋譜化は `tools/extract_video.py` を使う。
+- `tools/analyze.py --live` は外部キャプチャツールが送るフレームと局面を `/api/*` で受信する。対人戦（`play_human.py --save-match`）、ランクマ入力（`ranked_entry.py --save-match`）、対戦評価（`time_match.py --save-match-dir`）、過去棋譜変換（`show_game.py --export-match-v2`）のすべてが統一形式 **`pokeuraou-match-v2`**（`src/pokeuraou/kifu_v2.py`）を出力する。
+- 記録 v2 は `GameRecord` の全項目に加え `ctsBeliefSummary` を保持し、`analyze.py` と `ranked_entry.py` の共通ビューア **`/matches`**（`web/matches.{html,js,css}`）で勝率推移グラフ・OTS/CTS 表示・手動上書きを含めて閲覧できる。録画からの棋譜化は `tools/extract_video.py` を使う。
 - Studio API（`studio_api.py`）は動画取り込み・AI 同士対局の閲覧・what-if 解析を HTTP で提供する。行動ごとの期待値損失と利得行列は `solve_move(include_payoff=True)` のときだけ計算し、対人戦・対戦評価では計算しない。

@@ -13,6 +13,7 @@ M-C 本番モデルの管理、自己対戦から学習・Q モデル更新・SP
 | Value モデル（2 シードアンサンブル） | `data/models/value-mc7.pt`<br>`data/models/value-mc7-s1.pt` | `value-mc7x2`（対戦評価名 `value-mc7wx2`）。gen-0〜6 + gen-7w（120 構築プール 399,998 局）の計 2,279,967 局・27,059,262 決定をゼロから 30 エポック学習。120 構築で `value-mc6x2` に SPRT(0, 10) H1（+11.8 Elo）。IKA-451 |
 | Q モデル | `data/models/q-mc6.pt` | `value-mc6x2` の教師データで学習（状態入力＋縛り特徴量あり）。`value-mc7x2` 上で `q-mc7` は非劣性が決まらなかったため `q-mc6` を継続採用。IKA-438・IKA-451 |
 | 構築プール | `regmc-matchupweb`（65 構築）<br>拡張: `pool120`（120 構築） | M-C 構築プール |
+| Reg M-D 本番モデル（`regulations.gen9championsvgc2026regmd`） | `vpq-md2` / `vpq-md2-s1`<br>`value-md2` / `value-md2-s1` | M-D 第 2 世代（2 シードアンサンブル）。`regmd-eval` 400 ペア 4 秒実時間で `md1` に +15.7 Elo（AIVAT +15.0 Elo [+4.7, +25.3]） |
 | レーティング原点 | `hp-share/w12/hidden-bench` | M-B と M-C は別尺度。`inference-server --hp-share-arm`（`--baseline-hp-share`）でモデルを使わず HP 比を返す |
 
 ---
@@ -25,8 +26,10 @@ M-C 本番モデルの管理、自己対戦から学習・Q モデル更新・SP
    - 生成ワーカーは生成の形（`q-nocover`・深さ 1）のみ実行し、研究用フラグや未対応設定は `argparse` または `rustworker.unsupported` で止める。
    - 乱数シードは対局番号で決まるため、中断後の再開は `tools/queue_restart.py` を使う（`merge` 時は両ディレクトリの `run.json` の pool / seed / モデル SHA-256 一致を自動検証する）。
    - 両サイドを構築プールから引き、選出はその場で Value モデルにより解いて `selection-solved/` に共有する。
-3. **推論サーバ:** Rust エンジンの `pokeuraou-engine inference-server`（CUDA 必須）。Value モデルと Q モデルを `.rnet` に書き出し、`cudarc` で GPU 推論する。
+   - **過学習対策のワイドプール構築（`tools/wide_pool.py` / `src/pokeuraou/widepool.py`）:** Limitless 等の実大会データから近似重複クラスタ単位で重複排除・評価プール分離（`--exclude-pool`）・シード固定のチーム単位ホールドアウト分割（`--holdout-fraction`）・オプトインの構造摂動（`--perturb`、学習側 `FieldPrior` のみ使用）を行い、書き出し前にリーク 0 件を検証する。
+3. **推論サーバ:** Rust エンジンの `pokeuraou-engine inference-server`（CUDA 必須）。Value モデル・Q モデル・VPQ モデルを `.rnet` に書き出し、`cudarc` で GPU 推論する。
    - CUDA 12 の `cublas64_12`・`nvrtc64_120_0`（Toolkit または `.venv` の `torch/lib`）が必要で、起動時に版を検証する。
+   - 2 モデルアンサンブルは Fork-Join CUDA Graph で並列実行し、同一バックボーンの Value＋VPQ はグラフを自動共有する。Windows WDDM 環境では 2 サーバ構成が既定（低 VRAM 時は `--servers 1`）。`POKEURAOU_INFER_SPIN_US`（既定 0・最大 10 ms）で完了ポーリングを任意有効化できる。
    - 対人戦・検討モードも推論サーバを自動起動するか `--inference` で指定する。テストは GPU 不要のスタブサーバ（`tests/_served.py`）を使う。
 4. **候補手の既定:** `--rank-fill` 未指定時は `q-nocover`（`configs/shipped.json` の Q モデル必須）。対人戦のみ `--width-only` かつ Q 不在時に注記付きで `refs2` へフォールバックする。検討・追探索対人戦は Q が無ければ起動時に止める。
 
@@ -38,8 +41,11 @@ M-C 本番モデルの管理、自己対戦から学習・Q モデル更新・SP
 
 ## 3. 符号化と Value モデル学習
 
-### 符号化（revision 4）
-- 記録（jsonl）を `tools/encode_dataset.py` で符号化する（Rust エンジンの `encode-games` を使用、並列時は `--jobs N`）。
+### 符号化（revision 4・1 パス VPQ 符号化）
+- **Value のみ:** `tools/encode_dataset.py` で符号化する（Rust エンジンの `encode-games` を使用、並列時は `--jobs N`）。
+- **VPQ（Value＋Policy 1 パス、Phase D-1）:** `tools/encode_vpq.py`（`encode-games --policy-out`）は自己対戦 JSONL を Rust 側で 1 回だけ走査し、Value `.npz`（キャッシュシャード互換）と 64 バイト整列の非圧縮バイナリ **`.vpqp`**（`src/pokeuraou/policy_file.py`）を同時に出力する。50,000 局での旧 2 パス（`encode_sm_policy.py` ＋ `encode_dataset.py`）比 **7.4〜7.8 倍高速**・全 27 配列完全ビット一致。
+- `tools/train_vpq.py` は `.vpqp` を `numpy.memmap` でゼロコピー読み込み（追加メモリ約 4 MB）し、バックグラウンドのプリフェッチスレッドで次バッチを先読みする。
+- **特徴量拡張ウォームスタート（`--grow-mon-inputs AT`）:** `train_value.py` / `train_vpq.py` で明示指定すると、`mon_mlp.0` の新規列をゼロ初期化で拡張し、既存入力での出力を保ったまま次期特徴量へ引き継げる（`mon_at <= _active_feature` のインデックス補正付き）。
 - 1 世代 40 万局を一度に符号化すると密配列が 14 GB を超えるため、`--parts 16` で分割処理する。
 - 世代結合は shard からストリーミングコピーするためメモリ約 3 GB で済む（`data/selfplay-mcN-encoded.npz` → `data/selfplay-mc01234567w-encoded.npz`）。
 
@@ -110,13 +116,13 @@ Value モデルが対戦評価で本番採用されたあと、世代ごとに�
 - なお、実時間 `time_match.py` で `--other-value` を併用すると参照モデルの評価負荷が片側サーバに偏るため、実時間比較ではカウント時計を推奨する。
 
 ### 本番モデルへの昇格（`tools/promote.py`）
-SPRT ゲート（`H1`）を通過したモデルを `data/models/` と `configs/shipped.json` へ安全に昇格する：
+SPRT ゲート（`H1`）を通過したモデルを `data/models/` と `configs/shipped.json` へ安全に昇格する。`--kind` は `value`・`q`・**`vpq`**（単体／アンサンブル）に対応し、`--regulation`（`regmd`・`M-D` 等の別名可）で `regulations.<format_id>` へ書き込む。既定で `src/pokeuraou/ckptinfo.py` による torch 不要の安全なチェックポイント検査（種別・語彙/構造一致・レギュレーション一致）を実行する：
 
 ```bash
-# dry-run（既定: ゲート検証・SHA-256・コピー計画の表示のみ）
-uv run python tools/promote.py --kind value \
-  --model <新.pt> <新-s1.pt> --name value-mc8 \
-  --sprt data/matches/gate-mc8 --backup-dir D:/pokeuraou-backup/mc8
+# dry-run（既定: ゲート検証・チェックポイント検査・SHA-256・コピー計画の表示のみ）
+uv run python tools/promote.py --kind vpq --regulation regmd \
+  --model <新.pt> <新-s1.pt> --name vpq-md3 \
+  --sprt data/matches/gate-md3 --backup-dir D:/pokeuraou-backup/md3
 
 # 実行（--apply でコピーと configs/shipped.json の原子的更新を行う）
 uv run python tools/promote.py ... --apply
