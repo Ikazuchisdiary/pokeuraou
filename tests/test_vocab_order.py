@@ -269,7 +269,8 @@ def test_a_vocabulary_smaller_than_the_model_is_refused(saved, tmp_path: Path) -
     blob["vocab_sizes"] = bigger
     blob["vocab_fingerprint"] = "0" * 16
     if isinstance(blob.get("manifest"), dict):
-        blob["manifest"] = {**blob["manifest"], "vocab_sizes": bigger, "vocab_fingerprint": "0" * 16}
+        enc = {**blob["manifest"]["encoding"], "vocab_sizes": bigger, "vocab_fingerprint": "0" * 16}
+        blob["manifest"] = {**blob["manifest"], "encoding": enc}
     torch.save(blob, path)
     with pytest.raises(ValueError, match="larger"):
         load_model(path, encoder)
