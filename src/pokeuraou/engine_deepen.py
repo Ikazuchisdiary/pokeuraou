@@ -278,17 +278,17 @@ def _installed_q(reg: Regulation) -> Any:  # noqa: ANN401 - the installed Q
 
 def _q_server(reg: Regulation, *, vp: bool = False) -> dict[str, Any]:
     """The installed Q's server, as the port's Q menus read it (`qmenus.rs`). ``vp``: the read
-    is M-SM's with the vp prior, which asks no Q: without one installed, the VPQ arm's encoder
-    gives the arrays' rules and no ``qServer`` is written."""
-    from . import qrank
-
-    model = _installed_q(reg)
-    if vp and type(model) is not qrank.RemoteQ:
+    is M-SM's with the vp prior, which asks no Q; the VPQ arm's encoder always gives the arrays'
+    rules (even when a Q is also installed for another arm) and no ``qServer`` is written."""
+    if vp:
         from . import vpq
 
         arm = vpq.installed()
         return {"properties": bool(arm.properties),
                 "megaFromSlots": bool(arm.encoder.rules.mega_from_slots)}
+    from . import qrank
+
+    model = _installed_q(reg)
     if type(model) is not qrank.RemoteQ:
         raise ValueError(
             "the port's deepening ranks the children's menus by the Q on the inference server "
@@ -461,11 +461,17 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         raise engine_lp.EngineFault(str(start["kind"]), str(answer))
     COUNTS["reads"] += 1
     ident = int(answer["id"])
+    use_sm_prices = bool(
+        with_sm and vp_prior
+        and not (settings or {}).get("infoSet")
+        and (settings or {}).get("overlap", True)
+    )
     try:
         return _run(reg, ident, answer, me, ours, theirs, items, weights, cells=cells, cost=cost,
                     levels=levels, outside=outside, progress=progress, hidden=hidden, grow=grow,
                     child_cells=CHILD_WIDTH ** 2 if oracle is None else oracle.child_cells(),
-                    run_kind="smRun" if with_sm else "deepenRun")
+                    run_kind="smRun" if with_sm else "deepenRun",
+                    use_sm_prices=use_sm_prices)
     finally:
         # Whatever stopped the read, the port lets it go (`deepenCounts.held` back to 0).
         engine.ask(reg, lambda node: node._exchange({"kind": "deepenEnd", "id": ident}))  # noqa: SLF001
@@ -478,6 +484,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
     grow: Any,  # noqa: ANN401
     child_cells: int = CHILD_WIDTH ** 2,
     run_kind: str = "deepenRun",
+    use_sm_prices: bool = False,
 ) -> Answer:
     """`deepen_move`'s slices on the read ``ident`` the port holds, and its report."""
     from .engine_candidates import _action  # noqa: PLC2701
@@ -499,9 +506,9 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
             read.sm_ms = sm_prices.ms(snap)
         return float(read.spent)
 
-    #: An M-SM read on a priced budget reads M-SM's prices (`deepen.SmPrices`) where its cost
-    #: has them; a wall clock has no prices (`_prices`: None).
-    sm_prices = getattr(_prices(cost), "sm", None) if run_kind == "smRun" else None
+    #: An M-SM read (vp prior, overlap on, infoSet off) on a priced budget reads M-SM's fitted
+    #: prices (`deepen.SmPrices`); other M-SM variants and wall clocks do not.
+    sm_prices = getattr(_prices(cost), "sm", None) if use_sm_prices else None
     weights_n = weights / weights.sum()
     index = [0]
 

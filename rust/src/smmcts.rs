@@ -848,8 +848,12 @@ impl Env for Real<'_, '_> {
         Ok(true)
     }
 
+    /// Compare each expanded node's leaf value against the VPQ V recorded during expansion.
+    /// With information sets on, `expand_in` can split replacement nodes so lengths differ;
+    /// `vp_values` is always cleared so stale values never carry over (check stays 0 under IS).
     fn expanded_leaves(&mut self, leaves: &[f64]) {
         if self.vp_values.len() != leaves.len() {
+            self.vp_values.clear();
             return;
         }
         for (v, leaf) in self.vp_values.iter().zip(leaves) {
