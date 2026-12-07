@@ -31,11 +31,11 @@ from pokeuraou.encode import (
     mon_feature_names,
     side_feature_names,
 )
-from pokeuraou.priors import build_cooccurrence, find_cached_chaos, load_chaos
+from pokeuraou.priors import find_cached_chaos, load_chaos, sample_team
 from pokeuraou.regulation import STAT_IDS, load_regulation
 from pokeuraou.selfplay import position_from_sets
 from pokeuraou.stats import nature_multipliers, stats_from_sp
-from pokeuraou.teams import load_roster, sample_metagame_team
+from pokeuraou.teams import load_roster
 
 
 @pytest.fixture(scope="module")
@@ -46,11 +46,10 @@ def encoder_and_positions():  # noqa: ANN201
     if cached is None:
         pytest.skip("no cached usage stats")
     prior = load_chaos(cached, reg)
-    cooc = build_cooccurrence(prior)
     rng = np.random.default_rng(3)
     positions = []
     for _ in range(6):
-        foe = sample_metagame_team(rng, reg, prior, cooc)
+        foe = sample_team(rng, reg, prior)
         pos = position_from_sets(
             reg, roster.sets[: reg.meta.picked_team_size], foe[: reg.meta.picked_team_size]
         )

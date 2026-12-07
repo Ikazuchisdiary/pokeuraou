@@ -23,10 +23,11 @@ from pokeuraou.priors import (
     build_cooccurrence,
     find_cached_chaos,
     load_chaos,
+    sample_set,
     sample_species_by_cooccurrence,
+    sample_team,
 )
 from pokeuraou.regulation import load_regulation
-from pokeuraou.teams import sample_metagame_team
 
 
 @pytest.fixture(scope="module")
@@ -88,7 +89,7 @@ def test_sampled_species_obey_species_clause(bundle) -> None:  # noqa: ANN001
 def test_sampling_reproduces_the_measured_usage(bundle) -> None:  # noqa: ANN001
     """The sampler is a pairwise approximation, so its error has to be bounded.
 
-    Measured at 4.5% total variation over 5,000 teams by ``tools/cooc_report.py``. The
+    Measured at 4.5% total variation over 5,000 teams by a one-off report (retired). The
     bound here is loose enough for 600 teams' sampling noise and tight enough that a
     sampler which collapsed onto the most-used species would fail it.
     """
@@ -126,6 +127,14 @@ def test_the_pool_covers_the_species_the_archetypes_missed(bundle) -> None:  # n
     assert len(seen) > 60
 
 
+def _sampled_sets(rng, reg, prior, cooc):  # noqa: ANN001, ANN202
+    """A co-occurrence six with each set drawn from usage (Item Clause not enforced)."""
+    return [
+        sample_set(rng, reg, prior.species[s])
+        for s in sample_species_by_cooccurrence(rng, reg, cooc)
+    ]
+
+
 def test_every_sampled_pokemon_can_deal_damage(bundle) -> None:  # noqa: ANN001
     """Marginal move sampling used to hand out sets that cannot win.
 
@@ -138,7 +147,7 @@ def test_every_sampled_pokemon_can_deal_damage(bundle) -> None:  # noqa: ANN001
     rng = np.random.default_rng(5)
     checked = 0
     for _ in range(120):
-        for member in sample_metagame_team(rng, reg, prior, cooc):
+        for member in _sampled_sets(rng, reg, prior, cooc):
             checked += 1
             attacks = [
                 m
@@ -155,12 +164,12 @@ def test_every_sampled_pokemon_can_deal_damage(bundle) -> None:  # noqa: ANN001
 
 
 def test_sampled_teams_obey_the_item_clause(bundle) -> None:  # noqa: ANN001
-    reg, prior, cooc = bundle
+    reg, prior, _cooc = bundle
     if reg.meta.item_clause is None:
         pytest.skip("this regulation has no item clause")
     rng = np.random.default_rng(6)
     for _ in range(60):
-        team = sample_metagame_team(rng, reg, prior, cooc)
+        team = sample_team(rng, reg, prior)
         items = [m.item for m in team if m.item]
         assert len(set(items)) == len(items)
         assert all(i in reg.items for i in items)
@@ -170,7 +179,7 @@ def test_a_mega_stone_only_lands_on_its_own_species(bundle) -> None:  # noqa: AN
     reg, prior, cooc = bundle
     rng = np.random.default_rng(7)
     for _ in range(80):
-        for member in sample_metagame_team(rng, reg, prior, cooc):
+        for member in _sampled_sets(rng, reg, prior, cooc):
             if member.item and reg.items[member.item].mega_stone:
                 assert reg.mega_target(member.species, member.item) is not None, (
                     f"{member.species} holding {member.item}"

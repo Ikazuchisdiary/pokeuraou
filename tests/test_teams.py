@@ -17,23 +17,17 @@ import json
 import numpy as np
 import pytest
 
-from pokeuraou.priors import find_cached_chaos, load_chaos
 from pokeuraou.regulation import Regulation
 from pokeuraou.teams import (
     TeamError,
-    all_picks,
     all_selections,
-    load_archetypes,
     load_roster,
     pick_four,
-    sample_archetype,
     teams_dir,
-    usable_archetypes,
     verify_shown_stats,
 )
 
 ROSTER = "rizabanadohido"
-ARCHETYPES = "wcs2026-regmb"
 
 
 @pytest.fixture(scope="module")
@@ -41,22 +35,6 @@ def roster():  # noqa: ANN201
     if not (teams_dir() / f"{ROSTER}.json").exists():
         pytest.skip(f"{ROSTER}.json missing")
     return load_roster(ROSTER)
-
-
-@pytest.fixture(scope="module")
-def archetypes():  # noqa: ANN201
-    return load_archetypes(ARCHETYPES)
-
-
-@pytest.fixture(scope="module")
-def prior(archetypes):  # noqa: ANN001, ANN201
-    reg, _ = archetypes
-    path = find_cached_chaos(reg.meta.format_id) or find_cached_chaos(
-        "gen9championsvgc2026regmc"
-    )
-    if path is None:
-        pytest.skip("no cached usage stats")
-    return load_chaos(path, reg)
 
 
 def test_our_stats_match_the_game_itself(roster) -> None:  # noqa: ANN001
@@ -157,62 +135,8 @@ def test_an_over_budget_spread_is_refused(tmp_path) -> None:  # noqa: ANN001
         load_roster(path)
 
 
-def test_every_archetype_is_legal(archetypes) -> None:  # noqa: ANN001
-    reg, entries = archetypes
-    assert entries
-    for archetype in entries:
-        assert len(archetype.species) == reg.meta.team_size
-        assert len(set(archetype.species)) == len(archetype.species)
-        assert archetype.source, f"{archetype.id} has no source"
-        for species, item in archetype.mega_stones.items():
-            assert reg.mega_target(species, item) is not None
-
-
-def test_sampling_an_archetype_keeps_the_composition_and_the_megas(
-    archetypes, prior  # noqa: ANN001
-) -> None:
-    """The cited part stays cited: the six species, and the stones the name commits to."""
-    reg, entries = archetypes
-    usable, _blocked = usable_archetypes(prior, entries)
-    assert usable
-    rng = np.random.default_rng(3)
-    for archetype in usable:
-        six = sample_archetype(rng, reg, prior, archetype)
-        assert [s.species for s in six] == list(archetype.species)
-        for species, stone in archetype.mega_stones.items():
-            held = next(s.item for s in six if s.species == species)
-            assert held == stone, (
-                f"{archetype.id}: {species} must hold {stone}; the archetype's own name "
-                "says it megas, so drawing an item from usage would erase that"
-            )
-        items = [s.item for s in six if s.item]
-        assert len(set(items)) == len(items), f"{archetype.id}: Item Clause"
-        for entry in six:
-            assert sum(entry.sp.values()) <= reg.meta.sp_limit
-            assert entry.ability, "an ability must end up set, stated or sampled"
-
-
-def test_an_archetype_with_no_usage_data_is_reported_not_invented(
-    archetypes, prior  # noqa: ANN001
-) -> None:
-    """A composition whose member never appears in the data cannot be built.
-
-    Filling it in from nothing would put an untraceable set into training, so the loader
-    refuses and the caller is told which species is missing.
-    """
-    reg, entries = archetypes
-    usable, blocked = usable_archetypes(prior, entries)
-    assert len(usable) + len(blocked) == len(entries)
-    rng = np.random.default_rng(0)
-    for archetype, missing in blocked:
-        assert missing
-        with pytest.raises(TeamError, match="no usage data"):
-            sample_archetype(rng, reg, prior, archetype)
-
-
 def test_picking_four_is_uniform_over_all_fifteen(roster) -> None:  # noqa: ANN001
     """Not the real selection distribution, but it has to cover every combination."""
-    assert len(all_picks(roster.sets)) == 15
     rng = np.random.default_rng(7)
     seen = set()
     for _ in range(600):

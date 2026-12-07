@@ -14,13 +14,8 @@ import pytest
 
 from pokeuraou.damage import register_mega_stones
 from pokeuraou.position import Position
-from pokeuraou.priors import find_cached_chaos, load_chaos
 from pokeuraou.selfplay import position_from_sets
-from pokeuraou.teams import (
-    load_archetypes,
-    load_roster,
-    usable_archetypes,
-)
+from pokeuraou.teams import load_roster
 
 from ._worker_games import worker_games
 
@@ -28,20 +23,13 @@ from ._worker_games import worker_games
 @pytest.fixture(scope="module")
 def setup():  # noqa: ANN201
     roster = load_roster("rizabanadohido")
-    reg, archetypes = load_archetypes("wcs2026-regmb")
+    reg = roster.reg
     register_mega_stones(reg)
-    path = find_cached_chaos(reg.meta.format_id)
-    if path is None:
-        pytest.skip("no cached usage stats")
-    prior = load_chaos(path, reg)
-    usable, _blocked = usable_archetypes(prior, archetypes)
-    if not usable:
-        pytest.skip("no usable archetype")
-    return reg, prior, roster, usable
+    return reg, roster
 
 
 def test_a_turn_one_position_is_well_formed(setup) -> None:  # noqa: ANN001
-    reg, _prior, roster, _usable = setup
+    reg, roster = setup
     four = roster.sets[:4]
     pos = position_from_sets(reg, four, four)
     assert pos.turn == 1

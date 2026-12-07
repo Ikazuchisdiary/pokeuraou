@@ -1,53 +1,40 @@
-"""The teams self-play is played with, and where each number in them came from.
+"""Recorded teams, and the ordered selection of four from six.
 
 A learned value function is only calibrated on the distribution it was trained on, so the
-team distribution is not a detail -- it decides what the tool is valid for. Three sources
-feed it, and they are kept distinct on purpose:
+team distribution is not a detail -- it decides what the tool is valid for. Opponent teams
+come from tournament standings (:mod:`pokeuraou.standings`, :mod:`pokeuraou.pool`); this
+module holds what both read:
 
 - **A roster**, which is a real team recorded exactly. Ours is transcribed from the game's
   own team-sheet and status screens, so every SP value and every final stat is the real
   one. :func:`verify_shown_stats` re-derives the stats and compares, which makes the file
   a regression test on the SP formula against the *game* rather than against Showdown.
-- **An archetype**, which is a real 6-species composition from a tournament report. The
-  composition is cited; the sets are only there when the report gave numbers.
-- **The usage prior**, which fills in every field a report left unstated.
+  :func:`roster_from_data` applies the same checks to each team of a pool file.
+- **The ordered selection**: :func:`all_selections` and :func:`pick_four_indices`.
 
-What is deliberately absent is a fourth source: making a set up. A plausible-looking
-spread invented here would flow into the value function and out again as a win
-probability, with nothing to trace it back to. So :func:`sample_archetype` draws unstated
-fields from measured usage, and an archetype whose species has no usage data raises.
+What is deliberately absent is making a set up. A plausible-looking spread invented here
+would flow into the value function and out again as a win probability, with nothing to
+trace it back to, so a recorded member with a missing field stops at load.
 
-Selection is 6 bring / 4 pick, and picking is not modelled: :func:`pick_four` draws
-uniformly from the six. That is not the real distribution -- players pick for the matchup,
-and a uniform draw gives leads nobody would lead with -- but it is the only choice that can
-be *stated*, and it covers all ninety *ordered* selections (C(6,2) lead pairs x C(4,2)
-behind them) so the value function is usable whichever four are brought and whichever two
-of them lead. This said "fifteen combinations" while `pick_four` said ninety: the unordered
-count is the one that stopped being right when the leads started being drawn separately.
-Solving the selection is its own problem, and it has the same Bayesian shape as everything
-else here.
+Selection is 6 bring / 4 pick, and :func:`pick_four` draws uniformly from the six. That is
+not the real distribution -- players pick for the matchup, and a uniform draw gives leads
+nobody would lead with -- but it is the only choice that can be *stated*, and it covers all
+ninety *ordered* selections (C(6,2) lead pairs x C(4,2) behind them) so the value function
+is usable whichever four are brought and whichever two of them lead.
 """
 
 from __future__ import annotations
 
 import itertools
 import json
-from dataclasses import dataclass, replace
-from dataclasses import field as dataclasses_field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .oracle import TeamSet
-from .priors import (
-    Cooccurrence,
-    MetagamePrior,
-    SampledSet,
-    sample_set,
-    sample_species_by_cooccurrence,
-    weighted_choice,
-)
+from .priors import SampledSet
 from .regulation import STAT_IDS, Regulation, load_regulation, repo_root, to_id
 from .stats import nature_multipliers, stats_from_sp
 
@@ -58,10 +45,6 @@ class TeamError(ValueError):
 
 def teams_dir() -> Path:
     return repo_root() / "configs" / "teams"
-
-
-def archetypes_dir() -> Path:
-    return repo_root() / "configs" / "archetypes"
 
 
 @dataclass(slots=True)
@@ -78,35 +61,6 @@ class Roster:
 
     def team_sets(self) -> list[TeamSet]:
         return [TeamSet.from_json(s.to_team_set_json(self.reg)) for s in self.sets]
-
-
-@dataclass(slots=True)
-class Archetype:
-    """A cited 6-species composition, with whatever sets the source stated."""
-
-    id: str
-    name: str
-    species: tuple[str, ...]
-    plan: str
-    source: str
-    #: species id -> the partially or fully stated set, if the source gave one.
-    stated: dict[str, dict[str, Any]]
-    #: species id -> the Mega Stone the archetype's own name commits it to. Naming a
-    #: member "メガリザードンY" states the item, so leaving it to the prior would produce
-    #: a Choice Scarf Charizard in a Mega-Charizard archetype and lose its identity.
-    mega_stones: dict[str, str] = dataclasses_field(default_factory=dict)
-    #: How many teams in a cited standings list brought exactly these six, and out of how
-    #: many. ``None`` means the archetype comes from a build article rather than a
-    #: standings list, so there is no observation to weight it by -- not that it is rare.
-    observed_count: int = 0
-    observed_of: int = 0
-    observed_event: str = ""
-    #: Where two sources disagreed about a member, kept verbatim rather than resolved.
-    source_disagreement: str = ""
-
-    @property
-    def observed(self) -> bool:
-        return self.observed_of > 0
 
 
 def _sp(raw: dict[str, Any] | None, reg: Regulation, label: str) -> dict[str, int]:
@@ -157,7 +111,7 @@ def _check_present(reg: Regulation, entry: dict[str, Any], label: str) -> None:
 
     A member with no nature used to load as ``nature='None'`` (``str(None)``) and fail only
     in ``nature_multipliers``, far from the file (IKA-137). Filling it in is not an option
-    either: that would be the fourth source the module docstring rules out.
+    either: that would be the invented set the module docstring rules out.
     """
     for name in _REQUIRED_VALUE:
         value = entry.get(name)
@@ -283,235 +237,6 @@ def verify_shown_stats(roster: Roster) -> list[tuple[str, list[int], list[int]]]
     return out
 
 
-def load_archetypes(path: str | Path) -> tuple[Regulation, list[Archetype]]:
-    file = Path(path)
-    if not file.exists():
-        file = archetypes_dir() / f"{path}.json"
-    data = json.loads(file.read_text(encoding="utf-8"))
-    reg = load_regulation(str(data["regulation"]))
-
-    out: list[Archetype] = []
-    for entry in data["archetypes"]:
-        label = f"{entry['id']}"
-        species = tuple(to_id(s) for s in entry["species"])
-        for species_id in species:
-            found = reg.species.get(species_id)
-            if found is None or not found.team_legal:
-                raise TeamError(f"{label}: {species_id!r} is not team-legal here")
-        if len(set(species)) != len(species):
-            raise TeamError(f"{label}: Species Clause -- a species appears twice")
-        stated: dict[str, dict[str, Any]] = {}
-        for record in entry.get("sets") or []:
-            _check_set(reg, record, f"{label} {record.get('species')}")
-            stated[to_id(record["species"])] = record
-        unknown = set(stated) - set(species)
-        if unknown:
-            raise TeamError(f"{label}: sets given for non-members {sorted(unknown)}")
-        stones: dict[str, str] = {}
-        for raw_species, raw_item in (entry.get("megaStones") or {}).items():
-            member = to_id(raw_species)
-            if member not in species:
-                raise TeamError(f"{label}: mega stone given for non-member {member!r}")
-            item_id = to_id(raw_item)
-            if reg.mega_target(member, item_id) is None:
-                raise TeamError(
-                    f"{label}: {raw_item!r} does not mega-evolve {raw_species!r} in "
-                    f"{reg.meta.format_id}"
-                )
-            stones[member] = item_id
-        seen = entry.get("observed") or {}
-        out.append(
-            Archetype(
-                id=str(entry["id"]),
-                name=str(entry.get("name", entry["id"])),
-                species=species,
-                plan=str(entry.get("plan", "")),
-                source=str(entry.get("source", "")),
-                stated=stated,
-                mega_stones=stones,
-                observed_count=int(seen.get("count", 0)),
-                observed_of=int(seen.get("of", 0)),
-                observed_event=str(seen.get("event", "")),
-                source_disagreement=str(entry.get("sourceDisagreement", "")),
-            )
-        )
-    if not out:
-        raise TeamError(f"{file.name}: no archetypes")
-    return reg, out
-
-
-def sample_archetype(
-    rng: np.random.Generator,
-    reg: Regulation,
-    prior: MetagamePrior,
-    archetype: Archetype,
-    *,
-    follow_source: bool = False,
-) -> list[SampledSet]:
-    """The archetype's six, with the spreads drawn from measured usage.
-
-    What an archetype fixes is its *identity*: the six species, and the Mega Stone its own
-    name commits a member to. Everything else is sampled, and that is deliberate -- the
-    same composition is played with many different spreads, which is the entire reason the
-    belief layer exists. Pinning one published spread per archetype would train the value
-    function against one specific opponent and teach it that the opponent's investment is
-    knowable, which is the opposite of true.
-
-    ``follow_source=True`` uses the published set where the report gave one. That is for
-    reproducing a specific tournament team, not for generating training data.
-
-    Item Clause is enforced by resampling, with the fixed items reserved first so a
-    sampled set cannot collide with one the archetype commits to.
-    """
-    used_items: set[str] = set(archetype.mega_stones.values())
-    if follow_source:
-        used_items |= {
-            to_id(record["item"])
-            for record in archetype.stated.values()
-            if record.get("item")
-        }
-    out: list[SampledSet] = []
-    for species_id in archetype.species:
-        stated = archetype.stated.get(species_id, {}) if follow_source else {}
-        entry = prior.species.get(species_id)
-        needs_prior = any(
-            stated.get(field) is None for field in ("ability", "item", "nature", "moves")
-        ) or "sp" not in stated
-        if entry is None and needs_prior:
-            raise TeamError(
-                f"{archetype.id}: {species_id} has unstated fields and no usage data to "
-                "fill them; inventing a set would put an untraceable number into training"
-            )
-
-        drawn = sample_set(rng, reg, entry) if entry is not None else None
-        ability = to_id(stated["ability"]) if stated.get("ability") else drawn.ability
-        nature = str(stated["nature"]) if stated.get("nature") else drawn.nature
-        moves = (
-            [to_id(m) for m in stated["moves"]]
-            if stated.get("moves")
-            else list(drawn.moves)
-        )
-        sp = (
-            _sp(stated.get("sp"), reg, f"{archetype.id} {species_id}")
-            if "sp" in stated
-            else dict(drawn.sp)
-        )
-
-        if stated.get("item"):
-            item = to_id(stated["item"])
-        elif species_id in archetype.mega_stones:
-            item = archetype.mega_stones[species_id]
-            used_items.add(item)
-        else:
-            item = drawn.item
-            if reg.meta.item_clause is not None and item and item in used_items:
-                alternatives = {
-                    k: v
-                    for k, v in (entry.items if entry else {}).items()
-                    if k not in used_items and k in reg.items
-                }
-                item = _heaviest(rng, alternatives)
-            if item:
-                used_items.add(item)
-
-        out.append(
-            SampledSet(
-                species=species_id,
-                ability=ability,
-                item=item,
-                nature=nature,
-                sp=sp,
-                moves=moves,
-            )
-        )
-    return out
-
-
-def sample_metagame_team(
-    rng: np.random.Generator,
-    reg: Regulation,
-    prior: MetagamePrior,
-    cooc: Cooccurrence,
-) -> list[SampledSet]:
-    """Six drawn from the measured pairwise structure, with sets from usage.
-
-    This is the fourth source, and it exists because the third was not enough. The eleven
-    cited archetypes are real teams, but between them they use 28 distinct species out of
-    220 with usage data, and they miss Sneasler (31.4%) and Sinistcha (26.1%) entirely --
-    the fifth and seventh most-used Pokemon in the format. A value function trained only
-    against them is calibrated against a metagame nobody plays.
-
-    Nothing here is invented: the species come from the co-occurrence counts, the sets from
-    the same marginals every other opponent uses. What it gives up is *identity* -- a
-    sampled six has no plan and no author, so it is the right pool for training coverage
-    and the wrong one for reproducing a specific tournament team, which is what
-    :func:`sample_archetype` is still for.
-    """
-    species = sample_species_by_cooccurrence(rng, reg, cooc)
-    used_items: set[str] = set()
-    out: list[SampledSet] = []
-    for species_id in species:
-        entry = prior.species.get(species_id)
-        if entry is None:
-            raise TeamError(f"{species_id} came out of co-occurrence with no usage data")
-        member = sample_set(rng, reg, entry)
-        if reg.meta.item_clause is not None and member.item and member.item in used_items:
-            alternatives = {
-                k: v
-                for k, v in entry.items.items()
-                if k not in used_items and k in reg.items
-            }
-            member = replace(member, item=weighted_choice(rng, alternatives))
-        if member.item:
-            used_items.add(member.item)
-        out.append(member)
-    return out
-
-
-def usable_archetypes(
-    prior: MetagamePrior, archetypes: list[Archetype]
-) -> tuple[list[Archetype], list[tuple[Archetype, tuple[str, ...]]]]:
-    """Splits archetypes into the ones that can be built and the ones that cannot.
-
-    A composition is real and cited, but a member too rare to appear in the usage data
-    leaves fields with nothing to fill them. Rather than dropping such an archetype
-    quietly -- which would silently narrow the training distribution -- the caller gets
-    both lists and can say which compositions the opponent pool is missing, and why.
-    """
-    usable: list[Archetype] = []
-    blocked: list[tuple[Archetype, tuple[str, ...]]] = []
-    for archetype in archetypes:
-        missing = tuple(
-            species
-            for species in archetype.species
-            if species not in prior.species
-            and not _fully_stated(archetype.stated.get(species))
-        )
-        if missing:
-            blocked.append((archetype, missing))
-        else:
-            usable.append(archetype)
-    return usable, blocked
-
-
-def _fully_stated(record: dict[str, Any] | None) -> bool:
-    if not record:
-        return False
-    return all(
-        record.get(field) is not None
-        for field in ("ability", "item", "nature", "moves", "sp")
-    )
-
-
-def _heaviest(rng: np.random.Generator, table: dict[str, float]) -> str | None:
-    if not table:
-        return None
-    keys = list(table)
-    weights = np.array([table[k] for k in keys], dtype=np.float64)
-    weights /= weights.sum()
-    return str(rng.choice(keys, p=weights))
-
-
 def pick_four(
     rng: np.random.Generator, six: list[SampledSet], size: int = 4
 ) -> list[SampledSet]:
@@ -552,11 +277,6 @@ def pick_four_indices(
     return tuple(front + back)
 
 
-def all_picks(six: list[SampledSet], size: int = 4) -> list[tuple[int, ...]]:
-    """Every *set* of ``size`` from six, ignoring who leads."""
-    return list(itertools.combinations(range(len(six)), size))
-
-
 def all_selections(team_size: int = 6, size: int = 4) -> list[tuple[int, ...]]:
     """Every ordered selection: leads first, then the bench.
 
@@ -574,18 +294,13 @@ def all_selections(team_size: int = 6, size: int = 4) -> list[tuple[int, ...]]:
 
 
 __all__ = [
-    "Archetype",
     "Roster",
     "TeamError",
-    "all_picks",
     "all_selections",
-    "archetypes_dir",
-    "load_archetypes",
     "load_roster",
     "pick_four",
+    "pick_four_indices",
     "roster_from_data",
-    "sample_archetype",
     "teams_dir",
-    "usable_archetypes",
     "verify_shown_stats",
 ]

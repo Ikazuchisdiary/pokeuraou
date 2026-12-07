@@ -616,8 +616,8 @@ def sample_species_by_cooccurrence(
     Given the members already chosen, the next is drawn with probability proportional to
     its usage times its lift against each of them. That is the only model the data
     supports -- the chaos file records pairs, not teams -- and it is checkable:
-    ``tools/cooc_report.py`` samples teams and compares the resulting usage and pair
-    frequencies against the measured ones, so the approximation's error is a number.
+    ``tests/test_cooccurrence.py`` samples teams and compares the resulting usage against
+    the measured one, so the approximation's error is bounded.
     """
     size = size or reg.meta.team_size
     n = len(cooc.species)

@@ -29,10 +29,10 @@ import pytest
 torch = pytest.importorskip("torch", reason="value function needs the optional learn group")
 
 from pokeuraou.encode import Encoder, build_vocabulary  # noqa: E402
-from pokeuraou.priors import build_cooccurrence, find_cached_chaos, load_chaos  # noqa: E402
+from pokeuraou.priors import find_cached_chaos, load_chaos, sample_team  # noqa: E402
 from pokeuraou.regulation import load_regulation  # noqa: E402
 from pokeuraou.selfplay import position_from_sets  # noqa: E402
-from pokeuraou.teams import load_roster, sample_metagame_team  # noqa: E402
+from pokeuraou.teams import load_roster  # noqa: E402
 from pokeuraou.value import (  # noqa: E402
     Dataset,
     ValueConfig,
@@ -68,14 +68,13 @@ def bundle(encoder):  # noqa: ANN001, ANN201
     if cached is None:
         pytest.skip("no cached usage stats")
     prior = load_chaos(cached, reg)
-    cooc = build_cooccurrence(prior)
     rng = np.random.default_rng(11)
 
     positions = []
     games = []
     outcomes = []
     for game in range(24):
-        foe = sample_metagame_team(rng, reg, prior, cooc)
+        foe = sample_team(rng, reg, prior)
         pos = position_from_sets(
             reg, roster.sets[: reg.meta.picked_team_size], foe[: reg.meta.picked_team_size]
         )

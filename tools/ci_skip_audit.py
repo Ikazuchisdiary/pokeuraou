@@ -222,7 +222,6 @@ CLASSES: tuple[Class, ...] = (
             r"|no clean single-cause damage turn was produced"
             r"|fixture slot has no Protect"
             r"|the target did not survive the hit"
-            r"|no usable archetype"
             r"|no game finished in this small sample"
             r"|only \d+ (phases|turns) compared"
             # test_beliefnode's refused-cell tests: no move is left for the port to refuse
