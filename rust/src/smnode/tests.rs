@@ -1,0 +1,1231 @@
+use super::tree::{exploitability, End, Path, Step, NONE, PENDING};
+use super::*;
+
+/// A synthetic game: states are nodes of an explicit tree. Node `s` has `m x n` cells; a
+/// cell is a list of branches (weight, Done(v) or another state). Leaves are exact where
+/// `leaf_exact`, else a fixed value. First-play values and priors are given.
+#[derive(Clone)]
+struct Game {
+    nodes: Vec<GNode>,
+}
+
+#[derive(Clone)]
+struct GNode {
+    m: usize,
+    n: usize,
+    cells: Vec<Vec<(f64, Option<usize>, f64)>>,
+    /// Type k's cells where the node is a Bayesian game (empty: `cells` for every type).
+    by_type: Vec<Vec<Vec<(f64, Option<usize>, f64)>>>,
+    leaf: f64,
+    prior: [Vec<f64>; 2],
+    first: Option<Vec<f32>>,
+}
+
+struct GEnv<'a> {
+    game: &'a Game,
+    leaves: u64,
+}
+
+impl Env for GEnv<'_> {
+    type State = usize;
+    type Menu = ();
+    type Pending = ();
+    fn key(&mut self, s: &usize) -> u64 {
+        *s as u64
+    }
+    fn same(&self, a: &usize, b: &usize) -> bool {
+        a == b
+    }
+    fn leaves(&mut self, states: &[&usize]) -> Result<Vec<f64>, Fault> {
+        self.leaves += states.len() as u64;
+        Ok(states.iter().map(|s| self.game.nodes[**s].leaf).collect())
+    }
+    fn expand(&mut self, states: &[&usize]) -> Result<Vec<Option<Expansion<()>>>, Fault> {
+        Ok(states.iter().map(|s| Some(expansion(&self.game.nodes[**s]))).collect())
+    }
+    fn turns(&mut self, asks: &[TurnAsk<'_, usize, ()>]) -> Result<Vec<Turn<usize, ()>>, Fault> {
+        Ok(asks
+            .iter()
+            .map(|q| {
+                let g = &self.game.nodes[*q.state];
+                let cells = if g.by_type.is_empty() { &g.cells } else { &g.by_type[q.k] };
+                Turn::Ready(Some(
+                    cells[q.a * g.n + q.b]
+                        .iter()
+                        .map(|(w, to, v)| (*w, match to { Some(t) => Next::State(*t), None => Next::Done(*v) }))
+                        .collect(),
+                ))
+            })
+            .collect())
+    }
+    fn finish(&mut self, pending: Vec<()>) -> Result<Vec<Branches<usize>>, Fault> {
+        assert!(pending.is_empty());
+        Ok(Vec::new())
+    }
+}
+
+fn expansion(g: &GNode) -> Expansion<()> {
+    let (first_dims, first) = match &g.first {
+        Some(f) => ([g.m, g.n], f.clone()),
+        None => ([0, 0], Vec::new()),
+    };
+    // The first-play game's value, as the real environment gives the Q's (`smmcts.rs`).
+    let value = g.first.as_ref().map(|f| {
+        let p: Vec<f64> = f.iter().map(|v| *v as f64).collect();
+        lp_value(&p, g.m, g.n).0
+    });
+    Expansion { menu: (), n: [g.m, g.n], prior: g.prior.clone(), first_dims, first, value }
+}
+
+fn uniform(m: usize) -> Vec<f64> {
+    vec![1.0 / m as f64; m]
+}
+
+/// A one-node game on matrix `p` (every cell a finished game).
+fn matrix_game(p: &[f64], m: usize, n: usize, prior: [Vec<f64>; 2], first: Option<Vec<f32>>) -> Game {
+    Game {
+        nodes: vec![GNode {
+            m,
+            n,
+            cells: p.iter().map(|v| vec![(1.0, None, *v)]).collect(),
+            by_type: Vec::new(),
+            leaf: 0.5,
+            prior,
+            first,
+        }],
+    }
+}
+
+/// Runs a tree on `game` from node 0 for `sims` descents; the root expanded at once from
+/// its own expansion (root widths are full, so this widens its own way: the root is given
+/// k0-wide widths by `widen_root`).
+fn run(game: &Game, params: Params, sims: usize) -> Tree<usize, ()> {
+    run_with(game, params, sims, vec![1.0], false)
+}
+
+/// `run` on a root of `w.len()` types, its rows side 1's where `flip`. The root is not
+/// anchored (the real root's first-play values are its depth-1 prices).
+fn run_with(game: &Game, params: Params, sims: usize, w: Vec<f64>, flip: bool) -> Tree<usize, ()> {
+    let g = &game.nodes[0];
+    let mut env = GEnv { game, leaves: 0 };
+    let root_exp = || {
+        let mut exp = expansion(g);
+        exp.value = None;
+        if exp.first.is_empty() {
+            exp.first_dims = [0, 0];
+        } else if w.len() > 1 {
+            exp.first = exp.first.repeat(w.len());
+        }
+        exp
+    };
+    let mut tree = Tree::new(params.clone(), 0usize, 0, g.leaf, root_exp(), w.clone(), flip);
+    // The synthetic root widens as any node does.
+    {
+        let e = tree.nodes[0].exp.as_mut().unwrap();
+        e.widens = true;
+        let width = [params.k0.min(g.m), params.k0.min(g.n)];
+        if width != e.width {
+            // Rebuild at the k0 widths.
+            tree.nodes[0].exp = None;
+            tree.install(0, root_exp(), w.clone(), flip, width, true);
+        }
+    }
+    tree.table.insert(0, vec![0]);
+    let batches = sims.div_ceil(params.batch.max(1));
+    for _ in 0..batches {
+        tree.batch(&mut env).unwrap();
+    }
+    tree
+}
+
+fn root_eq(tree: &Tree<usize, ()>) -> (Vec<f64>, Vec<f64>) {
+    let e = tree.root();
+    let mut x = e.avg_x();
+    let mut y = e.avg_y(0);
+    x.resize(e.n[0], 0.0);
+    y.resize(e.n[1], 0.0);
+    (x, y)
+}
+
+fn lp_value(p: &[f64], m: usize, n: usize) -> (f64, Vec<f64>, Vec<f64>) {
+    let s = crate::lp::solve(p, m, n, 1e-9).unwrap();
+    (s.value(), s.x.clone(), s.ys[0].clone())
+}
+
+fn tv(a: &[f64], b: &[f64]) -> f64 {
+    0.5 * a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>()
+}
+
+fn random_matrix(rng: &mut Rng, m: usize, n: usize) -> Vec<f64> {
+    (0..m * n).map(|_| rng.unit()).collect()
+}
+
+#[test]
+fn random_zero_sum_matrices_converge() {
+    let mut rng = Rng::new(7);
+    let mut worst: f64 = 0.0;
+    for (m, n) in [(3, 3), (4, 6), (8, 8), (12, 10), (16, 16)] {
+        for adversarial in [false, true] {
+            let p = random_matrix(&mut rng, m, n);
+            let (_, xs, ys) = lp_value(&p, m, n);
+            // The adversarial prior puts its mass on the actions the equilibrium plays least.
+            let prior = |s: &[f64]| -> Vec<f64> {
+                if adversarial {
+                    let raw: Vec<f64> = s.iter().map(|v| (1.0 - v).powi(4) + 1e-3).collect();
+                    let t: f64 = raw.iter().sum();
+                    raw.iter().map(|v| v / t).collect()
+                } else {
+                    uniform(s.len())
+                }
+            };
+            let game = matrix_game(&p, m, n, [prior(&xs), prior(&ys)], None);
+            let params = Params { batch: 16, ..Params::default() };
+            // Each cell a few hundred visits: an off-support pair is revealed only when both
+            // sides explore at once, and a late reveal moves the average (`diag_sixteen`).
+            let sims = (600 * m * n).max(20_000);
+            let tree = run(&game, params, sims);
+            let (x, y) = root_eq(&tree);
+            let gap = exploitability(&p, m, n, &x, &y);
+            eprintln!("{m}x{n} adversarial={adversarial}: exploitability {gap:.5}");
+            worst = worst.max(gap);
+            assert!(gap < 0.005, "{m}x{n} adversarial={adversarial}: {gap}");
+        }
+    }
+    eprintln!("worst exploitability {worst:.5}");
+}
+
+/// Rock-paper-scissors in [0, 1] (unique NE uniform), and a Protect / target doubles toy
+/// (unique fully mixed NE), with a first-play matrix that lies about one action of each side
+/// (it looks lost): exploration must find it.
+fn mixed_games() -> Vec<(&'static str, Vec<f64>, usize, usize)> {
+    let rps = vec![0.5, 0.0, 1.0, 1.0, 0.5, 0.0, 0.0, 1.0, 0.5];
+    // Rows: attack A, attack B, protect-and-setup. Columns: protect A, protect B, attack.
+    let toy = vec![0.2, 0.9, 0.6, 0.85, 0.25, 0.55, 0.7, 0.65, 0.1];
+    vec![("rps", rps, 3, 3), ("protect", toy, 3, 3)]
+}
+
+fn mixed_run(p: &[f64], m: usize, n: usize, params: Params) -> f64 {
+    // The lie: row 1's cells look like 0 (lost) and column 2's like 1 (lost for the columns).
+    let first: Vec<f32> = (0..m * n)
+        .map(|c| if c / n == 1 { 0.0 } else if c % n == 2 { 1.0 } else { p[c] as f32 })
+        .collect();
+    let game = matrix_game(p, m, n, [uniform(m), uniform(n)], Some(first));
+    let tree = run(&game, params, 20_000);
+    let (x, y) = root_eq(&tree);
+    let (_, xs, ys) = lp_value(p, m, n);
+    tv(&x, &xs).max(tv(&y, &ys))
+}
+
+#[test]
+fn a_mixed_equilibrium_stays_mixed() {
+    for (name, p, m, n) in mixed_games() {
+        let d = mixed_run(&p, m, n, Params::default());
+        eprintln!("{name}: TV to the NE {d:.5}");
+        assert!(d < 0.02, "{name}: {d}");
+    }
+}
+
+/// Positive control: with no exploration (g = 0), the lying first-play values are never
+/// visited and the average strategy misses the equilibrium.
+#[test]
+fn without_exploration_the_mixed_test_fails() {
+    for (name, p, m, n) in mixed_games() {
+        let params = Params { gamma_c: 0.0, gamma_floor: 0.0, gamma_max: 0.0, ..Params::default() };
+        let d = mixed_run(&p, m, n, params);
+        eprintln!("{name} with g = 0: TV to the NE {d:.5}");
+        assert!(d >= 0.02, "{name}: {d}: the control did not fail");
+    }
+}
+
+/// A depth-2 game: the root's cells lead (with chance) to child matrix games whose values,
+/// by backward induction, make the root's game. Each child is a 6 x 2 game: rows 0 and 1 a
+/// matching-pennies core around a centre (its value), rows 2 to 5 traps worth 0 that the
+/// equilibrium never plays and exploration keeps visiting, so a sample average of the
+/// child's played cells sits below its value.
+fn depth2() -> (Game, Vec<f64>) {
+    let mut rng = Rng::new(11);
+    let (m, n) = (3usize, 3usize);
+    let mut nodes =
+        vec![GNode { m, n, cells: Vec::new(), by_type: Vec::new(), leaf: 0.5, prior: [uniform(m), uniform(n)], first: None }];
+    let mut child_values = Vec::new();
+    let children = 4;
+    for c in 0..children {
+        let centre = 0.35 + 0.4 * rng.unit();
+        let s = 0.15;
+        let mut p = vec![centre + s, centre - s, centre - s, centre + s];
+        p.extend(std::iter::repeat_n(0.0, 8));
+        let (v, _, _) = lp_value(&p, 6, 2);
+        child_values.push(v);
+        nodes.push(GNode {
+            m: 6,
+            n: 2,
+            cells: p.iter().map(|v| vec![(1.0, None, *v)]).collect(),
+            by_type: Vec::new(),
+            leaf: 0.5 + 0.1 * (c as f64 - 1.5),
+            prior: [uniform(6), uniform(2)],
+            first: None,
+        });
+    }
+    // Root cells: a chance over two children, or a finished game.
+    let mut root_matrix = Vec::new();
+    for a in 0..m {
+        for b in 0..n {
+            let c1 = 1 + (a + b) % children;
+            let c2 = 1 + (a * 2 + b + 1) % children;
+            let w = 0.3 + 0.1 * a as f64;
+            let branches = vec![(w, Some(c1), 0.0), (1.0 - w, Some(c2), 0.0)];
+            root_matrix.push(w * child_values[c1 - 1] + (1.0 - w) * child_values[c2 - 1]);
+            nodes[0].cells.push(branches);
+        }
+    }
+    (Game { nodes }, root_matrix)
+}
+
+fn depth2_error(params: Params) -> (f64, f64) {
+    let (game, root_matrix) = depth2();
+    let tree = run(&game, params, 30_000);
+    let (x, y) = root_eq(&tree);
+    let (v, _, _) = lp_value(&root_matrix, 3, 3);
+    let got = tree.root().avg_value();
+    let gap = exploitability(&root_matrix, 3, 3, &x, &y);
+    ((got - v).abs(), gap)
+}
+
+/// The depth-2 test's tolerance on the root's value error and exploitability.
+const DEPTH2_TOL: f64 = 0.002;
+
+#[test]
+fn a_depth_two_game_reads_its_backward_induction_value() {
+    let (err, gap) = depth2_error(Params::default());
+    eprintln!("depth-2: value error {err:.5}, exploitability {gap:.5}");
+    assert!(err < DEPTH2_TOL && gap < DEPTH2_TOL, "{err} {gap}");
+}
+
+/// Positive control: the sample-average backup reads the children's exploring play, not
+/// their equilibrium, and misses the root's value.
+#[test]
+fn a_sample_average_backup_fails_the_depth_two_game() {
+    let params = Params { backup: Backup::Sample, ..Params::default() };
+    let (err, gap) = depth2_error(params);
+    eprintln!("depth-2, sample backup: value error {err:.5}, exploitability {gap:.5}");
+    // It fails the depth-2 test, and by a margin (not by a last bit).
+    assert!(err.max(gap) >= 2.0 * DEPTH2_TOL, "the control did not fail: {err} {gap}");
+}
+
+/// A mirror: a symmetric game (p[j][i] = 1 - p[i][j]) is worth 0.5 and both sides play the
+/// same strategy, through two levels of shared children.
+#[test]
+fn a_mirror_game_is_worth_a_half_and_plays_alike() {
+    let mut rng = Rng::new(3);
+    let m = 5;
+    let mut p = vec![0.5; m * m];
+    for i in 0..m {
+        for j in (i + 1)..m {
+            let v = rng.unit();
+            p[i * m + j] = v;
+            p[j * m + i] = 1.0 - v;
+        }
+    }
+    let game = matrix_game(&p, m, m, [uniform(m), uniform(m)], None);
+    let tree = run(&game, Params::default(), 30_000);
+    let (x, y) = root_eq(&tree);
+    let v = tree.root().avg_value();
+    eprintln!("mirror: value {v:.5}, TV(x, y) {:.5}", tv(&x, &y));
+    assert!((v - 0.5).abs() < 0.005, "{v}");
+    assert!(tv(&x, &y) < 0.02, "{x:?} {y:?}");
+}
+
+#[test]
+fn a_seed_reads_the_same_tree_twice() {
+    let (game, _) = depth2();
+    let a = run(&game, Params { seed: 9, ..Params::default() }, 3000);
+    let b = run(&game, Params { seed: 9, ..Params::default() }, 3000);
+    let c = run(&game, Params { seed: 10, ..Params::default() }, 3000);
+    let bits = |t: &Tree<usize, ()>| -> Vec<u64> { t.root().avg_x().iter().map(|v| v.to_bits()).collect() };
+    assert_eq!(bits(&a), bits(&b));
+    assert_eq!(a.counts.sims, b.counts.sims);
+    assert_ne!(bits(&a), bits(&c), "another seed should move the bits");
+}
+
+#[test]
+#[ignore]
+fn diag_sixteen() {
+    let mut rng = Rng::new(7);
+    let mut last = None;
+    for (m, n) in [(3, 3), (4, 6), (8, 8), (12, 10), (16, 16)] {
+        for adversarial in [false, true] {
+            let p = random_matrix(&mut rng, m, n);
+            last = Some((p, m, n, adversarial));
+        }
+    }
+    let (p, m, n, _) = last.unwrap();
+    let (_, xs, ys) = lp_value(&p, m, n);
+    let prior = |s: &[f64]| -> Vec<f64> {
+        let raw: Vec<f64> = s.iter().map(|v| (1.0 - v).powi(4) + 1e-3).collect();
+        let t: f64 = raw.iter().sum();
+        raw.iter().map(|v| v / t).collect()
+    };
+    eprintln!("xs {xs:?}
+ys {ys:?}");
+    for sims in [10_000, 40_000, 160_000] {
+        let game = matrix_game(&p, m, n, [prior(&xs), prior(&ys)], None);
+        let tree = run(&game, Params::default(), sims);
+        let (x, y) = root_eq(&tree);
+        let e = tree.root();
+        let unvisited = e.cells.iter().filter(|c| c.n == 0).count();
+        eprintln!("{sims}: gap {:.5} unvisited {unvisited} width {:?} t {}", exploitability(&p, m, n, &x, &y), e.width, e.t);
+        let cur = exploitability(&p, m, n, &e.x, &e.y[0]);
+        eprintln!("   current-strategy gap {cur:.5}");
+    }
+}
+
+#[test]
+fn widening_starts_at_k0_and_grows_with_visits() {
+    let mut rng = Rng::new(5);
+    let p = random_matrix(&mut rng, 20, 20);
+    let game = matrix_game(&p, 20, 20, [uniform(20), uniform(20)], None);
+    let t = run(&game, Params { k0: 4, attempts: 1, ..Params::default() }, 16);
+    assert!(t.root().width[0] <= 4 + 5, "{:?}", t.root().width);
+    let t = run(&game, Params { k0: 4, ..Params::default() }, 400);
+    assert_eq!(t.root().width, [20, 20]);
+}
+
+
+/// The depth-2 game with its root's rows and columns swapped (the root's rows side 1's
+/// actions; the children, side 0's, unchanged).
+fn transposed(game: &Game) -> Game {
+    let mut out = game.clone();
+    let g = &game.nodes[0];
+    let (m, n) = (g.m, g.n);
+    let root = &mut out.nodes[0];
+    root.m = n;
+    root.n = m;
+    root.cells = (0..n).flat_map(|j| (0..m).map(move |i| (i, j))).map(|(i, j)| g.cells[i * n + j].clone()).collect();
+    root.prior = [g.prior[1].clone(), g.prior[0].clone()];
+    out
+}
+
+/// A flipped root (side 1's rows, `flip`) on the transposed depth-2 game reads side 1's
+/// game: its value `1 - v` of the plain read's `v`, its strategies the plain read's swapped.
+/// The control: the same game read unflipped is another game, at least 0.02 away.
+#[test]
+fn a_flipped_root_reads_the_transposed_game_turned_over() {
+    let (game, root_matrix) = depth2();
+    let (v, xs, ys) = lp_value(&root_matrix, 3, 3);
+    let plain = run(&game, Params::default(), 30_000);
+    let flipped = run_with(&transposed(&game), Params::default(), 30_000, vec![1.0], true);
+    // Side 1's own matrix: rows its actions, values 1 - side 0's.
+    let own: Vec<f64> = (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).map(|(i, j)| 1.0 - root_matrix[j * 3 + i]).collect();
+    let (vp, (x, y)) = (plain.root().avg_value(), root_eq(&plain));
+    let (vf, (xf, yf)) = (flipped.root().avg_value(), root_eq(&flipped));
+    let gap = exploitability(&own, 3, 3, &xf, &yf);
+    eprintln!("flip: plain {vp:.5}, flipped {vf:.5} (1 - v = {:.5}), gap {gap:.5}, TV {:.4} {:.4}", 1.0 - v, tv(&xf, &y), tv(&yf, &x));
+    assert!((vp - v).abs() < DEPTH2_TOL, "{vp} {v}");
+    assert!((vf - (1.0 - v)).abs() < DEPTH2_TOL, "{vf} {}", 1.0 - v);
+    assert!((flipped.nodes[ROOT as usize].value - vp).abs() < 2.0 * DEPTH2_TOL);
+    assert!(gap < DEPTH2_TOL, "{gap}");
+    assert!(tv(&xf, &y) < 0.02 && tv(&yf, &x) < 0.02, "{xf:?} {y:?} {yf:?} {x:?}");
+    assert!(tv(&xf, &ys) < 0.02 && tv(&yf, &xs) < 0.02);
+    let transposed: Vec<f64> = (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).map(|(i, j)| root_matrix[j * 3 + i]).collect();
+    let (wrong, _, _) = lp_value(&transposed, 3, 3);
+    assert!((wrong - (1.0 - v)).abs() >= 0.02, "the control cannot tell a missing flip: {wrong} {}", 1.0 - v);
+}
+
+/// `Backup::Sample`'s sample of a descent that stopped on a resolved cell of a flipped root
+/// is the cell's chance value, side 0's: `1 - v` of the cell's own value, not turned over
+/// twice (Milestone 1A's review).
+#[test]
+fn a_flipped_roots_sample_is_side_zeros() {
+    let (game, _) = depth2();
+    let tree = run_with(&transposed(&game), Params { backup: Backup::Nash, ..Params::default() }, 2_000, vec![1.0], true);
+    let e = tree.root();
+    let mut seen = 0;
+    for a in 0..e.width[0] {
+        for b in 0..e.width[1] {
+            let c = e.cell(0, a, b);
+            if c.chance == 0 || c.chance == PENDING {
+                continue;
+            }
+            let path = Path { steps: vec![Step { node: ROOT, k: 0, a: a as u32, b: b as u32, branch: NONE }], end: End::Made };
+            let got = tree.end_value(&path);
+            let side0 = tree.chance_value(c.chance);
+            assert!((got - side0).abs() < 1e-12, "{got} {side0}");
+            // The cell's own value was its chance's at its last backup (the children have
+            // moved since): side 1's, near `1 - got`. A second flip would put the sample
+            // near `c.v`, 2|c.v - 0.5| away, and `seen` counts the cells where that shows.
+            assert!((got - (1.0 - c.v)).abs() < 0.02, "{got} {}", c.v);
+            seen += usize::from((c.v - 0.5).abs() > 0.03);
+        }
+    }
+    assert!(seen >= 3, "too few cells away from a half to see a flip: {seen}");
+}
+
+/// A root of K = 3 types (a Bayesian game: the column player knows its type) reads the
+/// game `lp::solve_bayesian` solves: its value, its row strategy and each type's reply.
+#[test]
+fn a_bayesian_root_reads_the_bayesian_games_value() {
+    let mut rng = Rng::new(21);
+    let (kn, m, n) = (3usize, 4usize, 4usize);
+    let mats: Vec<Vec<f64>> = (0..kn).map(|_| random_matrix(&mut rng, m, n)).collect();
+    let w = vec![0.5, 0.3, 0.2];
+    let game = Game {
+        nodes: vec![GNode {
+            m,
+            n,
+            cells: Vec::new(),
+            by_type: mats.iter().map(|p| p.iter().map(|v| vec![(1.0, None, *v)]).collect()).collect(),
+            leaf: 0.5,
+            prior: [uniform(m), uniform(n)],
+            first: None,
+        }],
+    };
+    let tree = run_with(&game, Params::default(), 40_000, w.clone(), false);
+    let listed: Vec<(Vec<f64>, usize, usize)> = mats.iter().map(|p| (p.clone(), m, n)).collect();
+    let solved = crate::lp::solve_bayesian(&listed, &w, 1e-9).unwrap();
+    let e = tree.root();
+    let v = e.avg_value();
+    let x = e.avg_x();
+    let ys: Vec<Vec<f64>> = (0..kn).map(|k| e.avg_y(k)).collect();
+    // The Bayesian game's exploitability: the best row against the replies less the rows'
+    // value against each type's best reply.
+    let best_row = (0..m)
+        .map(|i| (0..kn).map(|k| w[k] * (0..n).map(|j| mats[k][i * n + j] * ys[k][j]).sum::<f64>()).sum::<f64>())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let best_cols: f64 = (0..kn)
+        .map(|k| w[k] * (0..n).map(|j| (0..m).map(|i| x[i] * mats[k][i * n + j]).sum::<f64>()).fold(f64::INFINITY, f64::min))
+        .sum();
+    let gap = best_row - best_cols;
+    let tv_y = (0..kn).map(|k| tv(&ys[k], &solved.ys[k])).fold(0.0, f64::max);
+    eprintln!("bayesian: value {v:.5} lp {:.5}, gap {gap:.5}, TV x {:.4}, TV y {tv_y:.4}", solved.value(), tv(&x, &solved.x));
+    assert!((v - solved.value()).abs() < 0.003, "{v} {}", solved.value());
+    assert!(gap < 0.005, "{gap}");
+    assert!(tv(&x, &solved.x) < 0.05, "{x:?} {:?}", solved.x);
+    assert!(tv_y < 0.05, "{ys:?} {:?}", solved.ys);
+    // Every type was read, each about its weight's share.
+    let share: Vec<f64> = e.types.iter().map(|t| *t as f64 / e.types.iter().sum::<u64>() as f64).collect();
+    assert!(share.iter().zip(&w).all(|(s, w)| (s - w).abs() < 0.02), "{share:?}");
+}
+
+/// The anchor is antisymmetric: the mirror's first-play values (`1 - F'`), leaf and value
+/// anchor to the mirror of the anchored values; and it moves the game's value to the leaf
+/// where nothing is clamped.
+#[test]
+fn anchoring_is_antisymmetric() {
+    let mut rng = Rng::new(17);
+    let (m, n) = (5usize, 4usize);
+    for leaf in [0.2, 0.5, 0.83] {
+        let q: Vec<f32> = (0..m * n).map(|_| (0.3 + 0.4 * rng.unit()) as f32).collect();
+        let p: Vec<f64> = q.iter().map(|v| *v as f64).collect();
+        let (v, _, _) = lp_value(&p, m, n);
+        let mut f = q.clone();
+        let shift = anchored(&mut f, leaf, v);
+        let qm: Vec<f32> = (0..n).flat_map(|j| (0..m).map(move |i| (i, j))).map(|(i, j)| 1.0 - q[i * n + j]).collect();
+        let pm: Vec<f64> = qm.iter().map(|v| *v as f64).collect();
+        let (vm, _, _) = lp_value(&pm, n, m);
+        assert!((vm - (1.0 - v)).abs() < 1e-6, "{vm} {v}");
+        let mut fm = qm.clone();
+        let shift_m = anchored(&mut fm, 1.0 - leaf, vm);
+        assert!((shift + shift_m).abs() < 1e-6);
+        for i in 0..m {
+            for j in 0..n {
+                assert!((fm[j * m + i] - (1.0 - f[i * n + j])).abs() < 1e-5, "{leaf} {i} {j}");
+            }
+        }
+        let fp: Vec<f64> = f.iter().map(|v| *v as f64).collect();
+        if f.iter().all(|v| *v > 0.0 && *v < 1.0) {
+            assert!((lp_value(&fp, m, n).0 - leaf).abs() < 1e-5);
+        }
+    }
+}
+
+/// A mirror game (the root symmetric, its cells' children in mirrored pairs whose Q-like
+/// first-play values sit away from their leaves) with anchoring on: the anchors moved the
+/// children's first-play values, and the root is still worth a half with both sides alike.
+#[test]
+fn an_anchored_mirror_game_is_worth_a_half_and_plays_alike() {
+    let mut rng = Rng::new(29);
+    let m = 4usize;
+    let cm = 3usize;
+    let mut nodes = vec![GNode {
+        m,
+        n: m,
+        cells: Vec::new(),
+        by_type: Vec::new(),
+        leaf: 0.5,
+        prior: [uniform(m), uniform(m)],
+        first: None,
+    }];
+    // A child of matrix p (finished games), leaf `leaf`, first-play values `first`.
+    let child = |p: Vec<f64>, first: Vec<f32>, leaf: f64| GNode {
+        m: cm,
+        n: cm,
+        cells: p.iter().map(|v| vec![(1.0, None, *v)]).collect(),
+        by_type: Vec::new(),
+        leaf,
+        prior: [uniform(cm), uniform(cm)],
+        first: Some(first),
+    };
+    let mirror = |p: &[f64]| -> Vec<f64> { (0..cm).flat_map(|i| (0..cm).map(move |j| (i, j))).map(|(i, j)| 1.0 - p[j * cm + i]).collect() };
+    let mirror32 = |p: &[f32]| -> Vec<f32> { (0..cm).flat_map(|i| (0..cm).map(move |j| (i, j))).map(|(i, j)| 1.0 - p[j * cm + i]).collect() };
+    // The diagonal's child: symmetric, its first-play values symmetric and biased low.
+    let mut sym = vec![0.5; cm * cm];
+    let mut sym_first = vec![0.5f32; cm * cm];
+    for i in 0..cm {
+        for j in (i + 1)..cm {
+            let v = rng.unit();
+            sym[i * cm + j] = v;
+            sym[j * cm + i] = 1.0 - v;
+            let f = (v * 0.6 + 0.1) as f32;
+            sym_first[i * cm + j] = f;
+            sym_first[j * cm + i] = 1.0 - f;
+        }
+    }
+    nodes.push(child(sym, sym_first, 0.5));
+    let mut root_cells = vec![Vec::new(); m * m];
+    for i in 0..m {
+        root_cells[i * m + i] = vec![(1.0, Some(1usize), 0.0)];
+        for j in (i + 1)..m {
+            let p: Vec<f64> = (0..cm * cm).map(|_| rng.unit()).collect();
+            // Q-like: the matrix's shape, a level 0.15 off (clamped), and a leaf off the game.
+            let first: Vec<f32> = p.iter().map(|v| (v * 0.7 + 0.25).clamp(0.0, 1.0) as f32).collect();
+            let leaf = 0.2 + 0.6 * rng.unit();
+            let a = nodes.len();
+            nodes.push(child(p.clone(), first.clone(), leaf));
+            nodes.push(child(mirror(&p), mirror32(&first), 1.0 - leaf));
+            // Cell (i, j) leads to a, cell (j, i) to its mirror (with a finished game beside).
+            let w = 0.4 + 0.2 * rng.unit();
+            let done = rng.unit();
+            root_cells[i * m + j] = vec![(w, Some(a), 0.0), (1.0 - w, None, done)];
+            root_cells[j * m + i] = vec![(w, Some(a + 1), 0.0), (1.0 - w, None, 1.0 - done)];
+        }
+    }
+    nodes[0].cells = root_cells;
+    let game = Game { nodes };
+    for anchor in [true, false] {
+        let tree = run(&game, Params { anchor, ..Params::default() }, 40_000);
+        let (x, y) = root_eq(&tree);
+        let v = tree.root().avg_value();
+        let c = &tree.counts;
+        eprintln!(
+            "anchored mirror (anchor {anchor}): value {v:.5}, TV(x, y) {:.5}, anchored {} mean |shift| {:.4}",
+            tv(&x, &y),
+            c.anchored,
+            c.anchor_abs / c.anchored.max(1) as f64
+        );
+        assert!((v - 0.5).abs() < 0.005, "{v}");
+        assert!(tv(&x, &y) < 0.02, "{x:?} {y:?}");
+        if anchor {
+            assert!(c.anchored >= 13 && c.anchor_abs / c.anchored as f64 > 0.05, "{c:?}");
+            // Every child expanded: the mirrored pairs' shifts cancel.
+            if c.anchored == 13 {
+                assert!(c.anchor_sum.abs() < 1e-4, "{c:?}");
+            }
+        } else {
+            assert_eq!(c.anchored, 0);
+        }
+    }
+}
+
+#[test]
+fn shared_children_are_one_node() {
+    let (game, _) = depth2();
+    let t = run(&game, Params::default(), 2000);
+    // The root and its four children, however many cells lead to each.
+    assert_eq!(t.nodes.len(), 5);
+    assert!(t.counts.tt_hits > 0);
+}
+
+// -----------------------------------------------------------------------------------------
+// Information sets (Milestone 3-A)
+// -----------------------------------------------------------------------------------------
+
+/// A one-sided hidden-type game: a state is (public node, type). Node `s` of type `k` has
+/// `dims[k]` actions per side and cells `[k][a * n + b]` (the turn's (a, b): the root's rows
+/// the reading side's, below it side 0's), each a list of (weight, next node or None, a
+/// finished game's value, side 0's). Below the root, type 1 lists the reading side's actions
+/// in the reverse order (its menu index i is action `n - 1 - i`): the sets must match them by
+/// key, not by index.
+struct IsNode {
+    dims: Vec<[usize; 2]>,
+    cells: Vec<Vec<Vec<(f64, Option<usize>, f64)>>>,
+    leaf: f64,
+}
+
+struct IsEnv<'a> {
+    nodes: &'a [IsNode],
+    own: usize,
+}
+
+impl IsEnv<'_> {
+    /// Menu index `i` of the reading side at node `s` of type `k`: its action.
+    fn action(&self, s: usize, k: usize, i: usize) -> usize {
+        let n = self.nodes[s].dims[k][self.own];
+        if s != 0 && k == 1 {
+            n - 1 - i
+        } else {
+            i
+        }
+    }
+}
+
+impl Env for IsEnv<'_> {
+    type State = (usize, usize);
+    /// The node and the type the menu was made for.
+    type Menu = (usize, usize);
+    type Pending = ();
+    fn key(&mut self, s: &(usize, usize)) -> u64 {
+        (s.0 * 1024 + s.1) as u64
+    }
+    fn same(&self, a: &(usize, usize), b: &(usize, usize)) -> bool {
+        a == b
+    }
+    fn leaves(&mut self, states: &[&(usize, usize)]) -> Result<Vec<f64>, Fault> {
+        Ok(states.iter().map(|s| self.nodes[s.0].leaf).collect())
+    }
+    fn expand(&mut self, states: &[&(usize, usize)]) -> Result<Vec<Option<Expansion<(usize, usize)>>>, Fault> {
+        Ok(states
+            .iter()
+            .map(|s| {
+                let [m, n] = self.nodes[s.0].dims[s.1];
+                Some(Expansion { menu: **s, n: [m, n], prior: [uniform(m), uniform(n)], first_dims: [0, 0], first: Vec::new(), value: None })
+            })
+            .collect())
+    }
+    fn turns(&mut self, asks: &[TurnAsk<'_, (usize, usize), (usize, usize)>]) -> Result<Vec<Turn<(usize, usize), ()>>, Fault> {
+        Ok(asks
+            .iter()
+            .map(|q| {
+                let s = q.state.0;
+                let k = if s == 0 { q.k } else { q.state.1 };
+                let (mut a, mut b) = (q.a, q.b);
+                if s != 0 {
+                    if self.own == 0 {
+                        a = self.action(s, k, a);
+                    } else {
+                        b = self.action(s, k, b);
+                    }
+                }
+                let n = self.nodes[s].dims[k][1];
+                Turn::Ready(Some(
+                    self.nodes[s].cells[k][a * n + b]
+                        .iter()
+                        .map(|(w, to, v)| (*w, match to { Some(t) => Next::State((*t, k)), None => Next::Done(*v) }))
+                        .collect(),
+                ))
+            })
+            .collect())
+    }
+    fn finish(&mut self, pending: Vec<()>) -> Result<Vec<Branches<(usize, usize)>>, Fault> {
+        assert!(pending.is_empty());
+        Ok(Vec::new())
+    }
+    fn public_key(&mut self, _k: usize, _mark: u64, s: &(usize, usize)) -> u64 {
+        s.0 as u64
+    }
+    fn public_same(&self, a: (&(usize, usize), usize, u64), b: (&(usize, usize), usize, u64)) -> bool {
+        a.0 .0 == b.0 .0
+    }
+    fn action_keys(&self, menu: &(usize, usize), side: usize, n: usize) -> Vec<u64> {
+        if side == self.own {
+            (0..n).map(|i| self.action(menu.0, menu.1, i) as u64).collect()
+        } else {
+            (0..n as u64).collect()
+        }
+    }
+}
+
+fn is_run(nodes: &[IsNode], params: Params, sims: usize, w: Vec<f64>, flip: bool) -> Tree<(usize, usize), (usize, usize)> {
+    let mut env = IsEnv { nodes, own: flip as usize };
+    let [m, n] = nodes[0].dims[0];
+    let exp = Expansion { menu: (0, 0), n: [m, n], prior: [uniform(m), uniform(n)], first_dims: [0, 0], first: Vec::new(), value: None };
+    let mut tree = Tree::new(params.clone(), (0usize, 0usize), u64::MAX, nodes[0].leaf, exp, w, flip);
+    for _ in 0..sims.div_ceil(params.batch.max(1)) {
+        tree.batch(&mut env).unwrap();
+    }
+    tree
+}
+
+/// A finished game worth `v` to the reading side, side 0's.
+fn done(v: f64, flip: bool) -> Vec<(f64, Option<usize>, f64)> {
+    vec![(1.0, None, if flip { 1.0 - v } else { v })]
+}
+
+/// A node below the root whose reading side picks among `pay[k]` (its value to the reading
+/// side of each of its actions, type k) and whose other side has `opp[k]` actions alike.
+fn guess_node(pay: &[Vec<f64>], opp: &[usize], flip: bool) -> IsNode {
+    let mut dims = Vec::new();
+    let mut cells = Vec::new();
+    for (k, row) in pay.iter().enumerate() {
+        let (g, o) = (row.len(), opp[k]);
+        let d = if flip { [o, g] } else { [g, o] };
+        let mut c = vec![Vec::new(); g * o];
+        for (i, v) in row.iter().enumerate() {
+            for j in 0..o {
+                let (a, b) = if flip { (j, i) } else { (i, j) };
+                c[a * d[1] + b] = done(*v, flip);
+            }
+        }
+        dims.push(d);
+        cells.push(c);
+    }
+    IsNode { dims, cells, leaf: 0.5 }
+}
+
+/// Safe or gamble: the root's reading side takes Safe (worth `SAFE` whatever the type) or
+/// Gamble, then must guess the other side's type, hidden from it (1 right, 0 wrong). The
+/// Bayesian game is worth SAFE (Gamble is worth a half); a read that sees the type at ply 2
+/// (PIMC) reads Gamble as 1. Type 1's other side has two (alike) actions at ply 2 and its
+/// reading side's menu in reverse order.
+const SAFE: f64 = 0.55;
+
+fn safe_or_gamble(flip: bool) -> Vec<IsNode> {
+    let root_cells = |_k: usize| vec![done(SAFE, flip), vec![(1.0, Some(1), 0.0)]];
+    let root = IsNode { dims: vec![[2, 1]; 2], cells: vec![root_cells(0), root_cells(1)], leaf: 0.5 };
+    let guess = guess_node(&[vec![1.0, 0.0], vec![0.0, 1.0]], &[1, 2], flip);
+    vec![root, guess]
+}
+
+fn is_params(info_set: bool) -> Params {
+    Params { info_set, ..Params::default() }
+}
+
+/// Test A: with information sets the read converges to the Bayesian game's value (Safe,
+/// 0.55) and plays Safe, on either seat; both types share the ply-2 node, the other side's
+/// two menus side by side. Test B (the positive control): the same game read without them
+/// (PIMC) peeks at the type at ply 2, reads Gamble as 1 and plays it.
+#[test]
+fn information_sets_read_safe_or_gamble_and_pimc_is_fooled() {
+    for flip in [false, true] {
+        let game = safe_or_gamble(flip);
+        let is = is_run(&game, is_params(true), 6000, vec![0.5, 0.5], flip);
+        let v = is.root().avg_value();
+        let x = is.root().avg_x();
+        let st = is.is_stats();
+        eprintln!("safe/gamble flip={flip}: IS value {v:.5} (exact {SAFE}), Safe {:.4}, sets {} members {} shared {}", x[0], st.sets, st.members, st.shared);
+        assert!(is.is_on);
+        assert!((v - SAFE).abs() < 0.01, "flip={flip}: {v}");
+        assert!(x[0] > 0.95, "flip={flip}: {x:?}");
+        assert_eq!((st.sets, st.members, st.shared, st.shared_expanded), (1, 2, 1, 1), "{st:?}");
+        // The set's posterior is the prior's half and half.
+        let post = is.sets[0].posterior();
+        assert!((post[0] - 0.5).abs() < 1e-9, "{post:?}");
+        let pimc = is_run(&game, is_params(false), 6000, vec![0.5, 0.5], flip);
+        let vp = pimc.root().avg_value();
+        let xp = pimc.root().avg_x();
+        eprintln!("safe/gamble flip={flip}: PIMC value {vp:.5}, Gamble {:.4}", xp[1]);
+        assert!(!pimc.is_on && pimc.sets.is_empty());
+        assert!((vp - SAFE).abs() > 0.30, "flip={flip}: the control was not fooled: {vp}");
+        assert!(xp[1] > 0.95, "flip={flip}: {xp:?}");
+    }
+}
+
+/// The signaling game's ply-2 payoffs to the reading side: `PAY[k][o][g]`, type k, the other
+/// side's root action o (L, R), the reading side's guess g.
+const PAY: [[[f64; 2]; 2]; 2] = [[[0.9, 0.3], [1.0, 0.4]], [[0.2, 0.7], [0.1, 0.6]]];
+
+/// A signaling game: at the root the other side (it knows its type) plays L or R; at ply 2 the
+/// reading side sees which and guesses. Type 1 always plays R; type 0 mixes (5/6 on R in
+/// equilibrium), so after R the posterior on type 0 is 5/11, not the prior's half, and the
+/// reading side guesses type 0 with probability 5/6 after R.
+fn signaling(flip: bool) -> Vec<IsNode> {
+    let root_cells = |_k: usize| vec![vec![(1.0, Some(1), 0.0)], vec![(1.0, Some(2), 0.0)]];
+    let root = IsNode { dims: vec![[1, 2]; 2], cells: vec![root_cells(0), root_cells(1)], leaf: 0.5 };
+    let after = |o: usize| guess_node(&[PAY[0][o].to_vec(), PAY[1][o].to_vec()], &[1, 1], flip);
+    vec![root, after(0), after(1)]
+}
+
+/// The signaling game's value by its normal form (`lp::solve_bayesian`): the reading side's
+/// pure strategies are a guess after L and one after R; type k's are L and R.
+fn signaling_lp() -> f64 {
+    let mats: Vec<(Vec<f64>, usize, usize)> = (0..2)
+        .map(|k| {
+            let mut p = Vec::new();
+            for gl in 0..2 {
+                for gr in 0..2 {
+                    p.push(PAY[k][0][gl]);
+                    p.push(PAY[k][1][gr]);
+                }
+            }
+            (p, 4, 2)
+        })
+        .collect();
+    crate::lp::solve_bayesian(&mats, &[0.5, 0.5], 1e-9).unwrap().value()
+}
+
+/// The posterior moves with the other side's play: using CFR current-iteration counterfactual
+/// reach, the read matches the normal form's value (0.5417) within 0.003, the reading side's
+/// equilibrium guess after R (5/6 on type 0) within 0.03, and the Bayes posterior after R
+/// (5/11 on type 0) within 0.03 on either seat. The control: PIMC reads 0.75.
+#[test]
+fn information_sets_follow_a_signaling_games_posterior() {
+    let exact = signaling_lp();
+    assert!((exact - (0.5 * 0.9 + 0.5 * (0.1 * 5.0 / 6.0 + 0.6 / 6.0))).abs() < 1e-6, "{exact}");
+    for flip in [false, true] {
+        let game = signaling(flip);
+        let mut is = is_run(&game, is_params(true), 40_000, vec![0.5, 0.5], flip);
+        let v = is.root().avg_value();
+        // The set after R: the node (2, k)'s, its reach read at the root's last strategies.
+        let after_r = is.nodes.iter().find(|n| n.state.0 == 2).map(|n| n.set).unwrap();
+        is.refresh_reach(after_r);
+        let set = &is.sets[after_r as usize];
+        let post: Vec<f64> = {
+            let p = set.posterior();
+            // In type order (the members joined in the order the descents met them).
+            let mut by_type = vec![0.0; 2];
+            for (i, m) in set.members.iter().enumerate() {
+                by_type[is.nodes[*m as usize].ty as usize] = p[i];
+            }
+            by_type
+        };
+        let g0 = set.avg_x();
+        let root = is.root();
+        let avg_reach: Vec<f64> = (0..2).map(|k| root.w[k] * root.avg_y(k)[1].max(REACH_FLOOR)).collect();
+        let bayes = avg_reach[0] / (avg_reach[0] + avg_reach[1]);
+        eprintln!(
+            "signaling flip={flip}: IS value {v:.5} (exact {exact:.5}), bayes p(type 0 | R) {bayes:.4} (5/11 = {:.4}), cur post {:.4}, guess after R {g0:?} (5/6 = {:.4})",
+            5.0 / 11.0,
+            post[0],
+            5.0 / 6.0
+        );
+        assert!((v - exact).abs() < 0.003, "flip={flip}: {v} {exact}");
+        assert!((g0[0] - 5.0 / 6.0).abs() < 0.03, "flip={flip}: guess after R {g0:?}");
+        assert!((bayes - 5.0 / 11.0).abs() < 0.03, "flip={flip}: bayes {bayes:.4}");
+        let pimc = is_run(&game, is_params(false), 40_000, vec![0.5, 0.5], flip);
+        let vp = pimc.root().avg_value();
+        eprintln!("signaling flip={flip}: PIMC value {vp:.5}");
+        assert!((vp - 0.75).abs() < 0.01 && (vp - exact).abs() > 0.15, "flip={flip}: {vp}");
+    }
+}
+
+/// The root's menus change under a read (`remap_root`: the swap oracle): a kept cell's
+/// chance hangs at its new place, so its children's reach is read from the right action, and
+/// a dropped cell's carries none. The read goes on after both.
+#[test]
+fn a_remapped_root_keeps_its_childrens_reach() {
+    let game = signaling(false);
+    let mut env = IsEnv { nodes: &game, own: 0 };
+    let [m, n] = game[0].dims[0];
+    let exp = Expansion { menu: (0, 0), n: [m, n], prior: [uniform(m), uniform(n)], first_dims: [0, 0], first: Vec::new(), value: None };
+    let mut tree = Tree::new(is_params(true), (0usize, 0usize), u64::MAX, 0.5, exp, vec![0.5, 0.5], false);
+    for _ in 0..200 {
+        tree.batch(&mut env).unwrap();
+    }
+    let set_of = |t: &Tree<(usize, usize), (usize, usize)>, s: usize| t.nodes.iter().find(|n| n.state.0 == s).map(|n| n.set).unwrap();
+    let (after_l, after_r) = (set_of(&tree, 1), set_of(&tree, 2));
+    let reach = |t: &mut Tree<(usize, usize), (usize, usize)>, sid: u32| {
+        t.refresh_reach(sid);
+        let set = &t.sets[sid as usize];
+        let mut by_type = vec![0.0; 2];
+        for (i, m) in set.members.iter().enumerate() {
+            by_type[t.nodes[*m as usize].ty as usize] = set.reach[i];
+        }
+        by_type
+    };
+    // Each type's reach of the set after column `col`: its weight times its (floored) current
+    // probability of the column (the branch's weight is 1).
+    let expect = |t: &Tree<(usize, usize), (usize, usize)>, col: usize| -> Vec<f64> {
+        (0..2).map(|k| t.root().w[k] * t.root().y[k][col].max(REACH_FLOOR)).collect()
+    };
+    assert_eq!(reach(&mut tree, after_l), expect(&tree, 0));
+    assert_eq!(reach(&mut tree, after_r), expect(&tree, 1));
+    // Swap the columns (L and R): the cells and their chances move with them, so L's set is
+    // now read from column 1. The control: column 0's probability is another number.
+    tree.remap_root(&[Some(0)], &[Some(1), Some(0)], vec![0.5; 4]);
+    for _ in 0..20 {
+        tree.batch(&mut env).unwrap();
+    }
+    assert_eq!(reach(&mut tree, after_l), expect(&tree, 1));
+    assert_eq!(reach(&mut tree, after_r), expect(&tree, 0));
+    assert_ne!(expect(&tree, 0), expect(&tree, 1));
+    // Drop L (column 1 now; R, column 0, kept): the set after L is reached by nothing.
+    tree.remap_root(&[Some(0)], &[Some(0)], vec![0.5; 2]);
+    assert_eq!(reach(&mut tree, after_l), vec![0.0, 0.0]);
+    assert_eq!(reach(&mut tree, after_r), expect(&tree, 0));
+    for _ in 0..50 {
+        tree.batch(&mut env).unwrap();
+    }
+    assert!(tree.root().avg_value().is_finite());
+}
+
+/// Milestone 3-B: a replacement the reading side chooses (two options) after a turn, then a
+/// guess of the other side's type. Read as a node of the tree, the reading side's choice is one
+/// strategy over both types (one set, both types its members) and none of its probability
+/// enters the reach: after either option the posterior is the prior's half and half, and the
+/// value a half (the choice tells nothing). The control folds each type's full-information
+/// choice into the turn's branches, as the replacement nodes did before (type k "replaces"
+/// with option k): the guess's sets then hold one type each and the read reads 1.
+#[test]
+fn a_replacement_the_reading_side_chooses_is_one_strategy_and_no_reach() {
+    for flip in [false, true] {
+        let d = |own: usize, other: usize| if flip { [other, own] } else { [own, other] };
+        // Node 1: the replacement (the reading side's two options, the other side's one).
+        let choose: Vec<Vec<(f64, Option<usize>, f64)>> = (0..2).map(|r| vec![(1.0, Some(2 + r), 0.0)]).collect();
+        let replace = IsNode { dims: vec![d(2, 1); 2], cells: vec![choose.clone(), choose], leaf: 0.5 };
+        let guess = || guess_node(&[vec![1.0, 0.0], vec![0.0, 1.0]], &[1, 1], flip);
+        let node_root = IsNode { dims: vec![[1, 1]; 2], cells: vec![vec![vec![(1.0, Some(1), 0.0)]]; 2], leaf: 0.5 };
+        let game = vec![node_root, replace, guess(), guess()];
+        let tree = is_run(&game, is_params(true), 6000, vec![0.5, 0.5], flip);
+        let v = tree.root().avg_value();
+        let set_of = |s: usize| tree.nodes.iter().find(|n| n.state.0 == s).map(|n| n.set).unwrap();
+        let rs = &tree.sets[set_of(1) as usize];
+        assert_eq!(rs.members.len(), 2, "flip={flip}: the replacement is one set over both types");
+        for after in [2, 3] {
+            let set = &tree.sets[set_of(after) as usize];
+            let post = set.posterior();
+            eprintln!("replacement flip={flip}: after option {}: members {} posterior {post:?}", after - 2, set.members.len());
+            assert_eq!(set.members.len(), 2, "flip={flip}");
+            assert!(post.iter().all(|p| (p - 0.5).abs() < 1e-9), "flip={flip}: {post:?}");
+        }
+        eprintln!("replacement flip={flip}: IS value {v:.5}, the replacement's strategy {:?}", rs.avg_x());
+        assert!((v - 0.5).abs() < 0.01, "flip={flip}: {v}");
+        // The control: each type's choice folded into the turn (type k to option k).
+        let mut folded = game.iter().map(|n| IsNode { dims: n.dims.clone(), cells: n.cells.clone(), leaf: n.leaf }).collect::<Vec<_>>();
+        folded[0].cells = (0..2).map(|k| vec![vec![(1.0, Some(2 + k), 0.0)]]).collect();
+        let control = is_run(&folded, is_params(true), 6000, vec![0.5, 0.5], flip);
+        let vc = control.root().avg_value();
+        let cs = &control.sets[control.nodes.iter().find(|n| n.state.0 == 2).map(|n| n.set).unwrap() as usize];
+        eprintln!("replacement flip={flip}: folded control value {vc:.5}, members after option 0 {}", cs.members.len());
+        assert!((vc - 1.0).abs() < 0.01 && cs.members.len() == 1, "flip={flip}: the control was not fooled: {vc}");
+    }
+}
+
+/// Milestone 3-B's unified menu: an environment whose reading-side menus are each type's own
+/// top two of three actions (type 0's 0 and 1, type 1's 2 and 1) leaves a set's later member
+/// without one of the set's actions (a refused cell, `is_unmapped`); given the set's first
+/// member's menu (`Env::expand_in`), it has every one. The control is the same read with the
+/// given menu ignored.
+#[test]
+fn a_sets_later_member_takes_its_first_members_menu() {
+    struct MenuEnv {
+        honour: bool,
+    }
+    impl Env for MenuEnv {
+        type State = (usize, usize);
+        /// The node, and the reading side's actions in menu order.
+        type Menu = (usize, Vec<usize>);
+        type Pending = ();
+        fn key(&mut self, s: &(usize, usize)) -> u64 {
+            (s.0 * 1024 + s.1) as u64
+        }
+        fn same(&self, a: &(usize, usize), b: &(usize, usize)) -> bool {
+            a == b
+        }
+        fn leaves(&mut self, states: &[&(usize, usize)]) -> Result<Vec<f64>, Fault> {
+            Ok(states.iter().map(|_| 0.5).collect())
+        }
+        fn expand(&mut self, states: &[&(usize, usize)]) -> Result<Vec<Option<Expansion<(usize, Vec<usize>)>>>, Fault> {
+            self.expand_in(states, &vec![None; states.len()])
+        }
+        fn expand_in(
+            &mut self,
+            states: &[&(usize, usize)],
+            own: &[Option<&(usize, Vec<usize>)>],
+        ) -> Result<Vec<Option<Expansion<(usize, Vec<usize>)>>>, Fault> {
+            Ok(states
+                .iter()
+                .zip(own)
+                .map(|(s, given)| {
+                    let list = match given {
+                        Some((_, l)) if self.honour => l.clone(),
+                        _ if s.0 == 0 => vec![0],
+                        _ => if s.1 == 0 { vec![0, 1] } else { vec![2, 1] },
+                    };
+                    let n = [list.len(), 1];
+                    Some(Expansion { menu: (s.0, list), n, prior: [uniform(n[0]), uniform(1)], first_dims: [0, 0], first: Vec::new(), value: None })
+                })
+                .collect())
+        }
+        fn turns(&mut self, asks: &[TurnAsk<'_, (usize, usize), (usize, Vec<usize>)>]) -> Result<Vec<Turn<(usize, usize), ()>>, Fault> {
+            Ok(asks
+                .iter()
+                .map(|q| {
+                    let (s, k) = (q.state.0, if q.state.0 == 0 { q.k } else { q.state.1 });
+                    if s == 0 {
+                        Turn::Ready(Some(vec![(1.0, Next::State((1, k)))]))
+                    } else {
+                        let action = q.menu.1[q.a];
+                        Turn::Ready(Some(vec![(1.0, Next::Done(if action == 2 * k { 1.0 } else { 0.3 }))]))
+                    }
+                })
+                .collect())
+        }
+        fn finish(&mut self, pending: Vec<()>) -> Result<Vec<Branches<(usize, usize)>>, Fault> {
+            assert!(pending.is_empty());
+            Ok(Vec::new())
+        }
+        fn public_key(&mut self, _k: usize, _mark: u64, s: &(usize, usize)) -> u64 {
+            s.0 as u64
+        }
+        fn public_same(&self, a: (&(usize, usize), usize, u64), b: (&(usize, usize), usize, u64)) -> bool {
+            a.0 .0 == b.0 .0
+        }
+        fn action_keys(&self, menu: &(usize, Vec<usize>), side: usize, n: usize) -> Vec<u64> {
+            if side == 0 {
+                menu.1.iter().take(n).map(|a| *a as u64).collect()
+            } else {
+                (0..n as u64).collect()
+            }
+        }
+    }
+    let read = |honour: bool| {
+        let mut env = MenuEnv { honour };
+        let exp = Expansion { menu: (0, vec![0]), n: [1, 1], prior: [uniform(1), uniform(1)], first_dims: [0, 0], first: Vec::new(), value: None };
+        // One descent a batch: a set's first member is expanded before its second.
+        let params = Params { batch: 1, attempts: 1, ..is_params(true) };
+        let mut tree = Tree::new(params, (0usize, 0usize), u64::MAX, 0.5, exp, vec![0.5, 0.5], false);
+        for _ in 0..400 {
+            tree.batch(&mut env).unwrap();
+        }
+        tree
+    };
+    let given = read(true);
+    let control = read(false);
+    let members = |t: &Tree<(usize, usize), (usize, Vec<usize>)>| {
+        let set = t.nodes.iter().find(|n| n.state.0 == 1).map(|n| n.set).unwrap();
+        t.sets[set as usize].members.iter().filter(|m| t.nodes[**m as usize].exp.is_some()).count()
+    };
+    eprintln!("unified menu: unmapped {} (control {}), expanded members {} / {}", given.counts.is_unmapped, control.counts.is_unmapped, members(&given), members(&control));
+    assert_eq!((members(&given), members(&control)), (2, 2));
+    assert_eq!(given.counts.is_unmapped, 0);
+    assert!(control.counts.is_unmapped >= 1, "the control lacked nothing");
+    assert_eq!(given.counts.refused_cells, 0);
+}
+
+/// Milestone 3-B's aligned root: one public cell drawn for several types. The other side
+/// picks one of six columns, each leading every type to one public node; with `is_align` 4
+/// the sets' minority types (all but each set's most visited) are visited more than twice as
+/// often as drawn one type at a time (the control, `is_align` 1), and the read still reads
+/// the game's value.
+#[test]
+fn an_aligned_root_resolves_one_cell_for_several_types() {
+    let cols = 6usize;
+    let root_cells: Vec<Vec<(f64, Option<usize>, f64)>> = (0..cols).map(|j| vec![(1.0, Some(1 + j), 0.0)]).collect();
+    let mut game = vec![IsNode { dims: vec![[1, cols]; 3], cells: vec![root_cells; 3], leaf: 0.5 }];
+    for j in 0..cols {
+        // A guess of the type, worth a little more after the later columns.
+        let bonus = 0.02 * j as f64;
+        let pay: Vec<Vec<f64>> = (0..3).map(|k| (0..3).map(|g| if g == k { 0.6 + bonus } else { 0.1 }).collect()).collect();
+        game.push(guess_node(&pay, &[1, 1, 1], false));
+    }
+    let shared = |align: usize| {
+        let tree = is_run(&game, Params { is_align: align, ..is_params(true) }, 96, vec![0.5, 0.3, 0.2], false);
+        let root = tree.root();
+        let multi = (0..cols).filter(|&j| (0..3).filter(|&k| root.cell(k, 0, j).chance > 0).count() >= 2).count();
+        let st = tree.is_stats();
+        (multi, st.shared_expanded, st.minority_visits)
+    };
+    let (on, off) = (shared(4), shared(1));
+    eprintln!("aligned root: columns two types resolved, sets two members expanded, minority visits: align 4 {on:?}, align 1 {off:?}");
+    assert!(on.0 >= off.0 && on.2 > off.2, "{on:?} {off:?}");
+    let tree = is_run(&game, is_params(true), 20_000, vec![0.5, 0.3, 0.2], false);
+    // Every type takes column 0 (the others are worth more to the reading side), which tells
+    // nothing: the reading side guesses type 0, 0.5 * 0.6 + 0.5 * 0.1.
+    let v = tree.root().avg_value();
+    eprintln!("aligned root: value {v:.5} (exact 0.35)");
+    assert!((v - 0.35).abs() < 0.015, "{v}");
+}
+
+/// With one type (an open position) the information-set read is the read without it, to the
+/// bit: no set is made.
+#[test]
+fn one_type_reads_the_same_tree_with_information_sets_on() {
+    let (game, _) = depth2();
+    for flip in [false, true] {
+        let g = if flip { transposed(&game) } else { game.clone() };
+        let off = run_with(&g, is_params(false), 5000, vec![1.0], flip);
+        let on = run_with(&g, is_params(true), 5000, vec![1.0], flip);
+        assert!(!on.is_on && on.sets.is_empty());
+        let bits = |t: &Tree<usize, ()>| -> Vec<u64> {
+            let e = t.root();
+            let mut out: Vec<u64> = e.avg_x().iter().chain(e.avg_y(0).iter()).map(|v| v.to_bits()).collect();
+            out.push(e.avg_value().to_bits());
+            out.extend(t.nodes.iter().map(|n| n.value.to_bits()));
+            out
+        };
+        assert_eq!(bits(&off), bits(&on), "flip={flip}");
+        assert_eq!((off.counts.sims, off.counts.cells_made, off.nodes.len()), (on.counts.sims, on.counts.cells_made, on.nodes.len()));
+    }
+}
+
+/// Phase C-1: a Bayesian root whose types have menus of their own (`mask_root_columns`) reads
+/// the ragged game's value: each type's strategy on its own columns only, the LP's value and
+/// replies. The cells off a type's menu hold the column player's best (0); the control, the
+/// same tree unmasked, reads them and is fooled.
+#[test]
+fn a_bayesian_root_of_per_type_menus_reads_its_ragged_game() {
+    let mut rng = Rng::new(33);
+    let (kn, m, n) = (2usize, 3usize, 4usize);
+    let avail = vec![vec![true, true, true, false], vec![false, true, true, true]];
+    let mut mats: Vec<Vec<f64>> = (0..kn).map(|_| random_matrix(&mut rng, m, n)).map(|p| p.iter().map(|v| 0.3 + 0.7 * v).collect()).collect();
+    for (k, p) in mats.iter_mut().enumerate() {
+        for i in 0..m {
+            for j in 0..n {
+                if !avail[k][j] {
+                    p[i * n + j] = 0.0;
+                }
+            }
+        }
+    }
+    let w = vec![0.6, 0.4];
+    let game = Game {
+        nodes: vec![GNode {
+            m,
+            n,
+            cells: Vec::new(),
+            by_type: mats.iter().map(|p| p.iter().map(|v| vec![(1.0, None, *v)]).collect()).collect(),
+            leaf: 0.5,
+            prior: [uniform(m), uniform(n)],
+            first: None,
+        }],
+    };
+    let read = |masked: bool| {
+        let params = Params { k0: n, ..Params::default() };
+        let mut exp = expansion(&game.nodes[0]);
+        exp.value = None;
+        let mut tree = Tree::new(params.clone(), 0usize, 0, 0.5, exp, w.clone(), false);
+        tree.table.insert(0, vec![0]);
+        if masked {
+            tree.mask_root_columns(avail.clone());
+        }
+        let mut env = GEnv { game: &game, leaves: 0 };
+        for _ in 0..40_000usize.div_ceil(params.batch) {
+            tree.batch(&mut env).unwrap();
+        }
+        tree
+    };
+    let ragged: Vec<(Vec<f64>, usize, usize)> = (0..kn)
+        .map(|k| {
+            let cols: Vec<usize> = (0..n).filter(|&j| avail[k][j]).collect();
+            let p = &mats[k];
+            ((0..m).flat_map(|i| cols.iter().map(move |&j| p[i * n + j])).collect(), m, cols.len())
+        })
+        .collect();
+    let solved = crate::lp::solve_bayesian(&ragged, &w, 1e-9).unwrap();
+    let tree = read(true);
+    let e = tree.root();
+    let ys: Vec<Vec<f64>> = (0..kn).map(|k| e.avg_y(k)).collect();
+    for k in 0..kn {
+        for j in 0..n {
+            if !avail[k][j] {
+                assert_eq!(ys[k][j], 0.0, "type {k} plays column {j} off its menu");
+            }
+        }
+    }
+    let v = e.avg_value();
+    eprintln!("ragged: value {v:.5} lp {:.5}, TV x {:.4}", solved.value(), tv(&e.avg_x(), &solved.x));
+    assert!((v - solved.value()).abs() < 0.004, "{v} {}", solved.value());
+    assert!(tv(&e.avg_x(), &solved.x) < 0.06, "{:?} {:?}", e.avg_x(), solved.x);
+    // No masked cell was ever resolved.
+    for k in 0..kn {
+        for i in 0..m {
+            for j in 0..n {
+                if !avail[k][j] {
+                    assert_eq!(e.cell(k, i, j).chance, 0);
+                }
+            }
+        }
+    }
+    // The control: unmasked, the replies take the 0 cells and the value falls below the LP's.
+    let open = read(false);
+    assert!(open.root().avg_value() < solved.value() - 0.05, "{} {}", open.root().avg_value(), solved.value());
+}
