@@ -265,8 +265,11 @@ def test_a_vocabulary_that_is_not_a_prefix_is_refused(saved, tmp_path: Path) -> 
 def test_a_vocabulary_smaller_than_the_model_is_refused(saved, tmp_path: Path) -> None:  # noqa: ANN001
     path, encoder, net = saved
     blob = torch.load(path, weights_only=False)
-    blob["vocab_sizes"] = {**blob["vocab_sizes"], "move": blob["vocab_sizes"]["move"] + 1}
+    bigger = {**blob["vocab_sizes"], "move": blob["vocab_sizes"]["move"] + 1}
+    blob["vocab_sizes"] = bigger
     blob["vocab_fingerprint"] = "0" * 16
+    if isinstance(blob.get("manifest"), dict):
+        blob["manifest"] = {**blob["manifest"], "vocab_sizes": bigger, "vocab_fingerprint": "0" * 16}
     torch.save(blob, path)
     with pytest.raises(ValueError, match="larger"):
         load_model(path, encoder)
