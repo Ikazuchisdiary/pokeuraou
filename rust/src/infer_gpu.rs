@@ -32,11 +32,20 @@ use std::sync::Arc;
 const KERNELS: &str = include_str!("infer.cu");
 
 /// Phase C-2: microseconds a request polls its completion event before the blocking wait
-/// (`POKEURAOU_INFER_SPIN_US`, read once; 0, the default: the blocking wait alone). Polling
-/// changes when the thread wakes, never what the card computed.
+/// (`POKEURAOU_INFER_SPIN_US`, read once; 0, the default: the blocking wait alone; clamped at
+/// 10 ms so a failed/stuck launch still surfaces through `synchronize`). Polling changes when
+/// the thread wakes, never what the card computed.
+const MAX_SPIN_US: u64 = 10_000;
+
 fn spin_us() -> u64 {
     static SPIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SPIN.get_or_init(|| std::env::var("POKEURAOU_INFER_SPIN_US").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0))
+    *SPIN.get_or_init(|| {
+        std::env::var("POKEURAOU_INFER_SPIN_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(MAX_SPIN_US)
+    })
 }
 
 /// Waits for `event` (recorded after a request's work): polled for `spin_us`, then the

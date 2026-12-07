@@ -1730,4 +1730,33 @@ mod structural_tests {
         let shown = a.public_view(1, &[0]);
         assert!(shown.sides[1].pokemon[0].volatiles.iter().any(|v| v.id.as_str() == "choicelock"));
     }
+
+    /// Phase C-2: `share_from` re-shares unchanged Pokemon and lists from the parent after a
+    /// detached turn resolution while preserving equality, hashes, JSON, and CoW isolation.
+    #[test]
+    fn share_from_reuses_unchanged_parts_and_keeps_cow_isolation() {
+        let parent = sample();
+        let mut child = parent.detached();
+        mon_mut(&mut child, 0, 0).hp -= 10;
+        let snapshot = child.detached();
+        assert!(!Rc::ptr_eq(&child.sides[0].pokemon[1], &parent.sides[0].pokemon[1]));
+        assert!(!Rc::ptr_eq(&child.sides[1].pokemon.0, &parent.sides[1].pokemon.0));
+
+        child.share_from(&parent);
+
+        assert!(child == snapshot);
+        assert_eq!(child.structural_hash(), snapshot.structural_hash());
+        let open = [false; 3];
+        assert_eq!(child.public_hash(1, &open), snapshot.public_hash(1, &open));
+        assert_eq!(child.to_json(), snapshot.to_json());
+        // Unchanged side/Pokemon are re-shared; mutated Pokemon stays separate.
+        assert!(!Rc::ptr_eq(&child.sides[0].pokemon[0], &parent.sides[0].pokemon[0]));
+        assert!(Rc::ptr_eq(&child.sides[0].pokemon[1], &parent.sides[0].pokemon[1]));
+        assert!(Rc::ptr_eq(&child.sides[1].pokemon.0, &parent.sides[1].pokemon.0));
+        // CoW safety: mutating a shared Pokemon in `child` must not alter `parent`.
+        let parent_hp = parent.sides[0].pokemon[1].hp;
+        mon_mut(&mut child, 0, 1).hp -= 5;
+        assert_eq!(parent.sides[0].pokemon[1].hp, parent_hp);
+        assert_eq!(child.sides[0].pokemon[1].hp, parent_hp - 5);
+    }
 }

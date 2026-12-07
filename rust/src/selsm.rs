@@ -229,7 +229,7 @@ impl Stage2Plan {
         if can_deepen && (level <= widened || !can_widen) {
             Some((level + 1, width))
         } else if can_widen {
-            Some((level, (width + self.rect_step).min(max_rect)))
+            Some((level, width.saturating_add(self.rect_step).min(max_rect)))
         } else {
             None
         }
@@ -435,7 +435,13 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
         // on the shifted game's answer (its new cells read), then, once it holds no cell below
         // the level, the core read deeper and the rectangle widened in turn.
         let (deep, _) = shifted(&matrices, &read);
-        let eq = solve_sheets(&deep, n, &w).map_err(fault)?;
+        let eq = match solve_sheets(&deep, n, &w) {
+            Ok(eq) => eq,
+            Err(why) => {
+                stage2_error = Some(why);
+                break 'rounds;
+            }
+        };
         loop {
             (rows, cols) = rectangle(&deep, n, &w, &eq, width);
             let fresh = read_order(&rows, &cols).iter().any(|&(k, i, j)| level_of.get(&(k, i * n + j)).is_none_or(|l| *l < level));

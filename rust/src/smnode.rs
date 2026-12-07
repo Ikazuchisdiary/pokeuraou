@@ -145,9 +145,9 @@ impl Default for Params {
             backup: Backup::Nash,
             decided: 1e-6,
             max_depth: 64,
-            // Phase C-2: a backstop (about 10.7 KB a node measured on Reg M-D, ~21 GB); a wall
-            // read's own cap scales with its budget (`engine_deepen.sm_max_nodes`).
-            max_nodes: 2_000_000,
+            // Keep the conservative 400k default (~4.3 GB) for counted-clock / parallel matches;
+            // wall-clock reads scale up to 2M explicitly (`engine_deepen.sm_max_nodes`).
+            max_nodes: 400_000,
             anchor: true,
             info_set: false,
             is_align: 4,

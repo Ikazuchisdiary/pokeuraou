@@ -479,6 +479,9 @@ def test_a_wall_read_caps_its_tree_by_its_budget(monkeypatch: pytest.MonkeyPatch
     sends none (the port's own cap)."""
     from pokeuraou import beliefnode, encode
 
+    assert engine_deepen.sm_max_nodes(0.0) == engine_deepen.SM_MIN_NODES
+    assert engine_deepen.sm_max_nodes(-5.0) == engine_deepen.SM_MIN_NODES
+    assert engine_deepen.sm_max_nodes(float("nan")) == engine_deepen.SM_MIN_NODES
     assert engine_deepen.sm_max_nodes(4.0) == engine_deepen.SM_MIN_NODES
     assert engine_deepen.sm_max_nodes(30.0) == 30 * engine_deepen.SM_NODES_PER_SECOND
     assert engine_deepen.sm_max_nodes(1e9) == engine_deepen.SM_MAX_NODES

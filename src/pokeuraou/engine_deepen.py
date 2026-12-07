@@ -167,9 +167,10 @@ SM_PRIOR = "q"
 SM_INFO_SET = False
 #: Phase C-2: an M-SM read on the wall clock caps its tree at its budget's seconds times
 #: `SM_NODES_PER_SECOND` nodes, within [`SM_MIN_NODES`, `SM_MAX_NODES`] (`sm_max_nodes`); a read
-#: on counted work keeps the port's own cap (`SM_MAX_NODES`). Measured on Reg M-D (md2 VPQ, 4
-#: threads): about 11,000 nodes a second and 10.7 KB a node, so `SM_MAX_NODES` is ~21 GB and a
-#: 4 s read's floor ~4.3 GB. An explicit ``maxNodes`` in ``sm`` wins.
+#: on counted work keeps the port's conservative default (`SM_MIN_NODES`, 400k, ~4.3 GB) so
+#: 14-parallel matches stay well within RAM. Measured on Reg M-D (md2 VPQ, 4 threads): up to
+#: ~11,000 nodes/s and 10.7 KB/node; 30,000/s gives ~2.7x headroom for fast positions / faster
+#: hardware. An explicit ``maxNodes`` in ``sm`` wins.
 SM_NODES_PER_SECOND = 30_000
 SM_MIN_NODES = 400_000
 SM_MAX_NODES = 2_000_000
@@ -177,7 +178,9 @@ SM_MAX_NODES = 2_000_000
 
 def sm_max_nodes(seconds: float) -> int:
     """The node cap of an M-SM read of ``seconds`` on the wall clock (`SM_NODES_PER_SECOND`)."""
-    if not math.isfinite(seconds) or seconds <= 0:
+    if math.isnan(seconds) or seconds <= 0:
+        return SM_MIN_NODES
+    if not math.isfinite(seconds):
         return SM_MAX_NODES
     return int(min(SM_MAX_NODES, max(SM_MIN_NODES, math.ceil(seconds * SM_NODES_PER_SECOND))))
 
