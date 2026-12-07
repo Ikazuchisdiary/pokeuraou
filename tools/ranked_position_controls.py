@@ -48,7 +48,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(ROOT / "tools"))
 
 from pokeuraou import openmp  # noqa: E402
 
@@ -59,6 +58,12 @@ import numpy as np  # noqa: E402
 from pokeuraou import analysis, humanplay, shipped  # noqa: E402
 from pokeuraou import rankedposition as rp  # noqa: E402
 from pokeuraou.actions import MoveAction, SwitchAction, side_actions  # noqa: E402
+from pokeuraou.agent_config import (  # noqa: E402
+    AgentConfig,
+    build_served_arms,
+    install_menus,
+    oracle_width_for,
+)
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.hidden import identity, seen_slots  # noqa: E402
 from pokeuraou.hpdisplay import displayed_colour, displayed_percent, uses_floor_display  # noqa: E402
@@ -322,20 +327,17 @@ def default_pool_file(args) -> Path:  # noqa: ANN001
 
 
 def load_analyzer(args):  # noqa: ANN001, ANN201
-    import ranked_entry
-
     reg = load_pool(default_pool_file(args)).reg
     register_mega_stones(reg)
-    own = shipped.for_regulation(reg.meta.format_id)
-    values = [args.data / shipped.data_relative(m) for m in own["value"]]
-    q_path = args.data / shipped.data_relative(own["q"])
+    # The shipped leaf and Q under --data; no VPQ arm (the read does not ask one).
+    config = AgentConfig.resolve(reg, data_root=args.data, use_vpq=False,
+                                 oracle_width=oracle_width_for("sall"))
     say = lambda t: print(t, file=sys.stderr)  # noqa: E731
     # IKA-460: the leaf is the Rust inference server's (it needs a CUDA card).
-    address = humanplay.inference_address_or_start(None, reg, values, q_path, say)
-    evaluate, encoder = humanplay.served_leaf(reg, address, values)
-    ph = ranked_entry._play_human()
-    fill, _files = ph.install_menus(None, q_path, encoder, address, say)
-    settings = analysis.Settings(width=analysis.DEFAULT_WIDTH, oracle=ph._oracle_width("sall"),
+    served = build_served_arms(reg, config, say)
+    evaluate = served.evaluate
+    fill, _files = install_menus(None, config.q_path, served.encoder, served.address, say)
+    settings = analysis.Settings(width=analysis.DEFAULT_WIDTH, oracle=config.oracle_width,
                                  levels=humanplay.PLAY_MAX_LEVELS or analysis.MAX_LEVELS, rank_fill=fill)
     return reg, analysis.Analyzer(reg, evaluate, "value-mc7x2", settings=settings)
 

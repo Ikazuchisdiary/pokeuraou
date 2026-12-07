@@ -22,7 +22,7 @@ pool and the models (a worktree has none).
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import os
 import sys
 import threading
 import time
@@ -39,6 +39,14 @@ openmp.quiet_wait()  # before anything loads torch (IKA-360)
 import numpy as np  # noqa: E402
 
 from pokeuraou import analysis, humanplay, selection_deep, shipped  # noqa: E402
+from pokeuraou.agent_config import (  # noqa: E402
+    NO_Q_FILL,
+    AgentConfig,
+    add_model_args,
+    build_served_arms,
+    install_agent_menus,
+    oracle_width_for,
+)
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.names import localiser  # noqa: E402
 from pokeuraou.rankedentry import FieldPrior, load_learned_ids  # noqa: E402
@@ -46,19 +54,6 @@ from pokeuraou.rankedweb import RankedApp, RankedServer  # noqa: E402
 from pokeuraou.regulation import load_regulation  # noqa: E402
 
 FORMAT_ID = shipped.default_regulation()
-
-
-def _play_human() -> object:
-    """`tools/play_human.py` as a module: its leaf and menu set-up is the one used here."""
-    name = "pokeuraou_tool_play_human"
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / "play_human.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def stub_leaf(positions):  # noqa: ANN001, ANN201
@@ -90,42 +85,35 @@ def stub_solver(reg):  # noqa: ANN001, ANN201
 
 
 def real_solver(reg, args):  # noqa: ANN001, ANN201
-    """The leaf, the menus and the reading a person's game reads its selection with."""
-    ph = _play_human()
-    reg_shipped = shipped.for_regulation(reg.meta.format_id)
-    values = args.value or [args.data_dir_root / shipped.data_relative(p)
-                            for p in reg_shipped["value"]]
-    q_path = args.q_model or (args.data_dir_root / shipped.data_relative(reg_shipped["q"]))
-    vpq_models = getattr(args, "vpq_model", None)
-    if vpq_models is None and reg_shipped.get("vpq"):
-        cand_vpq = [args.data_dir_root / shipped.data_relative(p) for p in reg_shipped["vpq"]]
-        if all(p.exists() for p in cand_vpq):
-            vpq_models = cand_vpq
+    """The leaf, the menus and the reading a person's game reads its selection with
+    (`pokeuraou.agent_config`, as `tools/play_human.py` sets them up)."""
+    config = AgentConfig.resolve(
+        reg, value=args.value, q_model=args.q_model, vpq_model=getattr(args, "vpq_model", None),
+        data_root=args.data_dir_root, oracle_width=oracle_width_for("sall"))
+    q_path, vpq_models = config.q_path, config.vpq
 
     def say(text: str) -> None:
         print(text, file=sys.stderr)
 
     # IKA-460: the leaf is the Rust inference server's (it needs a CUDA card).
-    address = humanplay.inference_address_or_start(None, reg, values, q_path, say, vpq_path=vpq_models)
-    evaluate, encoder = humanplay.served_leaf(reg, address, values, vpq_path=vpq_models)
-    name = ph.leaf_name(list(values))
-    fill, q_files = ph.install_menus(None, q_path, encoder, address, say)
-    ph.install_deepening_q(q_path, encoder, address, say)
+    served = build_served_arms(reg, config, say)
+    address, evaluate, name = served.address, served.evaluate, served.name
+    fill, q_files = install_agent_menus(config, served, say)
     threads = args.threads or humanplay.default_threads()
     humanplay.use_threads(threads)
     settings = analysis.Settings(
-        width=analysis.DEFAULT_WIDTH, oracle=ph._oracle_width("sall"),
+        width=analysis.DEFAULT_WIDTH, oracle=config.oracle_width,
         levels=humanplay.PLAY_MAX_LEVELS or analysis.MAX_LEVELS, rank_fill=fill)
     analyzer = analysis.Analyzer(reg, evaluate, name, loc=args.loc, settings=settings)
     reader = make_reader(analyzer, analysis.Limits())
     reading, seconds = humanplay.PLAY_SELECTION_READING, humanplay.PLAY_SELECTION_SECONDS
     selection_deep.parse_reading(reading)
-    readers = args.selection_workers or (__import__("os").cpu_count() or 2)
+    readers = args.selection_workers or (os.cpu_count() or 2)
     if readers > 1:
         selection_deep.use_reader(selection_deep.LazyPoolReader(
             reg, readers,
             humanplay.worker_spec(address=address,
-                                  q_path=q_path if fill != ph.NO_Q_FILL else None,
+                                  q_path=q_path if fill != NO_Q_FILL else None,
                                   vp_address=address if vpq_models is not None else None),
             rank_fill=fill))
     say(f"leaf {name} / menus {fill} {q_files} / selection read {reading} for {seconds:g} s "
@@ -174,9 +162,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--port", type=int, default=8338)
     ap.add_argument("--open-browser", action="store_true")
     ap.add_argument("--stub", action="store_true", help="a stand-in leaf, no model, no reading")
-    ap.add_argument("--value", type=Path, nargs="+", default=None)
-    ap.add_argument("--q-model", type=Path, default=None)
-    ap.add_argument("--vpq-model", type=Path, nargs="+", default=None)
+    add_model_args(ap)
     ap.add_argument("--selection-workers", type=int, default=None)
     ap.add_argument("--cts-sheets", type=int, default=0,
                     help="Phase C-1: read the selection over this many weighted opposing sheets "

@@ -81,9 +81,14 @@ from pokeuraou import openmp  # noqa: E402
 
 openmp.quiet_wait()  # before anything loads torch (IKA-360); the processes it starts inherit it
 
-from play_human import Q_FILL, SHIPPED_DEFAULT, leaf_name, memory_watch  # noqa: E402
-
 from pokeuraou import analysis, humanplay, qrank, shipped, timematch  # noqa: E402
+from pokeuraou.agent_config import (  # noqa: E402
+    Q_FILL,
+    SHIPPED_DEFAULT,
+    add_model_args,
+    leaf_name,
+    memory_watch,
+)
 from pokeuraou.hidden import DEFAULT_BENCH_DROP, parse_bench_drop  # noqa: E402
 from pokeuraou.selfplay import MAX_TURNS  # noqa: E402
 from pokeuraou.sprt import AIVAT_BURN_IN, NormalSprt, Sprt, aivat_state, aivat_statistics  # noqa: E402
@@ -114,8 +119,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="each process's logical cores, ';' between processes (e.g. 0-7;8-15), "
                     "or none. Default: the machine split evenly when --parallel > 1, else none")
     ap.add_argument("--pool", default="regmc-matchupweb")
-    ap.add_argument("--value", type=Path, nargs="+", default=None,
-                    help=f"the leaf. Default: {SHIPPED_DEFAULT}")
+    add_model_args(
+        ap, value_help=f"the leaf. Default: {SHIPPED_DEFAULT}",
+        vpq_help="Milestone 2A-1: VPQ files (`vpq.save_vpq`), served as arm 'vpq' beside the "
+        "Q and read by a condition with sm_prior=vp (M-SM's expansion by its policy "
+        "logits; several: the members' value logits and policy logits both averaged). "
+        "With --served it is the tested condition's server's arm 'vpq'; with "
+        "--inference that server must hold it as arm 'vpq'")
     ap.add_argument("--other-value", type=Path, nargs="+", default=None,
                     help="IKA-398: the second condition's own leaf (the first --arm reads --value, "
                     "the second this). Served only, and threads=1 in both conditions. With "
@@ -127,13 +137,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--q-inference", default=None, metavar="HOST:PORT",
                     help="a running server holding the Q (--q-model) as arm 'q', asked for the "
                     "menus of both conditions; default: the --inference server")
-    ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {SHIPPED_DEFAULT}")
-    ap.add_argument("--vpq-model", type=Path, nargs="+", default=None,
-                    help="Milestone 2A-1: VPQ files (`vpq.save_vpq`), served as arm 'vpq' beside the "
-                    "Q and read by a condition with sm_prior=vp (M-SM's expansion by its policy "
-                    "logits; several: the members' value logits and policy logits both averaged). "
-                    "With --served it is the tested condition's server's arm 'vpq'; with "
-                    "--inference that server must hold it as arm 'vpq'")
     ap.add_argument("--other-vpq-model", type=Path, nargs="+", default=None,
                     help="The second condition's own VPQ files (`vpq.save_vpq`), for VPQ-vs-VPQ "
                     "matches. With --served it is the other condition's server's arm 'vpq' "

@@ -48,14 +48,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import math
 import os
-import re
 import sys
-import threading
 import time
 import webbrowser
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -66,95 +62,26 @@ from pokeuraou import openmp  # noqa: E402
 
 openmp.quiet_wait()  # before anything loads torch (IKA-360)
 
-from pokeuraou import analysis, humanplay, liveview, qrank, shipped  # noqa: E402
+from pokeuraou import analysis, humanplay, liveview, qrank  # noqa: E402
+from pokeuraou.agent_config import (  # noqa: E402
+    NO_Q_FILL,
+    Q_FILL,
+    SHIPPED_DEFAULT,
+    AgentConfig,
+    add_model_args,
+    build_served_arms,
+    install_deepening_q,
+    install_menus,
+    memory_watch,
+    oracle_width_for,
+)
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.deepen import MAX_LEVELS  # noqa: E402
 from pokeuraou.hidden import DEFAULT_BENCH_DROP, parse_bench_drop  # noqa: E402
 from pokeuraou.names import localiser  # noqa: E402
 from pokeuraou.pool import draw_pair, load_pool  # noqa: E402
-from pokeuraou.regulation import repo_root  # noqa: E402
-from pokeuraou.search import DEFAULT_RANK_FILL, SHIPPED_RANK_FILL, parse_rank_fill  # noqa: E402
 from pokeuraou.selfplay import MAX_TURNS  # noqa: E402
 from pokeuraou.teams import load_roster  # noqa: E402
-
-#: The leaf, the Q and the VPQ a game reads when no flag names them: the pool's regulation's
-#: in `configs/shipped.json` (`shipped.for_regulation`). Without the Q the menus fall back,
-#: with a note -- here, not in generation or on the board, which stop (IKA-338).
-SHIPPED_DEFAULT = "the pool's regulation's shipped one (configs/shipped.json)"
-#: The fill the user chose on 9/26 for boards and human play (IKA-274 stage 2), and M-C
-#: generation's since IKA-338.
-Q_FILL = SHIPPED_RANK_FILL
-#: What a person's game ranks by when it has no Q to read -- no file, no leaf's encoder
-#: (hp-share), or a Q of another vocabulary than the leaf's -- with a note (IKA-330;
-#: kept by the user's decision of 9/28, IKA-341). Named here: no library default.
-NO_Q_FILL = DEFAULT_RANK_FILL
-
-
-def install_menus(
-    named: str | None, q_path: Path, encoder, address: str | None,  # noqa: ANN001
-    say: Callable[[str], None],
-) -> tuple[str, list[str]]:
-    """The fill a person's opponent (or a reading) ranks its menus by, and the Q files it
-    installed (`qrank.install`).
-
-    A named fill is played or the tool stops (a q fill with no leaf or no Q). Unnamed,
-    `Q_FILL` by the Q at ``q_path`` when there is one this leaf's encoder reads, else
-    `NO_Q_FILL` with a note -- as for a missing leaf -- where generation and the board stop
-    (IKA-338). A Q of another vocabulary (`qrank.QVocabularyError`, e.g. a pool on another
-    regulation than the Q's) is one it cannot read: a note, not a stop (IKA-341).
-    """
-    fill = named
-    if fill is None:
-        fill = Q_FILL if q_path.exists() and encoder is not None else NO_Q_FILL
-        if fill != Q_FILL:
-            why = "no leaf to read its encoding" if encoder is None else f"no Q at {q_path}"
-            say(f"note: menus ranked by {fill}, not {Q_FILL} ({why}; --q-model names one)")
-    parse_rank_fill(fill)
-    if not qrank.is_q(fill):
-        return fill, []
-    if encoder is None:
-        raise SystemExit(f"{fill} needs a leaf's encoder (not --hp-share)")
-    if not q_path.exists():
-        raise SystemExit(f"{fill} needs a Q: no file at {q_path}")
-    try:
-        # A person's game and a reading read the server's Q arm (`address`); only a tool with no
-        # server (a test, a research read of the Q alone) loads it here.
-        model = (humanplay.served_q(address, q_path, encoder) if address
-                 else qrank.LocalQ(q_path, encoder, device="cpu"))
-    except qrank.QVocabularyError as problem:
-        if named is not None:
-            raise
-        say(f"note: menus ranked by {NO_Q_FILL}, not {Q_FILL} ({problem}; --q-model names one)")
-        return NO_Q_FILL, []
-    qrank.install(model)
-    return fill, model.describe()
-
-
-def install_deepening_q(
-    q_path: Path, encoder, address: str | None, say: Callable[[str], None],  # noqa: ANN001
-) -> None:
-    """The Q the deepening ranks its children's menus by (IKA-464: the port's deepening, the
-    only one, reads the Q on the inference server, `engine_deepen._q_server`). The menus' Q when
-    `install_menus` installed the server's; else the server's Q arm at ``q_path``, installed
-    for the children alone (a ``refs2`` root reads no Q, so its menus do not change). Stops
-    where there is none: a move would stop at its first deepening."""
-    installed = qrank._INSTALLED.get("")  # noqa: SLF001
-    if type(installed) is qrank.RemoteQ:
-        return
-    if address is None or encoder is None or not q_path.exists():
-        raise SystemExit(
-            f"the deepening ranks its children's menus by the Q on the inference server, and "
-            f"there is none at {q_path} (--q-model names one; --width-only plays without "
-            "deepening)"
-        )
-    qrank.install(humanplay.served_q(address, q_path, encoder))
-    say(f"note: the deepening's children are ranked by the Q {q_path.name}")
-
-
-def leaf_name(files: list[Path]) -> str:
-    """A model stem, `-sN` dropped, `xN` for an ensemble (`pool_match.leaf_name`)."""
-    stem = re.sub(r"-s\d+$", "", Path(files[0]).stem)
-    return stem if len(files) == 1 else f"{stem}x{len(files)}"
 
 
 def _team(pool, key: str):  # noqa: ANN001, ANN202
@@ -164,19 +91,6 @@ def _team(pool, key: str):  # noqa: ANN001, ANN202
         if team.id == key:
             return team
     raise SystemExit(f"no team {key!r} in {pool.id}")
-
-
-def _oracle_width(spec: str | None) -> int | None:
-    """``--oracle``: s<W> or sall as a width (`deepen.ALL_ACTIONS` for every action)."""
-    from pokeuraou.deepen import ALL_ACTIONS
-
-    if spec is None or spec == "none":
-        return None
-    if spec == "sall":
-        return ALL_ACTIONS
-    if spec.startswith("s") and spec[1:].isdigit() and int(spec[1:]) > 0:
-        return int(spec[1:])
-    raise SystemExit(f"--oracle is s<W>, sall or none, not {spec!r}")
 
 
 def _person(spec: str, reg, loc, seed: int, server=None):  # noqa: ANN001, ANN202
@@ -234,83 +148,6 @@ def resolve_cores(threads: int | None, cores: int | None, clock: str) -> tuple[i
     if cores is None:
         cores = threads if clock == "wall" else 1
     return threads, cores
-
-
-def memory_watch(
-    limits: analysis.Limits, halt: threading.Event, say: Callable[[str], None],
-    emit: Callable[[str, dict], None] | None = None, *, start: bool = True,
-    **readers: Callable,
-) -> analysis.MemoryWatch:
-    """IKA-337's memory watch over a person's game (IKA-343, IKA-355): twice a second it
-    reads this process with its workers, the host's free memory and the card, and reads
-    them by `analysis.Reading.brake`:
-
-    * this process past ``rss_gb``, the card past ``gpu_gb``, the host under
-      ``hard_free_gb``, or under ``free_gb`` because this move's deepening grew this
-      process: it sets ``halt``, which makes the move in hand stop deepening at its next
-      step and play the answer it has (`humanplay.Halt`);
-    * the host under ``free_gb`` because other work took the memory: it reads on and says so.
-      Before IKA-355 this stopped every move too, and on a busy machine the agent played at
-      0.08-0.19 of its budget (IKA-343 §1.2).
-
-    A `humanplay.MemoryBrake` ``halt`` tells it when each move starts deepening: the
-    growth is measured from there, and the brake is lifted and read again. Within a move the
-    brake is lifted only once every limit is back under 90% (``limits.warn``).
-
-    Each change of state (``stop``, ``low``, ``ok``) is said once on the terminal and, with
-    ``emit``, sent to the page as a ``memory`` event. ``readers`` replace the watch's
-    readings (``read_host``, ``read_rss``, ``read_gpu``: the tests'); ``start=False``
-    leaves the thread off (the tests call ``look``)."""
-    state = {"base": math.nan, "shown": ""}
-
-    def show(kind: str, why: str) -> None:
-        if kind == state["shown"]:
-            return
-        state["shown"] = kind
-        if kind == "stop":
-            say(f"note: memory near its limit, the agent stops deepening: {why}")
-        elif kind == "low":
-            say(f"note: host memory is low from other work; the agent reads on (it stops "
-                f"under {limits.hard_free_gb:g} GB free): {why}")
-        else:
-            say("note: memory back under its limits")
-        if emit is not None:
-            emit("memory", {"state": kind or "ok", "why": why,
-                            "freeGb": limits.free_gb, "hardFreeGb": limits.hard_free_gb})
-
-    def judge(reading: analysis.Reading) -> str:
-        kind, why = reading.brake(limits, state["base"])
-        if kind == "low" and not halt.is_set():
-            show("low", why)
-        return why if kind == "stop" else ""
-
-    def stop(reason: str, why: str) -> None:  # noqa: ARG001
-        if not halt.is_set():
-            halt.why = why  # type: ignore[attr-defined]
-        halt.set()
-        show("stop", why)
-
-    def tick(reading: analysis.Reading) -> None:
-        kind, _why = reading.brake(limits, state["base"], limits.warn)
-        if kind:
-            return
-        halt.clear()
-        show("", "")
-
-    watch = analysis.MemoryWatch(limits, stop, tick=tick, judge=judge, **readers)
-    rss = watch.read_rss()
-    state["base"] = math.nan if rss is None else rss
-
-    def begin() -> None:
-        with watch.lock:
-            got = watch.read_rss()
-            state["base"] = math.nan if got is None else got
-            halt.clear()
-            watch.look()
-
-    if isinstance(halt, humanplay.MemoryBrake):
-        halt.on_begin = begin
-    return watch.start() if start else watch
 
 
 def save_human_match(payload: dict, reg: object, loc: object, target: Path, index: int,  # noqa: ANN001
@@ -382,18 +219,16 @@ def main(argv: list[str] | None = None) -> None:
                     "points it wrote")
     ap.add_argument("--ponder-seconds", type=float, default=humanplay.PLAY_PONDER_SECONDS,
                     help="with --ponder on: the longest a move reads, from its start")
-    ap.add_argument("--value", type=Path, nargs="+", default=None,
-                    help=f"the agent's leaf (one model or an ensemble). Default: {SHIPPED_DEFAULT}")
+    add_model_args(
+        ap, value_help=f"the agent's leaf (one model or an ensemble). Default: {SHIPPED_DEFAULT}",
+        vpq_help="Phase S3: VPQ file(s) (`vpq.save_vpq`), served as arm 'vpq' and read by "
+        "a `stage=sm` --selection-reading (its cells read by M-SM). With --inference "
+        "that server must hold it as arm 'vpq'. Default: regulation's shipped VPQ "
+        "when present, else none")
     ap.add_argument("--hp-share", action="store_true", help="no leaf: the hp-share proxy")
     ap.add_argument("--rank-fill", default=None,
                     help=f"how the agent's menus are ranked. Default: {Q_FILL} when a Q is there, "
                     f"else {NO_Q_FILL} with a note")
-    ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {SHIPPED_DEFAULT}")
-    ap.add_argument("--vpq-model", type=Path, nargs="+", default=None,
-                    help="Phase S3: VPQ file(s) (`vpq.save_vpq`), served as arm 'vpq' and read by "
-                    "a `stage=sm` --selection-reading (its cells read by M-SM). With --inference "
-                    "that server must hold it as arm 'vpq'. Default: regulation's shipped VPQ "
-                    "when present, else none")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
     ap.add_argument("--person", default="terminal")
     ap.add_argument("--seed", type=int, default=0)
@@ -458,32 +293,19 @@ def main(argv: list[str] | None = None) -> None:
     if args.hp_share:
         raise SystemExit("--hp-share is stopped: the hp-share leaf returns as an arm of the Rust "
                          "inference server in IKA-460 step 4")
-    reg_shipped = shipped.for_regulation(reg.meta.format_id)
-    values = args.value
-    if values is None:
-        default_vals = reg_shipped["value"]
-        found = [repo_root() / p for p in default_vals]
-        if not all(p.exists() for p in found):
-            raise SystemExit(f"no {default_vals[0]} here: --value names the agent's leaf")
-        values = found
-    vpq_models = args.vpq_model
-    if vpq_models is None and reg_shipped.get("vpq"):
-        cand_vpq = [repo_root() / p for p in reg_shipped["vpq"]]
-        if all(p.exists() for p in cand_vpq):
-            vpq_models = cand_vpq
-            args.vpq_model = cand_vpq
-    q_default = repo_root() / reg_shipped["q"]
-    address = humanplay.inference_address_or_start(
-        args.inference, reg, values, args.q_model or q_default, say,
-        vpq_path=vpq_models)
+    config = AgentConfig.resolve(
+        reg, value=args.value, q_model=args.q_model, vpq_model=args.vpq_model,
+        width_only=args.width_only, oracle_width=oracle_width_for(args.oracle),
+        rank_fill=args.rank_fill)
+    args.vpq_model = config.vpq  # the shipped VPQ, when left off and there
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
-    evaluate, encoder = humanplay.served_leaf(reg, address, values, vpq_path=vpq_models)
-    name = leaf_name(values)
+    served = build_served_arms(reg, config, say, inference=args.inference)
+    address, evaluate, encoder, name = served.address, served.evaluate, served.encoder, served.name
     say(f"leaf on the inference server {address}")
 
     # The menus.
-    q_path = args.q_model or q_default
-    fill, q_files = install_menus(args.rank_fill, q_path, encoder, address, say)
+    q_path = config.q_path
+    fill, q_files = install_menus(config.rank_fill, q_path, encoder, address, say)
 
     threads, cores = resolve_cores(args.threads, args.cores, args.clock)
     humanplay.use_threads(threads)
@@ -510,7 +332,7 @@ def main(argv: list[str] | None = None) -> None:
         reg=reg, evaluate=evaluate, name=name, seconds=args.seconds, cores=cores,
         clock=args.clock, rank_fill=fill, bench_drop=args.bench_drop,
         width_only=args.width_only, max_levels=args.max_levels or None,
-        oracle=_oracle_width(args.oracle), halt=halt,
+        oracle=config.oracle_width, halt=halt,
         ponder=args.ponder == "on", ponder_seconds=args.ponder_seconds,
         selection_reading=selection_reading, selection_seconds=selection_seconds,
     )

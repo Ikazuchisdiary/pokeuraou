@@ -6,7 +6,9 @@ builds both from generation's flags and compares them by value. A tool that leav
 its Q unnamed must resolve it as generation does (`resolution_drift`), and the time match must
 build the agent a person meets (`play_agent_drift`). The time match's M-SM settings (search,
 prior, VPQ temperature, root menus, ...) must each reach the agent and the port's read the same
-way in both seats (`sm_drift`). A tool that drifts is not measuring the
+way in both seats (`sm_drift`). The tools that build a person's agent take its set-up and their
+model flags from `pokeuraou.agent_config`, never from another tool (`agent_tools_drift`, Phase
+E-2c). A tool that drifts is not measuring the
 agent that ships -- it is measuring a different one and labelling the difference as whatever
 it set out to study.
 
@@ -65,12 +67,82 @@ OWN_RESOLUTION = {
     "driver's own default runs (IKA-98)",
     "time_match.py": "play_human's agent in both seats: q-nocover by the default Q, and a "
     "match stops without it as a board does (IKA-333)",
-    "ranked_entry.py": "reads a ranked match's selection with play_human's own set-up "
-    "(its install_menus: q-nocover by the Q it names, the default Q; its leaf, its 90 s "
-    "default reading); plays no game (IKA-407)",
+    "ranked_entry.py": "reads a ranked match's selection with a person's game's set-up "
+    "(agent_config.install_menus: q-nocover by the Q it names, the default Q; its leaf, its "
+    "90 s default reading); plays no game (IKA-407)",
     "show_game.py": "--reread re-solves a recorded generation game with the Q the record names "
     "(its qModel, checked against qModelSha256), not the default; plays no game",
 }
+
+
+#: Where the shared set-up of a person's agent lives (Phase E-2c), and the tools that build
+#: one from it. Each registers its model flags with `add_model_args` (the same names, defaults
+#: and the ``--vpq`` alias everywhere) and imports no other tool for its set-up.
+AGENT_CONFIG = "src/pokeuraou/agent_config.py"
+AGENT_TOOLS = ("play_human.py", "analyze.py", "ranked_entry.py", "time_match.py",
+               "ranked_position_controls.py")
+#: The model flags `add_model_args` registers: a tool that declares one itself drifts.
+MODEL_FLAGS = ("--value", "--q-model", "--vpq-model", "--vpq")
+#: Tools that call `add_model_args`.
+MODEL_FLAG_TOOLS = ("play_human.py", "analyze.py", "ranked_entry.py", "time_match.py")
+
+
+def _called(tree: ast.AST, name: str) -> bool:
+    """Whether the tree calls ``name(...)`` or ``<x>.name(...)``."""
+    return any(
+        isinstance(node, ast.Call)
+        and (node.func.attr if isinstance(node.func, ast.Attribute)
+             else getattr(node.func, "id", "")) == name
+        for node in ast.walk(tree)
+    )
+
+
+def _option_calls(tree: ast.AST, options: tuple[str, ...]) -> list[tuple[str, ast.Call]]:
+    """(the option, its `add_argument` call) for every call that declares one of ``options``,
+    under any of its names."""
+    found = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_argument"):
+            continue
+        names = [a.value for a in node.args if isinstance(a, ast.Constant)]
+        found.extend((name, node) for name in names if name in options)
+    return found
+
+
+def agent_tools_drift(root: Path | None = None) -> list[str]:
+    """How the tools that build a person's agent fail to share `pokeuraou.agent_config`: one that
+    imports another tool (by name, or by `importlib`'s file loaders), one of `MODEL_FLAG_TOOLS`
+    that does not register its model flags with `add_model_args`, or one that declares a model
+    flag itself."""
+    root = ROOT if root is None else root
+    tool_names = {Path(p).stem for p in glob.glob(str(root / "tools" / "*.py"))}
+    problems: list[str] = []
+    for name in AGENT_TOOLS:
+        path = root / "tools" / name
+        if not path.exists():
+            problems.append(f"{name} is gone: update AGENT_TOOLS")
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported = [node.module.split(".")[0]]
+            else:
+                imported = []
+            for other in imported:
+                if other in tool_names:
+                    problems.append(f"{name} imports the tool {other}")
+        for loader in ("spec_from_file_location", "SourceFileLoader", "load_tool"):
+            if _called(tree, loader):
+                problems.append(f"{name} loads a file as a module ({loader})")
+        if name in MODEL_FLAG_TOOLS and not _called(tree, "add_model_args"):
+            problems.append(f"{name} does not register its model flags with add_model_args")
+        own = sorted({option for option, _ in _option_calls(tree, MODEL_FLAGS)})
+        if own:
+            problems.append(f"{name} declares {', '.join(own)} itself, not by add_model_args")
+    return problems
 
 
 def agent_kwargs(path: Path) -> set[str]:
@@ -233,14 +305,13 @@ def resolution_drift(path: Path) -> list[str]:
         for node in ast.walk(tree)
         if isinstance(node, (ast.Name, ast.Attribute))
     }
+    declared = _option_calls(tree, FILL_OPTIONS + Q_OPTIONS)
+    if _called(tree, "add_model_args"):
+        # The model flags `agent_config.add_model_args` registers are this tool's flags.
+        shared = ast.parse((ROOT / AGENT_CONFIG).read_text(encoding="utf-8"))
+        declared += _option_calls(shared, Q_OPTIONS)
     problems: list[str] = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "add_argument" and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and node.args[0].value in FILL_OPTIONS + Q_OPTIONS):
-            continue
-        option = node.args[0].value
+    for option, node in declared:
         default = next((k.value for k in node.keywords if k.arg == "default"), None)
         if default is not None and not (isinstance(default, ast.Constant)
                                         and default.value is None):
@@ -326,6 +397,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("  ok        time_match.py (M-SM / VPQ): every M-SM setting reaches the read, the "
               "Agent's defaults are the condition's, and only sm_root=vp conditions play without a Q")
+    shared = agent_tools_drift()
+    if shared:
+        print(f"  DRIFTED   agent_config (Phase E-2c): {'; '.join(shared)}")
+    else:
+        print(f"  ok        agent_config (Phase E-2c): {', '.join(AGENT_TOOLS)} build their agent "
+              "from pokeuraou.agent_config, its model flags included, and import no other tool")
     for note in PLAY_ONLY_DEFAULTS:
         print(f"  own way   play_human.py: {note}")
     print()
@@ -354,7 +431,12 @@ def main(argv: list[str] | None = None) -> int:
             f"\n  M-SM: {'; '.join(sm)}.\n  Each M-SM setting has to reach the read the same way in "
             "both seats: pass it in timematch.Match.agent and humanplay's sm={...}."
         )
-    return 1 if (worker or unresolved or play_drift or sm) else 0
+    if shared:
+        print(
+            f"\n  SHARED: {'; '.join(shared)}.\n  Take the set-up from pokeuraou.agent_config and "
+            "register --value / --q-model / --vpq-model with its add_model_args."
+        )
+    return 1 if (worker or unresolved or play_drift or sm or shared) else 0
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ How it reads (`pokeuraou.analysis`): IKA-307's allocation for a long read -- the
 side's Bayesian root (``h``) with the root's swap oracle (``--oracle``, default sall), the
 depth guard at ``--max-levels`` (default `humanplay.PLAY_MAX_LEVELS`, 16, IKA-342). The
 cells are expanded ahead on ``--threads`` cores (IKA-32 stage 2; 4 to 8 is the useful range).
-The leaf and the menus' Q are ``play_human``'s.
+The leaf and the menus' Q are a person's game's (`pokeuraou.agent_config`).
 
 ``--max-steps N`` stops after N steps of the deepening: the same position and settings give
 the same answer, bit for bit, at any speed and thread count. ``--out`` appends each answer.
@@ -43,23 +43,22 @@ from pokeuraou import openmp  # noqa: E402
 
 openmp.quiet_wait()  # before anything loads torch (IKA-360)
 
-from play_human import (  # noqa: E402
+from pokeuraou import analysis, humanplay, liveview  # noqa: E402
+from pokeuraou.agent_config import (  # noqa: E402
     NO_Q_FILL,
     Q_FILL,
     SHIPPED_DEFAULT,
-    _oracle_width,
-    install_deepening_q,
-    install_menus,
-    leaf_name,
+    AgentConfig,
+    add_model_args,
+    build_served_arms,
+    install_agent_menus,
+    oracle_width_for,
 )
-
-from pokeuraou import analysis, humanplay, liveview, shipped  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.deepen import MAX_LEVELS  # noqa: E402
 from pokeuraou.hidden import DEFAULT_BENCH_DROP, parse_bench_drop  # noqa: E402
 from pokeuraou.names import localiser  # noqa: E402
 from pokeuraou.pool import load_pool  # noqa: E402
-from pokeuraou.regulation import repo_root  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -113,21 +112,20 @@ def main(argv: list[str] | None = None) -> None:
                     help="cores the read spreads over (IKA-32 stage 2: worker processes expand "
                     "cells ahead, a big game's two LPs at once): a count, physical (the "
                     "physical cores) or all (every logical core); they change no answer")
-    ap.add_argument("--value", type=Path, nargs="+", default=None,
-                    help=f"the leaf (one model or an ensemble). Default: {SHIPPED_DEFAULT}")
+    add_model_args(
+        ap, value_help=f"the leaf (one model or an ensemble). Default: {SHIPPED_DEFAULT}",
+        vpq_help="the VPQ arm for --sm-prior vp (default: the regulation's shipped vpq); "
+        "read only with --sm-prior vp")
     ap.add_argument("--hp-share", action="store_true", help="no leaf: the hp-share proxy")
     ap.add_argument("--rank-fill", default=None,
                     help=f"how the menus are ranked. Default: {Q_FILL} when a Q is there, "
                     f"else {NO_Q_FILL} with a note")
-    ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {SHIPPED_DEFAULT}")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
     ap.add_argument("--search", choices=("deepen", "sm"), default=None,
                     help="the search below the root (default: engine_deepen.SEARCH, deepen)")
     ap.add_argument("--sm-prior", choices=("q", "vp"), default=None,
                     help="M-SM's expansion prior (default: engine_deepen.SM_PRIOR, q). With "
                     "--search sm --sm-prior vp a CTS match turn is one Bayesian M-SM root over its worlds")
-    ap.add_argument("--vpq", type=Path, nargs="+", default=None,
-                    help="the VPQ arm for --sm-prior vp (default: the regulation's shipped vpq)")
     ap.add_argument("--inference", default=None, metavar="HOST:PORT",
                     help="the machine's inference server to send the forward passes to (IKA-363; "
                     "its arms value and q must be the leaf's and the Q's files). Default: "
@@ -174,39 +172,27 @@ def main(argv: list[str] | None = None) -> None:
     if args.hp_share:
         raise SystemExit("--hp-share is stopped: the hp-share leaf returns as an arm of the Rust "
                          "inference server in IKA-460 step 4")
-    reg_shipped = shipped.for_regulation(reg.meta.format_id)
-    values = args.value
-    if values is None:
-        default_vals = reg_shipped["value"]
-        found = [repo_root() / p for p in default_vals]
-        if not all(p.exists() for p in found):
-            raise SystemExit(f"no {default_vals[0]} here: --value names the leaf")
-        values = found
-    q_default = repo_root() / reg_shipped["q"]
-    vpq_files = None
-    if args.sm_prior == "vp":
-        vpq_files = args.vpq or [repo_root() / p for p in reg_shipped.get("vpq", ())] or None
-        if vpq_files is None:
-            raise SystemExit("--sm-prior vp needs a VPQ arm: --vpq names its files")
-    address = humanplay.inference_address_or_start(
-        args.inference, reg, values, args.q_model or q_default, say, vpq_path=vpq_files)
+    # A VPQ arm only for M-SM's vp prior, and then it is required (--vpq-model / --vpq).
+    config = AgentConfig.resolve(
+        reg, value=args.value, q_model=args.q_model, vpq_model=args.vpq_model,
+        require_vpq=True, use_vpq=args.sm_prior == "vp",
+        oracle_width=oracle_width_for(args.oracle), rank_fill=args.rank_fill,
+        search=args.search, sm_prior=args.sm_prior)
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
-    evaluate, encoder = humanplay.served_leaf(reg, address, values, vpq_path=vpq_files)
-    name = leaf_name(values)
-    say(f"leaf on the inference server {address}")
-    # The menus, as play_human picks them (IKA-341: the same fallback, one function).
-    q_path = args.q_model or q_default
-    fill, q_files = install_menus(args.rank_fill, q_path, encoder, address, say)
-    install_deepening_q(q_path, encoder, address, say)
+    served = build_served_arms(reg, config, say, inference=args.inference)
+    evaluate, name = served.evaluate, served.name
+    say(f"leaf on the inference server {served.address}")
+    # The menus, as a person's game picks them (IKA-341: the same fallback, one function).
+    fill, q_files = install_agent_menus(config, served, say)
     humanplay.use_threads(args.threads)
 
     settings = analysis.Settings(
-        width=args.width, oracle=_oracle_width(args.oracle), levels=args.max_levels,
+        width=args.width, oracle=config.oracle_width, levels=args.max_levels,
         discount=None if args.depth_discount is None or args.depth_discount >= 1 else args.depth_discount,
         iterative=args.iterative,
         rank_fill=fill, bench_drop=args.bench_drop, open_information=args.open,
-        interval_ms=args.interval_ms, search=args.search,
-        sm={"prior": args.sm_prior} if args.sm_prior is not None else None,
+        interval_ms=args.interval_ms, search=config.search,
+        sm={"prior": config.sm_prior} if config.sm_prior is not None else None,
     )
     analyzer = analysis.Analyzer(reg, evaluate, name, loc=loc, settings=settings)
     sources = [analysis.Source(path.name, path, limit=args.limit) for path in args.record]

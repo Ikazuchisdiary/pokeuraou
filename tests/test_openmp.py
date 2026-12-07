@@ -76,7 +76,7 @@ def test_the_order_check_fails_on_the_shape_it_names() -> None:
 
 _PROBE = """
 import importlib.util, json, os, sys
-# As when run as a script: its own directory on the path (analyze imports play_human).
+# As when run as a script: its own directory on the path.
 sys.path.insert(0, os.path.dirname(sys.argv[1]))
 spec = importlib.util.spec_from_file_location("entry_under_test", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
