@@ -193,12 +193,28 @@ pub fn with_q_client<T>(
 
 /// One request line to the server and its reply, `ok` or the server's refusal.
 pub fn ask(client: &mut Client, request: &Value, stats: &mut Stats) -> Result<Value, Failed> {
+    send_line(client, request, stats)?;
+    read_reply(client, request, stats)
+}
+
+/// A request line sent and its reply left with the server (`read_reply` reads it): the caller
+/// works while the server answers. Nothing else may use the connection before the reply is read.
+pub fn send_line(client: &mut Client, request: &Value, stats: &mut Stats) -> Result<(), Failed> {
     let broken = |e: std::io::Error| Failed::Broken(e.to_string());
     let mut line = request.to_string();
     line.push('\n');
     client.writer.write_all(line.as_bytes()).map_err(broken)?;
     client.writer.flush().map_err(broken)?;
     stats.requests += 1;
+    Ok(())
+}
+
+/// The reply to the request `send_line` sent (`request`, for the counts), `ok` or the server's
+/// refusal. `stats.wait_ns` counts only the time blocked here.
+pub fn read_reply(client: &mut Client, request: &Value, stats: &mut Stats) -> Result<Value, Failed> {
+    #[cfg(not(feature = "served-report"))]
+    let _ = request;
+    let broken = |e: std::io::Error| Failed::Broken(e.to_string());
     let waited = Instant::now();
     let mut reply = String::new();
     if client.reader.read_line(&mut reply).map_err(broken)? == 0 {

@@ -17,6 +17,16 @@
 //! `vpTemp`; the cells start at the node's own leaf value (no first-play matrix, nothing to
 //! anchor). The Q road stays the default.
 //!
+//! **The overlap** (`"overlap"`, on by default): a batch's expansions are known once its descents
+//! are made, so the vp prior's pools and arrays are made and its request sent then
+//! (`Env::expand_early`, `qmenus::vp_send`); the card answers it while the batch's turns are
+//! resolved, and the expansion reads the reply where it would have asked (`qmenus::vp_receive`).
+//! The same requests, answered the same, installed in the same order: the same tree to the bit
+//! (off: the request after the leaves, as before). Without information sets only (a set's later
+//! members wait for its first member's menu). Each expanded node's leaf is held to the VPQ's own
+//! V of it (`vpLeafChecked`, `vpLeafMaxDiff`, `vpLeafMeanDiff`): a value arm of the VPQ arm's
+//! trunks differs by float noise (measured: 1.4e-6 at most), another net by more.
+//!
 //! ```text
 //! { "kind": "smStart", ...deepenStart's keys...,
 //!   "sm": { "batch": B, "k0": 6, "widenC": 1, "widenAlpha": 0.5, "rmIters": 2, "gammaC": 1,
@@ -25,7 +35,7 @@
 //!           "qWidth": 48, "qFirst": true, "anchorQ": true, "oracleEvery": 4, "maxDepth": 64,
 //!           "maxNodes": 400000, "backup": "nash" | "sample", "decidedNode": 1e-6,
 //!           "prior": "q" | "vp", "vpServer": S?, "vpProperties": bool?, "vpTemp": 1,
-//!           "infoSet": false, "isAlign": 4 } }
+//!           "infoSet": false, "isAlign": 4, "overlap": true } }
 //! { "kind": "smRun", "id": n, "ms": t?, "cells": c?, "sims": s?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool? }
 //! { "kind": "smEnd", "id": n }
@@ -36,7 +46,8 @@
 //! counted cells (leaves evaluated, turns resolved and the replacement nodes' cells), `refines`
 //! and `expanded` the cells resolved, `fills` the leaf requests, `steps` the batches, `depth`
 //! one more than the deepest descent; and `sm`: the simulations, evaluations, expansions,
-//! nodes, the depths reached, and `phaseUs` by M-SM's phases.
+//! nodes, the depths reached, the batches overlapped and the V check, and `phaseUs` by M-SM's
+//! phases.
 //!
 //! **Information sets** (Milestone 3-A, `"infoSet": true`; off by default): below a root of
 //! K > 1 completions the nodes whose positions are one public state share the reading side's
@@ -177,6 +188,26 @@ pub(super) struct Sm {
     replace_cache: std::collections::HashMap<u64, Vec<(Position, [Vec<Vec<SlotAction>>; 2], Vec<f32>)>>,
     /// Whether the last `sm_sync` root LP solve succeeded.
     solved: bool,
+    /// The vp prior: each expanded node's leaf against the VPQ's own V of it (`VpCheck`).
+    vp_check: VpCheck,
+}
+
+/// The vp prior's V of each expanded position held to the node's leaf (the value arm's): how
+/// many, the largest and summed absolute differences. A value arm of the VPQ arm's own trunk
+/// (`rnet::same_value_net`) differs by float noise at most; another net shows here.
+#[derive(Clone, Copy, Default)]
+pub(super) struct VpCheck {
+    checked: u64,
+    max: f64,
+    sum: f64,
+}
+
+/// An expansion of the vp prior started before the batch's turns (`Env::expand_early`): the
+/// positions' pools and arrays, and the request the server is answering.
+struct EarlyVp {
+    preps: Vec<crate::qmenus::RankPrep>,
+    pending: crate::qmenus::VpPending,
+    stats: crate::served::Stats,
 }
 
 /// Information sets: the other side (the completions' side) and each completion's hidden
@@ -408,21 +439,29 @@ struct Real<'a, 'r> {
     reveals: &'a mut u64,
     replace_nodes: &'a mut u64,
     replace_cache: &'a mut std::collections::HashMap<u64, Vec<(Position, [Vec<Vec<SlotAction>>; 2], Vec<f32>)>>,
+    /// The batch's expansion started before its turns (`Env::expand_early`), if any.
+    early: Option<EarlyVp>,
+    /// The VPQ's V of the positions the last `expand` ranked (None where it ranked none).
+    vp_values: Vec<Option<f64>>,
+    vp_check: &'a mut VpCheck,
+}
+
+impl Drop for Real<'_, '_> {
+    /// A batch that stopped between `expand_early` and `expand` (a fault) reads its reply, so
+    /// the connection is clean for the next request.
+    fn drop(&mut self) {
+        if let (Some(early), Some(vp)) = (self.early.take(), self.vp) {
+            let mut stats = early.stats;
+            let _ = crate::qmenus::vp_receive(&vp.server, &early.preps, early.pending, &mut stats);
+        }
+    }
 }
 
 impl Real<'_, '_> {
-    /// `Env::expand` by the vp prior: the pools and arrays (on the pool's threads), one
-    /// `vp_batch` request per `VP_CHUNK` positions, each pool ranked by its logits.
-    fn expand_vp(
-        &mut self,
-        states: &[&Position],
-        vp: &VpPrior,
-        forced: &[Option<Vec<String>>],
-    ) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
-        let own = self.hidden.map_or(0, |h| 1 - h.opp);
-        let given = |i: usize| forced.get(i).and_then(|f| f.as_deref()).map(|t| (own, t));
+    /// The vp prior's pools and arrays of `states` (on the pool's threads).
+    fn vp_preps(&mut self, states: &[&Position], vp: &VpPrior) -> Result<Vec<crate::qmenus::RankPrep>, smnode::Fault> {
         let clock = Instant::now();
-        let (reg, rules, properties, width) = (self.reg, self.read.rules, vp.properties, self.q_width);
+        let (reg, rules, properties) = (self.reg, self.read.rules, vp.properties);
         let pool = self.pool.filter(|_| states.len() > 1);
         let preps: Vec<Result<crate::qmenus::RankPrep, String>> = match pool {
             None => states.iter().map(|s| crate::qmenus::rank_prep(reg, self.encoder, rules, s, properties)).collect(),
@@ -441,8 +480,43 @@ impl Real<'_, '_> {
         let preps: Vec<crate::qmenus::RankPrep> =
             preps.into_iter().collect::<Result<_, _>>().map_err(|e| json!({ "invalid": e }))?;
         self.phases.q_prep += clock.elapsed().as_secs_f64() * 1e6;
-        let mut stats = crate::served::Stats::default();
-        let outs = crate::qmenus::vp_ask(&vp.server, &preps, VP_CHUNK, VP_MAX_ACTS, &mut stats)?;
+        Ok(preps)
+    }
+
+    /// `Env::expand` by the vp prior: the pools and arrays (on the pool's threads), one
+    /// `vp_batch` request per `VP_CHUNK` positions, each pool ranked by its logits.
+    fn expand_vp(
+        &mut self,
+        states: &[&Position],
+        vp: &VpPrior,
+        forced: &[Option<Vec<String>>],
+    ) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
+        let own = self.hidden.map_or(0, |h| 1 - h.opp);
+        let given = |i: usize| forced.get(i).and_then(|f| f.as_deref()).map(|t| (own, t));
+        let width = self.q_width;
+        let pool = self.pool.filter(|_| states.len() > 1);
+        // The batch's expansion started before its turns is these states' (`Tree::batch` asks
+        // for the same states in the same order); read it.
+        let mut started = self.early.take();
+        if started.as_ref().is_some_and(|e| !forced.is_empty() || e.preps.len() != states.len()) {
+            // Not these states' (never, by `Tree::batch`): its reply read off and dropped, so
+            // the connection is clean for the request below.
+            let EarlyVp { preps, pending, mut stats } = started.take().expect("checked above");
+            crate::qmenus::vp_receive(&vp.server, &preps, pending, &mut stats)?;
+        }
+        let (preps, outs, stats) = match started {
+            Some(EarlyVp { preps, pending, mut stats }) => {
+                let outs = crate::qmenus::vp_receive(&vp.server, &preps, pending, &mut stats)?;
+                (preps, outs, stats)
+            }
+            None => {
+                let preps = self.vp_preps(states, vp)?;
+                let mut stats = crate::served::Stats::default();
+                let outs = crate::qmenus::vp_ask(&vp.server, &preps, VP_CHUNK, VP_MAX_ACTS, &mut stats)?;
+                (preps, outs, stats)
+            }
+        };
+        self.vp_values = outs.iter().map(|o| o.as_ref().map(|o| o.v)).collect();
         crate::qmenus::MENUS.fetch_add(states.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let clock = Instant::now();
         let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool {
@@ -762,6 +836,33 @@ impl Env for Real<'_, '_> {
         self.expand_q(states, &[])
     }
 
+    fn expand_early(&mut self, states: &[&Position]) -> Result<bool, smnode::Fault> {
+        let Some(vp) = self.vp else { return Ok(false) };
+        if self.early.is_some() || states.iter().any(|s| self.replace_node(s)) {
+            return Ok(false);
+        }
+        let preps = self.vp_preps(states, vp)?;
+        let mut stats = crate::served::Stats::default();
+        let pending = crate::qmenus::vp_send(&vp.server, &preps, VP_CHUNK, VP_MAX_ACTS, &mut stats)?;
+        self.early = Some(EarlyVp { preps, pending, stats });
+        Ok(true)
+    }
+
+    fn expanded_leaves(&mut self, leaves: &[f64]) {
+        if self.vp_values.len() != leaves.len() {
+            return;
+        }
+        for (v, leaf) in self.vp_values.iter().zip(leaves) {
+            if let Some(v) = v.filter(|v| v.is_finite() && leaf.is_finite()) {
+                let d = (v - leaf).abs();
+                self.vp_check.checked += 1;
+                self.vp_check.sum += d;
+                self.vp_check.max = self.vp_check.max.max(d);
+            }
+        }
+        self.vp_values.clear();
+    }
+
     fn expand_in(&mut self, states: &[&Position], own: &[Option<&Menu>]) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
         let Some(h) = self.hidden else { return self.expand(states) };
         let side = 1 - h.opp;
@@ -1060,6 +1161,10 @@ fn params_of(value: &Value) -> Result<(Params, usize, f64, bool, u64), String> {
             Some(v) => v.as_bool().ok_or("sm's infoSet is not a flag")?,
         },
         is_align: count("isAlign", d.is_align)?.max(1),
+        overlap: match value.get("overlap").filter(|v| !v.is_null()) {
+            None => d.overlap,
+            Some(v) => v.as_bool().ok_or("sm's overlap is not a flag")?,
+        },
     };
     if !(0.0..=1.0).contains(&params.gamma_max) || params.gamma_floor < 0.0 || params.gamma_floor > params.gamma_max {
         return Err("sm wants 0 <= gammaFloor <= gammaMax <= 1".into());
@@ -1175,6 +1280,9 @@ impl Read {
                     reveals: &mut sm.reveals,
                     replace_nodes: &mut sm.replace_nodes,
                     replace_cache: &mut sm.replace_cache,
+                    early: None,
+                    vp_values: Vec::new(),
+                    vp_check: &mut sm.vp_check,
                 };
                 sm.tree.batch(&mut env)?
             };
@@ -1241,6 +1349,11 @@ impl Read {
             "still": c.still,
             "leafRequests": c.leaf_requests,
             "expandRequests": c.expand_requests,
+            "overlap": t.params.overlap,
+            "overlapped": c.overlapped,
+            "vpLeafChecked": sm.vp_check.checked,
+            "vpLeafMaxDiff": sm.vp_check.max,
+            "vpLeafMeanDiff": if sm.vp_check.checked > 0 { sm.vp_check.sum / sm.vp_check.checked as f64 } else { 0.0 },
             "turns": sm.resolved_turns,
             "nodes": t.nodes.len(),
             "batch": t.params.batch,
@@ -1359,6 +1472,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         replace_nodes: 0,
         replace_cache: std::collections::HashMap::new(),
         solved: false,
+        vp_check: VpCheck::default(),
     }));
     Ok(())
 }

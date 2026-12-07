@@ -131,6 +131,62 @@ def plan(  # noqa: PLR0913 - the node's pieces
     return Plan(rank_fill, model, pos, views, limits, server_key=server_key)
 
 
+def vp_menus(
+    reg: Regulation,
+    pos: Position,
+    views: Sequence[Position],
+    limits: Sequence[int],
+    model: Any = None,  # noqa: ANN401 - a vpq.RemoteVP
+) -> tuple[list[SideAction], list[SideAction]]:
+    """Both sides' menus by a served VPQ arm's policy logits (`rootMenus` with ``prior: vp``,
+    the port's `qmenus::vp_menus`): side s ranks its legal pool on ``views[s]`` by the arm's
+    logits, highest first (ties by choice text), and keeps ``limits[s]``. The ranking M-SM's vp
+    prior expands with and M-SM self-play's root menus, so no Q is asked. ``model`` is the arm
+    (None: `vpq.installed`). A menu of a width is the first actions of a wider one."""
+    from . import actions, vpq
+    from .inference import request_failed
+
+    if actions.ALLY_TARGETS[0] != "off":
+        raise ValueError("the port's legal pools list no ally target (IKA-181): vp root menus "
+                         "need ALLY_TARGETS off")
+    model = vpq.installed() if model is None else model
+    request = {
+        "kind": "rootMenus",
+        "position": engine_client._position(pos),  # noqa: SLF001
+        "v0": engine_client._position(views[0]),  # noqa: SLF001
+        "v1": engine_client._position(views[1]),  # noqa: SLF001
+        "same": views[0] is views[1],
+        "widths": [int(limits[0]), int(limits[1])],
+        "megaFromSlots": bool(model.encoder.rules.mega_from_slots),
+        "prior": "vp",
+        "vpServer": model.server_json(),
+        "vpProperties": bool(model.properties),
+    }
+    answer = engine.ask(reg, lambda node: node.root_menus(request))
+    engine_lp.COUNTS["crossings"] += 1
+    if "fault" in answer:
+        raise engine_lp.EngineFault("rootMenus", str(answer["fault"]))
+    served = answer.get("served") or {}
+    waited = float(served.get("waitUs", 0.0)) / 1e6
+    # The server's share of the port's answer is the VPQ's clock, as the Q's is on its road.
+    engine_client.PORT_WAITED[0] -= waited
+    model.waited += waited
+    model.calls += int(served.get("requests", 0))
+    if "tooBig" in answer:
+        raise RuntimeError(str(answer["tooBig"]))
+    if "serverError" in answer:
+        raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
+                              "capGb": answer.get("capGb")}, "VP request failed")
+    if "invalid" in answer:
+        raise ValueError(str(answer["invalid"]))
+    if "menus" not in answer:
+        raise RuntimeError("the port did not answer `rootMenus` by a VPQ; the binary predates it "
+                           "-- rebuild it")
+    engine_lp.COUNTS["menus"] += 1
+    first, second = ([engine_candidates._action(a) for a in side] for side in answer["menus"])  # noqa: SLF001
+    return first, second
+
+
 def menus(  # noqa: PLR0913 - the node's pieces
     reg: Regulation,
     pos: Position,

@@ -339,15 +339,24 @@ def conditions(args: argparse.Namespace) -> tuple[timematch.Condition, timematch
     return tested, other
 
 
-def files(args: argparse.Namespace) -> tuple[list[Path], Path]:
+def needs_q(args: argparse.Namespace) -> bool:
+    """Whether either condition's games ask the Q (`timematch.Condition.uses_q`). Neither does
+    when both read M-SM with the vp prior and ``sm_root=vp`` (and no depth-1 selection
+    reading): the servers then hold no Q arm and no process asks for one."""
+    return any(timematch.parse_condition(spec).uses_q for spec in args.arm)
+
+
+def files(args: argparse.Namespace) -> tuple[list[Path], Path | None]:
+    """The leaf's files and the Q's (None: no condition asks a Q, `needs_q`)."""
     from pokeuraou.regulation import repo_root
 
     values = args.value or [repo_root() / p for p in DEFAULT_VALUE]
-    q_path = args.q_model or (repo_root() / qrank.DEFAULT_Q)
-    missing = [str(p) for p in [*values, q_path] if not Path(p).exists()]
+    q_path = (args.q_model or (repo_root() / qrank.DEFAULT_Q)) if needs_q(args) else None
+    missing = [str(p) for p in [*values, *([q_path] if q_path is not None else [])]
+               if not Path(p).exists()]
     if missing:
         raise SystemExit(f"missing: {', '.join(missing)} (--value / --q-model name them)")
-    return [Path(v) for v in values], Path(q_path)
+    return [Path(v) for v in values], None if q_path is None else Path(q_path)
 
 
 def other_files(args: argparse.Namespace) -> list[Path] | None:
@@ -411,15 +420,16 @@ def served_slots(args: argparse.Namespace, share: float = 1.0) -> int:
     return max(2, min(MAX_SERVED_SLOTS, -(-int(args.parallel * share * 2) // 2)))
 
 
-def served_plan(args: argparse.Namespace, values: list[Path]) -> tuple[list[dict], str]:
+def served_plan(args: argparse.Namespace, values: list[Path], *,
+                with_q: bool = True) -> tuple[list[dict], str]:
     """The --served servers (each its value arms, VPQ arms, whether it holds the Q, its slots and
     its log's name) and how the processes use them: ``one`` (every arm on one server), ``split``
     (one server a condition: the tested's with the Q, the other's arms named ``value`` / ``vpq``
     as on a server a person started) or ``dealt`` (two servers of the same arms, process k on
-    server k % 2)."""
+    server k % 2). ``with_q`` False: no server holds the Q (no condition asks it)."""
     arms, vpq_arms = served_arms(args, values)
     if args.servers == 1 or args.parallel == 1:
-        return [{"arms": arms, "vpq": vpq_arms, "q": True, "slots": served_slots(args),
+        return [{"arms": arms, "vpq": vpq_arms, "q": with_q, "slots": served_slots(args),
                  "log": "inference.log"}], "one"
     if OTHER_ARM in arms or OTHER_VPQ_ARM in vpq_arms:
         # Each server is asked by every process, for its condition's moves: about half of them
@@ -427,12 +437,12 @@ def served_plan(args: argparse.Namespace, values: list[Path]) -> tuple[list[dict
         slots = served_slots(args, 0.5)
         tested = {"arms": {"value": arms["value"]},
                   "vpq": {"vpq": vpq_arms["vpq"]} if "vpq" in vpq_arms else {},
-                  "q": True, "slots": slots, "log": "inference.log"}
+                  "q": with_q, "slots": slots, "log": "inference.log"}
         other = {"arms": {"value": arms[OTHER_ARM]} if OTHER_ARM in arms else {},
                  "vpq": {"vpq": vpq_arms[OTHER_VPQ_ARM]} if OTHER_VPQ_ARM in vpq_arms else {},
                  "q": False, "slots": slots, "log": "inference-other.log"}
         return [tested, other], "split"
-    return [{"arms": arms, "vpq": vpq_arms, "q": True, "slots": served_slots(args, 0.5),
+    return [{"arms": arms, "vpq": vpq_arms, "q": with_q, "slots": served_slots(args, 0.5),
              "log": f"inference{'' if k == 0 else '-1'}.log"} for k in range(2)], "dealt"
 
 
@@ -495,8 +505,8 @@ def settings(args: argparse.Namespace, tested, other, values, q_path) -> dict:  
         "leaf": [str(v) for v in values],
         "leafName": leaf_name(values),
         **({"otherLeaf": [str(v) for v in other_files(args)]} if args.other_value else {}),
-        "rankFill": Q_FILL,
-        "qModel": str(q_path),
+        "rankFill": Q_FILL if q_path is not None else "vp",
+        "qModel": None if q_path is None else str(q_path),
         **({"vpqModel": [str(f) for f in args.vpq_model]}
            if getattr(args, "vpq_model", None) is not None else {}),
         **({"otherVpqModel": [str(f) for f in other_vpq_files(args)]}
@@ -557,7 +567,7 @@ def worker(args: argparse.Namespace) -> None:
     # IKA-363: the leaf and the Q on the server; no torch here.
     evaluate, encoder = humanplay.served_leaf(
         reg, args.inference, values, q_path=None if args.q_inference else q_path)
-    if args.q_inference:
+    if args.q_inference and q_path is not None:
         qrank.install(humanplay.served_q(args.q_inference, q_path, encoder))
     tested_vpq = other_vpq = None
     if other_vpqs is not None:
@@ -572,7 +582,7 @@ def worker(args: argparse.Namespace) -> None:
 
         vpq.install(vpq.RemoteVP(args.q_inference or args.inference, "vpq", encoder))
     device = f"server {args.inference}"
-    q = qrank.installed()
+    q = qrank.installed() if q_path is not None else None
     humanplay.use_threads(threads)
     if args.selection_pool and (tested.selection is not None or other.selection is not None):
         from pokeuraou import selection_deep
@@ -636,7 +646,9 @@ def worker(args: argparse.Namespace) -> None:
         f"{other_note}"
         f"{aivat_note}"
         f"  leaf {match.leaf_name} ({', '.join(str(v) for v in values)}) on {device}, "
-        f"menus {Q_FILL} ({', '.join(q.describe())}), bench drop {args.bench_drop}\n"
+        + (f"menus {Q_FILL} ({', '.join(q.describe())})" if q is not None
+           else "menus by the VPQ arm (sm_root=vp; no Q)")
+        + f", bench drop {args.bench_drop}\n"
         f"  threads {threads}, "
         f"port threads {args.port_threads or threads}, "
         f"seed {args.seed}, max turns {args.max_turns}",
@@ -975,7 +987,9 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
     (out / "settings.json").write_bytes((json.dumps(fixed, indent=1) + "\n").encode("utf-8"))
     print(
         f"time match -> {out}\n  tested {tested.describe()}\n  other  {other.describe()}\n"
-        f"  leaf {fixed['leafName']}, menus {Q_FILL} by {q_path}, bench drop {args.bench_drop}, "
+        f"  leaf {fixed['leafName']}, menus "
+        + (f"{Q_FILL} by {q_path}" if q_path is not None else "by the VPQ arm (no Q)")
+        + f", bench drop {args.bench_drop}, "
         f"pool {args.pool}\n  pairs {args.start}..{args.start + args.pairs - 1} (cap), seed "
         f"{args.seed}, {args.parallel} process(es) on "
         + ("; ".join(f"{s[0]}-{s[-1]}" if s else "all" for s in sets)),
@@ -1037,7 +1051,7 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
             from pokeuraou.pool import load_pool
 
             regulation = load_pool(args.pool).reg.meta.format_id
-            plan, mode = served_plan(args, values)
+            plan, mode = served_plan(args, values, with_q=q_path is not None)
             addresses = []
             for one in plan:
                 process, address = start_server(
@@ -1048,10 +1062,12 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
                 addresses.append(address)
             if mode == "one":
                 arms, vpq_arms = plan[0]["arms"], plan[0]["vpq"]
-                other = (["--other-inference", addresses[0], "--other-arm",
-                          OTHER_ARM if OTHER_ARM in arms else "value", "--other-vpq-arm", OTHER_VPQ_ARM]
-                         if OTHER_ARM in arms or OTHER_VPQ_ARM in vpq_arms else [])
-                started = [["--inference", addresses[0], *other]]
+                # Not `other`: that name is the other condition, read again by `summary`.
+                other_args = (["--other-inference", addresses[0], "--other-arm",
+                               OTHER_ARM if OTHER_ARM in arms else "value", "--other-vpq-arm",
+                               OTHER_VPQ_ARM]
+                              if OTHER_ARM in arms or OTHER_VPQ_ARM in vpq_arms else [])
+                started = [["--inference", addresses[0], *other_args]]
             elif mode == "split":
                 started = [["--inference", addresses[0], "--other-inference", addresses[1]]]
             else:

@@ -122,6 +122,9 @@ pub struct Params {
     /// another in the batch (each later one of weight `w_k y_k(j)` at least `ALIGN_MIN` of the
     /// largest), so the types resolve and expand one public cell together.
     pub is_align: usize,
+    /// Start a batch's expansions before its turns (`Env::expand_early`): the expander's request
+    /// is on the card while the turns are resolved. The same tree to the bit either way.
+    pub overlap: bool,
 }
 
 impl Default for Params {
@@ -146,6 +149,7 @@ impl Default for Params {
             anchor: true,
             info_set: false,
             is_align: 4,
+            overlap: true,
         }
     }
 }
@@ -262,6 +266,15 @@ pub trait Env {
     ) -> Result<Vec<Option<Expansion<Self::Menu>>>, Fault> {
         self.expand(states)
     }
+    /// `expand` of `states` started before the batch's turns (`Params::overlap`): the next
+    /// `expand` of the same states, in the same order, finishes it and answers what `expand`
+    /// alone would. False: nothing started (`expand` does all of it).
+    fn expand_early(&mut self, _states: &[&Self::State]) -> Result<bool, Fault> {
+        Ok(false)
+    }
+    /// The leaf values of the states the last `expand` was asked for, in its order (an expander
+    /// that values its states as well may hold its values to them).
+    fn expanded_leaves(&mut self, _leaves: &[f64]) {}
 }
 
 #[derive(Clone, Copy)]
@@ -682,6 +695,8 @@ pub struct Counts {
     /// Information sets: the set's reading-side actions a member's menu lacks, over the members
     /// expanded (each a refused column or row of the member).
     pub is_unmapped: u64,
+    /// Batches whose expansions were started before their turns (`Params::overlap`).
+    pub overlapped: u64,
 }
 
 impl Counts {
@@ -1748,6 +1763,17 @@ impl<S, M> Tree<S, M> {
             paths.push(path);
         }
         self.clock.select += started.elapsed().as_secs_f64() * 1e6 - (self.clock.turns - turns_before);
+        // The expansions are known once the descents are made: started now, their request is
+        // read while the turns are resolved (without information sets: a set's later members
+        // wait for its first member's menu).
+        if self.params.overlap && !self.is_on && !exp_q.is_empty() {
+            let clock = std::time::Instant::now();
+            let states: Vec<&S> = exp_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
+            if env.expand_early(&states)? {
+                self.counts.overlapped += 1;
+            }
+            self.clock.expand += clock.elapsed().as_secs_f64() * 1e6;
+        }
         let mut pend: Vec<(u32, usize, usize, (usize, usize, usize), E::Pending)> = Vec::new();
         if !asks.is_empty() {
             let clock = std::time::Instant::now();
@@ -1859,6 +1885,8 @@ impl<S, M> Tree<S, M> {
                 if got.len() != pass.len() {
                     return Err(serde_json::json!({ "fault": "the expansions were answered another count" }));
                 }
+                let leaves: Vec<f64> = pass.iter().map(|&id| self.nodes[id as usize].leaf).collect();
+                env.expanded_leaves(&leaves);
                 self.clock.expand += clock.elapsed().as_secs_f64() * 1e6;
                 let clock = std::time::Instant::now();
                 for (&id, exp) in pass.iter().zip(got) {

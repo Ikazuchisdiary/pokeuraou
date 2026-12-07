@@ -1294,10 +1294,17 @@ class Agent:
     #: M-SM's information sets below a hidden root (None: `engine_deepen.SM_INFO_SET`, off;
     #: Milestone 3-A).
     sm_info_set: bool | None = None
+    #: How the root menus are ranked (None: `engine_deepen.SM_ROOT`, ``q``): ``vp`` ranks them by
+    #: the vp prior's VPQ arm (`rootmenus.vp_menus`), so the move asks no Q. Only with
+    #: ``search="sm"`` and ``sm_prior="vp"``.
+    sm_root: str | None = None
 
     def __post_init__(self) -> None:
         if self.clock not in CLOCKS:
             raise ValueError(f"clock is one of {CLOCKS}, not {self.clock!r}")
+        from . import engine_deepen
+
+        engine_deepen.sm_root(self.search, self.sm_prior, self.sm_root)
         if self.clock == "count" and not self.width_only and (self.form, self.cores) not in COSTS:
             raise ValueError(
                 f"the count clock spends the budget at measured prices, and there are none "
@@ -1310,6 +1317,28 @@ class Agent:
         return self.evaluate if self.evaluate is not None else self.objective.batch
 
 
+def vp_root_menus(
+    reg: Regulation,
+    pos: Position,
+    spreads: dict[int, list] | None,
+    limits: tuple[int, int],
+    oracle: int | None,
+) -> tuple[list[SideAction], list[SideAction], tuple[list[SideAction], list[SideAction]] | None]:
+    """A move's menus by the installed VPQ arm (`rootmenus.vp_menus`, ``sm_root="vp"``), each
+    side ranking from the view `_menus` ranks from (the heaviest completion of the other side's
+    bench), and the swap oracle's candidates at width ``oracle`` (None: none) from the same one
+    request: a vp menu of a width is the first actions of a wider one."""
+    from . import rootmenus
+    from .selfplay import ranking_view
+
+    views = (ranking_view(pos, spreads, 0, "heaviest", None),
+             ranking_view(pos, spreads, 1, "heaviest", None))
+    wide = 0 if oracle is None else int(oracle)
+    first, second = rootmenus.vp_menus(reg, pos, views, (max(limits[0], wide), max(limits[1], wide)))
+    outside = None if oracle is None else (first[:wide], second[:wide])
+    return first[:limits[0]], second[:limits[1]], outside
+
+
 def legal_count(reg: Regulation, pos: Position, side: int) -> int:
     """The actions `narrow` ranks for that side: every legal one less the dead ones (the
     same list as `qhead.legal_pool`)."""
@@ -1318,6 +1347,30 @@ def legal_count(reg: Regulation, pos: Position, side: int) -> int:
 
 def _not_asked(positions: list[Position]) -> np.ndarray:  # pragma: no cover - never called
     raise AssertionError("the person's side is never solved")
+
+
+#: M-SM's counts a move's clock row carries (`sm_counts`): the port's ``sm`` keys.
+SM_COUNT_KEYS = ("sims", "batches", "leafEvals", "expansions", "leafRequests", "expandRequests",
+                 "turns", "nodes", "overlapped", "vpLeafChecked", "vpLeafMaxDiff")
+#: The read's own counts (the deepening's snapshot keys) a move's clock row carries beside them.
+SM_READ_KEYS = ("elapsedMs", "cells", "fills", "refines", "probed", "steps")
+
+
+def sm_counts(solved: Any) -> dict[str, Any] | None:  # noqa: ANN401
+    """An M-SM read's counts for the move's clock row (None: the move was not read by M-SM)."""
+    source = getattr(solved, "q_source", None)
+    if not source or source[0] != "deepened":
+        return None
+    snap = source[1]
+    sm = snap.get("sm") if isinstance(snap, dict) else None
+    if not sm:
+        return None
+    out: dict[str, Any] = {k: sm[k] for k in SM_COUNT_KEYS if k in sm}
+    out.update({k: snap[k] for k in SM_READ_KEYS if k in snap})
+    phases = snap.get("phaseUs") or {}
+    # Every phase of the port's read (`smmcts.rs` ``phaseUs``), in milliseconds.
+    out["ms"] = {k: round(float(v) / 1000.0, 2) for k, v in phases.items()}
+    return out
 
 
 def open_spreads(pos: Position) -> dict[int, list[Determinization]]:
@@ -1937,11 +1990,16 @@ class HumanGame:
         limits = (plan.width, plan.width)
         wider: dict[int, tuple[list[SideAction], list[SideAction]]] = {}
         wide = [agent.oracle] if agent.oracle is not None and plan.deepen_ms > 0 else []
-        ours, theirs = _menus(
-            reg, pos, limits, agent.leaf, budget, agent.rank_by_leaf,
-            None, spreads, rank_fill=agent.rank_fill, wide=wide, wider=wider,
-        )
-        outside = wider.get(agent.oracle) if agent.oracle is not None else None
+        from . import engine_deepen
+
+        if engine_deepen.sm_root(agent.search, agent.sm_prior, agent.sm_root) == "vp":
+            ours, theirs, outside = vp_root_menus(reg, pos, spreads, limits, wide[0] if wide else None)
+        else:
+            ours, theirs = _menus(
+                reg, pos, limits, agent.leaf, budget, agent.rank_by_leaf,
+                None, spreads, rank_fill=agent.rank_fill, wide=wide, wider=wider,
+            )
+            outside = wider.get(agent.oracle) if agent.oracle is not None else None
         if not ours or not theirs:
             return None
         menu_seconds = time.perf_counter() - started
@@ -2069,6 +2127,7 @@ class HumanGame:
             # board hands the other side's `PonderCost` (IKA-333).
             **({"spentUnits": round(tally.last, 3)} if tally is not None else {}),
             **({"deepened": report} if report is not None else {}),
+            **({"sm": counts} if (counts := sm_counts(solved)) is not None else {}),
             **({"memoryStop": True} if braked else {}),
             **({"ponderHeld": pondering.held, "ponderCapped": pondering.capped}
                if pondering is not None else {}),

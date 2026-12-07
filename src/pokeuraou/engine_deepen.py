@@ -165,6 +165,25 @@ SM_PRIOR = "q"
 #: below the root is one completion's, read with full information); an open root reads the same
 #: tree either way.
 SM_INFO_SET = False
+#: How an M-SM read's root menus are ranked: ``q`` (the Q's ``q-nocover`` fill, the default,
+#: every read before it) or ``vp`` (the VPQ arm's policy logits, `rootmenus.vp_menus`: the
+#: ranking the vp prior expands with, so an M-SM read of the vp prior asks no Q at all). Read
+#: only with ``search="sm"`` and the vp prior; it changes the root's menus, so the games.
+SM_ROOTS = ("q", "vp")
+SM_ROOT = "q"
+
+
+def sm_root(search: str | None, prior: str | None, root: str | None) -> str:
+    """The root menus' ranking a read plays (`SM_ROOTS`): ``vp`` only where it is asked for and
+    the read is M-SM's with the vp prior (the VPQ arm it ranks by is the one it expands by)."""
+    chosen = SM_ROOT if root is None else root
+    if chosen not in SM_ROOTS:
+        raise ValueError(f"M-SM's root menus are one of {SM_ROOTS}, not {chosen!r}")
+    if chosen == "vp" and not ((SEARCH if search is None else search) == "sm"
+                               and (SM_PRIOR if prior is None else prior) == "vp"):
+        raise ValueError("vp root menus rank by the vp prior's VPQ arm: they need search=sm and "
+                         "sm_prior=vp")
+    return chosen
 
 
 def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | None = None,
@@ -257,11 +276,19 @@ def _installed_q(reg: Regulation) -> Any:  # noqa: ANN401 - the installed Q
     return qrank._INSTALLED.get("")  # noqa: SLF001
 
 
-def _q_server(reg: Regulation) -> dict[str, Any]:
-    """The installed Q's server, as the port's Q menus read it (`qmenus.rs`)."""
+def _q_server(reg: Regulation, *, vp: bool = False) -> dict[str, Any]:
+    """The installed Q's server, as the port's Q menus read it (`qmenus.rs`). ``vp``: the read
+    is M-SM's with the vp prior, which asks no Q: without one installed, the VPQ arm's encoder
+    gives the arrays' rules and no ``qServer`` is written."""
     from . import qrank
 
     model = _installed_q(reg)
+    if vp and type(model) is not qrank.RemoteQ:
+        from . import vpq
+
+        arm = vpq.installed()
+        return {"properties": bool(arm.properties),
+                "megaFromSlots": bool(arm.encoder.rules.mega_from_slots)}
     if type(model) is not qrank.RemoteQ:
         raise ValueError(
             "the port's deepening ranks the children's menus by the Q on the inference server "
@@ -404,6 +431,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
                                          {you: tuple(slots)}, spreads, (), encoder)
     weights = np.asarray([float(item.weight) for item in items], dtype=np.float64)
     guard = MAX_LEVELS if levels is None else int(levels)
+    settings = sm_settings(**(sm or {})) if with_sm else None
+    vp_prior = settings is not None and settings.get("prior") == "vp"
     # The node's request with the deepening's keys beside them: `RustNode._defined` defines the
     # held positions and actions a request names at its top level only.
     start = {
@@ -418,13 +447,13 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         "branches": BRANCHES, "childWidth": CHILD_WIDTH,
         "decided": 0.0 if grow is not None else float(DECIDED if decided is None else decided),
         "batch": max(1, int(BATCH if batch is None else batch)),
-        **_q_server(reg),
+        **_q_server(reg, vp=vp_prior),
     }
     children = {} if with_sm else child_settings(child_oracle, child_cache)
     start.update(children)
-    if with_sm:
-        start["sm"] = sm_settings(**(sm or {}))
-        if start["sm"].get("prior") == "vp":
+    if settings is not None:
+        start["sm"] = settings
+        if vp_prior:
             start["sm"].update(_vp_server())
     oracle = ChildOracle(**children["childOracle"]) if "childOracle" in children else None
     answer = engine.ask(reg, lambda node: node._exchange(start))  # noqa: SLF001
@@ -465,8 +494,14 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
         read.probed = int(snap["probed"])
         read.levels = int(snap["levelSum"])
         read.roots = int(snap["rootSum"])
+        if sm_prices is not None:
+            # M-SM's own kinds, its expansions among them (`deepen.SmPrices`).
+            read.sm_ms = sm_prices.ms(snap)
         return float(read.spent)
 
+    #: An M-SM read on a priced budget reads M-SM's prices (`deepen.SmPrices`) where its cost
+    #: has them; a wall clock has no prices (`_prices`: None).
+    sm_prices = getattr(_prices(cost), "sm", None) if run_kind == "smRun" else None
     weights_n = weights / weights.sum()
     index = [0]
 
@@ -517,8 +552,8 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
             # `SLICE_MIN_MS` (a pondering move's gate reads just under its budget).
             run["ms"] = max(SLICE_MIN_MS, min(SLICE_MS, float(cells) - meter(snap)))
         elif run_kind == "smRun":
-            # M-SM on a priced budget: one batch a slice (its units are not priced yet:
-            # Milestone 1B fits a `Cost` to its counts).
+            # M-SM on a priced budget: one batch a slice, its units read before each
+            # (`deepen.SmPrices` where the cost has them).
             run["steps"] = 1
         else:
             # A cost's units are read before every step, as `deepen._Meter` reads them. A
@@ -596,5 +631,6 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 
 
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
-           "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "Answer", "ChildOracle",
-           "ChildOracleSetting", "child_oracle_label", "child_settings", "deepen_move", "sm_settings"]
+           "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_ROOT", "SM_ROOTS", "Answer",
+           "ChildOracle", "ChildOracleSetting", "child_oracle_label", "child_settings", "deepen_move",
+           "sm_root", "sm_settings"]

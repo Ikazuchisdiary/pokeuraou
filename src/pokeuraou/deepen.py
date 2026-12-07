@@ -39,6 +39,47 @@ MAX_LEVELS = 8
 
 
 @dataclass(frozen=True, slots=True)
+class SmPrices:
+    """What each kind of M-SM's counted work costs, in milliseconds (an M-SM read's count clock,
+    `engine_deepen`): a batch (its descents, backups, root solve and the oracle's share), a
+    request to the value server (the batch's leaves and every mid-turn and post-faint
+    replacement the turns score), a leaf, a resolved turn, and an expansion (its legal pools,
+    arrays, the prior's request and ranking). The deepening's kinds (`Cost.fill`, ...) count
+    none of M-SM's expansions and price its leaf batches as refinements of a child: on M-SM's
+    counts they read 8.5x the wall time (below)."""
+
+    batch: float
+    leaf_request: float
+    leaf: float
+    turn: float
+    expansion: float
+
+    def ms(self, snap: dict[str, Any]) -> float:
+        """Milliseconds of an M-SM read's work so far, from its snapshot's counts (the read's
+        ``leafRequests``, M-SM's ``batches``, ``leafEvals``, ``turns`` and ``expansions``)."""
+        sm = snap["sm"]
+        return (
+            self.batch * int(sm["batches"]) + self.leaf_request * int(snap["leafRequests"])
+            + self.leaf * int(sm["leafEvals"]) + self.turn * int(sm["turns"])
+            + self.expansion * int(sm["expansions"])
+        )
+
+
+#: M-SM's prices on ``local`` at 1 core (2026-12-07): the vp prior (batch 64, k0 6), Reg M-D's
+#: 2-net VPQ-Base (``vpq-md1`` + ``-s1``, its value arm the VPQ's trunks) and one inference
+#: server on the RTX 5070, one port thread, the batch's expansions started before its turns
+#: (``overlap``). Each price is its phases' measured time over its count (`smmcts.rs`
+#: ``phaseUs``), summed over 96 reads (16 random Reg M-D positions, both sides, 8,000 / 20,000
+#: / 45,000 counted cells): the value server's waits over its requests (0.352 ms), the leaves'
+#: encoding (4.5 us), the turns' work less those waits (81 us), the expansions' whole phase
+#: (168 us; its request hidden behind the turns), and what is left of the read's wall time
+#: over its batches (0.773 ms). Against the reads' own wall time: R^2 0.895, totals 1.000;
+#: fitted on half the positions, the other half's totals 0.906 / 1.123. The deepening's
+#: prices on the same counts read 8.46x the wall time.
+SM_LOCAL_1 = SmPrices(batch=0.773, leaf_request=0.352, leaf=0.0045, turn=0.0814, expansion=0.168)
+
+
+@dataclass(frozen=True, slots=True)
 class Cost:
     """What each kind of counted work costs, in milliseconds, on one machine form at one
     number of cores (IKA-293).
@@ -72,6 +113,9 @@ class Cost:
     #: IKA-467 a step refines `engine_deepen.BATCH` cells and the port counts the root's cells
     #: once a step; before, a step was one refinement.
     root: float = 0.0
+    #: An M-SM read's prices (`SmPrices`), which an M-SM read's count clock reads in place of the
+    #: deepening's kinds; None: it reads the deepening's.
+    sm: SmPrices | None = None
 
     def ms(
         self, fills: int, refines: int, cells: int, probed: int = 0, qs: int = 0
@@ -117,7 +161,8 @@ class Cost:
 #: `engine_deepen.BATCH` cells (IKA-467) solves the root once for all of them and fills their
 #: children at once, and the prices were not fitted again for it.
 COSTS: dict[tuple[str, int], Cost] = {
-    ("local", 1): Cost(fill=4.925, refine=1.494, cell=0.0286, level=0.36, root=0.00052),
+    ("local", 1): Cost(fill=4.925, refine=1.494, cell=0.0286, level=0.36, root=0.00052,
+                       sm=SM_LOCAL_1),
     ("served", 1): Cost(fill=4.990, refine=1.354, cell=0.1602),
 }
 
@@ -170,6 +215,9 @@ class _Meter:
         #: The root game's cells at each step that refined, summed (`Cost.root`'s count; at
         #: each refinement before IKA-467, when a step was one).
         self.roots = 0
+        #: An M-SM read's work priced by `SmPrices` (milliseconds), in place of the kinds above;
+        #: None: the deepening's kinds.
+        self.sm_ms: float | None = None
 
     def refined(self, cells: int, fills: int, level: int = 0, root: int = 0) -> None:
         self.refines += 1
@@ -182,13 +230,16 @@ class _Meter:
     def spent(self) -> float:
         if self.cost is None:
             return self.refines + self.cells
-        ms = self.cost.ms(self.fills, self.refines, self.cells, self.probed, self.qs)
-        per_level = getattr(self.cost, "level", 0.0)
-        if per_level and self.levels:
-            ms += per_level * self.levels
-        per_root = getattr(self.cost, "root", 0.0)
-        if per_root and self.roots:
-            ms += per_root * self.roots
+        if self.sm_ms is not None:
+            ms = self.sm_ms
+        else:
+            ms = self.cost.ms(self.fills, self.refines, self.cells, self.probed, self.qs)
+            per_level = getattr(self.cost, "level", 0.0)
+            if per_level and self.levels:
+                ms += per_level * self.levels
+            per_root = getattr(self.cost, "root", 0.0)
+            if per_root and self.roots:
+                ms += per_root * self.roots
         units = ms / self.cost.cell
         # A cost may hold the reading back (IKA-344's ponder: `humanplay.PonderCost` keeps
         # a move deepening past its budget until the person has chosen). ``work`` grows at
@@ -425,11 +476,13 @@ __all__ = [
     "DEFAULT_DEEPEN",
     "LINE_STOPS",
     "MAX_LEVELS",
+    "SM_LOCAL_1",
     "Cost",
     "Deepened",
     "Grow",
     "Progress",
     "Root",
+    "SmPrices",
     "Step",
     "announce_depth1",
     "cells_for_seconds",

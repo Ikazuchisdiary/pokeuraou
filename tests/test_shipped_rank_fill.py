@@ -166,7 +166,7 @@ def _launcher(tool: str, monkeypatch, tmp_path: Path, argv: list[str]):  # noqa:
     driver = load_tool(tool)
     seen: dict[str, dict] = {}
 
-    def fake_server(regulation, arms, qs, out_dir, *rest, vpq_arms=None):  # noqa: ANN001, ANN002, ANN202, ARG001
+    def fake_server(regulation, arms, qs, out_dir, *rest, vpq_arms=None, slots=None):  # noqa: ANN001, ANN002, ANN202, ARG001
         seen["qs"] = qs
         raise SystemExit(0)
 

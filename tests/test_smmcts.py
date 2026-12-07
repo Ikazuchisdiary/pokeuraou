@@ -441,6 +441,45 @@ def test_the_vp_prior_reads_the_same_tree_on_one_thread_and_on_four(pool, vp_ser
     assert _same(reads[1][0][2], by_q), "the vp prior read the Q's tree"
 
 
+def test_the_vp_overlap_reads_the_same_tree_as_the_serial_batch(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """A batch's vp expansions started before its turns (``overlap``, the default) read the same
+    tree to the bit as the batch that asks after its leaves (``overlap: false``), on one thread
+    and on four. The positive controls: the overlapped reads started expansions early and the
+    serial ones never did; the VPQ's V of every expanded node was held to its leaf (the stand-in's
+    V is the exact leaf, so they agree), and another seed reads another tree."""
+    from pokeuraou import engine_client
+
+    cases = [(pos, me) for pos in _positions(pool, 2, seed=71) for me in (0, 1)]
+    cases.append((_weak_positions(pool, 1, seed=41)[0], 0))
+    before = engine_client.port_threads()
+    try:
+        for threads in (1, 4):
+            engine_client.set_port_threads(threads)
+            for pos, me in cases:
+                _a, on = _sm_read(pool, pos, me, vp_served, 1200, sm={"batch": 32, "prior": "vp"})
+                _b, off = _sm_read(pool, pos, me, vp_served, 1200,
+                                   sm={"batch": 32, "prior": "vp", "overlap": False})
+                assert _same(on, off) == {}, _same(on, off)
+                assert _a.strategy.tolist() == _b.strategy.tolist() and _a.value == _b.value
+                assert on["sm"]["overlap"] is True and off["sm"]["overlap"] is False
+                assert on["sm"]["overlapped"] > 0 and off["sm"]["overlapped"] == 0
+                assert on["sm"]["vpLeafChecked"] == on["sm"]["expansions"] > 0
+                assert on["sm"]["vpLeafMaxDiff"] < 1e-6, on["sm"]["vpLeafMaxDiff"]
+    finally:
+        engine_client.set_port_threads(before)
+    pos, me = cases[0]
+    _c, seed = _sm_read(pool, pos, me, vp_served, 1200, sm={"batch": 32, "prior": "vp", "seed": 4})
+    _d, base = _sm_read(pool, pos, me, vp_served, 1200, sm={"batch": 32, "prior": "vp"})
+    assert _same(seed, base), "another seed read the same tree"
+
+
+def test_the_q_prior_overlaps_nothing(pool, served) -> None:  # noqa: ANN001, F811
+    """The Q prior starts no expansion early and checks no V: its reads are the ones before."""
+    pos = _positions(pool, 1, seed=73)[0]
+    _got, snap = _sm_read(pool, pos, 0, served, 600)
+    assert snap["sm"]["overlapped"] == 0 and snap["sm"]["vpLeafChecked"] == 0
+
+
 def test_the_vp_prior_needs_a_server_and_takes_only_q_or_vp(pool, vp_served) -> None:  # noqa: ANN001, F811
     from pokeuraou import engine_lp
 

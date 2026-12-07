@@ -345,3 +345,36 @@ def test_served_rejects_other_inference(tmp_path: Path) -> None:
     )
     with pytest.raises(SystemExit, match="do not combine with --other-inference"):
         tm.driver(tm.parse_args(argv), argv)
+
+
+def test_vp_rooted_conditions_start_no_q(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    """Two ``search=sm,sm_prior=vp,sm_root=vp`` conditions ask no Q: no server holds one, the
+    run names none (a missing --q-model file is no stop), and the settings say so. The positive
+    control: one condition with the Q's root menus puts the Q back on the tested server."""
+    from .test_poolplay import _variants, _write_pool
+
+    tm = _load_time_match()
+    pool = _write_pool(tmp_path / "pool.json", _variants())
+    vp_spec = ARM_SPEC + ",sm_root=vp"
+    argv = _vpq_vs_vpq_argv(tmp_path, "--parallel", "7", "--pool", str(pool))
+    argv[argv.index("--arm") + 1] = f"cand:{vp_spec}"
+    argv[argv.index("--arm", argv.index("--arm") + 1) + 1] = f"base:{vp_spec}"
+    (tmp_path / "q.pt").unlink()
+    args = tm.parse_args(argv)
+    assert not tm.needs_q(args)
+    values, q_path = tm.files(args)
+    assert q_path is None
+    plan, mode = tm.served_plan(args, values, with_q=False)
+    assert mode == "split" and not any(one["q"] for one in plan)
+    tested, other = tm.conditions(args)
+    fixed = tm.settings(args, tested, other, values, q_path)
+    assert fixed["qModel"] is None and fixed["rankFill"] == "vp"
+    assert fixed["tested"]["sm_root"] == "vp"
+    started, _commands, ended = _drive(tm, tmp_path, monkeypatch, argv)
+    assert len(started) == 2 and ended
+    assert all(one["q_arms"] is None for one in started)
+    # The positive control.
+    mixed = _vpq_vs_vpq_argv(tmp_path, "--parallel", "7", "--pool", str(pool))
+    mixed[mixed.index("--arm") + 1] = f"cand:{vp_spec}"
+    margs = tm.parse_args(mixed)
+    assert tm.needs_q(margs) and tm.files(margs)[1] == tmp_path / "q.pt"

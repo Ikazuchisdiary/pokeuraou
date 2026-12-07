@@ -134,6 +134,24 @@ class Condition:
     #: M-SM's information sets below a hidden root (``sm_is=on|off``, Milestone 3-A), or None:
     #: `engine_deepen.SM_INFO_SET` (off).
     sm_info_set: bool | None = None
+    #: How M-SM's root menus are ranked (``sm_root=q|vp``), or None: `engine_deepen.SM_ROOT`
+    #: (q, the Q's ``q-nocover``). ``vp`` ranks them by the vp prior's VPQ arm, so a condition of
+    #: ``search=sm,sm_prior=vp,sm_root=vp`` asks no Q (needs both).
+    sm_root: str | None = None
+
+    def __post_init__(self) -> None:
+        engine_deepen.sm_root(self.search, self.sm_prior, self.sm_root)
+
+    @property
+    def uses_q(self) -> bool:
+        """Whether the condition's games ask the Q: its root menus (but ``sm_root=vp``), the
+        deepening's children, M-SM's Q prior, and a selection read cell by cell at depth 1. A
+        condition that does not can play on a server with no Q arm."""
+        from .selection_deep import SM_STAGE, parse_reading
+
+        if engine_deepen.sm_root(self.search, self.sm_prior, self.sm_root) != "vp":
+            return True
+        return self.selection is not None and parse_reading(self.selection).stage != SM_STAGE
 
     @property
     def price_cores(self) -> int:
@@ -174,10 +192,14 @@ class Condition:
             + (f", vp temperature {self.vp_temp:g}" if self.vp_temp is not None else "")
             + (f", M-SM information sets {'on' if self.sm_info_set else 'off'}"
                if self.sm_info_set is not None else "")
+            + (f", M-SM root menus {self.sm_root}" if self.sm_root is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
+        if out["sm_root"] is None:
+            # Written only when named, so a run's settings from before it read the same.
+            del out["sm_root"]
         out["oracle"] = self.oracle_label()
         out["priceCores"] = self.price_cores
         return out
@@ -188,7 +210,7 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "width", "selection",
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
-                  "sm_prior", "vp_temp", "sm_is")
+                  "sm_prior", "vp_temp", "sm_is", "sm_root")
 
 
 def _oracle(spec: str) -> int | None:
@@ -267,6 +289,10 @@ def parse_condition(spec: str) -> Condition:
             got[key] = _flag(value)
         elif key == "sm_is":
             got["sm_info_set"] = _flag(value)
+        elif key == "sm_root":
+            if value not in engine_deepen.SM_ROOTS:
+                raise ValueError(f"sm_root is one of {engine_deepen.SM_ROOTS}, not {value!r}")
+            got[key] = value
         elif key == "sm_prior":
             if value not in engine_deepen.SM_PRIORS:
                 raise ValueError(f"sm_prior is one of {engine_deepen.SM_PRIORS}, not {value!r}")
@@ -676,7 +702,7 @@ class Match:
             child_cache=condition.child_cache, search=condition.search,
             sm_batch=condition.sm_batch, sm_k0=condition.sm_k0, sm_anchor=condition.sm_anchor,
             sm_prior=condition.sm_prior, sm_vp_temp=condition.vp_temp,
-            sm_info_set=condition.sm_info_set,
+            sm_info_set=condition.sm_info_set, sm_root=condition.sm_root,
         )
 
 
@@ -1121,6 +1147,10 @@ def _quantiles(values: Sequence[float]) -> dict[str, Any]:
     }
 
 
+#: M-SM's counts a condition's profile gives quantiles of (`move_profile`).
+SM_PROFILE_KEYS = ("batches", "sims", "leafEvals", "expansions", "leafRequests", "expandRequests")
+
+
 def move_profile(lines: Sequence[dict[str, Any]], name: str) -> dict[str, Any]:
     """What a condition's moves were: seconds against the budget, width, the depth-1
     node's cells, and the deepening's steps, depth and cells."""
@@ -1150,6 +1180,9 @@ def move_profile(lines: Sequence[dict[str, Any]], name: str) -> dict[str, Any]:
         "guarded": sum(d.get("guarded", 0) for d in deep),
         "stops": stops,
         "memoryStops": sum(1 for r in rows if r.get("memoryStop")),
+        # M-SM's counts a move (`humanplay.sm_counts`), where the condition read by M-SM.
+        **({"sm": {k: _quantiles([s.get(k, 0) for s in sm]) for k in SM_PROFILE_KEYS}}
+           if (sm := [r["sm"] for r in rows if r.get("sm")]) else {}),
     }
 
 

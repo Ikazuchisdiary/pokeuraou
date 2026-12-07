@@ -111,8 +111,42 @@ enum Op {
 /// lays them, one `q_batch` request, and each child's matrix read back.
 fn ask_chunk<A: std::borrow::Borrow<Arrays>>(server: &Server, chunk: &[A], stats: &mut Stats, op: Op) -> Result<Vec<Vec<f64>>, Failed> {
     served::with_q_client(server, |client| {
-        let broken = |e: std::io::Error| Failed::Broken(e.to_string());
-        let copied = std::time::Instant::now();
+        let laid = lay_chunk(client, server, chunk, stats, op)?;
+        served::ask(client, &laid.request, stats)?;
+        read_answers(client, &laid)
+    })
+}
+
+/// A chunk's arrays laid into the Q connection's block and its request line: where each item's
+/// answer goes and how long it is.
+pub(crate) struct Laid {
+    request: Value,
+    items: Vec<(usize, usize)>,
+}
+
+/// The answers of a chunk `laid` asked for, read off the block once the reply is in.
+fn read_answers(client: &mut served::Client, laid: &Laid) -> Result<Vec<Vec<f64>>, Failed> {
+    let broken = |e: std::io::Error| Failed::Broken(e.to_string());
+    let mut out = Vec::with_capacity(laid.items.len());
+    for &(result_offset, cells) in &laid.items {
+        let mut raw = vec![0u8; cells * 8];
+        client.block.read_at(result_offset, &mut raw).map_err(broken)?;
+        out.push(raw.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect());
+    }
+    Ok(out)
+}
+
+/// `chunk`'s arrays laid into the block from its start and the request that asks for them.
+fn lay_chunk<A: std::borrow::Borrow<Arrays>>(
+    client: &mut served::Client,
+    server: &Server,
+    chunk: &[A],
+    stats: &mut Stats,
+    op: Op,
+) -> Result<Laid, Failed> {
+    let broken = |e: std::io::Error| Failed::Broken(e.to_string());
+    let copied = std::time::Instant::now();
+    {
         let mut items = Vec::with_capacity(chunk.len());
         let mut at = 0usize;
         for arrays in chunk {
@@ -164,15 +198,8 @@ fn ask_chunk<A: std::borrow::Borrow<Arrays>>(server: &Server, chunk: &[A], stats
             }
             Op::Matrices => json!({ "op": "q_many", "model": server.model, "shm": server.shm, "items": listed }),
         };
-        served::ask(client, &request, stats)?;
-        let mut out = Vec::with_capacity(items.len());
-        for (_, result_offset, cells) in &items {
-            let mut raw = vec![0u8; cells * 8];
-            client.block.read_at(*result_offset, &mut raw).map_err(broken)?;
-            out.push(raw.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect());
-        }
-        Ok(out)
-    })
+        Ok(Laid { request, items: items.into_iter().map(|(_, at, cells)| (at, cells)).collect() })
+    }
 }
 
 /// Each row's mean.
@@ -402,7 +429,6 @@ pub(crate) fn rank_finish_with(prep: &RankPrep, q: &[f64], width: usize, eps: f6
 /// A served VPQ arm's answer for one position (Milestone 2A-1): side 0's win probability and
 /// each side's policy logit of every action of its legal pool, in the pool's order.
 pub(crate) struct VpOut {
-    #[allow(dead_code)]
     pub(crate) v: f64,
     pub(crate) logits: [Vec<f64>; 2],
 }
@@ -416,11 +442,20 @@ pub(crate) fn vp_ask(
     max_acts: usize,
     stats: &mut Stats,
 ) -> Result<Vec<Option<VpOut>>, Value> {
-    let wanted: Vec<usize> = (0..preps.len()).filter(|&k| preps[k].arrays.is_some()).collect();
     let mut out: Vec<Option<VpOut>> = (0..preps.len()).map(|_| None).collect();
+    for group in vp_groups(preps, chunk, max_acts) {
+        let arrays: Vec<&Arrays> = group.iter().map(|&k| preps[k].arrays.as_ref().expect("wanted")).collect();
+        let answers = ask_chunk(server, &arrays, stats, Op::Vp).map_err(failed_answer)?;
+        vp_outs(preps, &group, answers, &mut out);
+    }
+    Ok(out)
+}
+
+/// The groups `vp_ask` cuts `preps` into: at most `chunk` positions and `max_acts` actions each.
+fn vp_groups(preps: &[RankPrep], chunk: usize, max_acts: usize) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut acts = 0usize;
-    for &k in &wanted {
+    for k in (0..preps.len()).filter(|&k| preps[k].arrays.is_some()) {
         let (n0, n1) = preps[k].arrays.as_ref().expect("wanted").shape;
         let open = groups.last().is_some_and(|g| g.len() < chunk.max(1) && acts + n0 + n1 <= max_acts);
         if !open {
@@ -430,21 +465,82 @@ pub(crate) fn vp_ask(
         groups.last_mut().expect("a group").push(k);
         acts += n0 + n1;
     }
-    for group in groups {
-        let arrays: Vec<&Arrays> = group.iter().map(|&k| preps[k].arrays.as_ref().expect("wanted")).collect();
-        let answers = ask_chunk(server, &arrays, stats, Op::Vp).map_err(|failed| match failed {
-            Failed::Refused { error, oom, cap_gb } => json!({ "serverError": error, "oom": oom, "capGb": cap_gb }),
-            Failed::Broken(error) => match error.strip_prefix("\u{0}tooBig ") {
-                Some(text) => json!({ "tooBig": text }),
-                None => json!({ "serverError": error, "broken": true }),
-            },
-        })?;
-        for (&k, got) in group.iter().zip(answers) {
-            let (n0, _n1) = preps[k].arrays.as_ref().expect("wanted").shape;
-            out[k] = Some(VpOut { v: got[0], logits: [got[1..1 + n0].to_vec(), got[1 + n0..].to_vec()] });
-        }
+    groups
+}
+
+/// A server failure as the port's answer fields (`serverError`, `tooBig`).
+fn failed_answer(failed: Failed) -> Value {
+    match failed {
+        Failed::Refused { error, oom, cap_gb } => json!({ "serverError": error, "oom": oom, "capGb": cap_gb }),
+        Failed::Broken(error) => match error.strip_prefix("\u{0}tooBig ") {
+            Some(text) => json!({ "tooBig": text }),
+            None => json!({ "serverError": error, "broken": true }),
+        },
     }
-    Ok(out)
+}
+
+/// The VPQ's answers of a chunk, each item's `VpOut` in the group's order.
+fn vp_outs(preps: &[RankPrep], group: &[usize], answers: Vec<Vec<f64>>, out: &mut [Option<VpOut>]) {
+    for (&k, got) in group.iter().zip(answers) {
+        let (n0, _n1) = preps[k].arrays.as_ref().expect("wanted").shape;
+        out[k] = Some(VpOut { v: got[0], logits: [got[1..1 + n0].to_vec(), got[1 + n0..].to_vec()] });
+    }
+}
+
+/// `vp_ask` started (M-SM's overlap, `smmcts.rs`): every group but the last answered here, the
+/// last sent and its reply left with the server, so the caller works while the card reads it.
+/// `vp_receive` reads it; nothing may use the Q connection of `server` in between.
+pub(crate) struct VpPending {
+    groups: Vec<Vec<usize>>,
+    out: Vec<Option<VpOut>>,
+    last: Option<Laid>,
+}
+
+pub(crate) fn vp_send(
+    server: &Server,
+    preps: &[RankPrep],
+    chunk: usize,
+    max_acts: usize,
+    stats: &mut Stats,
+) -> Result<VpPending, Value> {
+    let mut groups = vp_groups(preps, chunk, max_acts);
+    let mut out: Vec<Option<VpOut>> = (0..preps.len()).map(|_| None).collect();
+    let Some(last_group) = groups.pop() else {
+        return Ok(VpPending { groups, out, last: None });
+    };
+    for group in &groups {
+        let arrays: Vec<&Arrays> = group.iter().map(|&k| preps[k].arrays.as_ref().expect("wanted")).collect();
+        let answers = ask_chunk(server, &arrays, stats, Op::Vp).map_err(failed_answer)?;
+        vp_outs(preps, group, answers, &mut out);
+    }
+    let arrays: Vec<&Arrays> = last_group.iter().map(|&k| preps[k].arrays.as_ref().expect("wanted")).collect();
+    let laid = served::with_q_client(server, |client| {
+        let laid = lay_chunk(client, server, &arrays, stats, Op::Vp)?;
+        served::send_line(client, &laid.request, stats)?;
+        Ok(laid)
+    })
+    .map_err(failed_answer)?;
+    groups.push(last_group);
+    Ok(VpPending { groups, out, last: Some(laid) })
+}
+
+/// `vp_send`'s answers once its last reply is read: `vp_ask`'s, to the bit.
+pub(crate) fn vp_receive(
+    server: &Server,
+    preps: &[RankPrep],
+    mut pending: VpPending,
+    stats: &mut Stats,
+) -> Result<Vec<Option<VpOut>>, Value> {
+    if let Some(laid) = pending.last.take() {
+        let answers = served::with_q_client(server, |client| {
+            served::read_reply(client, &laid.request, stats)?;
+            read_answers(client, &laid)
+        })
+        .map_err(failed_answer)?;
+        let group = pending.groups.last().expect("the last group");
+        vp_outs(preps, group, answers, &mut pending.out);
+    }
+    Ok(pending.out)
 }
 
 /// A prep's `Ranked` by the VPQ's logits: each side's first `width` actions, highest logit first
@@ -666,6 +762,15 @@ fn uncovered(pool: &[SideAct], kept: &[usize], limit: usize) -> usize {
 ///
 /// `same` is whether the two sides rank from one view object (and so, with equal pools, from one
 /// request). An empty pool, or a position of another regulation, is a `fault`.
+///
+/// With `"prior": "vp"` the menus are a served VPQ arm's (`vp_menus`: each side's pool on its view
+/// ranked by the arm's policy logits, M-SM's own prior), asked of `vpServer` (`vpProperties`:
+/// whether its arrays carry the port's features); no Q is asked and `server` is not read:
+///
+/// ```text
+/// { "kind": "rootMenus", "position": P, "v0": P, "v1": P, "same": bool, "widths": [w0, w1],
+///   "megaFromSlots": bool, "prior": "vp", "vpServer": S, "vpProperties": bool }
+/// ```
 pub fn root_menus(reg: &Reg, encoder: &Encoder, value: &Value) -> Value {
     match root_menus_node(reg, encoder, value) {
         Ok((answer, _kept)) => answer,
@@ -681,11 +786,54 @@ pub(crate) fn root_menus_node(
     encoder: &Encoder,
     value: &Value,
 ) -> Result<(Value, [Vec<SideAct>; 2]), Value> {
-    let args = MenusArgs::from_json(value)?;
     let pos = crate::held::position(&value["position"]);
     let views: Vec<Position> = [&value["v0"], &value["v1"]].into_iter().map(crate::held::position).collect();
     let same = value.get("same").and_then(Value::as_bool).unwrap_or(false);
+    match value.get("prior").filter(|v| !v.is_null()).map(|v| v.as_str()) {
+        None | Some(Some("q")) => {}
+        Some(Some("vp")) => return vp_root_menus(reg, encoder, value, &pos, [&views[0], &views[1]], same),
+        Some(_) => return Err(json!({ "fault": "`rootMenus`' prior is \"q\" or \"vp\"" })),
+    }
+    let args = MenusArgs::from_json(value)?;
     menus_core(reg, encoder, &args, &pos, [&views[0], &views[1]], same)
+}
+
+/// `rootMenus`' two widths, each at least 1.
+fn widths_of(value: &Value) -> Result<[usize; 2], Value> {
+    let fault = |e: &str| json!({ "fault": e });
+    let widths: Vec<usize> = value["widths"]
+        .as_array()
+        .filter(|w| w.len() == 2)
+        .and_then(|w| w.iter().map(|x| x.as_u64().map(|n| n as usize)).collect())
+        .ok_or_else(|| fault("`rootMenus` without two widths"))?;
+    if widths.iter().any(|w| *w < 1) {
+        return Err(fault("`rootMenus`: a width must be at least 1"));
+    }
+    Ok([widths[0], widths[1]])
+}
+
+/// `rootMenus` with `"prior": "vp"`: `vp_menus` on the request's VPQ arm, its menus written as
+/// `menus_core` writes them.
+fn vp_root_menus(
+    reg: &Reg,
+    encoder: &Encoder,
+    value: &Value,
+    pos: &Position,
+    views: [&Position; 2],
+    same: bool,
+) -> Result<(Value, [Vec<SideAct>; 2]), Value> {
+    let widths = widths_of(value)?;
+    let server = Server::from_json(value.get("vpServer").unwrap_or(&Value::Null))
+        .map_err(|e| json!({ "fault": format!("`rootMenus`' vp prior needs a vpServer: {e}") }))?;
+    let rules = EncodeRules { mega_from_slots: value.get("megaFromSlots").and_then(Value::as_bool).unwrap_or(false) };
+    let properties = value.get("vpProperties").and_then(Value::as_bool).unwrap_or(true);
+    let (mut answer, kept) = vp_menus(reg, encoder, rules, properties, &server, pos, views, same, widths)?;
+    answer["menus"] = Value::Array(
+        kept.iter()
+            .map(|menu| Value::Array(menu.iter().map(|a| Value::Array(a.iter().map(legal::Act::to_json).collect())).collect()))
+            .collect(),
+    );
+    Ok((answer, kept))
 }
 
 /// What `rootMenus` reads that does not change from node to node of a game: the cut widths, the
@@ -702,16 +850,9 @@ pub(crate) struct MenusArgs {
 impl MenusArgs {
     pub(crate) fn from_json(value: &Value) -> Result<MenusArgs, Value> {
         let fault = |e: String| json!({ "fault": e });
-        let widths: Vec<usize> = value["widths"]
-            .as_array()
-            .filter(|w| w.len() == 2)
-            .and_then(|w| w.iter().map(|x| x.as_u64().map(|n| n as usize)).collect())
-            .ok_or_else(|| fault("`rootMenus` without two widths".into()))?;
-        if widths.iter().any(|w| *w < 1) {
-            return Err(fault("`rootMenus`: a width must be at least 1".into()));
-        }
+        let widths = widths_of(value)?;
         Ok(MenusArgs {
-            widths: [widths[0], widths[1]],
+            widths,
             eps: value.get("eps").and_then(Value::as_f64).unwrap_or(1e-9),
             properties: value.get("properties").and_then(Value::as_bool).unwrap_or(true),
             rules: EncodeRules { mega_from_slots: value.get("megaFromSlots").and_then(Value::as_bool).unwrap_or(false) },

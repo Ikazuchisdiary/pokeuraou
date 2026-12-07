@@ -4,7 +4,9 @@ Generation and the board are played by the Rust workers (IKA-458 stage 3.7); the
 the configs `rustworker.build_config` and `rustworker.board_config` write, and `worker_drift`
 builds both from generation's flags and compares them by value. A tool that leaves its fill or
 its Q unnamed must resolve it as generation does (`resolution_drift`), and the time match must
-build the agent a person meets (`play_agent_drift`). A tool that drifts is not measuring the
+build the agent a person meets (`play_agent_drift`). The time match's M-SM settings (search,
+prior, VPQ temperature, root menus, ...) must each reach the agent and the port's read the same
+way in both seats (`sm_drift`). A tool that drifts is not measuring the
 agent that ships -- it is measuring a different one and labelling the difference as whatever
 it set out to study.
 
@@ -137,6 +139,87 @@ def play_agent_drift() -> list[str]:
     return problems
 
 
+#: The `humanplay.Agent` fields of M-SM (and the VPQ arm it reads) and the `engine_deepen.
+#: sm_settings` argument each becomes in `HumanGame._agent_move`'s ``sm={...}``; ``sm_root`` and
+#: ``search`` are read by the move itself (its root menus, `engine_deepen.sm_root`, and
+#: ``search=``), not by the settings.
+SM_AGENT_FIELDS = {
+    "sm_batch": "batch", "sm_k0": "k0", "sm_anchor": "anchor", "sm_prior": "prior",
+    "sm_vp_temp": "vp_temp", "sm_info_set": "info_set",
+}
+SM_MOVE_FIELDS = ("search", "sm_root")
+#: A time-match condition's M-SM field for each Agent field it fills (`timematch.Match.agent`).
+SM_CONDITION_FIELDS = {"sm_vp_temp": "vp_temp"}
+
+
+def _sm_dict_keys(path: Path) -> set[str] | None:
+    """The keys of the ``sm={...}`` dict a `solve_move(...)` call passes in this file (None: none)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        if name != "solve_move":
+            continue
+        for k in node.keywords:
+            if k.arg == "sm" and isinstance(k.value, ast.Dict):
+                return {key.value for key in k.value.keys if isinstance(key, ast.Constant)}
+    return None
+
+
+def sm_drift() -> list[str]:
+    """How the time match's M-SM / VPQ settings fail to reach the read, or to read the same in
+    a person's game: every M-SM field of `humanplay.Agent` is passed by `timematch.Match.agent`
+    (a field it leaves out is played at the Agent's default in one seat's tool and at the
+    condition's in another), every one but those the move reads itself reaches `engine_deepen.
+    sm_settings` through the move's ``sm={...}``, the Agent's defaults are the condition's (both
+    None: `engine_deepen`'s), and a condition of ``search=sm,sm_prior=vp,sm_root=vp`` asks no Q
+    while every other asks one (`Condition.uses_q`, what decides that ``--served`` starts no Q)."""
+    import dataclasses
+    import inspect
+
+    from pokeuraou import engine_deepen, humanplay, timematch
+
+    problems: list[str] = []
+    agent_fields = {f.name: f for f in dataclasses.fields(humanplay.Agent)}
+    sm_fields = sorted(n for n in agent_fields if n.startswith("sm_") or n == "search")
+    known = set(SM_AGENT_FIELDS) | set(SM_MOVE_FIELDS)
+    unknown = [n for n in sm_fields if n not in known]
+    if unknown:
+        problems.append(f"Agent's M-SM field(s) {', '.join(unknown)} are not in SM_AGENT_FIELDS "
+                        "or SM_MOVE_FIELDS: say how the read takes them")
+    passed = agent_kwargs(ROOT / "src/pokeuraou/timematch.py")
+    missing = [n for n in sm_fields if n not in passed]
+    if missing:
+        problems.append(f"timematch's Agent(...) omits {', '.join(missing)}")
+    keys = _sm_dict_keys(ROOT / "src/pokeuraou/humanplay.py")
+    settings = set(inspect.signature(engine_deepen.sm_settings).parameters) - {"more"}
+    if keys is None:
+        problems.append("humanplay's solve_move(...) passes no sm={...} dict")
+    else:
+        lost = sorted(v for v in SM_AGENT_FIELDS.values() if v not in keys)
+        if lost:
+            problems.append(f"the move's sm={{...}} drops {', '.join(lost)}")
+        stray = sorted(keys - settings)
+        if stray:
+            problems.append(f"the move's sm={{...}} names {', '.join(stray)}, which "
+                            "engine_deepen.sm_settings does not take")
+    base = timematch.Condition(name="default", seconds=1.0)
+    for name in sm_fields:
+        theirs = agent_fields[name].default
+        ours = getattr(base, SM_CONDITION_FIELDS.get(name, name), None)
+        if theirs != ours:
+            problems.append(f"Agent.{name} defaults to {theirs!r}, a condition's to {ours!r}")
+    q_free = timematch.parse_condition("vp:seconds=1,search=sm,sm_prior=vp,sm_root=vp")
+    if q_free.uses_q:
+        problems.append("a search=sm,sm_prior=vp,sm_root=vp condition asks the Q")
+    for spec in ("q:seconds=1", "q:seconds=1,search=sm,sm_prior=vp",
+                 "q:seconds=1,search=sm,sm_prior=vp,sm_root=vp,selection=default"):
+        if not timematch.parse_condition(spec).uses_q:
+            problems.append(f"{spec.partition(':')[2]} plays without the Q it asks")
+    return problems
+
+
 def resolution_drift(path: Path) -> list[str]:
     """How this tool's fill and Q options fail to resolve as M-C generation's do (IKA-338).
 
@@ -236,6 +319,12 @@ def main(argv: list[str] | None = None) -> int:
               f"{'; '.join(play_drift)}")
     else:
         print("  ok        time_match.py (IKA-333): play_human's agent, its defaults included")
+    sm = sm_drift()
+    if sm:
+        print(f"  DRIFTED   time_match.py (M-SM / VPQ): {'; '.join(sm)}")
+    else:
+        print("  ok        time_match.py (M-SM / VPQ): every M-SM setting reaches the read, the "
+              "Agent's defaults are the condition's, and only sm_root=vp conditions play without a Q")
     for note in PLAY_ONLY_DEFAULTS:
         print(f"  own way   play_human.py: {note}")
     print()
@@ -259,7 +348,12 @@ def main(argv: list[str] | None = None) -> int:
             f"\n  PLAY: {'; '.join(play_drift)}.\n  The time match has to play the agent a "
             "person meets: build it as play_human does, with play_human's defaults."
         )
-    return 1 if (worker or unresolved or play_drift) else 0
+    if sm:
+        print(
+            f"\n  M-SM: {'; '.join(sm)}.\n  Each M-SM setting has to reach the read the same way in "
+            "both seats: pass it in timematch.Match.agent and humanplay's sm={...}."
+        )
+    return 1 if (worker or unresolved or play_drift or sm) else 0
 
 
 if __name__ == "__main__":
