@@ -17,12 +17,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .kifu_to_record import _party_entries_to_roster, parse_pokepaste
+from .kifu_v2 import match_from_game_record, outcome_timeline
 from .match_store import (
-    SCHEMA_V2,
     MatchStore,
-    _choice_label_ja,
     build_match_v2,
-    build_names_table,
     make_match_id,
 )
 from .names import Localiser, localiser
@@ -159,45 +157,7 @@ def _synth_selfplay_timeline(
     loc: Localiser,
 ) -> list[dict[str, Any]]:
     """Build a readable action->effects timeline from a native self-play Decision + next Position."""
-    nodes: list[dict[str, Any]] = []
-    for side_idx, side_name, key in ((0, "ally", "ownChosen"), (1, "opponent", "foeChosen")):
-        ch = dec.get(key)
-        if not ch:
-            continue
-        label = _choice_label_ja(reg, pos, side_idx, str(ch), loc)
-        nodes.append({"kind": "selfplay-choice", "side": side_name, "label": label, "choice": str(ch)})
-
-    if next_pos is not None:
-        effs: list[dict[str, Any]] = []
-        for side_idx, side_name in ((0, "ally"), (1, "opponent")):
-            before = {m.base_species: m for m in pos.sides[side_idx].pokemon}
-            after = {m.base_species: m for m in next_pos.sides[side_idx].pokemon}
-            for sp, bmon in before.items():
-                amon = after.get(sp)
-                if amon is None:
-                    continue
-                if not bmon.fainted and amon.fainted:
-                    effs.append({"kind": "faint", "side": side_name, "target": sp})
-                elif amon.hp != bmon.hp:
-                    effs.append(
-                        {
-                            "kind": "hp",
-                            "side": side_name,
-                            "target": sp,
-                            "hp": amon.hp,
-                            "maxhp": amon.maxhp,
-                            "hpPercent": int(round(amon.hp * 100.0 / max(amon.maxhp, 1))),
-                        }
-                    )
-                if not bmon.is_mega and amon.is_mega:
-                    effs.append({"kind": "mega-done", "side": side_name, "target": sp})
-                if amon.boosts != bmon.boosts and amon.boosts:
-                    effs.append(
-                        {"kind": "stat-change", "side": side_name, "target": sp, "changes": amon.boosts}
-                    )
-        if effs:
-            nodes.append({"kind": "turn-outcome", "side": None, "label": "ターン結果", "effects": effs})
-    return nodes
+    return outcome_timeline(reg, pos, next_pos, dec, loc)
 
 
 def game_record_to_studio(
@@ -209,169 +169,16 @@ def game_record_to_studio(
     label: str = "AI 自己対戦",
 ) -> dict[str, Any]:
     """Enrich any native `pokeuraou` ``GameRecord`` into ``pokeuraou-match-v2`` for Studio UI."""
-    loc_obj = loc or localiser(reg, "ja")
-    move_decs = [d for d in (record.get("decisions") or []) if d.get("kind") == "move"]
-    final_pos = Position.from_json(record["finalPosition"]) if record.get("finalPosition") else None
-
-    own_team = record.get("ownTeam") or []
-    foe_team = record.get("foeTeam") or []
-    own_six = record.get("ownSix") or [m.get("species", "") for m in own_team]
-    foe_six = record.get("foeSix") or [m.get("species", "") for m in foe_team]
-
-    enriched_decs: list[dict[str, Any]] = []
-    for idx, dec in enumerate(move_decs):
-        pos = Position.from_json(dec["position"])
-        next_pos = (
-            Position.from_json(move_decs[idx + 1]["position"]) if idx + 1 < len(move_decs) else final_pos
-        )
-
-        # Build clean boardDisplay from canonical Position
-        slots_display: dict[str, dict[str, Any]] = {}
-        for side_idx, prefix in ((0, "ally"), (1, "opp")):
-            actives = pos.sides[side_idx].active_pokemon()
-            for slot_i, slot_name in ((0, f"{prefix}_left"), (1, f"{prefix}_right")):
-                mon = actives[slot_i] if slot_i < len(actives) else None
-                if mon is None:
-                    continue
-                pct = int(round(mon.hp * 100.0 / max(mon.maxhp, 1))) if mon.hp > 0 else 0
-                slots_display[slot_name] = {
-                    "species": mon.base_species,
-                    "hp": mon.hp,
-                    "maxhp": mon.maxhp,
-                    "hpPercent": pct,
-                }
-
-        # Format top choices for BOTH sides from ownActions/ownPolicy & foeActions/foePolicy
-        own_chosen = dec.get("ownChosen")
-        foe_chosen = dec.get("foeChosen")
-        own_pairs = sorted(
-            zip(dec.get("ownActions") or [], dec.get("ownPolicy") or [], strict=False),
-            key=lambda x: -float(x[1]),
-        )
-        foe_pairs = sorted(
-            zip(dec.get("foeActions") or [], dec.get("foePolicy") or [], strict=False),
-            key=lambda x: -float(x[1]),
-        )
-        top_own = [
-            {
-                "choice": str(ch),
-                "label": _choice_label_ja(reg, pos, 0, str(ch), loc_obj),
-                "prob": round(float(p), 4),
-                "isPlayed": bool(own_chosen and str(ch) == str(own_chosen)),
-            }
-            for ch, p in own_pairs[:6]
-            if float(p) > 0.0005 or (own_chosen and str(ch) == str(own_chosen))
-        ]
-        top_foe = [
-            {
-                "choice": str(ch),
-                "label": _choice_label_ja(reg, pos, 1, str(ch), loc_obj),
-                "prob": round(float(p), 4),
-                "isPlayed": bool(foe_chosen and str(ch) == str(foe_chosen)),
-            }
-            for ch, p in foe_pairs[:6]
-            if float(p) > 0.0005 or (foe_chosen and str(ch) == str(foe_chosen))
-        ]
-
-        val0 = dec.get("searchValue")
-        foe_val0 = dec.get("foeSearchValue")
-        deep = dec.get("deepened") or [None, None]
-        deep0 = deep[0] if (isinstance(deep, list) and deep and isinstance(deep[0], dict)) else {}
-        cells = int(deep0.get("cells", deep0.get("spent", 0)) or 0)
-        deep_steps = int(deep0.get("steps") or cells)
-        deep_depth = int(deep0.get("depth") or 1) if deep0 else None
-        deep_expanded = int(deep0.get("expanded") or 0) if deep0 else None
-        deep_guard = int(deep0.get("levels") or 0) if deep0 else None
-
-        own_played_rank = next(
-            (i for i, (ch, _) in enumerate(own_pairs, start=1) if own_chosen and str(ch) == str(own_chosen)),
-            None,
-        )
-        own_played_prob = next(
-            (round(float(p), 4) for ch, p in own_pairs if own_chosen and str(ch) == str(own_chosen)),
-            None,
-        )
-        foe_played_rank = next(
-            (i for i, (ch, _) in enumerate(foe_pairs, start=1) if foe_chosen and str(ch) == str(foe_chosen)),
-            None,
-        )
-        foe_played_prob = next(
-            (round(float(p), 4) for ch, p in foe_pairs if foe_chosen and str(ch) == str(foe_chosen)),
-            None,
-        )
-
-        analysis_obj = (
-            {
-                "winRate": round(float(val0), 4),
-                **({"foeWinRate": round(float(foe_val0), 4)} if foe_val0 is not None else {}),
-                "side": 0,
-                "steps": deep_steps,
-                "seconds": 0.0,
-                "nodes": cells,
-                **({"cells": cells} if cells else {}),
-                **({"expanded": deep_expanded} if deep_expanded is not None else {}),
-                **({"depth": deep_depth} if deep_depth is not None else {}),
-                **({"guard": deep_guard} if deep_guard else {}),
-                "stop": "selfplay",
-                "totalChoices": len(own_pairs),
-                "topChoices": top_own,
-                "foeTopChoices": top_foe,
-                "playedChoice": own_chosen,
-                "playedLabel": (
-                    _choice_label_ja(reg, pos, 0, str(own_chosen), loc_obj) if own_chosen else None
-                ),
-                "playedProb": own_played_prob,
-                "playedRank": own_played_rank,
-                "foePlayedChoice": foe_chosen,
-                "foePlayedLabel": (
-                    _choice_label_ja(reg, pos, 1, str(foe_chosen), loc_obj) if foe_chosen else None
-                ),
-                "foePlayedProb": foe_played_prob,
-                "foePlayedRank": foe_played_rank,
-            }
-            if val0 is not None
-            else None
-        )
-
-        enriched_decs.append(
-            {
-                **dec,
-                "boardDisplay": {"slots": slots_display, "field": []},
-                "timeline": _synth_selfplay_timeline(reg, pos, next_pos, dec, loc_obj),
-                "analysis": analysis_obj,
-            }
-        )
-
-    team_sheets = record.get("teamSheets") or [
-        {"id": "side-0", "name": "側 0 (AI)", "sheet": own_team},
-        {"id": "side-1", "name": "側 1 (AI)", "sheet": foe_team},
-    ]
+    kind = "human_play" if record.get("human") else "selfplay"
+    match = match_from_game_record(
+        record, reg, source={"kind": kind}, match_id=match_id, label=label,
+        loc=loc or localiser(reg, "ja"), recorded_at="",
+        side_names=("側 0 (AI)", "側 1 (AI)"),
+    )
+    match["analysisStatus"] = "done"
     obj_label = record.get("searchObjective", "value")
     info_label = record.get("information", "open")
-    match: dict[str, Any] = {
-        "schema": SCHEMA_V2,
-        "sourceKind": "selfplay",
-        "id": match_id,
-        "label": label,
-        "recordedAt": "",
-        "format": "ots",
-        "regulation": reg.meta.format_id,
-        "information": str(info_label),
-        "analysisStatus": "done",
-        "outcome": record.get("outcome"),
-        "endReason": record.get("endReason"),
-        "ownSix": own_six,
-        "foeSix": foe_six,
-        "ownPick": record.get("ownPick") or [],
-        "leads": record.get("leads") or [[], []],
-        "teamSheets": team_sheets,
-        "ownTeam": own_team,
-        "foeTeam": foe_team,
-        "observed": {"ally": {}, "opponent": {}},
-        "decisions": enriched_decs,
-        "notes": [f"AI 自己対戦ログ ({obj_label} / {info_label})"],
-    }
-    match["names"] = build_names_table(reg, match, loc=loc_obj)
+    match.setdefault("notes", [f"AI 自己対戦ログ ({obj_label} / {info_label})"])
     return match
 
 

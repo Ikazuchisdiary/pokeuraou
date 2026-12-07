@@ -240,6 +240,8 @@ def main(argv: list[str] | None = None) -> None:
         if server.api_token is not None:
             print(f"外部の道具の API: {server.url}api/  ヘッダ {liveview.TOKEN_HEADER}: "
                   f"{server.api_token}", file=sys.stderr)
+            # The token rides in the fragment, which the browser never sends to a server.
+            print(f"棋譜ビューア: {server.url}matches#token={server.api_token}", file=sys.stderr)
         if args.open_browser:
             import webbrowser
 

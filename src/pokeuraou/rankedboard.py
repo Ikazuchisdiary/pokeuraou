@@ -12,6 +12,7 @@ It owns one never-exiting thread for the reads (a thread that ran HiGHS spins on
 
 from __future__ import annotations
 
+import json
 import queue
 import re
 import threading
@@ -83,6 +84,10 @@ class BoardApp:
         #: The person's picks among the candidates left, ``species -> (item, nature, moves)``.
         self.choices: dict[str, tuple[Any, ...]] = {}
         self.read_job: dict[str, Any] = {"state": "idle"}
+        #: The last finished read of each turn, by turn index: the position it read (JSON
+        #: text) and its answer. The kifu (`export_match`) takes a turn's read only while the
+        #: turn's position is still that one.
+        self.reads: dict[int, dict[str, Any]] = {}
         self._reads: queue.Queue[tuple[Game, Point, int, rp.Built]] = queue.Queue()
         self._worker = threading.Thread(target=self._work, daemon=True)
         self._worker.start()
@@ -115,6 +120,7 @@ class BoardApp:
             board.turns = [rp.initial_form(app.reg, board, sets)]
             self.board = board
             self.choices = {}
+            self.reads = {}
             self._derive()
             self.read_job = {"state": "idle"}
             return self.state()
@@ -123,6 +129,7 @@ class BoardApp:
         with self.app.lock:
             self.board = None
             self.derived = None
+            self.reads = {}
             self.read_job = {"state": "idle"}
             return self.state()
 
@@ -166,6 +173,7 @@ class BoardApp:
             board = self._need_board()
             if len(board.turns) > 1:
                 board.turns.pop()
+                self.reads.pop(len(board.turns), None)
             self._derive()
             self._stale()
             return self.state()
@@ -242,6 +250,15 @@ class BoardApp:
                 result = self.reader(game, point, self.seconds, report)
                 summary = self.summarize(built, result)
                 with self.app.lock:
+                    self.reads[index] = {
+                        "position": json.dumps(point.position, sort_keys=True),
+                        "ours": list(result.ours),
+                        "strategy": [float(x) for x in result.strategy],
+                        "theirs": list(result.theirs),
+                        "model": [float(x) for x in result.model],
+                        "value0": float(result.value0),
+                        "summary": summary,
+                    }
                     seconds = time.perf_counter() - self.read_job["startedAt"]
                     self.read_job = {"state": "done", "turn": index, "result": summary, "elapsed": seconds}
             except Exception as exc:  # noqa: BLE001 - the page shows it; the worker must live on
@@ -295,6 +312,125 @@ class BoardApp:
                 if result.stop == "memory" else []),
             "turn": int(result.turn),
         }
+
+    # -- the kifu
+    def _turn_timeline(self, t: int) -> list[dict[str, Any]]:
+        """Turn ``t`` as the next turn's form tells it: who moved with what, in the order typed,
+        and the damage the person's Pokemon took from each opposing move."""
+        board = self._need_board()
+        if t + 1 >= len(board.turns):
+            return []
+        events = board.turns[t + 1]["events"]
+        nodes: list[dict[str, Any]] = []
+
+        def who(ref: str) -> tuple[str, str]:
+            if ref.startswith("m:"):
+                return "ally", to_id(board.mine.sets[int(ref[2:])].species)
+            return "opponent", ref[2:]
+
+        def node_for(side: str, actor: str, move: str | None) -> dict[str, Any]:
+            for n in nodes:
+                if (n["side"], n["actor"], n.get("move")) == (side, actor, move):
+                    return n
+            n = {"kind": "action", "side": side, "actor": actor, "move": move, "effects": []}
+            nodes.append(n)
+            return n
+
+        for raw in events["order"]:
+            for ref, move in ((raw["first"], raw.get("firstMove")), (raw["second"], raw.get("secondMove"))):
+                side, actor = who(ref)
+                node_for(side, actor, move)
+        for raw in events["damage"]:
+            node = node_for("opponent", raw["attacker"], raw["move"])
+            node["effects"].append({
+                "kind": "hp", "side": "ally", "target": to_id(board.mine.sets[int(raw["target"])].species),
+                "change": -int(raw["amount"]), **({"crit": True} if raw.get("crit") else {}),
+            })
+        return nodes
+
+    def cts_beliefs(self, t: int, *, evidence: bool = True, node: Any = None,  # noqa: ANN401
+                    observed: dict[str, list[Any]] | None = None) -> dict[str, Any]:
+        """The CTS belief (`cts_belief.SpeciesCtsBelief`) of each of the opponent's six at turn
+        ``t``: what the forms up to ``t`` show of it, the orders and hits typed in before it as
+        the Rust engine's speed and damage evidence (``evidence``; ``observed`` is
+        `rankedposition.cts_observations` when the caller has it), and the person's pick among
+        the candidates as an override."""
+        from .cts_belief import build_species_belief
+
+        board, derived = self._need_board(), self.derived
+        assert derived is not None
+        reg = self.app.reg
+        seen = rp.seen_union(board, t)
+        if not evidence:
+            observed = {}
+        elif observed is None:
+            observed = rp.cts_observations(reg, board, lambda k: derived.built[k])
+        out: dict[str, Any] = {}
+        for sid in board.opp_six:
+            obs = seen.get(sid)
+            state = board.turns[t]["theirs"].get(sid) or {}
+            obs_dict = None if obs is None else {
+                "moves": sorted(obs.moves), "item": obs.item, "ability": obs.ability,
+                "mega": bool(state.get("mega")),
+            }
+            picked = self.choices.get(sid)
+            override = None if picked is None else {
+                "item": picked[0], "nature": picked[1], "moves": list(picked[2]),
+            }
+            ev = [o for o in observed.get(sid, []) if o.turn < t]
+            out[sid] = build_species_belief(
+                reg, self.app.prior, sid, board.opp_six, obs_dict=obs_dict, override=override,
+                evidence=ev or None, node=node,
+            )
+        return out
+
+    def export_match(self, *, evidence: bool = True, node: Any = None) -> dict[str, Any]:  # noqa: ANN401
+        """The typed-in match as a ``pokeuraou-match-v2`` kifu (`kifu_v2.match_from_ranked_board`):
+        each turn's position, who had been seen, the screen's read of it (while the position is
+        the one read), what happened, and the CTS belief per turn and at the last turn
+        (``ctsBelief`` / ``ctsBeliefSummary``)."""
+        from .cts_belief import cts_belief_summary
+        from .kifu_v2 import match_from_ranked_board
+        from .selfplay import _set_json
+
+        with self.app.lock:
+            board, derived = self._need_board(), self.derived
+            assert derived is not None and self.app.mine is not None
+            reg = self.app.reg
+            turns: list[dict[str, Any]] = []
+            last: dict[str, Any] = {}
+            observed = rp.cts_observations(reg, board, lambda k: derived.built[k]) if evidence else {}
+            for t, form in enumerate(board.turns):
+                game, point, _built = self.game_and_point(t)
+                beliefs = self.cts_beliefs(t, evidence=evidence, node=node, observed=observed)
+                last = beliefs
+                read = self.reads.get(t)
+                if read is not None and read["position"] != json.dumps(point.position, sort_keys=True):
+                    read = None
+                turns.append({
+                    "turn": int(form["turn"]),
+                    "position": point.position,
+                    "shown": [sorted(point.seen[0]), sorted(point.seen[1])],
+                    "read": read,
+                    "timeline": self._turn_timeline(t),
+                    "ctsBelief": {k: v.to_json() for k, v in beliefs.items()},
+                })
+                del game
+            mine = board.mine
+            return match_from_ranked_board(
+                reg,
+                mine_sheet=[_set_json(reg, s) for s in mine.sets],
+                foe_sheet=[_set_json(reg, derived.sets[sid]) for sid in board.opp_six],
+                own_six=[to_id(s.species) for s in mine.sets],
+                foe_six=list(board.opp_six),
+                own_pick=list(board.brought),
+                leads=[[to_id(mine.sets[i].species) for i in board.brought[:2]], list(board.opp_leads)],
+                turns=turns,
+                cts_belief={k: v.to_json() for k, v in last.items()},
+                cts_belief_summary=cts_belief_summary(last),
+                loc=self.app.loc,
+                extra_source={"model": self.app.model, "readSeconds": self.seconds},
+            )
 
     # -- views
     def state(self) -> dict[str, Any]:

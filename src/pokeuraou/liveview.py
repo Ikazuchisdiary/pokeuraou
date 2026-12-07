@@ -745,6 +745,11 @@ FILES = {
     "/live-data.js": ("live-data.js", "text/javascript; charset=utf-8"),
     "/choice.js": ("choice.js", "text/javascript; charset=utf-8"),
     "/live-view.js": ("live-view.js", "text/javascript; charset=utf-8"),
+    # The kifu viewer (every pokeuraou-match-v2 match: its curve, turns and CTS belief).
+    "/matches": ("matches.html", "text/html; charset=utf-8"),
+    "/matches.html": ("matches.html", "text/html; charset=utf-8"),
+    "/matches.css": ("matches.css", "text/css; charset=utf-8"),
+    "/matches.js": ("matches.js", "text/javascript; charset=utf-8"),
 }
 
 
@@ -966,7 +971,7 @@ class LiveServer:
                             for k, v in server.links.items()
                         ).encode("utf-8")
                         body = body.replace(b"</head>", extra + b"\n</head>", 1)
-                    if found[0] == "live.html" and server.sprite_url is not None:
+                    if found[0].endswith(".html") and server.sprite_url is not None:
                         body = re.sub(
                             rb'<meta name="sprite-url" content="[^"]*">',
                             lambda _m: b'<meta name="sprite-url" content="'

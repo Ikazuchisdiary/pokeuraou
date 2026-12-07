@@ -163,6 +163,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "(the positions, both sides' choices, the port's account of each turn, the "
                     "reads; `tools/show_game.py --transcript` shows it). The games, their lines "
                     "and the games files are the same with it on. Default: off")
+    ap.add_argument("--save-match-dir", type=Path, default=None, metavar="DIR",
+                    help="also save each game as a pokeuraou-match-v2 kifu in DIR (one file a game: "
+                    "both seats' values and mixtures, the positions, the port's account of each "
+                    "turn, the AIVAT terms with --aivat; the kifu viewer opens it). Collects the "
+                    "transcript's account as --transcript does; the games are the same")
     ap.add_argument("--aivat", action="store_true",
                     help="Phase 2-B: compute each game's AIVAT terms (chance and action, "
                     "`pokeuraou.luck`) into its line's `aivat`, and with --sprt run the normal "
@@ -636,7 +641,7 @@ def worker(args: argparse.Namespace) -> None:
         max_turns=args.max_turns, halt=halt,
         adjudication=None if args.adjudicate is None
         else (int(args.adjudicate[0]), float(args.adjudicate[1])),
-        transcript=args.transcript,
+        transcript=bool(args.transcript or args.save_match_dir),
     )
     # The echo: what this process plays, as it resolved it (read this, not the command).
     print(
@@ -680,7 +685,8 @@ def worker(args: argparse.Namespace) -> None:
                 teams = (pool.teams[a], pool.teams[b])
                 lines = timematch.play_pair(match, pair, teams,
                                             games=(0,) if args.single_game else (0, 1))
-            accounts = [line.pop("transcript") for line in lines] if args.transcript else []
+            accounts = ([line.pop("transcript") for line in lines]
+                        if args.transcript or args.save_match_dir else [])
             peak = watch.peak
             for line in lines:
                 line["worker"] = args.worker
@@ -694,16 +700,26 @@ def worker(args: argparse.Namespace) -> None:
                     handle.write((json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8"))
             if accounts:
                 # The same identity as the game's line, and its reads; then the account.
-                with (args.out / f"transcripts-worker{args.worker}.jsonl").open("ab") as handle:
-                    for line, account in zip(lines, accounts, strict=True):
-                        head = {k: line[k] for k in (
-                            "pair", "game", "seed", "teams", "picks", "conditions", "testedSide",
-                            "outcome", "turns", "endReason", "moves", "others",
-                        )}
-                        if "adjudicated" in line:
-                            head["adjudicated"] = line["adjudicated"]
-                        handle.write((json.dumps({**head, "transcript": account},
-                                                 ensure_ascii=False) + "\n").encode("utf-8"))
+                heads = []
+                for line, account in zip(lines, accounts, strict=True):
+                    head = {k: line[k] for k in (
+                        "pair", "game", "seed", "teams", "picks", "conditions", "testedSide",
+                        "outcome", "turns", "endReason", "moves", "others",
+                    )}
+                    for extra in ("adjudicated", "aivat"):
+                        if extra in line:
+                            head[extra] = line[extra]
+                    heads.append({**head, "transcript": account})
+                if args.transcript:
+                    with (args.out / f"transcripts-worker{args.worker}.jsonl").open("ab") as handle:
+                        for head in heads:
+                            handle.write((json.dumps(head, ensure_ascii=False) + "\n").encode("utf-8"))
+                if args.save_match_dir is not None:
+                    from pokeuraou.kifu_v2 import match_from_transcript, save_match
+
+                    for head in heads:
+                        save_match(match_from_transcript(head, reg, loc=match.loc, run=args.out.name),
+                                   args.save_match_dir)
             braked = sum(line["memoryStops"] for line in lines)
             if braked and not args.allow_memory_stops:
                 # A move the memory watch stopped did not read what its condition says: the

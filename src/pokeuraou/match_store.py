@@ -769,6 +769,8 @@ class MatchStore:
             return True
 
     def list_summaries(self) -> list[dict[str, Any]]:
+        from .kifu_v2 import summary_fields
+
         # Read under the lock: on Windows a reader holding a file open makes a concurrent
         # save's `os.replace` fail with PermissionError.
         loaded: list[tuple[Path, dict[str, Any]]] = []
@@ -803,6 +805,7 @@ class MatchStore:
                     "winRates": win_rates,
                     "verification": m.get("verification"),
                     "names": m.get("names") or {},
+                    **summary_fields(m),
                 }
             )
         out.sort(key=lambda item: str(item.get("recordedAt", "")), reverse=True)

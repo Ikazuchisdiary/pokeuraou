@@ -161,3 +161,5 @@ body.pos .rk-bar .summary { flex: 1 1 200px; }
   .ps-fold > summary small { display: block; margin: 2px 0 0; }
   .ps-boosts summary { padding: 10px 0; }
 }
+.ps-kifu { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ps-kifu .note { flex: 1 1 100%; margin: 0; }

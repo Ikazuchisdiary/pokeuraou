@@ -531,6 +531,29 @@ $("readTurn").onclick = async () => {
   $("readBox").scrollIntoView({ behavior: "smooth", block: "start" });
   watch();
 };
+// ------------------------------------------------------------------ the kifu (pokeuraou-match-v2)
+async function flushForm() { clearTimeout(saveTimer); if (FORM) BOARD = await api("/api/board/save", { index: CUR, form: FORM }); }
+$("saveKifu").onclick = async () => {
+  const note = $("kifuNote"); note.textContent = "保存しています…";
+  try {
+    await flushForm();
+    const res = await api("/api/board/save-match", {});
+    note.innerHTML = `保存しました（${esc(res.path)}）` + (res.viewer ? ` <a href="${esc(res.viewer)}" target="_blank" rel="noopener">ビューアで開く</a>` : "");
+  } catch (e) { note.textContent = e.message; }
+};
+$("downloadKifu").onclick = async () => {
+  const note = $("kifuNote"); note.textContent = "書き出しています…";
+  try {
+    await flushForm();
+    const match = await api("/api/board/match");
+    const blob = new Blob([JSON.stringify(match, null, 2) + "\n"], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = `${match.id}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    note.textContent = `${match.id}.json を書き出しました`;
+  } catch (e) { note.textContent = e.message; }
+};
 function watch() {
   $("progress").hidden = false; renderDerived();
   if (poll) clearInterval(poll);

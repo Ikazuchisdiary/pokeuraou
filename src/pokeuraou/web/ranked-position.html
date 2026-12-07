@@ -90,6 +90,14 @@
       <div class="rk-error" id="readError" role="alert" hidden></div>
       <div id="result" hidden></div>
     </section>
+    <section class="panel" id="kifuBox" aria-labelledby="kifuTitle">
+      <h2 id="kifuTitle">棋譜<small>ここまでの局面・読み・相手の型の推定を 1 つのファイルにまとめます</small></h2>
+      <div class="ps-kifu">
+        <button type="button" class="ghost" id="saveKifu">棋譜を保存</button>
+        <button type="button" class="ghost" id="downloadKifu">JSON を書き出す</button>
+        <span class="note" id="kifuNote" role="status"></span>
+      </div>
+    </section>
     <div class="rk-bar" role="region" aria-label="局面を読む">
       <span class="summary" id="barSummary"></span>
       <button type="button" class="ghost" id="nextTurn">次のターンへ</button>

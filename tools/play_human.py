@@ -319,6 +319,18 @@ def memory_watch(
     return watch.start() if start else watch
 
 
+def save_human_match(payload: dict, reg: object, loc: object, target: Path, index: int,  # noqa: ANN001
+                     games: int = 1) -> Path:
+    """One game's record line saved as a pokeuraou-match-v2 kifu (`kifu_v2.match_from_human_play`)
+    at ``target``: a directory, or a .json file (``-<index>`` added when there are several games)."""
+    from pokeuraou.kifu_v2 import match_from_human_play, save_match
+
+    match = match_from_human_play(payload, reg, loc=loc)
+    if target.suffix.lower() == ".json" and games > 1:
+        target = target.with_name(f"{target.stem}-{index}.json")
+    return save_match(match, target)
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pool", default="regmc-matchupweb")
@@ -429,6 +441,11 @@ def main(argv: list[str] | None = None) -> None:
                     "launcher's port 8337 on the same host)")
     ap.add_argument("--interval-ms", type=float, default=100.0,
                     help="the least time between two steps sent while the agent thinks")
+    ap.add_argument("--save-match", type=Path, default=None, metavar="PATH_OR_DIR",
+                    help="also save each game as a pokeuraou-match-v2 kifu (every turn's position, "
+                    "board, both choices, the agent's read and its value: the kifu viewer and "
+                    "tools/analyze.py --record open it): a directory (one file a game) or a .json "
+                    "file (with --games > 1, -<game index> is added to its name)")
     ap.add_argument("--current-out", type=Path, default=None,
                     help="before each move of the agent, write the position in hand here for the "
                     "analysis mode (tools/analyze.py --current, IKA-337)")
@@ -575,6 +592,9 @@ def main(argv: list[str] | None = None) -> None:
         clock["gameSeconds"] = round(time.perf_counter() - started, 3)
         humanplay.write_line(args.out, payload)
         humanplay.write_line(humanplay.clock_path(args.out), clock)
+        if args.save_match is not None:
+            saved = save_human_match(payload, reg, loc, args.save_match, index, args.games)
+            print(f"棋譜（pokeuraou-match-v2）: {saved}", file=sys.stderr)
         outcome = payload["outcome"]
         you = 1 - agent_side
         result = ("引き分け・打ち切り" if outcome is None

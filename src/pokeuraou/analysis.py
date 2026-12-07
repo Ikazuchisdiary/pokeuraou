@@ -1700,24 +1700,20 @@ class Service:
                 return 400, {"ok": False, "error": str(exc)}
             return 200, {"ok": True, **res}
 
-        # -- Unified MatchStore endpoints
-        if method == "GET" and path == "/api/matches":
-            return 200, {"ok": True, "matches": self.match_store.list_summaries()}
+        # -- Unified MatchStore endpoints: list, read, import and delete (`kifu_v2`), then the
+        # reads and the CTS overrides, which need this service.
+        from .kifu_v2 import handle_match_api
+
+        answered = handle_match_api(
+            self.match_store, self.analyzer.reg, self.analyzer.loc, method, path, body
+        )
+        if answered is not None:
+            return answered
 
         if path.startswith("/api/matches/"):
             rest = path[len("/api/matches/") :].strip("/")
             parts = rest.split("/")
             match_id = parts[0]
-            if method == "GET" and len(parts) == 1:
-                match = self.match_store.get(match_id)
-                if match is None:
-                    return 404, {"ok": False, "error": "試合が見つかりません"}
-                return 200, {"ok": True, "match": match}
-            if method == "DELETE" and len(parts) == 1:
-                deleted = self.match_store.delete(match_id)
-                if not deleted:
-                    return 404, {"ok": False, "error": "試合が見つかりません"}
-                return 200, {"ok": True}
             if method == "POST" and len(parts) == 2 and parts[1] == "cts-override":
                 from .cts_belief import apply_cts_override_to_match
 
@@ -1749,6 +1745,9 @@ class Service:
                     if failed:
                         raise
                     return 404, {"ok": False, "error": "試合が見つかりません"}
+                from .kifu_v2 import add_belief_names
+
+                add_belief_names(self.analyzer.reg, match, self.analyzer.loc)
                 if re_dec is not None:
                     self.match_store.set_status(match_id, "running")
                     self.commands.put(

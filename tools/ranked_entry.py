@@ -162,6 +162,11 @@ def main(argv: list[str] | None = None) -> None:
                     "fewer on a small machine)")
     ap.add_argument("--sprite-url", default=None, help="{id} = Showdown's sprite id; \"\" for none")
     ap.add_argument("--locale", default="ja")
+    ap.add_argument("--save-match", type=Path, default=None, metavar="PATH_OR_DIR",
+                    help="where the position page's 「棋譜を保存」 writes the typed-in match as a "
+                    "pokeuraou-match-v2 kifu (the CTS belief included): a directory (one file a "
+                    "match; the viewer at /matches lists them) or one .json file. Default: "
+                    "<data-dir>/matches")
     args = ap.parse_args(argv)
 
     from pokeuraou.rankedentry import data_dir
@@ -183,9 +188,11 @@ def main(argv: list[str] | None = None) -> None:
         solver, name, seconds, reader = real_solver(reg, args)
         read_seconds = args.read_seconds
     app = RankedApp(reg, prior, learned, args.loc, solver, seconds=seconds, model=name,
-                    reader=reader, read_seconds=read_seconds)
+                    reader=reader, read_seconds=read_seconds,
+                    match_target=args.save_match or (root / "matches"))
     server = RankedServer(app, args.host, args.port, sprite_url=args.sprite_url).start()
     print(f"画面: {server.url}", file=sys.stderr)
+    print(f"棋譜ビューア: {server.url}matches（保存先 {app.match_target}）", file=sys.stderr)
     if args.open_browser:
         webbrowser.open(server.url)
     try:

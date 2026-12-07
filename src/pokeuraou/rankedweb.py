@@ -53,6 +53,11 @@ FILES = {
     "/ranked-position.css": ("ranked-position.css", "text/css; charset=utf-8"),
     "/ranked-position.js": ("ranked-position.js", "text/javascript; charset=utf-8"),
     "/live.css": ("live.css", "text/css; charset=utf-8"),
+    # The kifu viewer, over the matches the screen saved (`--save-match`).
+    "/matches": ("matches.html", "text/html; charset=utf-8"),
+    "/matches.html": ("matches.html", "text/html; charset=utf-8"),
+    "/matches.css": ("matches.css", "text/css; charset=utf-8"),
+    "/matches.js": ("matches.js", "text/javascript; charset=utf-8"),
 }
 
 #: ``(mine, opponent, report) -> (entry, model)``: the selection read. ``report`` is told
@@ -118,7 +123,8 @@ class RankedApp:
 
     def __init__(self, reg: Regulation, prior: FieldPrior, learned: LearnedIds | None, loc: Any,  # noqa: ANN401
                  solver: Solver, *, seconds: float | None = None, model: str = "",
-                 reader: Reader | None = None, read_seconds: float = 40.0) -> None:
+                 reader: Reader | None = None, read_seconds: float = 40.0,
+                 match_target: Path | None = None) -> None:
         self.reg = reg
         self.prior = prior
         self.learned = learned
@@ -137,6 +143,29 @@ class RankedApp:
         self._worker.start()
         #: The typed-in position (IKA-408), with its own read thread.
         self.board = BoardApp(self, reader, read_seconds)
+        #: Where the typed-in match's kifu is saved (`kifu_v2.save_match`): a directory (a
+        #: `MatchStore`, which the viewer lists) or one ``.json`` file. None: not saved.
+        self.match_target = match_target
+
+    # -- the kifu
+    def save_match(self) -> dict[str, Any]:
+        """The typed-in match saved as a ``pokeuraou-match-v2`` kifu where ``match_target`` says."""
+        from .kifu_v2 import save_match
+
+        if self.match_target is None:
+            raise RankedError("棋譜の保存先がありません（--save-match で指定します）")
+        match = self.board.export_match()
+        saved = save_match(match, self.match_target)
+        return {"ok": True, "matchId": match["id"], "path": str(saved),
+                "viewer": f"/matches#id={match['id']}" if self.match_store() is not None else None}
+
+    def match_store(self) -> Any:  # noqa: ANN401 - match_store.MatchStore | None
+        """The `MatchStore` the viewer lists: ``match_target`` when it is a directory."""
+        from .match_store import MatchStore
+
+        if self.match_target is None or self.match_target.suffix.lower() == ".json":
+            return None
+        return MatchStore(self.match_target)
 
     # -- names
     def _species_names(self) -> dict[str, str]:
@@ -443,8 +472,43 @@ class RankedServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _matches(self, method: str, body: bytes) -> bool:
+                """The viewer's routes (`kifu_v2.handle_match_api`) over the saved matches."""
+                if not self.path.startswith("/api/matches"):
+                    return False
+                from .kifu_v2 import handle_match_api
+
+                store = app.match_store()
+                if store is None:
+                    self._json(404, {"ok": False, "error": "棋譜の保存先がありません（--save-match）"})
+                    return True
+                try:
+                    answered = handle_match_api(store, app.reg, app.loc, method, self.path, body)
+                except (KeyError, ValueError, TypeError) as exc:
+                    self._json(400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return True
+                if answered is None:
+                    self._json(404, {"ok": False, "error": "その API はありません"})
+                else:
+                    self._json(*answered)
+                return True
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                if not self._matches("DELETE", b""):
+                    self.send_error(404)
+
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
+                if self._matches("GET", b""):
+                    return
+                if path == "/api/board/match":
+                    try:
+                        self._json(200, app.board.export_match())
+                    except RankedError as exc:
+                        self._json(400, {"error": str(exc)})
+                    except Exception as exc:  # noqa: BLE001 - the page shows it
+                        self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                    return
                 if path == "/api/meta":
                     self._json(200, app.meta())
                 elif path == "/api/state":
@@ -475,10 +539,20 @@ class RankedServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b""
+                if self._matches("POST", raw):
+                    return
                 try:
-                    data = json.loads(self.rfile.read(length) or b"{}")
+                    data = json.loads(raw or b"{}")
                     path = self.path.split("?", 1)[0]
-                    if path == "/api/mine":
+                    if path == "/api/board/save-match":
+                        try:
+                            self._json(200, app.save_match())
+                        except RankedError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - the page shows it
+                            self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                    elif path == "/api/mine":
                         self._json(200, app.set_mine(str(data.get("text", ""))))
                     elif path == "/api/opponent":
                         self._json(200, app.set_opponent([str(x) for x in data.get("species", [])]))

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- 画像の取得元（対局の画面と同じ）。この画面は名前の札で描くので、今は使わない -->
+<meta name="sprite-url" content="https://play.pokemonshowdown.com/sprites/gen5/{id}.png">
+<title>pokeuraou 棋譜ビューア</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Dela+Gothic+One&family=IBM+Plex+Mono:wght@400;600&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="live.css">
+<link rel="stylesheet" href="matches.css">
+</head>
+<body class="kv">
+<header class="kv-top">
+  <div class="kv-brand"><b>pokeuraou</b><span>棋譜ビューア</span></div>
+  <span class="kv-grow"></span>
+  <label class="kv-btn" for="fileInput" title="pokeuraou-match-v2・時間対局の記録・対局記録（.json / .jsonl）">ファイルを開く</label>
+  <input type="file" id="fileInput" accept=".json,.jsonl,application/json" hidden>
+  <button type="button" class="kv-btn kv-ghost" id="themeBtn" aria-label="テーマを切り替える" title="テーマ">◐</button>
+</header>
+
+<div class="kv-token" id="tokenBox" hidden>
+  <p>このサーバの API にはトークンが要ります。起動時に表示された <code>X-Pokeuraou-Token</code> の値を入れてください。</p>
+  <form id="tokenForm"><input id="tokenInput" type="password" autocomplete="off" aria-label="API トークン"><button type="submit" class="kv-btn">接続</button></form>
+</div>
+
+<main class="kv-layout">
+  <aside class="kv-side" aria-labelledby="listTitle">
+    <div class="kv-side-head">
+      <h2 id="listTitle">試合の一覧</h2>
+      <span class="kv-count n" id="listCount"></span>
+    </div>
+    <div class="kv-filters" id="filters" role="group" aria-label="種類で絞る"></div>
+    <ul class="kv-list" id="matchList"></ul>
+    <p class="kv-empty" id="listEmpty" hidden></p>
+  </aside>
+
+  <section class="kv-main" id="viewer" aria-live="polite">
+    <div class="kv-placeholder" id="placeholder">
+      <p>左の一覧から試合を選ぶか、棋譜のファイルを開いてください。</p>
+      <p class="kv-dim">動画・ライブ・対人戦・ランクマ検討・時間対局・自己対戦の棋譜（pokeuraou-match-v2）を同じ形で表示します。</p>
+    </div>
+    <div id="matchView" hidden>
+      <header class="kv-head">
+        <div class="kv-tags" id="matchTags"></div>
+        <h1 id="matchTitle"></h1>
+        <p class="kv-meta" id="matchMeta"></p>
+        <div class="kv-actions" id="matchActions"></div>
+      </header>
+
+      <section class="kv-card" aria-labelledby="curveTitle">
+        <div class="kv-card-head">
+          <h2 id="curveTitle">勝率の推移</h2>
+          <span class="kv-seg" role="group" aria-label="どちらの側から見るか" id="perspective"></span>
+        </div>
+        <div class="kv-curve" id="curve"></div>
+        <p class="kv-note" id="curveNote"></p>
+      </section>
+
+      <nav class="kv-turnbar" aria-label="ターン">
+        <button type="button" class="kv-btn kv-ghost" id="prevTurn" aria-label="前のターン">←</button>
+        <div class="kv-turns" id="turnChips"></div>
+        <button type="button" class="kv-btn kv-ghost" id="nextTurn" aria-label="次のターン">→</button>
+      </nav>
+
+      <div class="kv-grid">
+        <section class="kv-card" aria-labelledby="boardTitle">
+          <h2 id="boardTitle">場の様子</h2>
+          <div id="board"></div>
+        </section>
+        <section class="kv-card" aria-labelledby="readTitle">
+          <h2 id="readTitle">読み</h2>
+          <div id="read"></div>
+        </section>
+      </div>
+      <section class="kv-card" aria-labelledby="flowTitle">
+        <h2 id="flowTitle">このターンの流れ</h2>
+        <ol class="kv-flow" id="flow"></ol>
+      </section>
+
+      <section class="kv-card" id="ctsBox" aria-labelledby="ctsTitle" hidden>
+        <div class="kv-card-head">
+          <h2 id="ctsTitle">相手の型の推定</h2>
+          <span class="kv-seg" role="group" aria-label="いつ時点の推定か" id="ctsWhen"></span>
+        </div>
+        <p class="kv-note" id="ctsNote"></p>
+        <div class="kv-cts" id="ctsCards"></div>
+        <div id="ctsWorlds"></div>
+      </section>
+
+      <details class="kv-card kv-fold" id="sheetsBox">
+        <summary>構築</summary>
+        <div class="kv-sheets" id="sheets"></div>
+      </details>
+    </div>
+  </section>
+</main>
+<script src="matches.js"></script>
+</body>
+</html>

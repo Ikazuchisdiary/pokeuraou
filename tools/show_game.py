@@ -1029,6 +1029,60 @@ def render(
     return out.getvalue()
 
 
+def export_match_v2(args: argparse.Namespace) -> None:
+    """``--export-match-v2 OUT``: one game as a pokeuraou-match-v2 kifu -- a time match
+    transcript line (``--transcript``, with --pair/--which or --game) or a record line
+    (``--file``/``--dir`` and --game: a person's game when it has ``human``, else self-play)."""
+    from pokeuraou.damage import register_mega_stones
+    from pokeuraou.kifu_v2 import (
+        match_from_game_record,
+        match_from_human_play,
+        match_from_transcript,
+        read_transcripts,
+        save_match,
+    )
+
+    if args.transcript is not None:
+        lines = read_transcripts(args.transcript)
+        if args.pair is not None:
+            found = [ln for ln in lines if ln["pair"] == args.pair and ln["game"] == args.which]
+            if not found:
+                raise SystemExit(f"{args.transcript} has no pair {args.pair} game {args.which}")
+            record = found[0]
+        elif args.game < len(lines):
+            record = lines[args.game]
+        else:
+            raise SystemExit(f"{args.transcript} has {len(lines)} games, not {args.game + 1}")
+        reg = load_regulation(record["transcript"]["decisions"][0]["position"]["format"])
+        register_mega_stones(reg)
+        loc = Localiser(reg, load_names(args.locale))
+        match = match_from_transcript(record, reg, loc=loc, run=args.transcript.name)
+        what = f"{args.transcript.name} pair {record['pair']} game {record['game']}"
+    else:
+        path = args.file or sorted(args.dir.glob("*.jsonl"))[0]
+        record = None
+        with path.open("rb") as handle:
+            for index, raw in enumerate(handle):
+                if index == args.game:
+                    record = json.loads(raw)
+                    break
+        if record is None:
+            raise SystemExit(f"{path} has no game at index {args.game}")
+        reg = load_regulation(record["decisions"][0]["position"]["format"])
+        register_mega_stones(reg)
+        loc = Localiser(reg, load_names(args.locale))
+        if record.get("human"):
+            match = match_from_human_play(record, reg, loc=loc)
+        else:
+            match = match_from_game_record(
+                record, reg, source={"kind": "selfplay", "file": path.name, "index": args.game},
+                label=f"{path.name} #{args.game + 1}", loc=loc,
+            )
+        what = f"{path.name} game {args.game}"
+    out = save_match(match, args.export_match_v2)
+    print(f"{what} -> {out} ({len(match['decisions'])} turns, pokeuraou-match-v2)")
+
+
 def transcript_page(args: argparse.Namespace) -> None:
     """``--transcript``: one game of a time match's transcripts as an HTML page."""
     import game_page
@@ -1104,10 +1158,18 @@ def main() -> None:
                     help="with --reread and a q rank fill: the Q file (default: the record's "
                     "qModel under --models; checked against qModelSha256)")
     ap.add_argument("--device", default="cpu", help="with --reread: the leaf's torch device")
+    ap.add_argument("--export-match-v2", type=Path, default=None, metavar="OUT",
+                    help="write the game (--transcript's, or --file/--dir --game's) as a "
+                    "pokeuraou-match-v2 kifu instead of a page: OUT.json, or a directory (one "
+                    "file named by the match id). Both sides' values, choices and mixtures, the "
+                    "board and the AIVAT terms (when the run had them) are kept")
     args = ap.parse_args()
     if args.reread and not args.html:
         ap.error("--reread goes with --html")
 
+    if args.export_match_v2 is not None:
+        export_match_v2(args)
+        return
     if args.transcript is not None:
         transcript_page(args)
         return
