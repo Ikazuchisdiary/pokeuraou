@@ -232,6 +232,53 @@ def test_a_content_file_of_another_leaf_stops_the_run(pool, tmp_path) -> None:  
         other.entry(1, 0)
     with pytest.raises(ValueError, match="leaf_tag"):
         SolvedSelections(pool.reg, pool.teams, _stub, content_store=tmp_path / "c")
+    with pytest.raises(ValueError, match="disagrees with tag"):
+        SolvedSelections(
+            pool.reg, pool.teams, _stub, store=tmp_path / "d", tag="sha|value:a",
+            content_store=tmp_path / "content", leaf_tag="value:b",
+        )
+
+
+def test_corrupt_row_hash_is_refused(pool, tmp_path) -> None:  # noqa: ANN001
+    _solver(pool, pool.teams, tmp_path, "a").entry(0, 1)
+    key, _ = pair_cache_key(pool.teams[0], pool.teams[1], LEAF)
+    path = tmp_path / "content" / f"{key}.json"
+    data = json.loads(path.read_bytes())
+    data["rowHash"] = "deadbeefdeadbeef"
+    path.write_bytes(json.dumps(data).encode("utf-8"))
+    reader = _solver(pool, pool.teams, tmp_path, "b")
+    with pytest.raises(ValueError, match="rowHash"):
+        reader.entry(0, 1)
+
+
+def test_mirror_read_from_duplicate_sheet_stays_symmetric(pool, tmp_path) -> None:  # noqa: ANN001
+    dup = [pool.teams[0], _renamed(pool.teams[0], "copy")]
+    first = _solver(pool, dup, tmp_path, "dup")
+    # Distinct indices (0, 1) with identical sheets write the content file h-h.
+    first.canonical(0, 1)
+    # Tamper with column strategy to simulate an asymmetric equilibrium between duplicate entries.
+    key, _ = pair_cache_key(dup[0], dup[1], LEAF)
+    cpath = tmp_path / "content" / f"{key}.json"
+    data = json.loads(cpath.read_bytes())
+    data["entry"]["theirStrategies"] = [[0.0] * len(data["entry"]["ourStrategy"])]
+    data["entry"]["theirStrategies"][0][-1] = 1.0
+    cpath.write_bytes(json.dumps(data).encode("utf-8"))
+    mirror = _solver(pool, [pool.teams[0]], tmp_path, "mirror")
+    got = mirror.canonical(0, 0)
+    assert mirror.solves == 0 and mirror.content_loaded == 1
+    assert np.array_equal(got.their_strategies[0], got.our_strategy)
+    assert np.array_equal(got.their_ev_loss[0], got.our_ev_loss)
+
+
+def test_backfill_content_from_index_copies_rust_style_files(pool, tmp_path) -> None:  # noqa: ANN001
+    plain = _solver(pool, pool.teams, tmp_path, "rust_store", content=None)
+    for lo, hi in _pairs(3):
+        plain.canonical(lo, hi)
+    assert not (tmp_path / "content").exists()
+    backfiller = _solver(pool, pool.teams, tmp_path, "rust_store")
+    assert backfiller.backfill_content_from_index(_pairs(3)) == 6
+    assert backfiller.backfill_content_from_index(_pairs(3)) == 0
+    assert len(list((tmp_path / "content").glob("*.json"))) == 6
 
 
 # ------------------------------------------------------------------- chair names

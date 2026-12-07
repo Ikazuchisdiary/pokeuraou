@@ -64,7 +64,7 @@ import numpy as np
 from . import timing
 from .regulation import Regulation
 from .search import resolve_rank_fill
-from .selection_cache import BookEntry, pair_cache_key, team_content_hash
+from .selection_cache import BookEntry, team_content_hash
 from .selfplay import LeafEvaluator
 from .teams import Roster
 
@@ -131,17 +131,26 @@ class SolvedSelections:
     #: The pairs this process solved itself (IKA-458 stage 3.5: the port reads the files, and
     #: counts a pair read from one of them as loaded only if another process wrote it).
     solved_pairs: set[tuple[int, int]] = field(default_factory=set)
-    #: The content-keyed store (opt-in) and the leaf its files are checked against.
+    #: The content-keyed store (opt-in) and the leaf tag its files are checked against.
+    #: Because a content store outlives a single pool, `leaf_tag` should name the leaf
+    #: (and engine/regulation revision when rules change) and match the suffix of `tag`.
     content_store: Path | None = None
     leaf_tag: str = ""
     #: Pairs read from `content_store` (solved for another pool, or another index).
     content_loaded: int = 0
     _kept: dict[tuple[int, int], BookEntry] = field(default_factory=dict)
-    _hashes: dict[int, str] = field(default_factory=dict)
+    _hashes: dict[int, str] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
-        if self.content_store is not None and not self.leaf_tag:
-            raise ValueError("a content store needs the leaf_tag its answers depend on")
+        if self.content_store is not None:
+            if not self.leaf_tag:
+                raise ValueError("a content store needs the leaf_tag its answers depend on")
+            if "|" in self.tag:
+                tag_leaf = self.tag.split("|", 1)[1]
+                if tag_leaf and tag_leaf != self.leaf_tag:
+                    raise ValueError(
+                        f"leaf_tag {self.leaf_tag!r} disagrees with tag {self.tag!r}"
+                    )
 
     @timing.timed("selection.solve")
     def _solve(self, lo: int, hi: int) -> BookEntry:
@@ -195,7 +204,10 @@ class SolvedSelections:
 
     def seed_index_from_content(self, pairs: Iterable[tuple[int, int]]) -> int:
         """Writes the index file of every pair the content store holds and the index store
-        lacks, so the Rust workers of this pool read it instead of solving; the count written."""
+        lacks, so the Rust workers of this pool read it instead of solving; the count written.
+
+        Call before live Rust workers start: Python index writes do not hold Rust's ``.lock``
+        file, so seeding must not race concurrent Rust solvers."""
         if self.store is None or self.content_store is None:
             return 0
         written = 0
@@ -210,6 +222,23 @@ class SolvedSelections:
                 written += 1
         return written
 
+    def backfill_content_from_index(self, pairs: Iterable[tuple[int, int]]) -> int:
+        """Copies pairs present in the index store (e.g. written by Rust workers) into the
+        content store when missing there; returns the number of content files written."""
+        if self.store is None or self.content_store is None:
+            return 0
+        written = 0
+        for a, b in pairs:
+            lo, hi = min(a, b), max(a, b)
+            cpath = self._content_path(lo, hi)
+            if cpath is None or cpath.exists():
+                continue
+            entry = self._read(lo, hi)
+            if entry is not None:
+                self._write_content(lo, hi, entry, float(entry.seconds))
+                written += 1
+        return written
+
     def _hash(self, index: int) -> str:
         if index not in self._hashes:
             self._hashes[index] = team_content_hash(self.teams[index])
@@ -218,8 +247,8 @@ class SolvedSelections:
     def _content_path(self, lo: int, hi: int) -> Path | None:
         if self.content_store is None:
             return None
-        key, _ = pair_cache_key(self.teams[lo], self.teams[hi], self.leaf_tag)
-        return self.content_store / f"{key}.json"
+        h_lo, h_hi = sorted((self._hash(lo), self._hash(hi)))
+        return self.content_store / f"{h_lo}-{h_hi}.json"
 
     def _read_content(self, lo: int, hi: int) -> tuple[BookEntry, float] | None:
         """The pair from the content store with ``lo`` as the row, and its solve's seconds."""
@@ -228,15 +257,23 @@ class SolvedSelections:
             return None
         data = json.loads(_read_shared(path).decode("utf-8"))
         hashes = sorted((self._hash(lo), self._hash(hi)))
-        if data.get("leaf") != self.leaf_tag or data.get("hashes") != hashes:
+        if data.get("leaf") != self.leaf_tag:
             raise ValueError(
-                f"{path} was solved for leaf {data.get('leaf')!r} and sheets "
-                f"{data.get('hashes')}, not {self.leaf_tag!r} and {hashes}: another leaf. "
-                "Give this leaf its own content store."
+                f"{path} was solved for leaf {data.get('leaf')!r}, not {self.leaf_tag!r}: "
+                "another leaf. Give this leaf its own content store."
+            )
+        if data.get("hashes") != hashes:
+            raise ValueError(
+                f"{path} holds sheets {data.get('hashes')}, not {hashes}: mismatched content key"
+            )
+        row_hash = data.get("rowHash")
+        if row_hash not in hashes:
+            raise ValueError(
+                f"{path} has rowHash {row_hash!r} outside pair hashes {hashes}"
             )
         stored = BookEntry.from_json(data["entry"])
         row, col = self.teams[lo], self.teams[hi]
-        if data.get("rowHash") == self._hash(lo):
+        if row_hash == self._hash(lo):
             # The stored row is this row's sheet; only the names are this pool's.
             entry = dataclasses.replace(
                 stored, key=f"{row.id}|{col.id}", player=col.name,
@@ -244,6 +281,11 @@ class SolvedSelections:
             )
         else:
             entry = transposed(stored, col.sets, key=f"{row.id}|{col.id}", player=col.name)
+        if lo == hi:
+            # Mirror entries must stay symmetric even if stored from two distinct indices
+            # that shared identical sheets.
+            entry.their_strategies = (np.array(entry.our_strategy, dtype=np.float64),)
+            entry.their_ev_loss = (np.array(entry.our_ev_loss, dtype=np.float64),)
         self.content_loaded += 1
         return entry, float(data.get("seconds", 0.0))
 
