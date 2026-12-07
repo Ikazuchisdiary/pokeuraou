@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> None:
     # A VPQ arm only for M-SM's vp prior, and then it is required (--vpq-model / --vpq).
     config = AgentConfig.resolve(
         reg, value=args.value, q_model=args.q_model, vpq_model=args.vpq_model,
-        require_vpq=True, use_vpq=args.sm_prior == "vp",
+        require_vpq=True, use_vpq=args.sm_prior == "vp", vpq_reason="--sm-prior vp",
         oracle_width=oracle_width_for(args.oracle), rank_fill=args.rank_fill,
         search=args.search, sm_prior=args.sm_prior)
     # IKA-363: the forward passes on the machine's server; no CUDA context here.

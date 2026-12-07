@@ -59,6 +59,7 @@ def resolve_agent_paths(
     vpq_model: Sequence[Path | str] | None = None,
     data_root: Path | None = None,
     require_vpq: bool = False,
+    vpq_reason: str | None = None,
 ) -> tuple[list[Path], Path | None, list[Path]]:
     """The leaf's files, the Q's file and the VPQ's files of an agent on ``reg``.
 
@@ -81,8 +82,9 @@ def resolve_agent_paths(
         values = [Path(v) for v in value]
     else:
         values = [place(p) for p in own["value"]]
-        if not all(p.exists() for p in values):
-            raise SystemExit(f"no {own['value'][0]} here: --value names the agent's leaf")
+        missing = next((p for p in values if not p.exists()), None)
+        if missing is not None:
+            raise SystemExit(f"no {missing} here: --value names the agent's leaf")
     if q_model is not None:
         q_path: Path | None = Path(q_model)
     else:
@@ -93,7 +95,8 @@ def resolve_agent_paths(
         shipped_vpq = [place(p) for p in own.get("vpq") or ()]
         vpqs = shipped_vpq if shipped_vpq and all(p.exists() for p in shipped_vpq) else []
     if require_vpq and not vpqs:
-        raise SystemExit("this reading needs a VPQ arm: --vpq-model names its files")
+        who = vpq_reason or "this reading"
+        raise SystemExit(f"{who} needs a VPQ arm: --vpq-model names its files")
     return values, q_path, vpqs
 
 
@@ -124,13 +127,14 @@ class AgentConfig:
         cls, reg: Any, *,  # noqa: ANN401 - a Regulation or a format id
         value: Sequence[Path | str] | None = None, q_model: Path | str | None = None,
         vpq_model: Sequence[Path | str] | None = None, data_root: Path | None = None,
-        require_vpq: bool = False, use_vpq: bool = True, **settings: Any,  # noqa: ANN401
+        require_vpq: bool = False, use_vpq: bool = True, vpq_reason: str | None = None,
+        **settings: Any,  # noqa: ANN401
     ) -> AgentConfig:
         """`resolve_agent_paths` for ``reg``, with ``settings`` (the other fields).
         ``use_vpq=False`` reads no VPQ, named or shipped."""
         values, q_path, vpqs = resolve_agent_paths(
             reg, value=value, q_model=q_model, vpq_model=vpq_model, data_root=data_root,
-            require_vpq=require_vpq and use_vpq)
+            require_vpq=require_vpq and use_vpq, vpq_reason=vpq_reason)
         return cls(regulation=_format_id(reg), value_paths=tuple(values), q_path=q_path,
                    vpq_paths=tuple(vpqs) if use_vpq else (), data_root=data_root, **settings)
 

@@ -97,17 +97,23 @@ def test_named_files_win_and_need_no_shipped_files(tmp_path: Path, monkeypatch) 
     assert resolve_agent_paths(MD, value=[leaf], q_model=q, vpq_model=[vpq]) == ([leaf], q, [vpq])
 
 
-def test_a_missing_leaf_or_a_required_vpq_stops(root: Path) -> None:
-    (root / shipped.for_regulation(MC)["value"][0]).unlink()
-    with pytest.raises(SystemExit, match="--value"):
+def test_a_missing_leaf_or_a_required_vpq_stops(root: Path, tmp_path: Path) -> None:
+    missing_leaf = root / shipped.for_regulation(MC)["value"][-1]
+    missing_leaf.unlink()
+    with pytest.raises(SystemExit) as leaf_err:
         resolve_agent_paths(MC)
+    assert str(missing_leaf) in str(leaf_err.value) and "--value" in str(leaf_err.value)
+    empty_data = tmp_path / "other_data"
+    with pytest.raises(SystemExit) as data_err:
+        resolve_agent_paths(MD, data_root=empty_data)
+    assert str(empty_data) in str(data_err.value)
     own = shipped.for_regulation(MD)
     assert _models(own, "vpq"), "M-D ships a VPQ: the control below needs one"
     (root / _models(own, "vpq")[0]).unlink()
     # A shipped VPQ with a file missing is not read; required, it stops.
     assert resolve_agent_paths(MD)[2] == []
-    with pytest.raises(SystemExit, match="VPQ"):
-        resolve_agent_paths(MD, require_vpq=True)
+    with pytest.raises(SystemExit, match="--sm-prior vp needs a VPQ arm"):
+        resolve_agent_paths(MD, require_vpq=True, vpq_reason="--sm-prior vp")
 
 
 def test_the_config_reads_no_vpq_unless_asked(root: Path) -> None:
