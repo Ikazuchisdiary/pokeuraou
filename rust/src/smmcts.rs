@@ -33,7 +33,7 @@
 //!           "gammaMax": 0.4, "gammaFloor": 0.02, "nMin": 2, "seed": s, "tau": 0.05,
 //!           "attempts": 4, "avgPower": 2,
 //!           "qWidth": 48, "qFirst": true, "anchorQ": true, "oracleEvery": 4, "maxDepth": 64,
-//!           "maxNodes": 400000, "backup": "nash" | "sample", "decidedNode": 1e-6,
+//!           "maxNodes": 2000000, "backup": "nash" | "sample", "decidedNode": 1e-6,
 //!           "prior": "q" | "vp", "vpServer": S?, "vpProperties": bool?, "vpTemp": 1,
 //!           "infoSet": false, "isAlign": 4, "overlap": true } }
 //! { "kind": "smRun", "id": n, "ms": t?, "cells": c?, "sims": s?, "steps": k?, "grow": [A0, A1]?,
@@ -133,6 +133,8 @@ struct Phases {
     /// replacements, each a request), and the server's share of it.
     resume: f64,
     resume_wait: f64,
+    /// Phase C-2: the requests the mid-turn replacements were scored in.
+    resume_requests: u64,
     /// The expansions' legal pools and Q arrays, and their Q games solved and ranked.
     q_prep: f64,
     q_rank: f64,
@@ -539,6 +541,20 @@ pub(super) struct Held {
     prep: Prep,
     branches: Vec<(f64, Position)>,
     depth: usize,
+    /// The cell's own position (its children share what they did not change, `close`).
+    parent: Position,
+}
+
+/// Phase C-2: a batch cell's turn between its cut and its pauses' scores (`Env::turns`).
+enum Cut {
+    /// A replacement node's cell (no turn: its phase is read in order).
+    Replace(Prep),
+    /// Stopped at its turn (`prep` says why).
+    Stopped(Prep),
+    /// Its branches, no pause.
+    Ready(Prep, Vec<(f64, Position)>),
+    /// Its branches and its mid-turn pauses built, waiting for their scores.
+    Paused(Prep, Vec<(f64, Position)>, ResumeLevel),
 }
 
 fn owes(pos: &Position) -> bool {
@@ -841,7 +857,7 @@ impl Real<'_, '_> {
     }
 
     /// A cell's `Prep` closed: counted in the read, and its branches as the tree reads them.
-    fn close(&mut self, prep: Prep, depth: usize) -> Result<Branches<Position>, smnode::Fault> {
+    fn close(&mut self, prep: Prep, depth: usize, parent: &Position) -> Result<Branches<Position>, smnode::Fault> {
         *self.resolved += 1;
         let read = &mut *self.read;
         read.spent += 1 + prep.replace_cells;
@@ -859,12 +875,14 @@ impl Real<'_, '_> {
         read.expanded += 1;
         read.deepest = read.deepest.max(depth + 1);
         let mut out = Vec::with_capacity(branches.len());
-        for (p, child) in branches {
+        for (p, mut child) in branches {
             let w = p / total;
             if child.ended {
                 let v = crate::objective::decided(&child).ok_or_else(|| json!({ "fault": "a finished branch has no result" }))?;
                 out.push((w, Next::Done(v)));
             } else {
+                // Phase C-2: the child holds only what its turn changed.
+                child.share_from(parent);
                 out.push((w, Next::State(child)));
             }
         }
@@ -1100,13 +1118,18 @@ impl Env for Real<'_, '_> {
             }
         };
         self.phases.resolve += clock.elapsed().as_secs_f64() * 1e6;
-        let mut out = Vec::with_capacity(asks.len());
+        // Phase C-2: every cell's turn cut (`turn_cut_head`), the mid-turn pauses of all of them
+        // built and scored together in rounds of packed requests (`score_resume`), then each cell
+        // read on in order (`resume_read`, `turn_cut_tail`): `turn_cut_after`'s cells, a request
+        // a round instead of one a pause.
+        let (clock, waited, requested) = (Instant::now(), self.read.wait_us, self.read.leaf_requests);
         let mut results = results.into_iter();
+        let mut ids = 0usize;
+        let mut cuts: Vec<Cut> = Vec::with_capacity(asks.len());
         for (q, target) in asks.iter().zip(targets) {
-            let depth = q.depth;
-            let mut prep = Prep {
+            let prep = Prep {
                 target,
-                level: depth,
+                level: q.depth,
                 branches: None,
                 notes: Vec::new(),
                 replace_cells: 0,
@@ -1116,52 +1139,88 @@ impl Env for Real<'_, '_> {
                 resumed: 0,
                 fault: None,
             };
-            let cut = match q.menu {
-                Menu::Replace { rows, cols } => {
+            cuts.push(match q.menu {
+                Menu::Replace { .. } => Cut::Replace(prep),
+                Menu::Root | Menu::Child { .. } => {
+                    let result = results.next().ok_or_else(|| json!({ "fault": "a turn was not resolved" }))?;
+                    match self.read.turn_cut_head(result, prep) {
+                        Err(prep) => Cut::Stopped(prep),
+                        Ok((prep, branches, pauses)) if pauses.is_empty() => Cut::Ready(prep, branches),
+                        Ok((prep, branches, pauses)) => Cut::Paused(prep, branches, resume_build(reg, &pauses, 0, &mut ids)),
+                    }
+                }
+            });
+        }
+        let mut values: Vec<Option<Vec<f64>>> = vec![None; ids];
+        if ids > 0 {
+            let plans: Vec<&ResumeLevel> =
+                cuts.iter().filter_map(|c| if let Cut::Paused(_, _, plan) = c { Some(plan) } else { None }).collect();
+            self.read.score_resume(self.encoder, &plans, &mut values)?;
+        }
+        self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
+        self.phases.resume_wait += self.read.wait_us - waited;
+        self.phases.resume_requests += self.read.leaf_requests - requested;
+        let mut out = Vec::with_capacity(asks.len());
+        for (q, cut) in asks.iter().zip(cuts) {
+            let depth = q.depth;
+            // The cell's own position (a root cell's: its completion's), a cheap clone.
+            let parent = match q.menu {
+                Menu::Root => self.read.root.comps[q.k].clone(),
+                Menu::Child { .. } | Menu::Replace { .. } => q.state.clone(),
+            };
+            let clock = Instant::now();
+            let (mut prep, cut) = match cut {
+                Cut::Replace(mut prep) => {
                     // A replacement node's cell: the pair's phase, each draw at its weight.
+                    let Menu::Replace { rows, cols } = q.menu else {
+                        return Err(json!({ "fault": "a replacement cell off a replacement node" }));
+                    };
                     let got = self.read.phase_branches(self.reg, q.state, [rows[q.a].clone(), cols[q.b].clone()]);
                     prep.notes.append(&mut self.read.side_notes);
                     prep.replaced += 1;
-                    match got {
+                    let cut = match got {
                         Ok(list) if !list.is_empty() => Some(list),
                         Ok(_) => None,
                         Err(why) => {
                             prep.notes.push(format!("a deepened cell's replacement was refused: {why}"));
                             None
                         }
-                    }
+                    };
+                    (prep, cut)
                 }
-                Menu::Root | Menu::Child { .. } => {
-                    let result = results.next().ok_or_else(|| json!({ "fault": "a turn was not resolved" }))?;
-                    let (clock, waited) = (Instant::now(), self.read.wait_us);
-                    let (done, cut) = self.read.turn_cut_after(self.reg, self.encoder, result, prep);
-                    prep = done;
-                    self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
-                    self.phases.resume_wait += self.read.wait_us - waited;
-                    if let Some(fault) = prep.fault.take() {
-                        return Err(fault);
-                    }
-                    cut
+                Cut::Stopped(prep) => (prep, None),
+                Cut::Ready(prep, branches) => self.read.turn_cut_tail(prep, branches, None),
+                Cut::Paused(mut prep, branches, plan) => {
+                    let mut notes = Vec::new();
+                    let got = resume_read(&plan, &values, &mut notes);
+                    prep.notes.extend(notes);
+                    self.read.turn_cut_tail(prep, branches, Some(got))
                 }
             };
+            if !matches!(q.menu, Menu::Replace { .. }) {
+                self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
+            }
+            if let Some(fault) = prep.fault.take() {
+                return Err(fault);
+            }
             let Some(mut branches) = cut else {
-                out.push(Turn::Ready(self.close(prep, depth)?));
+                out.push(Turn::Ready(self.close(prep, depth, &parent)?));
                 continue;
             };
             if !self.read.replace {
-                out.push(Turn::Ready(self.close(Read::turn_close(prep, branches), depth)?));
+                out.push(Turn::Ready(self.close(Read::turn_close(prep, branches), depth, &parent)?));
                 continue;
             }
             // A branch whose replacement the reading side chooses (information sets) is a node of
             // the tree; the others' replacements are folded in (`finish`).
             if branches.iter().any(|(_, b)| !b.ended && owes(b) && !self.replace_node(b)) {
-                out.push(Turn::Pending(Box::new(Held { prep, branches, depth })));
+                out.push(Turn::Pending(Box::new(Held { prep, branches, depth, parent })));
                 continue;
             }
             // `turn_replace`'s order with nothing to replace: its stack's, sorted (ties reversed).
             branches.reverse();
             branches.sort_by(|a, b| b.0.total_cmp(&a.0));
-            out.push(Turn::Ready(self.close(Read::turn_close(prep, branches), depth)?));
+            out.push(Turn::Ready(self.close(Read::turn_close(prep, branches), depth, &parent)?));
         }
         Ok(out)
     }
@@ -1175,13 +1234,15 @@ impl Env for Real<'_, '_> {
         let n = pending.len();
         let mut preps: Vec<Prep> = Vec::with_capacity(n);
         let mut depths: Vec<usize> = Vec::with_capacity(n);
+        let mut parents: Vec<Position> = Vec::with_capacity(n);
         let mut work: Vec<(usize, f64, Position, usize)> = Vec::new();
         for (c, held) in pending.into_iter().enumerate() {
-            let Held { prep, branches, depth } = *held;
+            let Held { prep, branches, depth, parent } = *held;
             // `turn_replace`'s stack pops the kept branches last first.
             work.extend(branches.into_iter().rev().map(|(p, b)| (c, p, b, 0)));
             preps.push(prep);
             depths.push(depth);
+            parents.push(parent);
         }
         let mut outs: Vec<Vec<(f64, Position)>> = (0..n).map(|_| Vec::new()).collect();
         let mut failed: Vec<Option<String>> = vec![None; n];
@@ -1243,7 +1304,7 @@ impl Env for Real<'_, '_> {
                     Read::turn_close(prep, out)
                 }
             };
-            answers.push(self.close(prep, depths[c])?);
+            answers.push(self.close(prep, depths[c], &parents[c])?);
         }
         Ok(answers)
     }
@@ -1484,6 +1545,7 @@ impl Read {
             "idleBatches": c.idle_batches,
             "still": c.still,
             "leafRequests": c.leaf_requests,
+            "resumeRequests": sm.phases.resume_requests,
             "expandRequests": c.expand_requests,
             "overlap": t.params.overlap,
             "overlapped": c.overlapped,

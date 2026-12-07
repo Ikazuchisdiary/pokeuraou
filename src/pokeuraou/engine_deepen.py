@@ -165,6 +165,23 @@ SM_PRIOR = "q"
 #: below the root is one completion's, read with full information); an open root reads the same
 #: tree either way.
 SM_INFO_SET = False
+#: Phase C-2: an M-SM read on the wall clock caps its tree at its budget's seconds times
+#: `SM_NODES_PER_SECOND` nodes, within [`SM_MIN_NODES`, `SM_MAX_NODES`] (`sm_max_nodes`); a read
+#: on counted work keeps the port's own cap (`SM_MAX_NODES`). Measured on Reg M-D (md2 VPQ, 4
+#: threads): about 11,000 nodes a second and 10.7 KB a node, so `SM_MAX_NODES` is ~21 GB and a
+#: 4 s read's floor ~4.3 GB. An explicit ``maxNodes`` in ``sm`` wins.
+SM_NODES_PER_SECOND = 30_000
+SM_MIN_NODES = 400_000
+SM_MAX_NODES = 2_000_000
+
+
+def sm_max_nodes(seconds: float) -> int:
+    """The node cap of an M-SM read of ``seconds`` on the wall clock (`SM_NODES_PER_SECOND`)."""
+    if not math.isfinite(seconds) or seconds <= 0:
+        return SM_MAX_NODES
+    return int(min(SM_MAX_NODES, max(SM_MIN_NODES, math.ceil(seconds * SM_NODES_PER_SECOND))))
+
+
 #: How an M-SM read's root menus are ranked: ``q`` (the Q's ``q-nocover`` fill, the default,
 #: every read before it) or ``vp`` (the VPQ arm's policy logits, `rootmenus.vp_menus`: the
 #: ranking the vp prior expands with, so an M-SM read of the vp prior asks no Q at all). Read
@@ -514,6 +531,9 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     children = {} if with_sm else child_settings(child_oracle, child_cache)
     start.update(children)
     if settings is not None:
+        if "maxNodes" not in settings and _is_wall(cost):
+            # The wall budget in milliseconds (`cells`); an endless read (analysis) takes the cap.
+            settings["maxNodes"] = sm_max_nodes(float(cells) / 1000.0)
         start["sm"] = settings
         if vp_prior:
             start["sm"].update(_vp_server())
@@ -709,6 +729,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 
 
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
-           "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_ROOT", "SM_ROOTS", "Answer",
+           "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_MAX_NODES", "SM_MIN_NODES",
+           "SM_NODES_PER_SECOND", "SM_ROOT", "SM_ROOTS", "Answer",
            "ChildOracle", "ChildOracleSetting", "child_oracle_label", "child_settings", "deepen_move",
-           "sm_root", "sm_settings", "union_menus", "world_key"]
+           "sm_max_nodes", "sm_root", "sm_settings", "union_menus", "world_key"]

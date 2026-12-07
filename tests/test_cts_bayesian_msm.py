@@ -35,6 +35,8 @@ from pokeuraou.regulation import to_id
 from pokeuraou.selection_cache import BookEntry
 from pokeuraou.standings import Standings, TeamMember, TournamentTeam
 
+from .test_humanplay import pool  # noqa: F401 - the fixture
+
 
 def _move(move_id: str, index: int, target: int | None = 1) -> SideAction:
     return SideAction(
@@ -466,3 +468,268 @@ def test_ranked_entry_cts_sheets_defaults_opt_in_and_stub_accepts_sheets(reg) ->
     assert "sheets" in sig.parameters
     src = (Path(__file__).resolve().parents[1] / "tools" / "ranked_entry.py").read_text(encoding="utf-8")
     assert '"--cts-sheets", type=int, default=0' in src
+
+
+# ------------------------------------------------------------------------------ Phase C-2
+
+
+def test_a_wall_read_caps_its_tree_by_its_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase C-2: an M-SM read on the wall clock sends ``maxNodes`` scaled by its seconds within
+    [`SM_MIN_NODES`, `SM_MAX_NODES`]; an explicit ``maxNodes`` wins, and a read on counted work
+    sends none (the port's own cap)."""
+    from pokeuraou import beliefnode, encode
+
+    assert engine_deepen.sm_max_nodes(4.0) == engine_deepen.SM_MIN_NODES
+    assert engine_deepen.sm_max_nodes(30.0) == 30 * engine_deepen.SM_NODES_PER_SECOND
+    assert engine_deepen.sm_max_nodes(1e9) == engine_deepen.SM_MAX_NODES
+    assert engine_deepen.sm_max_nodes(float("inf")) == engine_deepen.SM_MAX_NODES
+    sent: list[dict[str, Any]] = []
+
+    class Port:
+        def _exchange(self, request: dict[str, Any]) -> dict[str, Any]:
+            sent.append(request)
+            if request["kind"] == "smStart":
+                snap = _snapshot(OURS, SCARF, [[True, True], [True, True]],
+                                 [np.full((2, 2), 0.5), np.full((2, 2), 0.5)], [0.5, 0.5],
+                                 [[0.5, 0.5], [0.5, 0.5]], 0.5)
+                return {**snap, "id": 3}
+            return {}
+
+    monkeypatch.setattr(engine, "ask", lambda reg, fn: fn(Port()))
+    monkeypatch.setattr(beliefnode, "served_leaf", lambda leaf, why: SimpleNamespace(encoder=None))
+    monkeypatch.setattr(beliefnode, "_encoder_for", lambda reg: None)
+    monkeypatch.setattr(beliefnode, "node_request", lambda *a, **k: ({"kind": "beliefNode"}, [], []))
+    monkeypatch.setattr(encode, "rules_of", lambda served: None)
+    monkeypatch.setattr(engine_deepen, "_q_server", lambda reg, vp=False: {})
+    items = [SimpleNamespace(weight=0.5, exact=True, slots=()) for _ in range(2)]
+
+    def start(cost: Any, cells: float, sm: dict[str, Any] | None = None) -> dict[str, Any]:  # noqa: ANN401
+        engine_deepen.deepen_move(None, None, 0, OURS, SCARF, items, None, budget=None, cells=cells,
+                                  cost=cost, search="sm", sm=sm)
+        return next(r for r in sent if r["kind"] == "smStart")
+
+    wall = humanplay.WallCost(0.0)
+    assert start(wall, 30_000.0)["sm"]["maxNodes"] == engine_deepen.sm_max_nodes(30.0)
+    sent.clear()
+    assert start(wall, 30_000.0, {"maxNodes": 1234})["sm"]["maxNodes"] == 1234
+    sent.clear()
+    # The control: counted work leaves the port's cap alone.
+    assert "maxNodes" not in start(None, 30_000.0)["sm"]
+
+
+def test_the_k_sheet_selection_sends_stage_twos_adaptive_settings(
+    monkeypatch: pytest.MonkeyPatch, reg  # noqa: ANN001
+) -> None:
+    """Phase C-2: ``adaptive`` and ``max_reads`` reach the port only when given (the port's
+    default: adaptive with a deadline), and the read's rounds and levels come back."""
+    from pokeuraou import beliefnode, encode, rustworker, vpq
+
+    n = 90
+    sent: list[dict[str, Any]] = []
+
+    class Port:
+        def _exchange(self, request: dict[str, Any]) -> dict[str, Any]:
+            sent.append(request)
+            got = _answer(n, len(request["classes"]), "sm")
+            got["read"].update({"reads": 20, "rounds": 3, "level": 1, "width": 8, "levels": [8, 4],
+                                "adaptive": True})
+            return got
+
+    owner = SimpleNamespace(
+        address="h:1", model="value", _block=SimpleNamespace(name="b", size=64), batch_size=8, encoder=None
+    )
+    monkeypatch.setattr(engine, "ask", lambda reg, fn: fn(Port()))
+    monkeypatch.setattr(beliefnode, "served_leaf", lambda leaf, why: owner)
+    monkeypatch.setattr(encode, "rules_of", lambda served: SimpleNamespace(mega_from_slots=False))
+    arm = SimpleNamespace(
+        properties=True,
+        encoder=SimpleNamespace(rules=SimpleNamespace(mega_from_slots=False)),
+        server_json=lambda: {"address": "h:1", "model": "vpq"},
+    )
+    monkeypatch.setattr(vpq, "installed", lambda name="": arm)
+    monkeypatch.setattr(rustworker, "static_node", lambda *a: {"widths": [16, 16]})
+    six = [
+        SampledSet(species=s.id, ability="", item=None, nature="Hardy", sp={}, moves=["protect"])
+        for s in sorted(reg.team_legal_species, key=lambda s: s.id)[:6]
+    ]
+    sheets = [selection.SpreadClass(weight=1.0, sets=tuple(six), label="a")]
+    _analysis, read = selection.solve_selection_cts(reg, six, sheets, "leaf", stage="sm", seconds=40.0)
+    assert "adaptive" not in sent[-1] and "maxReads" not in sent[-1]
+    got = (read.reads, read.rounds, read.level, read.width, read.levels, read.adaptive)
+    assert got == (20, 3, 1, 8, (8, 4), True)
+    selection.solve_selection_cts(reg, six, sheets, "leaf", stage="sm", seconds=40.0, adaptive=False,
+                                  max_reads=5)
+    assert sent[-1]["adaptive"] is False and sent[-1]["maxReads"] == 5
+
+
+# ------------------------------------------------------------------------------ analysis routing
+
+
+def test_a_cts_read_is_one_bayesian_root_only_on_m_sm_with_the_vp_prior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pokeuraou import analysis
+
+    monkeypatch.setattr(engine_deepen, "SEARCH", "deepen")
+    monkeypatch.setattr(engine_deepen, "SM_PRIOR", "q")
+    on = analysis.cts_bayesian_msm
+    assert on(analysis.Settings(search="sm", sm={"prior": "vp"}))
+    assert not on(analysis.Settings(search="sm", sm={"prior": "q"}))
+    assert not on(analysis.Settings(search="sm"))  # the module's prior: q
+    assert not on(analysis.Settings(search="deepen", sm={"prior": "vp"}))
+    assert not on(analysis.Settings())
+    # Unnamed settings read the module's defaults.
+    monkeypatch.setattr(engine_deepen, "SEARCH", "sm")
+    monkeypatch.setattr(engine_deepen, "SM_PRIOR", "vp")
+    assert on(analysis.Settings())
+    assert not on(analysis.Settings(search="deepen"))
+
+
+@pytest.fixture
+def _analysis_game(pool):  # noqa: ANN001, ANN202, F811
+    """A game of the test pool at a turn-1 position (no record, nothing read from the port), the
+    analysis settings' menus, and two CTS worlds of it."""
+    from pokeuraou import analysis
+    from pokeuraou.selfplay import position_from_sets
+
+    rng = np.random.default_rng(5)
+    four = [list(pool.teams[s].sets)[:4] for s in (0, 1)]
+    pos = position_from_sets(pool.reg, four[0], four[1], rng=rng)
+    point = analysis.Point(decision=0, turn=pos.turn, position=pos.to_json(),
+                           seen=(frozenset(), frozenset()))
+    game = analysis.Game(label="g", points=[point], teams=(pool.teams[0], pool.teams[1]),
+                         information="open")
+    worlds = [
+        SimpleNamespace(label=tag, weight=w, position=point.pos(), foe_roster=pool.teams[1], diff_tags=[])
+        for tag, w in (("scarf", 0.6), ("stone", 0.4))
+    ]
+    return pool, game, point, worlds
+
+
+def _solved(ours: list[SideAction], theirs: list[SideAction]) -> humanplay.SolvedMove:
+    return humanplay.SolvedMove(
+        strategy=np.full(len(ours), 1.0 / len(ours)), model=[1.0 / len(theirs)] * len(theirs), ours=ours,
+        theirs=theirs, value=0.55, deepened=None, unmodelled=set(),
+        payoff=np.full((len(ours), len(theirs)), 0.55),
+    )
+
+
+def _patched(monkeypatch: pytest.MonkeyPatch, worlds: list[Any]) -> dict[str, list[dict[str, Any]]]:  # noqa: ANN401
+    """The analysis' solves and menus replaced: each world ranked by its own menu, ours the
+    same; the calls each solve got."""
+    from pokeuraou import analysis, cts_belief
+
+    calls: dict[str, list[dict[str, Any]]] = {"move": [], "cts": []}
+    per = {id(worlds[0].position): (OURS, SCARF), id(worlds[1].position): (OURS, STONE)}
+    monkeypatch.setattr(cts_belief, "_default_menus", lambda reg, limits, leaf: lambda p: per[id(p)])
+    monkeypatch.setattr(analysis, "_menus", lambda *a, **k: (OURS, SCARF))
+
+    def move(*args: Any, **kwargs: Any) -> humanplay.SolvedMove:  # noqa: ANN401
+        calls["move"].append(kwargs)
+        return _solved(args[3], args[4])
+
+    def cts(reg: Any, pos: Any, ws: Any, me: int, leaf: Any, **kwargs: Any) -> humanplay.SolvedMove:  # noqa: ANN401
+        calls["cts"].append({"worlds": ws, "me": me, **kwargs})
+        ours, other = cts_belief.world_menus(reg, ws, me, menus=kwargs["menus"])
+        return _solved(ours, engine_deepen.union_menus(other))
+
+    monkeypatch.setattr(analysis, "solve_move", move)
+    monkeypatch.setattr(cts_belief, "solve_cts_move", cts)
+    return calls
+
+
+def test_analysis_reads_cts_worlds_as_one_bayesian_m_sm_root(
+    monkeypatch: pytest.MonkeyPatch, _analysis_game  # noqa: ANN001
+) -> None:
+    """Phase C-2: with M-SM and the vp prior, the analysis reads a CTS turn's worlds as one
+    `solve_cts_move` (each world its own menu, the other side's list their union), not one read a
+    world; the control: the same worlds on the deepening are ignored (one `solve_move`, the
+    worlds' combine is the caller's)."""
+    from pokeuraou import analysis
+
+    pool_, game, point, worlds = _analysis_game
+    calls = _patched(monkeypatch, worlds)
+    settings = analysis.Settings(width=8, oracle=None, open_information=True, search="sm", sm={"prior": "vp"})
+    analyzer = analysis.Analyzer(pool_.reg, None, "stub", settings=settings)
+    got = analyzer.run(game, point, 0, cts_worlds=worlds)
+    assert len(calls["cts"]) == 1 and not calls["move"]
+    call = calls["cts"][0]
+    assert call["worlds"] == worlds and call["me"] == 0 and call["sm"] == {"prior": "vp"}
+    assert call["include_payoff"] is True and call["limits"] == (8, 8)
+    assert got.classes == 2 and not got.exact
+    assert got.theirs == [a.to_choice() for a in engine_deepen.union_menus([SCARF, STONE])]
+    assert any("ベイズ M-SM" in n for n in got.notes)
+    # One world, or no worlds (OTS): the read without them, M-SM's settings passed on.
+    for given in (worlds[:1], None):
+        calls["move"].clear()
+        analyzer.run(game, point, 0, cts_worlds=given)
+        assert len(calls["cts"]) == 1 and len(calls["move"]) == 1
+        assert calls["move"][0]["search"] == "sm" and calls["move"][0]["sm"] == {"prior": "vp"}
+    # The control: not M-SM's vp prior, the worlds are ignored here.
+    calls["move"].clear()
+    plain = analysis.Analyzer(pool_.reg, None, "stub", settings=analysis.Settings(
+        width=8, oracle=None, open_information=True, search="deepen"))
+    plain.run(game, point, 0, cts_worlds=worlds)
+    assert len(calls["cts"]) == 1 and len(calls["move"]) == 1 and calls["move"][0]["search"] == "deepen"
+
+
+def test_a_match_turn_is_read_once_on_m_sm_and_world_by_world_otherwise(
+    monkeypatch: pytest.MonkeyPatch, _analysis_game, tmp_path  # noqa: ANN001
+) -> None:
+    """Phase C-2, the service: a CTS match turn on M-SM with the vp prior is one read handed the
+    worlds (its summary the read's own); the control, the deepening, reads world by world and
+    combines them (`combine_world_results`)."""
+    from pokeuraou import analysis, cts_belief, liveview, match_store
+
+    pool_, game, _point, worlds = _analysis_game
+    asked: list[Any] = []
+
+    def run(self: Any, game: Any, point: Any, side: Any = None, **kwargs: Any) -> analysis.Result:  # noqa: ANN401
+        asked.append(kwargs.get("cts_worlds"))
+        return analysis.Result(side=0, turn=point.turn, ours=["a"], strategy=np.array([1.0]), theirs=["b"],
+                               model=[1.0], value0=0.5, value=0.5, steps=1, seconds=0.1, stop="time",
+                               guard=8, guard_lines=0, nodes=0, exact=False, classes=2, deepened=None)
+
+    saved: list[dict[str, Any]] = []
+
+    class Store:
+        def get(self, match_id: str) -> dict[str, Any]:
+            return {"id": match_id, "format": "cts"}
+
+        def update_turn_analysis(self, match_id: str, decision: int, **kwargs: Any) -> None:  # noqa: ANN401
+            saved.append(kwargs["summary"])
+
+    class Server:
+        wire = liveview.Wire()
+
+        def listener(self, kind: str, data: object) -> None:
+            del kind, data
+
+        def begin_run(self) -> None:
+            pass
+
+        def status(self, frame: bytes) -> None:
+            del frame
+
+    monkeypatch.setattr(analysis.Analyzer, "run", run)
+    monkeypatch.setattr(analysis, "game_from_record", lambda match, index, pools, reg=None: game)
+    monkeypatch.setattr(cts_belief, "build_match_cts_belief", lambda match, reg, index: {})
+    monkeypatch.setattr(cts_belief, "build_cts_worlds", lambda *a, **k: worlds)
+    monkeypatch.setattr(cts_belief, "combine_world_results", lambda *a, **k: {"notes": ["combined"]})
+    monkeypatch.setattr(match_store, "format_analysis_summary", lambda *a, **k: {"notes": ["one read"]})
+
+    def service(settings: analysis.Settings) -> analysis.Service:
+        analyzer = analysis.Analyzer(pool_.reg, None, "stub", settings=settings)
+        got = analysis.Service(analyzer, Server(), [], matches_dir=tmp_path, max_steps=2,  # type: ignore[arg-type]
+                               auto_seconds=0.5)
+        got.match_store = Store()  # type: ignore[assignment]
+        return got
+
+    turn = {"matchId": "m", "decision": 0}
+    service(analysis.Settings(search="sm", sm={"prior": "vp"}))._analyze_match_turn(turn)
+    assert asked == [worlds]
+    assert "one read" in saved[-1]["notes"] and any("ベイズ M-SM" in n for n in saved[-1]["notes"])
+    asked.clear()
+    service(analysis.Settings(search="deepen"))._analyze_match_turn(turn)
+    assert asked == [None, None]  # one read a world, none handed the worlds
+    assert "combined" in saved[-1]["notes"]

@@ -122,6 +122,13 @@ def main(argv: list[str] | None = None) -> None:
                     f"else {NO_Q_FILL} with a note")
     ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {DEFAULT_Q}")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
+    ap.add_argument("--search", choices=("deepen", "sm"), default=None,
+                    help="the search below the root (default: engine_deepen.SEARCH, deepen)")
+    ap.add_argument("--sm-prior", choices=("q", "vp"), default=None,
+                    help="M-SM's expansion prior (default: engine_deepen.SM_PRIOR, q). With "
+                    "--search sm --sm-prior vp a CTS match turn is one Bayesian M-SM root over its worlds")
+    ap.add_argument("--vpq", type=Path, nargs="+", default=None,
+                    help="the VPQ arm for --sm-prior vp (default: the regulation's shipped vpq)")
     ap.add_argument("--inference", default=None, metavar="HOST:PORT",
                     help="the machine's inference server to send the forward passes to (IKA-363; "
                     "its arms value and q must be the leaf's and the Q's files). Default: "
@@ -177,10 +184,15 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(f"no {default_vals[0]} here: --value names the leaf")
         values = found
     q_default = repo_root() / reg_shipped["q"]
+    vpq_files = None
+    if args.sm_prior == "vp":
+        vpq_files = args.vpq or [repo_root() / p for p in reg_shipped.get("vpq", ())] or None
+        if vpq_files is None:
+            raise SystemExit("--sm-prior vp needs a VPQ arm: --vpq names its files")
     address = humanplay.inference_address_or_start(
-        args.inference, reg, values, args.q_model or q_default, say)
+        args.inference, reg, values, args.q_model or q_default, say, vpq_path=vpq_files)
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
-    evaluate, encoder = humanplay.served_leaf(reg, address, values)
+    evaluate, encoder = humanplay.served_leaf(reg, address, values, vpq_path=vpq_files)
     name = leaf_name(values)
     say(f"leaf on the inference server {address}")
     # The menus, as play_human picks them (IKA-341: the same fallback, one function).
@@ -194,7 +206,8 @@ def main(argv: list[str] | None = None) -> None:
         discount=None if args.depth_discount is None or args.depth_discount >= 1 else args.depth_discount,
         iterative=args.iterative,
         rank_fill=fill, bench_drop=args.bench_drop, open_information=args.open,
-        interval_ms=args.interval_ms,
+        interval_ms=args.interval_ms, search=args.search,
+        sm={"prior": args.sm_prior} if args.sm_prior is not None else None,
     )
     analyzer = analysis.Analyzer(reg, evaluate, name, loc=loc, settings=settings)
     sources = [analysis.Source(path.name, path, limit=args.limit) for path in args.record]

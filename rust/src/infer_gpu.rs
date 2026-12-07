@@ -31,6 +31,31 @@ use std::sync::Arc;
 
 const KERNELS: &str = include_str!("infer.cu");
 
+/// Phase C-2: microseconds a request polls its completion event before the blocking wait
+/// (`POKEURAOU_INFER_SPIN_US`, read once; 0, the default: the blocking wait alone). Polling
+/// changes when the thread wakes, never what the card computed.
+fn spin_us() -> u64 {
+    static SPIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SPIN.get_or_init(|| std::env::var("POKEURAOU_INFER_SPIN_US").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Waits for `event` (recorded after a request's work): polled for `spin_us`, then the
+/// blocking-sync wait (which also reports a failed launch).
+fn wait_event(event: &CudaEvent) -> Result<(), String> {
+    let spin = spin_us();
+    if spin > 0 {
+        let started = std::time::Instant::now();
+        let limit = std::time::Duration::from_micros(spin);
+        while started.elapsed() < limit {
+            if event.is_complete() {
+                return Ok(());
+            }
+            std::hint::spin_loop();
+        }
+    }
+    event.synchronize().map_err(|e| e.to_string())
+}
+
 /// Most rows one graph handles; longer requests are cut here.
 pub const MAX_ROWS: usize = 4096;
 
@@ -938,7 +963,7 @@ impl Slot {
         let bucket = bucket_of(rows);
         self.graphs[arm][bucket].launch().map_err(|e| e.to_string())?;
         self.event.record(&self.stream).map_err(|e| e.to_string())?;
-        self.event.synchronize().map_err(|e| e.to_string())?;
+        wait_event(&self.event)?;
         Ok(unsafe { std::slice::from_raw_parts(self.host_out.ptr as *const f64, rows) })
     }
 
@@ -1310,7 +1335,7 @@ impl QSlot {
         unsafe { dres::memcpy_dtoh_async(dst, self.p(&self.out_dev), self.stream.cu_stream()) }
             .map_err(|e| e.to_string())?;
         self.event.record(&self.stream).map_err(|e| e.to_string())?;
-        self.event.synchronize().map_err(|e| e.to_string())?;
+        wait_event(&self.event)?;
         Ok((unsafe { std::slice::from_raw_parts(self.out_host.ptr as *const f64, cells) }, failed))
     }
 
@@ -2273,7 +2298,7 @@ impl VpSlot {
             self.copy_out(rows + n)?;
         }
         self.event.record(&self.stream).map_err(|e| e.to_string())?;
-        self.event.synchronize().map_err(|e| e.to_string())?;
+        wait_event(&self.event)?;
         Ok((unsafe { std::slice::from_raw_parts(self.out_host.ptr as *const f64, rows + n) }, rows, note))
     }
 

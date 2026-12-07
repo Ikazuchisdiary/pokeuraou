@@ -182,6 +182,94 @@ pub(crate) fn shifted(matrices: &[Vec<f64>], read: &[Vec<(usize, f64)>]) -> (Vec
     (out, shifts)
 }
 
+/// Phase C-2: how stage 2 spends a deadline's time after its planned rectangle (`adaptive`, on
+/// by default when there is a deadline; without one, or with `"adaptive": false`, the single
+/// pass before it). Each round re-centres the rectangle on the shifted game's answer; once it
+/// holds no cell below the level, `next` deepens the core (`sims << level`) and widens the
+/// rectangle by `rect_step` in turn, up to `max_level` and `max_rect`. `maxReads` caps the
+/// cells read (re-reads included), for a run that must not depend on the clock.
+pub(crate) struct Stage2Plan {
+    pub(crate) adaptive: bool,
+    pub(crate) max_level: u32,
+    pub(crate) max_rect: usize,
+    pub(crate) rect: usize,
+    pub(crate) rect_step: usize,
+    pub(crate) max_reads: Option<u64>,
+}
+
+impl Stage2Plan {
+    pub(crate) fn of(value: &Value, rect: usize, deadline: bool) -> Result<Stage2Plan, String> {
+        let count = |key: &str| -> Result<Option<u64>, String> {
+            match value.get(key).filter(|v| !v.is_null()) {
+                None => Ok(None),
+                Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("ctsSelectionSolve's {key} is a count")),
+            }
+        };
+        let adaptive = match value.get("adaptive").filter(|v| !v.is_null()) {
+            None => deadline,
+            Some(v) => v.as_bool().ok_or("ctsSelectionSolve's adaptive is a flag")? && deadline,
+        };
+        Ok(Stage2Plan {
+            adaptive,
+            max_level: count("maxLevel")?.unwrap_or(3).min(8) as u32,
+            max_rect: count("maxRect")?.map_or(2 * rect, |m| m as usize).max(rect),
+            rect,
+            rect_step: count("rectStep")?.unwrap_or(4).max(1) as usize,
+            max_reads: count("maxReads")?,
+        })
+    }
+
+    /// The next (level, width) once the rectangle holds no cell below `level`: deeper and wider
+    /// in turn (deeper first), each up to its cap (`width` at most `n`); None when both are.
+    pub(crate) fn next(&self, level: u32, width: usize, n: usize) -> Option<(u32, usize)> {
+        let max_rect = self.max_rect.min(n);
+        let widened = width.saturating_sub(self.rect).div_ceil(self.rect_step) as u32;
+        let can_deepen = level < self.max_level;
+        let can_widen = width < max_rect;
+        if can_deepen && (level <= widened || !can_widen) {
+            Some((level + 1, width))
+        } else if can_widen {
+            Some((level, (width + self.rect_step).min(max_rect)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Phase C-2: the milliseconds stage 2's cells took, by level, for the next cell's estimate.
+#[derive(Default)]
+pub(crate) struct LevelCosts {
+    by_level: Vec<(f64, u64)>,
+}
+
+impl LevelCosts {
+    pub(crate) fn add(&mut self, level: u32, ms: f64) {
+        let l = level as usize;
+        if self.by_level.len() <= l {
+            self.by_level.resize(l + 1, (0.0, 0));
+        }
+        self.by_level[l].0 += ms;
+        self.by_level[l].1 += 1;
+    }
+
+    /// A cell's expected milliseconds at `level`: the level's own mean, else the deepest level
+    /// below it with a cell scaled by the simulations (twice a level), else 0 (nothing read yet).
+    pub(crate) fn estimate_ms(&self, level: u32) -> f64 {
+        for l in (0..=level as usize).rev() {
+            if let Some(&(ms, k)) = self.by_level.get(l) {
+                if k > 0 {
+                    return ms / k as f64 * f64::from(1u32 << (level as usize - l).min(16));
+                }
+            }
+        }
+        0.0
+    }
+
+    pub(crate) fn mean_ms(&self) -> Vec<f64> {
+        self.by_level.iter().map(|(ms, k)| if *k > 0 { ms / *k as f64 } else { 0.0 }).collect()
+    }
+}
+
 /// splitmix64 of a stage-2 branch's (seed, sheet, row, column, branch): its tree's seed.
 fn branch_seed(seed: u64, parts: [u64; 4]) -> u64 {
     let mut h = seed;
@@ -236,6 +324,7 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
     let how = if value.get("node").is_some_and(|n| !n.is_null()) && rect > 0 { Some(how_of(value)?) } else { None };
     let seed = value.get("seed").and_then(Value::as_u64).unwrap_or(0);
     let deadline = value.get("deadlineMs").and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0);
+    let plan = Stage2Plan::of(value, rect, deadline.is_some()).map_err(fault)?;
 
     // Stage 1: every sheet's depth-1 matrix and the Bayesian game.
     let refs: Vec<&[SheetSet]> = classes.iter().map(Vec::as_slice).collect();
@@ -272,41 +361,90 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
     // Stage 2: the rectangle read by M-SM, core first, until the deadline.
     // On any Stage-2 error (e.g. an unmodelled move or mid-rectangle server error), fall back
     // cleanly to Stage 1's Bayesian answer with a note rather than losing the whole selection.
-    let (rows, cols) = rectangle(&matrices, n, &w, &first, rect);
-    let order = read_order(&rows, &cols);
+    let (mut rows, mut cols) = rectangle(&matrices, n, &w, &first, rect);
+    let planned = read_order(&rows, &cols).len();
     let pick = |sheet: &[SheetSet], sel: &[usize]| -> Vec<SheetSet> { sel.iter().map(|i| sheet[*i].clone()).collect() };
+    // Each sheet's read cells in the order first read (a deeper read replaces its value in
+    // place), and the level each was read at (`how.sims << level` simulations a branch).
     let mut read: Vec<Vec<(usize, f64)>> = vec![Vec::new(); classes.len()];
-    let (mut branches, mut sims, mut cut) = (0u64, 0u64, false);
+    let mut level_of: std::collections::HashMap<(usize, usize), u32> = std::collections::HashMap::new();
+    let mut costs = LevelCosts::default();
+    let (mut branches, mut sims, mut cut, mut reads) = (0u64, 0u64, false, 0u64);
+    let (mut level, mut width, mut rounds) = (0u32, rect.min(n), 0u32);
     let mut stage2_error: Option<String> = None;
-    for &(k, i, j) in &order {
-        if deadline.is_some_and(|t| started.elapsed().as_secs_f64() * 1e3 >= t) {
-            cut = true;
+    'rounds: loop {
+        rounds += 1;
+        let order = read_order(&rows, &cols);
+        for &(k, i, j) in &order {
+            if level_of.get(&(k, i * n + j)).is_some_and(|l| *l >= level) {
+                continue;
+            }
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+            let est_ms = if plan.adaptive { costs.estimate_ms(level) } else { 0.0 };
+            if deadline.is_some_and(|t| elapsed_ms + est_ms >= t) {
+                cut = true;
+                break 'rounds;
+            }
+            if plan.max_reads.is_some_and(|m| reads >= m) {
+                break 'rounds;
+            }
+            let began = Instant::now();
+            let (mine, theirs) = (pick(&ours, &selections[i]), pick(&classes[k], &selections[j]));
+            let (mine, theirs): (Vec<&SheetSet>, Vec<&SheetSet>) = (mine.iter().collect(), theirs.iter().collect());
+            let level_sims = how.sims.saturating_mul(1u64 << level.min(16));
+            let step: Result<f64, String> = (|| {
+                let opening = crate::prep::opening(reg, [&mine, &theirs])?;
+                let led = crate::resolve::commands::lead_branches(reg, &opening)?;
+                let (mut total, mut weight) = (0.0, 0.0);
+                for (b, (bw, pos)) in led.iter().enumerate() {
+                    // Level 0 is the read before Phase C-2 to the bit; a deeper one its own seed.
+                    let parts = [k as u64, i as u64, j as u64, b as u64];
+                    let s = if level == 0 { branch_seed(seed, parts) } else { branch_seed(branch_seed(seed, parts), [u64::from(level), 0, 0, 0]) };
+                    let (v, row) = read_branch(reg, encoder, &how, pos, s, level_sims).map_err(|e| e.to_string())?;
+                    total += bw * v;
+                    weight += bw;
+                    branches += 1;
+                    sims += row["read"]["sims"].as_u64().unwrap_or(0);
+                }
+                if weight <= 0.0 {
+                    return Err("no opening lead branches".into());
+                }
+                Ok(total / weight)
+            })();
+            match step {
+                Ok(val) => {
+                    let cell = i * n + j;
+                    match read[k].iter_mut().find(|(c, _)| *c == cell) {
+                        Some(slot) => slot.1 = val,
+                        None => read[k].push((cell, val)),
+                    }
+                    level_of.insert((k, cell), level);
+                    costs.add(level, began.elapsed().as_secs_f64() * 1e3);
+                    reads += 1;
+                }
+                Err(why) => {
+                    stage2_error = Some(why);
+                    break 'rounds;
+                }
+            }
+        }
+        if !plan.adaptive || read.iter().any(Vec::is_empty) {
             break;
         }
-        let (mine, theirs) = (pick(&ours, &selections[i]), pick(&classes[k], &selections[j]));
-        let (mine, theirs): (Vec<&SheetSet>, Vec<&SheetSet>) = (mine.iter().collect(), theirs.iter().collect());
-        let step: Result<f64, String> = (|| {
-            let opening = crate::prep::opening(reg, [&mine, &theirs])?;
-            let led = crate::resolve::commands::lead_branches(reg, &opening)?;
-            let (mut total, mut weight) = (0.0, 0.0);
-            for (b, (bw, pos)) in led.iter().enumerate() {
-                let (v, row) = read_branch(reg, encoder, &how, pos, branch_seed(seed, [k as u64, i as u64, j as u64, b as u64]))
-                    .map_err(|e| e.to_string())?;
-                total += bw * v;
-                weight += bw;
-                branches += 1;
-                sims += row["read"]["sims"].as_u64().unwrap_or(0);
-            }
-            if weight <= 0.0 {
-                return Err("no opening lead branches".into());
-            }
-            Ok(total / weight)
-        })();
-        match step {
-            Ok(val) => read[k].push((i * n + j, val)),
-            Err(why) => {
-                stage2_error = Some(why);
+        // Phase C-2: the time left goes to the game as it now stands: the rectangle re-centred
+        // on the shifted game's answer (its new cells read), then, once it holds no cell below
+        // the level, the core read deeper and the rectangle widened in turn.
+        let (deep, _) = shifted(&matrices, &read);
+        let eq = solve_sheets(&deep, n, &w).map_err(fault)?;
+        loop {
+            (rows, cols) = rectangle(&deep, n, &w, &eq, width);
+            let fresh = read_order(&rows, &cols).iter().any(|&(k, i, j)| level_of.get(&(k, i * n + j)).is_none_or(|l| *l < level));
+            if fresh {
                 break;
+            }
+            match plan.next(level, width, n) {
+                Some((l, wd)) => (level, width) = (l, wd),
+                None => break 'rounds,
             }
         }
     }
@@ -324,7 +462,7 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
         }
         answer["read"] = json!({
             "cells": read.iter().map(Vec::len).sum::<usize>(),
-            "planned": order.len(),
+            "planned": planned,
             "perSheet": read.iter().map(Vec::len).collect::<Vec<_>>(),
             "rows": rows,
             "cols": cols,
@@ -332,6 +470,11 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
             "sims": sims,
             "cut": cut,
             "fallback": true,
+            "reads": reads,
+            "rounds": rounds,
+            "level": level,
+            "width": width,
+            "adaptive": plan.adaptive,
         });
         answer["seconds"] = json!(started.elapsed().as_secs_f64());
         return Ok(answer);
@@ -346,7 +489,7 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
     answer["shift"] = json!(shifts);
     answer["read"] = json!({
         "cells": read.iter().map(Vec::len).sum::<usize>(),
-        "planned": order.len(),
+        "planned": planned,
         "perSheet": read.iter().map(Vec::len).collect::<Vec<_>>(),
         "rows": rows,
         "cols": cols,
@@ -354,6 +497,13 @@ fn cts_selection(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, V
         "sims": sims,
         "cut": cut,
         "seconds": started.elapsed().as_secs_f64() - stage1_seconds,
+        "reads": reads,
+        "rounds": rounds,
+        "level": level,
+        "width": width,
+        "levels": (0..=level).map(|l| level_of.values().filter(|v| **v == l).count()).collect::<Vec<_>>(),
+        "levelMs": costs.mean_ms(),
+        "adaptive": plan.adaptive,
     });
     answer["seconds"] = json!(started.elapsed().as_secs_f64());
     Ok(answer)
@@ -374,7 +524,7 @@ fn run_cells(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value
             if &*pos.format != reg.format_id.as_str() {
                 return Err(fault(format!("position is {} but the regulation is {}", pos.format, reg.format_id)));
             }
-            let (v, row) = read_branch(reg, encoder, &how, &pos, b["seed"].as_u64().expect("checked"))?;
+            let (v, row) = read_branch(reg, encoder, &how, &pos, b["seed"].as_u64().expect("checked"), how.sims)?;
             total += w * v;
             weight += w;
             rows.push(row);
@@ -387,7 +537,7 @@ fn run_cells(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value
 }
 
 /// One branch's value (side 0's win probability) and its read's counts.
-fn read_branch(reg: &Reg, encoder: &Encoder, how: &Cells, pos: &Position, seed: u64) -> Result<(f64, Value), Value> {
+fn read_branch(reg: &Reg, encoder: &Encoder, how: &Cells, pos: &Position, seed: u64, sims: u64) -> Result<(f64, Value), Value> {
     if pos.ended {
         return Err(fault("a selection cell's position has ended"));
     }
@@ -411,7 +561,7 @@ fn read_branch(reg: &Reg, encoder: &Encoder, how: &Cells, pos: &Position, seed: 
     let mut settings = how.settings.clone();
     settings["seed"] = json!(seed);
     start["sm"] = settings;
-    let root = crate::deepen::sm_decide(reg, encoder, &start, how.sims)?;
+    let root = crate::deepen::sm_decide(reg, encoder, &start, sims)?;
     if root.side != 0 || choices(&root.own) != choices(&kept[0]) || choices(&root.other) != choices(&kept[1]) {
         return Err(fault("selectionSm: the read's root is not side 0's over the cell's menus"));
     }
@@ -522,5 +672,58 @@ mod tests {
         let (deep, shift) = shifted(&[trick_room.clone(), scarf.clone()], &[Vec::new(), vec![(2 * n, 0.4)]]);
         assert!(shift[0] == 0.0 && (shift[1] + 0.2).abs() < 1e-12, "{shift:?}");
         assert!((deep[1][2 * n] - 0.4).abs() < 1e-12 && (deep[1][n] - 0.6).abs() < 1e-12);
+    }
+
+    /// Phase C-2: without a deadline (or with `adaptive` false) stage 2 is the single pass of
+    /// Phase C-1; with one, the time left deepens and widens in turn up to the caps.
+    #[test]
+    fn stage2_is_adaptive_only_with_a_deadline() {
+        let plan = |v: Value, deadline: bool| Stage2Plan::of(&v, 8, deadline).unwrap();
+        assert!(!plan(json!({}), false).adaptive);
+        assert!(!plan(json!({ "adaptive": true }), false).adaptive);
+        assert!(plan(json!({}), true).adaptive);
+        assert!(!plan(json!({ "adaptive": false }), true).adaptive);
+        let p = plan(json!({}), true);
+        assert_eq!((p.max_level, p.max_rect, p.rect_step, p.max_reads), (3, 16, 4, None));
+        let p = plan(json!({ "maxLevel": 1, "maxRect": 4, "maxReads": 7 }), true);
+        // A cap below `rect` is `rect`: the planned rectangle is always read.
+        assert_eq!((p.max_level, p.max_rect, p.max_reads), (1, 8, Some(7)));
+        assert!(Stage2Plan::of(&json!({ "maxLevel": -1 }), 8, true).is_err());
+        assert!(Stage2Plan::of(&json!({ "adaptive": 1 }), 8, true).is_err());
+    }
+
+    #[test]
+    fn stage2_deepens_and_widens_in_turn_up_to_the_caps() {
+        let p = Stage2Plan { adaptive: true, max_level: 2, max_rect: 16, rect: 8, rect_step: 4, max_reads: None };
+        let mut at = (0u32, 8usize);
+        let mut seen = vec![at];
+        while let Some(next) = p.next(at.0, at.1, 90) {
+            at = next;
+            seen.push(at);
+        }
+        assert_eq!(seen, vec![(0, 8), (1, 8), (1, 12), (2, 12), (2, 16)]);
+        // The width never passes the game's own side.
+        assert_eq!(p.next(2, 8, 10), Some((2, 10)));
+        assert_eq!(p.next(2, 10, 10), None);
+        // With the width capped at `rect`, only deeper.
+        let q = Stage2Plan { max_rect: 8, ..p };
+        assert_eq!(q.next(0, 8, 90), Some((1, 8)));
+        assert_eq!(q.next(2, 8, 90), None);
+    }
+
+    #[test]
+    fn a_cell_estimate_scales_with_the_simulations() {
+        let mut c = LevelCosts::default();
+        assert_eq!(c.estimate_ms(0), 0.0);
+        assert_eq!(c.estimate_ms(2), 0.0);
+        c.add(0, 10.0);
+        c.add(0, 30.0);
+        assert_eq!(c.estimate_ms(0), 20.0);
+        // No cell at level 2 yet: level 0's mean, four times the simulations.
+        assert_eq!(c.estimate_ms(2), 80.0);
+        c.add(1, 50.0);
+        assert_eq!(c.estimate_ms(1), 50.0);
+        assert_eq!(c.estimate_ms(2), 100.0);
+        assert_eq!(c.mean_ms(), vec![20.0, 50.0]);
     }
 }

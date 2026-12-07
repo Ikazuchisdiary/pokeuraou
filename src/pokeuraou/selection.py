@@ -252,6 +252,15 @@ class CtsRead:
     stage1_value: float
     stage1_x: np.ndarray
     stage1_ys: tuple[np.ndarray, ...]
+    #: Phase C-2, an adaptive stage 2 (a deadline's time left after the planned rectangle): the
+    #: cells read in all (re-reads included), the rounds, the deepest level (``sims << level``),
+    #: the final rectangle's side, and the cells kept at each level.
+    reads: int = 0
+    rounds: int = 0
+    level: int = 0
+    width: int = 0
+    levels: tuple[int, ...] = ()
+    adaptive: bool = False
 
 
 def _bayesian(matrices: Sequence[np.ndarray], weights: np.ndarray, x: np.ndarray,
@@ -286,6 +295,8 @@ def solve_selection_cts(  # noqa: PLR0913 - the sheets, the leaf and stage 2's s
     vp_temp: float = CTS_VP_TEMP,
     seed: int = 0,
     seconds: float | None = None,
+    adaptive: bool | None = None,
+    max_reads: int | None = None,
 ) -> tuple[SelectionAnalysis, CtsRead]:
     """Phase C-1: the selection game over K weighted opponent sheets (``classes``: CTS worlds of
     the opposing six, `rankedentry.FieldPrior.worlds`; one class is the open sheet), solved in
@@ -294,7 +305,13 @@ def solve_selection_cts(  # noqa: PLR0913 - the sheets, the leaf and stage 2's s
     read by M-SM on the installed VPQ arm (``sims`` simulations a turn-1 position, as
     `selection_deep`'s ``stage=sm`` reads a cell), core first until ``seconds``, the unread
     cells shifted by the mean the read ones moved, and the game solved again. No worker process.
-    ``stage="d1"`` is `solve_selection` over the same classes (no VPQ needed)."""
+    ``stage="d1"`` is `solve_selection` over the same classes (no VPQ needed).
+
+    Phase C-2: with ``seconds``, stage 2 spends the time its rectangle leaves (``adaptive``,
+    None: the port's default, on with a deadline): the rectangle re-centred on the re-solved game,
+    then its core read deeper (twice the simulations a level) and the rectangle widened in turn,
+    no cell started that its level's cost says would pass the deadline. ``max_reads`` caps the
+    cells read (re-reads included) for a run that must not depend on the clock."""
     import base64
     import time
 
@@ -343,6 +360,10 @@ def solve_selection_cts(  # noqa: PLR0913 - the sheets, the leaf and stage 2's s
         request["sims"] = int(sims)
         if seconds is not None:
             request["deadlineMs"] = max(1.0, float(seconds) * 1000.0)
+        if adaptive is not None:
+            request["adaptive"] = bool(adaptive)
+        if max_reads is not None:
+            request["maxReads"] = int(max_reads)
     answer = engine.ask(reg, lambda port: port._exchange(request))  # noqa: SLF001
     engine_lp.COUNTS["crossings"] += 1
     if "fault" in answer:
@@ -366,6 +387,9 @@ def solve_selection_cts(  # noqa: PLR0913 - the sheets, the leaf and stage 2's s
         shifts=tuple(float(s) for s in answer.get("shift", ())),
         stage1_value=float(first["value"]), stage1_x=np.asarray(first["x"], dtype=np.float64),
         stage1_ys=tuple(np.asarray(y, dtype=np.float64) for y in first["ys"]),
+        reads=int(read.get("reads", read.get("cells", 0))), rounds=int(read.get("rounds", 0)),
+        level=int(read.get("level", 0)), width=int(read.get("width", 0)),
+        levels=tuple(int(v) for v in read.get("levels", ())), adaptive=bool(read.get("adaptive", False)),
     )
     return SelectionAnalysis(
         reg=reg, our_six=tuple(our_six), their_six=tuple(classes[0].sets), ours=selections,

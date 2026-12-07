@@ -125,7 +125,7 @@ fn bucket(rows: usize) -> Option<usize> {
 /// sends one request a job as before, for the test that holds the two to the same values).
 /// Kept in the shipping build on purpose: CI's test runs the shipping build, `0` only sends more
 /// requests and gives the same games, and any value but `0` or `1` stops the node.
-fn packing() -> Result<bool, String> {
+pub(crate) fn packing() -> Result<bool, String> {
     match std::env::var("POKEURAOU_REPLACEMENT_PACK").as_deref() {
         Err(_) | Ok("1") => Ok(true),
         Ok("0") => Ok(false),
@@ -146,7 +146,7 @@ fn ignore_bucket() -> bool {
 
 /// IKA-473: the jobs (by their row counts) in the groups `score_jobs` sends together, as
 /// ranges of consecutive jobs: a group's jobs and their sum share one graph bucket.
-fn packs(rows: &[usize]) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn packs(rows: &[usize]) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut first = 0usize;
     let ignore = ignore_bucket();

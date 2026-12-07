@@ -689,6 +689,12 @@ class Settings:
     open_information: bool = False
     #: Least milliseconds between two steps sent to the page.
     interval_ms: float = 100.0
+    #: The search below the root (``deepen`` or ``sm``; None: `engine_deepen.SEARCH`), and
+    #: M-SM's settings (`engine_deepen.sm_settings` keys, e.g. ``{"prior": "vp"}``; None: its
+    #: defaults). Phase C-2: a CTS read on M-SM with the vp prior is one Bayesian root over the
+    #: worlds (`cts_belief.solve_cts_move`, `cts_bayesian_msm`).
+    search: str | None = None
+    sm: dict[str, Any] | None = None
 
     def oracle_label(self) -> str:
         if self.oracle is None:
@@ -866,6 +872,19 @@ def side_names(side: int) -> tuple[str, str]:
     return tuple("検討する側" if s == side else "相手" for s in (0, 1))  # type: ignore[return-value]
 
 
+def cts_bayesian_msm(settings: Settings) -> bool:
+    """Phase C-2: whether a CTS read with these settings is one Bayesian M-SM root over its
+    worlds (`cts_belief.solve_cts_move`): M-SM below the root (``search`` ``sm``, or
+    `engine_deepen.SEARCH`) with the vp prior (``sm["prior"]`` ``vp``, or
+    `engine_deepen.SM_PRIOR`). Otherwise each world is read on its own and combined after."""
+    from . import engine_deepen
+
+    search = engine_deepen.SEARCH if settings.search is None else settings.search
+    prior = (settings.sm or {}).get("prior")
+    prior = engine_deepen.SM_PRIOR if prior is None else prior
+    return search == "sm" and prior == "vp"
+
+
 class Analyzer:
     """Reads positions with one leaf. ``evaluate`` None is hp-share (no selection solve,
     so the bench belief is uniform)."""
@@ -944,6 +963,7 @@ class Analyzer:
         status: Callable[[Session, Reading, str], None] | None = None,
         on_session: Callable[[Session], None] | None = None,
         tag: dict[str, Any] | None = None,
+        cts_worlds: Sequence[Any] | None = None,
     ) -> Result:
         """Reads ``point`` from ``side`` (the game's default when None) until ``stop`` is
         set -- by the caller, after ``max_steps`` steps, after ``max_seconds``, or by the
@@ -952,20 +972,32 @@ class Analyzer:
         ``analysis``, ``think``, ``step``, ``answer``); ``status`` is called with the
         session and each memory reading (and a state) while it runs; ``on_session`` with
         the session as soon as it exists (to stop it from elsewhere); ``tag`` goes into the
-        ``analysis`` events as it is (which source, game and decision the page picked)."""
+        ``analysis`` events as it is (which source, game and decision the page picked).
+
+        Phase C-2: ``cts_worlds`` (`cts_belief.build_cts_worlds`, two or more) with
+        `cts_bayesian_msm` settings read the move as one Bayesian M-SM root over the worlds
+        (`cts_belief.solve_cts_move`: each world its own menu for the other side, no swap oracle,
+        no widening); otherwise they are ignored and the read is the one without them."""
         settings = settings or self.settings
         reg = self.reg
+        worlds = list(cts_worlds) if cts_worlds is not None and len(cts_worlds) > 1 else None
+        if worlds is not None and not cts_bayesian_msm(settings):
+            worlds = None
         me = game.side if side is None else side
         you = 1 - me
         stop = stop or threading.Event()
         started = time.perf_counter()
         pos = point.pos()
         notes: list[str] = [game.note] if game.note else []
-        spreads = self.spreads(game, point, pos, settings, notes)
-        exact = spreads is None or all(
-            len(items) == 1 and items[0].exact for items in spreads.values()
-        )
-        classes = 0 if spreads is None else len(spreads[you])
+        if worlds is None:
+            spreads = self.spreads(game, point, pos, settings, notes)
+            exact = spreads is None or all(
+                len(items) == 1 and items[0].exact for items in spreads.values()
+            )
+            classes = 0 if spreads is None else len(spreads[you])
+        else:
+            # Each world is one exact type of the root (its own sets).
+            spreads, exact, classes = None, False, len(worlds)
         names = side_names(me)
         emit = listener or (lambda kind, payload: None)
         if game.teams is not None:
@@ -986,12 +1018,26 @@ class Analyzer:
         budget = ChanceConfig.matrix()
         wider: dict[int, tuple[list[SideAction], list[SideAction]]] = {}
         oracle = settings.oracle
-        ours, theirs = _menus(
-            reg, pos, (settings.width, settings.width), self.leaf, budget,
-            settings.rank_by_leaf, None, spreads, rank_fill=settings.rank_fill,
-            wide=[oracle] if oracle is not None else [], wider=wider,
-        )
-        outside = wider.get(oracle) if oracle is not None else None
+        world_rank: dict[int, Any] = {}
+        if worlds is None:
+            ours, theirs = _menus(
+                reg, pos, (settings.width, settings.width), self.leaf, budget,
+                settings.rank_by_leaf, None, spreads, rank_fill=settings.rank_fill,
+                wide=[oracle] if oracle is not None else [], wider=wider,
+            )
+            outside = wider.get(oracle) if oracle is not None else None
+        else:
+            from .cts_belief import _default_menus, world_menus  # noqa: PLC2701
+            from .engine_deepen import union_menus
+
+            # Each world ranked once: the menus shown and the read's are the same lists.
+            ranker = _default_menus(reg, (settings.width, settings.width), self.leaf)
+            for w in worlds:
+                world_rank[id(w.position)] = ranker(w.position)
+            mine, other = world_menus(reg, worlds, me, menus=lambda p: world_rank[id(p)])
+            ours, theirs = (mine, union_menus(other)) if me == 0 else (union_menus(other), mine)
+            outside = None
+            notes.append(f"CTS の世界 {len(worlds)} 個をひとつのベイズ M-SM の根で読んだ")
         menu_ms = (time.perf_counter() - started) * 1000.0
         recorder = None
         if listener is not None:
@@ -1058,14 +1104,24 @@ class Analyzer:
                 every=0.5 if max_seconds is None else min(0.5, max(0.01, max_seconds / 10)),
             ).start()
         try:
-            solved = solve_move(
-                reg, pos, me, ours, theirs, spreads, self.leaf, budget=budget, exact=exact,
-                cells=ENDLESS, cost=StopCost(stop, started, wall=max_steps is None),
-                levels=settings.levels,
-                outside=outside, progress=session, discount=settings.discount,
-                iterative=settings.iterative, grow=session.widen,
-                include_payoff=True,
-            )
+            if worlds is None:
+                solved = solve_move(
+                    reg, pos, me, ours, theirs, spreads, self.leaf, budget=budget, exact=exact,
+                    cells=ENDLESS, cost=StopCost(stop, started, wall=max_steps is None),
+                    levels=settings.levels,
+                    outside=outside, progress=session, discount=settings.discount,
+                    iterative=settings.iterative, grow=session.widen,
+                    include_payoff=True, search=settings.search, sm=settings.sm,
+                )
+            else:
+                from .cts_belief import solve_cts_move
+
+                solved = solve_cts_move(
+                    reg, pos, worlds, me, self.leaf, budget=budget, cells=ENDLESS,
+                    cost=StopCost(stop, started, wall=max_steps is None), sm=settings.sm,
+                    limits=(settings.width, settings.width), menus=lambda p: world_rank[id(p)],
+                    progress=session, include_payoff=True, levels=settings.levels,
+                )
         except EquilibriumError as problem:
             session.halt("error", str(problem))
             raise
@@ -1420,8 +1476,31 @@ class Service:
         world_results: list[Result] = []
         result: Result | None = None
         stopped = False
+        # Phase C-2: on M-SM with the vp prior, the worlds are one Bayesian root (one read of
+        # the whole budget); otherwise each world is read on its own and combined after.
+        bayesian = len(cts_worlds) > 1 and game.teams is not None and cts_bayesian_msm(self.analyzer.settings)
         try:
-            if cts_worlds and game.teams is not None:
+            if bayesian:
+                result = self.analyzer.run(
+                    game,
+                    point,
+                    0,
+                    listener=self.server.listener,
+                    run=run,
+                    max_steps=self.max_steps,
+                    max_seconds=sec,
+                    limits=self.limits,
+                    status=self.status,
+                    on_session=keep,
+                    tag=(
+                        {"source": live_idx, "game": 0, "decision": dec_idx}
+                        if live_idx is not None
+                        else None
+                    ),
+                    cts_worlds=cts_worlds,
+                )
+                stopped = result.stop == "new"
+            elif cts_worlds and game.teams is not None:
                 n_w = len(cts_worlds)
                 for wi, w in enumerate(cts_worlds):
                     w_sec = sec if n_w == 1 else max(0.7, sec * float(w.weight))
@@ -1510,6 +1589,8 @@ class Service:
                 self.say(f"bench belief skipped ({match_id}#{dec_idx}): {exc}")
                 bench_belief = None
 
+        if bayesian:
+            notes.append(f"CTS の世界 {len(cts_worlds)} 個をひとつのベイズ M-SM の根で読んだ")
         search_meta = {
             "budgetSeconds": round(sec, 2),
             "leaf": self.analyzer.name,

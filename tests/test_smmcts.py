@@ -634,3 +634,62 @@ def test_a_condition_names_its_information_sets() -> None:
                             leaf_name="x", rank_fill="q-nocover", bench_drop="none", tested=on,
                             other=plain, seed=0, max_turns=1)
     assert match.agent(on).sm_info_set is True and match.agent(plain).sm_info_set is None
+
+
+def test_mid_turn_replacements_scored_together_read_the_same_tree(pool, monkeypatch) -> None:  # noqa: ANN001, F811
+    """Phase C-2: a batch's mid-turn replacements (Parting Shot's pauses) are scored together, in
+    requests packed by graph bucket (`deepen::score_resume`). With `POKEURAOU_REPLACEMENT_PACK=0`
+    each pause is its own request, as before. On a per-row stand-in leaf the read is the same tree
+    to the bit, on one thread and on four; the control that the packing ran: fewer requests, the
+    same rows."""
+    from pokeuraou import engine_client, qrank
+    from pokeuraou.encode import Encoder
+    from pokeuraou.inference import RemoteValue
+    from pokeuraou.stubs import serve
+
+    from ._exact_standins import ExactQStub, exact_leaf
+
+    encoder = Encoder(pool.reg)
+    asked: list[int] = []
+
+    def counted(arrays: dict, rows: int) -> np.ndarray:
+        asked.append(rows)
+        return exact_leaf(arrays, rows)
+
+    server, address = serve({"value": counted}, arms={"value": ["exact.pt"]},
+                            q_models={"qstub": ExactQStub(encoder.vocab.fingerprint())})
+    leaf = RemoteValue(address, "value", Encoder(pool.reg))
+    q = qrank.RemoteQ(address, "qstub", encoder)
+    saved = dict(qrank._INSTALLED)  # noqa: SLF001
+    qrank.install(q)
+    positions = _parting_shot_positions(pool, 2, seed=43)
+    try:
+        reads: dict[tuple[str, int], list] = {}
+        for pack in ("1", "0"):
+            monkeypatch.setenv("POKEURAOU_REPLACEMENT_PACK", pack)
+            for threads in (1, 4):
+                humanplay.use_threads(threads)
+                engine_client.reset()
+                before = len(asked)
+                snaps = [_sm_read(pool, pos, 1, leaf, 1500)[1] for pos in positions]
+                reads[pack, threads] = [snaps, asked[before:]]
+    finally:
+        humanplay.use_threads(1)
+        engine_client.reset()
+        qrank._INSTALLED.clear()  # noqa: SLF001
+        qrank._INSTALLED.update(saved)  # noqa: SLF001
+        q.close()
+        leaf.close()
+        server.shutdown()
+        server.server_close()
+    assert sum(int(s["resumed"]) for s in reads["1", 1][0]) > 0, "no mid-turn replacement was read"
+    for key, (snaps, _rows) in reads.items():
+        for a, b in zip(reads["0", 1][0], snaps, strict=True):
+            assert _same(a, b) == {}, key
+    packed, alone = reads["1", 1][1], reads["0", 1][1]
+    assert sum(packed) == sum(alone)
+    # The packing of the pauses themselves (`resumeRequests`; the switch packs IKA-473's
+    # replacement jobs too).
+    resumed = {key: sum(int(s["sm"]["resumeRequests"]) for s in snaps)
+               for key, (snaps, _rows) in reads.items()}
+    assert 0 < resumed["1", 1] < resumed["0", 1], resumed

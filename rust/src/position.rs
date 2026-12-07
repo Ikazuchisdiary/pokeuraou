@@ -1133,6 +1133,51 @@ impl Position {
         }
     }
 
+    /// Phase C-2: every part of `self` equal to `parent`'s (each Pokemon, a side's lists, the
+    /// texts) made a clone of `parent`'s, so a tree node holds only what its turn changed. A
+    /// turn resolved on a pool thread starts from a `detached` copy, so its branches share
+    /// nothing with the node they came from (about 12 KB a node, measured). Only the sharing
+    /// changes: the contents, their hash and `==` are the same.
+    pub fn share_from(&mut self, parent: &Position) {
+        fn text(mine: &mut Rc<str>, theirs: &Rc<str>) {
+            if !Rc::ptr_eq(mine, theirs) && **mine == **theirs {
+                *mine = Rc::clone(theirs);
+            }
+        }
+        fn list<T: PartialEq>(mine: &mut Shared<T>, theirs: &Shared<T>) {
+            if !Rc::ptr_eq(&mine.0, &theirs.0) && *mine.0 == *theirs.0 {
+                *mine = theirs.clone();
+            }
+        }
+        text(&mut self.format, &parent.format);
+        text(&mut self.request_state, &parent.request_state);
+        list(&mut self.field.pseudo_weather, &parent.field.pseudo_weather);
+        for (side, from) in self.sides.iter_mut().zip(&parent.sides) {
+            text(&mut side.id, &from.id);
+            text(&mut side.name, &from.name);
+            list(&mut side.active, &from.active);
+            list(&mut side.side_conditions, &from.side_conditions);
+            list(&mut side.slot_conditions, &from.slot_conditions);
+            list(&mut side.mega_capable_slots, &from.mega_capable_slots);
+            if Rc::ptr_eq(&side.pokemon.0, &from.pokemon.0) {
+                continue;
+            }
+            let same = side.pokemon.len() == from.pokemon.len()
+                && side.pokemon.iter().zip(from.pokemon.iter()).all(|(a, b)| Rc::ptr_eq(a, b) || **a == **b);
+            if same {
+                side.pokemon = from.pokemon.clone();
+                continue;
+            }
+            // Only the Pokemon that differ stay the branch's own.
+            let mons = &mut *side.pokemon;
+            for (a, b) in mons.iter_mut().zip(from.pokemon.iter()) {
+                if !Rc::ptr_eq(a, b) && **a == **b {
+                    *a = Rc::clone(b);
+                }
+            }
+        }
+    }
+
     /// A hash of every field, written word by word (no text built, nothing allocated but a
     /// non-empty blob's entries): equal positions hash alike. M-SM's transposition table keys
     /// on it and settles a collision with `==`.
