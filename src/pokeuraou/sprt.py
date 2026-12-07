@@ -262,39 +262,92 @@ AIVAT_BURN_IN = 30
 #: A variance at or below this holds the ratio at zero (a run of identical scores).
 VAR_FLOOR = 1e-12
 
+#: The corrected variance the LLR reads is at least this share of the raw pairs' variance:
+#: AIVAT may cut the variance at most 20x. Real matches cut it 2.5-6x (ratio 0.16-0.40), so
+#: the floor never engages there; between near-identical arms the control variates cancel
+#: almost everything (var ~1e-6 against ~0.15 raw) and, unfloored, one pair moved the LLR by
+#: hundreds (match_queue: -431 at 30 pairs, calibrated alpha/beta 0%).
+AIVAT_REL_VAR_FLOOR: float = 0.05
+
+
+def _usable_raw(var_raw: float | None) -> bool:
+    return var_raw is not None and math.isfinite(var_raw) and var_raw > 0.0
+
+
+def effective_aivat_variance(
+    var_corr: float, var_raw: float | None = None, *, rel_floor: float = AIVAT_REL_VAR_FLOOR,
+    abs_floor: float = VAR_FLOOR,
+) -> float:
+    """The variance the normal LLR divides by: ``max(var_corr, rel_floor * var_raw,
+    abs_floor)``, or ``max(var_corr, abs_floor)`` without a usable raw variance."""
+    if _usable_raw(var_raw):
+        assert var_raw is not None
+        return max(float(var_corr), rel_floor * float(var_raw), abs_floor)
+    return max(float(var_corr), abs_floor)
+
+
+def aivat_variance_floored(
+    var_corr: float, var_raw: float | None, *, rel_floor: float = AIVAT_REL_VAR_FLOOR,
+) -> bool:
+    """Whether the relative floor of `effective_aivat_variance` replaced ``var_corr``."""
+    return _usable_raw(var_raw) and rel_floor * float(var_raw) > float(var_corr)  # type: ignore[arg-type]
+
 
 def normal_llr(
     n: np.ndarray | float, mean: np.ndarray | float, var: np.ndarray | float,
     elo0: float, elo1: float, burn: int = AIVAT_BURN_IN,
+    var_raw: np.ndarray | float | None = None, *, rel_floor: float = AIVAT_REL_VAR_FLOOR,
 ) -> np.ndarray:
     """fishtest's `LLR_alt2` on continuous pair scores: ``n (s1 - s0) (2 mean - s0 - s1) /
     (2 var)`` with the population variance, held at zero while ``n <= burn`` or the variance
-    is at most `VAR_FLOOR`. The one formula the live test and a replay both use."""
+    is at most `VAR_FLOOR`. With ``var_raw`` (the raw pairs' population variance) the
+    variance is `effective_aivat_variance`'s, elementwise. The one formula the live test and
+    a replay both use."""
     s0, s1 = expected_score(elo0), expected_score(elo1)
     n_arr = np.asarray(n, dtype=np.float64)
     var_arr = np.asarray(var, dtype=np.float64)
+    if var_raw is not None:
+        raw_arr = np.asarray(var_raw, dtype=np.float64)
+        usable = np.isfinite(raw_arr) & (raw_arr > 0.0)
+        var_arr = np.where(usable, np.maximum(var_arr, rel_floor * np.where(usable, raw_arr, 0.0)),
+                           var_arr)
     held = (n_arr <= burn) | (var_arr <= VAR_FLOOR)
     safe = np.where(held, 1.0, var_arr)
     value = n_arr * (s1 - s0) * (2.0 * np.asarray(mean, dtype=np.float64) - s0 - s1) / (2.0 * safe)
     return np.where(held, 0.0, value)
 
 
-def llr_normal_path(
-    x: Sequence[float] | np.ndarray, elo0: float, elo1: float, burn: int = AIVAT_BURN_IN,
-) -> np.ndarray:
-    """`normal_llr` after each pair of ``x``, in order: the whole path in one call (along the
-    last axis, so many paths at once). The running sums are taken about each path's first
-    score, which keeps the variance's cancellation at rounding level (the live test's
-    Welford sums agree to about 1e-12)."""
-    values = np.asarray(x, dtype=np.float64)
-    if values.shape[-1] == 0:
-        return np.zeros(values.shape, dtype=np.float64)
+def _running_mean_var(values: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(n, mean, population variance) after each element along the last axis, the sums
+    taken about each path's first value (cancellation at rounding level)."""
     n = np.arange(1, values.shape[-1] + 1, dtype=np.float64)
     first = values[..., :1]
     d = values - first
     mean_d = np.cumsum(d, axis=-1) / n
     var = np.maximum(np.cumsum(d * d, axis=-1) / n - mean_d * mean_d, 0.0)
-    return normal_llr(n, mean_d + first, var, elo0, elo1, burn)
+    return n, mean_d + first, var
+
+
+def llr_normal_path(
+    x: Sequence[float] | np.ndarray, elo0: float, elo1: float, burn: int = AIVAT_BURN_IN,
+    raw: Sequence[float] | np.ndarray | None = None, *, rel_floor: float = AIVAT_REL_VAR_FLOOR,
+) -> np.ndarray:
+    """`normal_llr` after each pair of ``x``, in order: the whole path in one call (along the
+    last axis, so many paths at once). The running sums are taken about each path's first
+    score, which keeps the variance's cancellation at rounding level (the live test's
+    Welford sums agree to about 1e-12). ``raw``, the same pairs' raw scores (same shape),
+    turns on the relative variance floor."""
+    values = np.asarray(x, dtype=np.float64)
+    if values.shape[-1] == 0:
+        return np.zeros(values.shape, dtype=np.float64)
+    n, mean, var = _running_mean_var(values)
+    var_raw = None
+    if raw is not None:
+        raw_values = np.asarray(raw, dtype=np.float64)
+        if raw_values.shape != values.shape:
+            raise ValueError(f"raw has shape {raw_values.shape}, the corrected {values.shape}")
+        var_raw = _running_mean_var(raw_values)[2]
+    return normal_llr(n, mean, var, elo0, elo1, burn, var_raw, rel_floor=rel_floor)
 
 
 @dataclass
@@ -314,27 +367,43 @@ class NormalSprt:
     q_source: str = "search"
     #: The chance term's expectation: ``exact`` (the enumerated weights) or a sample count.
     samples: str | int = "exact"
+    #: `AIVAT_REL_VAR_FLOOR`; engages only while every pair came with its raw score.
+    rel_floor: float = AIVAT_REL_VAR_FLOOR
     n: int = 0
     _mean: float = 0.0
     _m2: float = 0.0
+    #: Pairs fed with their raw score, and the raw scores' Welford sums.
+    _raw_n: int = 0
+    _raw_mean: float = 0.0
+    _raw_m2: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.elo1 > self.elo0:
             raise ValueError(f"elo1 must exceed elo0, got ({self.elo0}, {self.elo1})")
         if not (0.0 < self.alpha < 0.5 and 0.0 < self.beta < 0.5):
             raise ValueError(f"alpha and beta are error rates below 1/2: {self.alpha}, {self.beta}")
+        if not 0.0 <= self.rel_floor < 1.0:
+            raise ValueError(f"rel_floor is a share of the raw variance in [0, 1): {self.rel_floor}")
         self.lower, self.upper = bounds(self.alpha, self.beta)
 
     @property
     def pairs(self) -> int:
         return self.n
 
-    def add(self, score: float) -> None:
+    def add(self, score: float, raw: float | None = None) -> None:
+        """One pair's corrected score, and its raw score when the caller has it (the
+        relative variance floor needs the raw score of every pair)."""
         x = float(score)
         self.n += 1
         delta = x - self._mean
         self._mean += delta / self.n
         self._m2 += delta * (x - self._mean)
+        if raw is not None:
+            r = float(raw)
+            self._raw_n += 1
+            delta = r - self._raw_mean
+            self._raw_mean += delta / self._raw_n
+            self._raw_m2 += delta * (r - self._raw_mean)
 
     @property
     def mean(self) -> float:
@@ -346,10 +415,32 @@ class NormalSprt:
         return max(self._m2 / self.n, 0.0) if self.n else math.nan
 
     @property
+    def var_raw(self) -> float | None:
+        """The raw pairs' population variance, or None unless every pair came with its raw
+        score."""
+        if not self.n or self._raw_n != self.n:
+            return None
+        return max(self._raw_m2 / self.n, 0.0)
+
+    @property
+    def var_eff(self) -> float:
+        """The variance the LLR divides by (`effective_aivat_variance`)."""
+        if not self.n:
+            return math.nan
+        return effective_aivat_variance(self.var, self.var_raw, rel_floor=self.rel_floor)
+
+    @property
+    def var_floored(self) -> bool:
+        """Whether the relative floor replaced the corrected variance."""
+        return bool(self.n) and aivat_variance_floored(self.var, self.var_raw,
+                                                       rel_floor=self.rel_floor)
+
+    @property
     def llr(self) -> float:
         if not self.n:
             return 0.0
-        return float(normal_llr(self.n, self._mean, self.var, self.elo0, self.elo1, self.burn))
+        return float(normal_llr(self.n, self._mean, self.var, self.elo0, self.elo1, self.burn,
+                                self.var_raw, rel_floor=self.rel_floor))
 
     @property
     def decision(self) -> str | None:
@@ -375,6 +466,7 @@ class NormalSprt:
             "referenceLeaf": self.reference_leaf,
             "qSource": self.q_source,
             "samples": self.samples,
+            "relVarFloor": self.rel_floor,
             "unit": "pair: the tested arm's corrected mean score over the two seats of one game",
         }
 
@@ -471,7 +563,9 @@ def aivat_statistics(pairs: Sequence[CorrectedPair]) -> dict[str, Any]:
     - the bias tests: z of each term's pair-clustered sum in side 0's units (``zC``,
       ``zCResumed``, ``zA0``, ``zA1``). The two games of a pair share teams, seed and draws,
       so a pair is the independent unit; their terms are summed before the test;
-    - the raw and corrected Elo, and the coverage counts by status."""
+    - the raw and corrected Elo, and the coverage counts by status;
+    - ``varEff``, the corrected variance under `effective_aivat_variance`, and
+      ``varFloored``, whether its relative floor engaged."""
     n = len(pairs)
     coverage = dict.fromkeys(COVERAGE_KEYS, 0)
     for p in pairs:
@@ -494,6 +588,8 @@ def aivat_statistics(pairs: Sequence[CorrectedPair]) -> dict[str, Any]:
     out["varRaw"] = var_raw
     out["varCorrected"] = float(cor.var(ddof=1))
     out["ratio"] = _var_ratio(cor, var_raw)
+    out["varEff"] = effective_aivat_variance(out["varCorrected"], var_raw)
+    out["varFloored"] = aivat_variance_floored(out["varCorrected"], var_raw)
     out["ratioC"] = _var_ratio(raw - chance, var_raw)
     out["ratioA"] = _var_ratio(raw - action, var_raw)
     corr = None
@@ -751,6 +847,36 @@ class PairTail:
 #: normal test on the AIVAT-corrected pairs (``--sprt-aivat``; not a promotion gate).
 DRIVES = ("trinomial", "aivat")
 
+#: The tools whose ``--sprt-aivat`` may drive a stop. time_match passed its calibration
+#: (AGENTS.md, 2026-12-01); match_queue has not: one near-identical pair of arms collapsed
+#: the corrected variance there (LLR -431 at 30 pairs, alpha/beta 0%).
+AIVAT_DRIVE_ALLOWED: frozenset[str] = frozenset({"time_match"})
+
+
+def validate_aivat_flags(
+    tool: str, *, aivat: bool, sprt_aivat: bool, gate: str | None = None,
+    registered: bool | None = None,
+) -> None:
+    """Refuses AIVAT flags ``tool`` may not take (ValueError). ``--sprt-aivat`` drives the
+    stop only in `AIVAT_DRIVE_ALLOWED`; elsewhere ``--aivat`` (shadow) is the way. With
+    ``registered`` given (a test is registered: ``--sprt`` or ``--gate``), ``--sprt-aivat``
+    without one is refused too. ``--sprt-aivat`` implies ``--aivat``, so ``aivat`` False
+    is not an error."""
+    del aivat  # implied by sprt_aivat; kept so callers name what they pass
+    if not sprt_aivat:
+        return
+    if tool not in AIVAT_DRIVE_ALLOWED:
+        allowed = ", ".join(sorted(AIVAT_DRIVE_ALLOWED))
+        raise ValueError(
+            f"--sprt-aivat is not allowed in {tool}: an AIVAT-driven stop is unlocked only "
+            f"for {allowed}. Use --aivat to record the AIVAT test as a shadow beside the "
+            "trinomial test until its calibration passes (AGENTS.md, AIVAT)"
+            + (f"; --gate {gate} stays on the trinomial test" if gate else "")
+        )
+    if registered is False:
+        raise ValueError(
+            "--sprt-aivat drives the stop of a registered test: it needs --sprt or --gate")
+
 
 def aivat_state(
     shadow: NormalSprt, drive: str, stopped_at: int | None, trail: Sequence[float],
@@ -767,6 +893,10 @@ def aivat_state(
         "pairs": shadow.pairs,
         "llr": shadow.llr,
         "llrTrail": list(trail),
+        # What the live LLR divided by (population variances): None before the first pair.
+        "varEff": shadow.var_eff if shadow.pairs else None,
+        "varFloored": shadow.var_floored,
+        "varRawLive": shadow.var_raw,
         **{k: stats.get(k) for k in (
             "rawMean", "correctedMean", "varRaw", "varCorrected", "ratio", "ratioC", "ratioA",
             "corrCA", "zC", "zCResumed", "zA0", "zA1", "coverage", "rawElo", "correctedElo")},
@@ -848,7 +978,7 @@ class StopWhenDecided:
                 if got is None:
                     raise ValueError(f"game {index}: both seats scored but no AIVAT pair")
                 self.corrected_pairs.append(got)
-                self.shadow.add(got.corrected)
+                self.shadow.add(got.corrected, raw=got.raw)
                 self.shadow_trail.append(round(self.shadow.llr, 4))
                 if self.shadow_stopped_at is None and self.shadow.decision is not None:
                     self.shadow_stopped_at = self.shadow.pairs
@@ -957,6 +1087,8 @@ class StopWhenDecided:
 
 __all__ = [
     "AIVAT_BURN_IN",
+    "AIVAT_DRIVE_ALLOWED",
+    "AIVAT_REL_VAR_FLOOR",
     "COVERAGE_KEYS",
     "DRIVES",
     "GAME_FILES",
@@ -972,10 +1104,12 @@ __all__ = [
     "aivat_of_line",
     "aivat_state",
     "aivat_statistics",
+    "aivat_variance_floored",
     "bounds",
     "corrected_pair",
     "corrected_seat",
     "cumulative_counts",
+    "effective_aivat_variance",
     "elo_of",
     "entry",
     "expected_score",
@@ -989,4 +1123,5 @@ __all__ = [
     "replay",
     "simulate",
     "slot",
+    "validate_aivat_flags",
 ]

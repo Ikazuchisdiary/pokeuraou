@@ -32,8 +32,10 @@ is the point (a conversion rate, one side of a triangle) plays its count out.
 each record's ``aivat`` (`rust/src/aivat.rs`: the action term from both sides' own matrices, the
 chance term from ``--aivat-samples`` sampled paths of each turn scored by the other arm's leaf);
 the games are the same games. With ``--sprt`` or ``--gate`` a normal GSPRT on the corrected
-pairs runs beside the trinomial test as a shadow (`sprt.json`'s ``aivat``); ``--sprt-aivat`` lets
-it decide the stop. `tools/promote.py` refuses a run whose stop the AIVAT test drove.
+pairs runs beside the trinomial test as a shadow (`sprt.json`'s ``aivat``). ``--sprt-aivat``
+(the AIVAT test decides the stop) is refused here (`sprt.validate_aivat_flags`): it is unlocked
+only for `tools/time_match.py` until the shadow's calibration passes on match_queue runs.
+`tools/promote.py` refuses a run whose stop the AIVAT test drove.
 """
 
 from __future__ import annotations
@@ -65,6 +67,7 @@ from pokeuraou.sprt import (  # noqa: E402
     Sprt,
     StopWhenDecided,
     fields_of_line,
+    validate_aivat_flags,
 )
 from pokeuraou.workqueue import (  # noqa: E402
     DEFAULT_POLL,
@@ -212,9 +215,12 @@ def check_aivat(args: argparse.Namespace, error: Callable[[str], None]) -> None:
     samples and the rule are `--aivat`'s. Resolves their defaults."""
     from pokeuraou.rustworker import AIVAT_SAMPLES
 
+    try:
+        validate_aivat_flags("match_queue", aivat=args.aivat, sprt_aivat=args.sprt_aivat,
+                             gate=args.gate, registered=args.sprt is not None)
+    except ValueError as refused:
+        error(str(refused))
     if args.sprt_aivat:
-        if args.sprt is None:
-            error("--sprt-aivat drives the stop of a registered test: it needs --sprt or --gate")
         args.aivat = True
     if not args.aivat:
         if args.aivat_samples is not None or args.aivat_chance is not None:
@@ -432,8 +438,8 @@ def main() -> None:
     ap.add_argument(
         "--sprt-aivat",
         action="store_true",
-        help="with --sprt or --gate (implies --aivat): the normal GSPRT on the corrected pairs "
-        "decides the stop. Not a promotion gate: tools/promote.py refuses such a run",
+        help="refused in match_queue (sprt.validate_aivat_flags): an AIVAT-driven stop is "
+        "unlocked only for tools/time_match.py. Use --aivat for the shadow test",
     )
     ap.add_argument(
         "--aivat-samples",

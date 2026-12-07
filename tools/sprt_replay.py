@@ -29,7 +29,9 @@ ones. It reports the variance ratios and the pair-clustered bias z-scores
 corrected series (the corrected pairs moved to the raw mean: the corrected test's cost at the
 raw effect); ``--calibrate`` moves the corrected pairs to the H0 and the H1 mean and counts the
 paths that stop the wrong way (IKA-193 §3.3: the registered alpha and beta, 5% each, were 4.1-
-5.7% at burn-in 30).
+5.7% at burn-in 30). Every normal path reads the same pairs' raw scores for the relative
+variance floor (`sprt.AIVAT_REL_VAR_FLOOR`; a redraw keeps each pair's raw and corrected score
+together); ``--rel-floor 0`` replays the unfloored test.
 """
 
 from __future__ import annotations
@@ -132,10 +134,12 @@ def corrected_pairs(directory: Path) -> list[sprt.CorrectedPair]:
 
 
 def normal_stops(paths: np.ndarray, elo0: float, elo1: float, *, alpha: float, beta: float,
-                 burn: int) -> tuple[np.ndarray, np.ndarray]:
-    """Each row's first crossing of the normal GSPRT: (pairs used, +1 H1 / -1 H0 / 0)."""
+                 burn: int, raw: np.ndarray | None = None,
+                 rel_floor: float = sprt.AIVAT_REL_VAR_FLOOR) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's first crossing of the normal GSPRT: (pairs used, +1 H1 / -1 H0 / 0).
+    ``raw`` (the rows' raw pair scores) turns on the relative variance floor."""
     lower, upper = sprt.bounds(alpha, beta)
-    llr = sprt.llr_normal_path(paths, elo0, elo1, burn)
+    llr = sprt.llr_normal_path(paths, elo0, elo1, burn, raw, rel_floor=rel_floor)
     crossed = (llr >= upper) | (llr <= lower)
     hit = crossed.any(axis=1)
     first = crossed.argmax(axis=1)
@@ -146,20 +150,26 @@ def normal_stops(paths: np.ndarray, elo0: float, elo1: float, *, alpha: float, b
 
 
 def resampled(x: np.ndarray, runs: int, cap: int, rng: np.random.Generator,
-              block: int = 250) -> Iterator[np.ndarray]:
-    """``runs`` paths of ``cap`` pairs drawn with replacement from ``x``, a block of rows at a
-    time (a generator, so a large calibration does not hold every path at once)."""
+              block: int = 250, raw: np.ndarray | None = None,
+              ) -> Iterator[tuple[np.ndarray, np.ndarray | None]]:
+    """``runs`` paths of ``cap`` pairs drawn with replacement from ``x`` (and the same draws
+    of ``raw``), a block of rows at a time (a generator, so a large calibration does not hold
+    every path at once)."""
     for start in range(0, runs, block):
         rows = min(block, runs - start)
-        yield x[rng.integers(len(x), size=(rows, cap))]
+        draw = rng.integers(len(x), size=(rows, cap))
+        yield x[draw], (None if raw is None else raw[draw])
 
 
 def path_summary(x: np.ndarray, elo0: float, elo1: float, *, alpha: float, beta: float,
-                 burn: int, runs: int, cap: int, rng: np.random.Generator) -> dict[str, float]:
+                 burn: int, runs: int, cap: int, rng: np.random.Generator,
+                 raw: np.ndarray | None = None,
+                 rel_floor: float = sprt.AIVAT_REL_VAR_FLOOR) -> dict[str, float]:
     """Redrawn paths of the normal GSPRT on ``x``: how often each answer, and how long."""
     stops_all, decisions_all = [], []
-    for paths in resampled(x, runs, cap, rng):
-        stops, decisions = normal_stops(paths, elo0, elo1, alpha=alpha, beta=beta, burn=burn)
+    for paths, raw_paths in resampled(x, runs, cap, rng, raw=raw):
+        stops, decisions = normal_stops(paths, elo0, elo1, alpha=alpha, beta=beta, burn=burn,
+                                        raw=raw_paths, rel_floor=rel_floor)
         stops_all.append(stops)
         decisions_all.append(decisions)
     stops = np.concatenate(stops_all)
@@ -175,19 +185,36 @@ def path_summary(x: np.ndarray, elo0: float, elo1: float, *, alpha: float, beta:
 
 
 def calibrate(x: np.ndarray, elo0: float, elo1: float, *, alpha: float, beta: float, burn: int,
-              runs: int, cap: int, rng: np.random.Generator) -> dict[str, float]:
+              runs: int, cap: int, rng: np.random.Generator, raw: np.ndarray | None = None,
+              rel_floor: float = sprt.AIVAT_REL_VAR_FLOOR) -> dict[str, float]:
     """IKA-193 §3.3: the corrected pairs moved to mean s0 (H0 true) and to mean s1 (H1
-    true) and redrawn; H1 at s0 is the realised alpha, H0 at s1 the realised beta."""
+    true) and redrawn; H1 at s0 is the realised alpha, H0 at s1 the realised beta. The raw
+    pairs ride along unshifted (only their variance is read)."""
     out: dict[str, float] = {}
     for label, elo, wrong in (("alpha", elo0, 1), ("beta", elo1, -1)):
         moved = x - x.mean() + sprt.expected_score(elo)
         decisions = np.concatenate([
-            normal_stops(paths, elo0, elo1, alpha=alpha, beta=beta, burn=burn)[1]
-            for paths in resampled(moved, runs, cap, rng)
+            normal_stops(paths, elo0, elo1, alpha=alpha, beta=beta, burn=burn, raw=raw_paths,
+                         rel_floor=rel_floor)[1]
+            for paths, raw_paths in resampled(moved, runs, cap, rng, raw=raw)
         ])
         out[label] = float((decisions == wrong).mean())
         out[f"{label}Undecided"] = float((decisions == 0).mean())
     return out
+
+
+def aivat_floor_line(stats: dict, rel_floor: float) -> str | None:
+    """The relative variance floor's line, or None without a variance."""
+    var_raw, var_cor = stats.get("varRaw"), stats.get("varCorrected")
+    if var_raw is None or var_cor is None:
+        return None
+    eff = sprt.effective_aivat_variance(var_cor, var_raw, rel_floor=rel_floor)
+    floored = sprt.aivat_variance_floored(var_cor, var_raw, rel_floor=rel_floor)
+    stats["relVarFloor"] = rel_floor
+    stats["varEff"] = eff
+    stats["varFloored"] = floored
+    return (f"  relative variance floor {rel_floor:g} x raw: "
+            + (f"ENGAGED (corrected {var_cor:.3g} -> {eff:.3g})" if floored else "not engaged"))
 
 
 def report_aivat(directory: Path, bounds_list: list[tuple[float, float]],
@@ -219,6 +246,9 @@ def report_aivat(directory: Path, bounds_list: list[tuple[float, float]],
     print(f"  bias z (pair-clustered, side 0's units): C {fmt(stats['zC'])}, C resumed "
           f"{fmt(stats['zCResumed'])}, A0 {fmt(stats['zA0'])}, A1 {fmt(stats['zA1'])}")
     print("  coverage " + ", ".join(f"{k} {v}" for k, v in stats["coverage"].items() if v))
+    floored = aivat_floor_line(stats, args.rel_floor)
+    if floored:
+        print(floored)
     raw = np.asarray([p.raw for p in pairs])
     cor = np.asarray([p.corrected for p in pairs])
     series = {"raw": raw, "corrected": cor, "recentred": cor - cor.mean() + raw.mean()}
@@ -227,7 +257,9 @@ def report_aivat(directory: Path, bounds_list: list[tuple[float, float]],
         label = f"SPRT({elo0:+g}, {elo1:+g})"
         lower, upper = sprt.bounds(args.alpha, args.beta)
         tri = sprt.replay(list(raw), elo0, elo1, alpha=args.alpha, beta=args.beta)
-        stop = sprt.first_crossing(sprt.llr_normal_path(cor, elo0, elo1, args.burn), lower, upper)
+        stop = sprt.first_crossing(
+            sprt.llr_normal_path(cor, elo0, elo1, args.burn, raw, rel_floor=args.rel_floor),
+            lower, upper)
         print(f"  {label} trinomial on raw: {tri.decision or 'none'} at pair {tri.pairs} "
               f"(LLR {tri.llr:+.2f}); normal on corrected (burn-in {args.burn}): "
               f"{stop.decision or 'none'} at pair {stop.pairs} (LLR {stop.llr:+.2f})")
@@ -236,14 +268,16 @@ def report_aivat(directory: Path, bounds_list: list[tuple[float, float]],
             row["bootstrap"] = {}
             for name, x in series.items():
                 got = path_summary(x, elo0, elo1, alpha=args.alpha, beta=args.beta,
-                                   burn=args.burn, runs=args.bootstrap, cap=n, rng=rng)
+                                   burn=args.burn, runs=args.bootstrap, cap=n, rng=rng,
+                                   raw=raw, rel_floor=args.rel_floor)
                 row["bootstrap"][name] = got
                 print(f"    {name:9s} {args.bootstrap} redrawn paths of {n}: H1 {got['h1']:.1%}, "
                       f"H0 {got['h0']:.1%}, undecided {got['undecided']:.1%}; median stop "
                       f"{got['median_pairs']:.0f} pairs, mean {got['mean_pairs']:.0f}")
         if args.calibrate:
             got = calibrate(cor, elo0, elo1, alpha=args.alpha, beta=args.beta, burn=args.burn,
-                            runs=args.calibrate, cap=args.calibrate_cap, rng=rng)
+                            runs=args.calibrate, cap=args.calibrate_cap, rng=rng, raw=raw,
+                            rel_floor=args.rel_floor)
             row["calibration"] = got
             print(f"    calibration ({args.calibrate} paths of {args.calibrate_cap}): alpha "
                   f"{got['alpha']:.1%} (undecided {got['alphaUndecided']:.1%}), beta "
@@ -284,6 +318,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--calibrate", type=int, default=0,
                     help="with --aivat: redraw this many paths at the H0 and the H1 mean and "
                     "count the wrong-way stops (realised alpha and beta)")
+    ap.add_argument("--rel-floor", type=float, default=sprt.AIVAT_REL_VAR_FLOOR,
+                    help="with --aivat: the normal test's variance is at least this share of "
+                    "the raw pairs' (default: the registered %(default)s; 0 replays the "
+                    "unfloored test)")
     ap.add_argument("--calibrate-cap", type=int, default=5000,
                     help="pairs a calibration path may run (default %(default)s, IKA-193's)")
     ap.add_argument("--json", type=Path, default=None,

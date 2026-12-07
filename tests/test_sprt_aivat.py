@@ -468,19 +468,29 @@ def test_match_queue_aivat_is_a_shadow_beside_the_trinomial_test(monkeypatch, tm
     assert command[command.index("--aivat-chance") + 1] == "exact"
 
 
-def test_match_queue_sprt_aivat_drives_the_stop_and_promote_refuses_it(monkeypatch, tmp_path: Path,
-                                                                       pool_file: str) -> None:  # noqa: ANN001
+def test_match_queue_refuses_sprt_aivat_and_promote_refuses_an_aivat_driven_record(
+        monkeypatch, tmp_path: Path, pool_file: str) -> None:  # noqa: ANN001
     from pokeuraou import shipped
 
-    code, command, monitor = _queue(monkeypatch, tmp_path / "d", pool_file, "--gate", "value",
-                                    "--sprt-aivat", "--aivat-samples", "4")
-    assert code == 0 and "--aivat" in command and monitor.drive == "aivat"
-    assert monitor.shadow.registration()["samples"] == 4
+    # match_queue may not let the AIVAT test drive (sprt.AIVAT_DRIVE_ALLOWED): refused before
+    # any worker or record, with or without a registered test.
+    for flags in (["--gate", "value"], ["--sprt", "0", "10"], []):
+        code, command, monitor = _queue(monkeypatch, tmp_path / "d", pool_file, *flags,
+                                        "--sprt-aivat", "--aivat-samples", "4")
+        assert code == 2 and command is None and monitor is None, flags
+        assert not (tmp_path / "d" / "sprt.json").exists()
+    # An AIVAT-driven record (as time_match writes one) still does not pass the gate.
     promote = load_tool("promote")
-    elo0, elo1, alpha, _beta = shipped.gate_params("value")
+    elo0, elo1, alpha, beta = shipped.gate_params("value")
     gate = {"elo0": elo0, "elo1": elo1, "alpha": alpha}
     record = tmp_path / "d" / "sprt.json"
+    record.parent.mkdir(exist_ok=True)
+    driven = sprt.StopWhenDecided(record.parent, sprt.Sprt(elo0, elo1, alpha=alpha, beta=beta),
+                                  record=record, shadow=sprt.NormalSprt(elo0, elo1),
+                                  drive="aivat")
+    driven.save()
     state = json.loads(record.read_bytes())
+    assert state["aivat"]["drive"] == "aivat"
     state["decision"] = "H1"
     record.write_bytes(json.dumps(state).encode())
     with pytest.raises(promote.Refused, match="aivat.drive"):
@@ -511,10 +521,193 @@ def test_match_queue_resume_keeps_the_aivat_registration(monkeypatch, tmp_path: 
     assert code == 0
     before = (out / "sprt.json").read_bytes()
     for flags, why in ((["--aivat", "--aivat-samples", "4"], "aivat test"),
-                       ([], "aivat: registered, now off"),
-                       (["--sprt-aivat"], "drive")):
+                       ([], "aivat: registered, now off")):
         code, command, _ = _queue(monkeypatch, out, pool_file, "--sprt", "0", "10", *flags, "--resume")
         assert why in str(code) and command is None, (flags, code)
         assert (out / "sprt.json").read_bytes() == before
+    # --sprt-aivat is refused by the policy guard before the registration is read.
+    code, command, _ = _queue(monkeypatch, out, pool_file, "--sprt", "0", "10", "--sprt-aivat",
+                              "--resume")
+    assert code == 2 and command is None
+    assert (out / "sprt.json").read_bytes() == before
     code, command, monitor = _queue(monkeypatch, out, pool_file, "--sprt", "0", "10", "--aivat", "--resume")
     assert code == 0 and monitor.shadow is not None
+
+
+# ------------------------------------------------------------------ Phase E-1b: the relative
+# variance floor and the AIVAT drive policy
+
+S0, S1 = sprt.expected_score(0.0), sprt.expected_score(10.0)
+
+
+def _near_identical_arms(pairs: int = 40, seed: int = 11) -> tuple[np.ndarray, np.ndarray]:
+    """Two near-identical arms (the match_queue incident): raw pair scores in {0, 1/2, 1}
+    with variance ~0.15, the corrected ones a hair from a half (variance ~1e-6) with a
+    tiny downward drift."""
+    rng = np.random.default_rng(seed)
+    raw = rng.choice(sprt.PAIR_SCORES, size=pairs, p=[0.2, 0.6, 0.2])
+    cor = 0.5 - 2e-4 + rng.normal(0.0, 1e-3, size=pairs)
+    return raw, cor
+
+
+def test_a_collapsed_corrected_variance_no_longer_explodes_the_llr() -> None:
+    raw, cor = _near_identical_arms()
+    assert 0.08 < raw.var() < 0.25 and cor.var() < 5e-6
+    # The old test, without the raw variance: one stop's worth of LLR many times over.
+    old = sprt.llr_normal_path(cor, 0.0, 10.0)
+    assert abs(old[-1]) > 100 and old[-1] < sprt.bounds(0.05, 0.05)[0]
+    # The floored test: well inside the bounds, no stop either way.
+    new = sprt.llr_normal_path(cor, 0.0, 10.0, raw=raw)
+    assert np.all(np.abs(new) < 2)
+    assert sprt.first_crossing(new, *sprt.bounds(0.05, 0.05)).decision is None
+    # The live test fed pair by pair is the same path, and says the floor engaged.
+    live = sprt.NormalSprt(0.0, 10.0)
+    for k, (r, c) in enumerate(zip(raw, cor, strict=True)):
+        live.add(float(c), raw=float(r))
+        assert live.llr == pytest.approx(new[k], rel=1e-9, abs=1e-12)
+    assert live.decision is None and live.var_floored
+    assert live.var_eff == pytest.approx(sprt.AIVAT_REL_VAR_FLOOR * raw.var(), rel=1e-12)
+    assert live.var_raw == pytest.approx(raw.var(), rel=1e-12)
+    # By hand: fishtest's LLR_alt2 with the floored variance.
+    n, m = len(cor), cor.mean()
+    assert new[-1] == pytest.approx(
+        n * (S1 - S0) * (2 * m - S0 - S1) / (2 * sprt.AIVAT_REL_VAR_FLOOR * raw.var()), rel=1e-9)
+    # Positive control: the same corrected pairs fed without raw scores are the old test.
+    bare = sprt.NormalSprt(0.0, 10.0)
+    for c in cor:
+        bare.add(float(c))
+    assert bare.llr == pytest.approx(old[-1], rel=1e-9) and not bare.var_floored
+    assert bare.var_raw is None and bare.decision == "H0"
+    # A raw score missing for one pair turns the floor off rather than misreading it.
+    mixed = sprt.NormalSprt(0.0, 10.0)
+    for k, (r, c) in enumerate(zip(raw, cor, strict=True)):
+        mixed.add(float(c), raw=None if k == 5 else float(r))
+    assert mixed.var_raw is None and mixed.llr == pytest.approx(old[-1], rel=1e-9)
+
+
+def test_an_exact_cancellation_is_floored_not_held_at_zero() -> None:
+    """Corrected pairs all exactly a half: unfloored the ratio is held at zero; floored it
+    reads the raw variance's share and the mean's distance from the hypotheses."""
+    raw = np.tile([0.0, 0.5, 1.0, 0.5], 10)
+    cor = np.full(40, 0.5)
+    assert np.all(sprt.llr_normal_path(cor, 0.0, 10.0) == 0.0)
+    floored = sprt.llr_normal_path(cor, 0.0, 10.0, raw=raw)
+    assert floored[-1] < 0 and abs(floored[-1]) < 2
+
+
+@pytest.mark.parametrize("ratio", [0.16, 0.25, 0.40, 0.051, 1.0])
+def test_the_floor_changes_nothing_in_the_real_regime(ratio: float) -> None:
+    var_raw = 0.15
+    var_corr = ratio * var_raw
+    assert sprt.effective_aivat_variance(var_corr, var_raw) == var_corr
+    assert not sprt.aivat_variance_floored(var_corr, var_raw)
+    # Bit for bit, on a whole path whose corrected/raw ratio sits in that band.
+    rng = np.random.default_rng(int(ratio * 1000))
+    raw = rng.choice(sprt.PAIR_SCORES, size=400, p=[0.2, 0.6, 0.2])
+    noise = rng.normal(0.0, 1.0, size=400)
+    cor = 0.5 + (noise - noise.mean()) / noise.std() * np.sqrt(ratio * raw.var())
+    with_raw = sprt.llr_normal_path(cor, 0.0, 10.0, raw=raw)
+    without = sprt.llr_normal_path(cor, 0.0, 10.0)
+    assert with_raw[-1] == without[-1]
+
+
+def test_effective_variance_edges() -> None:
+    assert sprt.AIVAT_REL_VAR_FLOOR == 0.05
+    assert sprt.effective_aivat_variance(1e-6, 0.15) == pytest.approx(0.0075)
+    assert sprt.effective_aivat_variance(1e-6) == 1e-6
+    assert sprt.effective_aivat_variance(0.0) == sprt.VAR_FLOOR
+    for bad in (None, 0.0, -1.0, float("nan"), float("inf")):
+        assert sprt.effective_aivat_variance(1e-6, bad) == 1e-6
+        assert not sprt.aivat_variance_floored(1e-6, bad)
+    assert sprt.effective_aivat_variance(1e-6, 0.15, rel_floor=0.0) == 1e-6
+    # The old positional callers of normal_llr are unchanged.
+    assert float(sprt.normal_llr(40, 0.49, 1e-6, 0.0, 10.0)) == pytest.approx(
+        40 * (S1 - S0) * (2 * 0.49 - S0 - S1) / 2e-6)
+    with pytest.raises(ValueError, match="rel_floor"):
+        sprt.NormalSprt(0.0, 10.0, rel_floor=1.0)
+    with pytest.raises(ValueError, match="shape"):
+        sprt.llr_normal_path([0.5, 0.5], 0.0, 10.0, raw=[0.5])
+
+
+def test_the_registration_and_the_record_name_the_floor(tmp_path: Path) -> None:
+    assert sprt.NormalSprt(0.0, 10.0).registration()["relVarFloor"] == sprt.AIVAT_REL_VAR_FLOOR
+    games = _games(60, edge=0.0)
+    _write(tmp_path, games)
+    monitor = _monitor(tmp_path)
+    monitor(_Queue(set(range(120))))
+    block = monitor.state()["aivat"]
+    raw = np.asarray([p.raw for p in monitor.corrected_pairs])
+    cor = np.asarray([p.corrected for p in monitor.corrected_pairs])
+    # The live test was fed the raw scores, so its path is the floored replay's.
+    np.testing.assert_allclose(block["llrTrail"],
+                               np.round(sprt.llr_normal_path(cor, 0, 10, raw=raw), 4), atol=1e-4)
+    assert block["varRawLive"] == pytest.approx(raw.var(), rel=1e-9)
+    assert block["varEff"] == pytest.approx(
+        sprt.effective_aivat_variance(cor.var(), raw.var()), rel=1e-9)
+    assert block["varFloored"] is False  # this luck-driven synthetic match is the real regime
+    stats = sprt.aivat_statistics(monitor.corrected_pairs)
+    assert stats["varFloored"] is False and stats["varEff"] == stats["varCorrected"]
+
+
+def test_the_aivat_drive_policy() -> None:
+    assert frozenset({"time_match"}) == sprt.AIVAT_DRIVE_ALLOWED
+    with pytest.raises(ValueError, match="only for time_match.*--aivat"):
+        sprt.validate_aivat_flags("match_queue", aivat=True, sprt_aivat=True)
+    with pytest.raises(ValueError, match="not allowed in match_queue"):
+        sprt.validate_aivat_flags("match_queue", aivat=False, sprt_aivat=True, gate="value",
+                                  registered=True)
+    sprt.validate_aivat_flags("time_match", aivat=True, sprt_aivat=True)
+    sprt.validate_aivat_flags("time_match", aivat=False, sprt_aivat=True, registered=True)
+    with pytest.raises(ValueError, match="needs --sprt or --gate"):
+        sprt.validate_aivat_flags("time_match", aivat=True, sprt_aivat=True, registered=False)
+    # The shadow is everywhere's.
+    for tool in ("match_queue", "time_match", "pool_match"):
+        sprt.validate_aivat_flags(tool, aivat=True, sprt_aivat=False, registered=False)
+
+
+def test_match_queue_refuses_sprt_aivat_and_keeps_the_shadow(monkeypatch, tmp_path: Path,
+                                                             pool_file: str) -> None:  # noqa: ANN001
+    import contextlib
+    import io
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        code, command, monitor = _queue(monkeypatch, tmp_path / "r", pool_file, "--sprt", "0",
+                                        "10", "--aivat", "--sprt-aivat")
+    assert code == 2 and command is None and monitor is None
+    assert "--sprt-aivat is not allowed in match_queue" in err.getvalue()
+    assert not (tmp_path / "r" / "sprt.json").exists()
+    code, command, monitor = _queue(monkeypatch, tmp_path / "s", pool_file, "--sprt", "0", "10",
+                                    "--aivat")
+    assert code == 0 and "--aivat" in command and monitor.drive == "trinomial"
+    assert monitor.shadow is not None
+
+
+def test_sprt_replay_reads_the_raw_scores_for_the_floor(tmp_path: Path, capsys) -> None:  # noqa: ANN001
+    """A queued match of near-identical arms: the replay says the floor engaged, and the
+    unfloored replay (--rel-floor 0) is the old explosion."""
+    raw, cor = _near_identical_arms(pairs=60)
+    lines = []
+    for game in range(len(raw)):
+        # Seat outcomes giving the raw pair score; the luck C makes the corrected seats
+        # average to cor[game]: corrected = raw - (C_side0 - C_side1) / 2.
+        won0, won1 = {0.0: (False, False), 0.5: (True, False), 1.0: (True, True)}[float(raw[game])]
+        shift = raw[game] - cor[game]
+        for seat, won in ((0, won0), (1, won1)):
+            line = json.loads(_line(game, seat, won, shift if seat == 0 else -shift))
+            lines.append((json.dumps(line) + "\n").encode())
+    (tmp_path / "games-worker0.jsonl").write_bytes(b"".join(lines))
+    replay = load_tool("sprt_replay")
+    out = tmp_path / "r.json"
+    replay.main(["--aivat", "--bounds", "0", "10", "--json", str(out), str(tmp_path)])
+    printed = capsys.readouterr().out
+    assert "ENGAGED" in printed
+    report = json.loads(out.read_bytes())[str(tmp_path)]
+    assert report["varFloored"] is True
+    np.testing.assert_allclose([p for p in (report["rawMean"],)], [raw.mean()], atol=1e-12)
+    normal = report["replays"][0]["normal"]
+    assert normal["decision"] is None and abs(normal["llr"]) < 2
+    replay.main(["--aivat", "--bounds", "0", "10", "--rel-floor", "0", "--json", str(out),
+                 str(tmp_path)])
+    old = json.loads(out.read_bytes())[str(tmp_path)]["replays"][0]["normal"]
+    assert old["decision"] == "H0" and old["pairs"] == sprt.AIVAT_BURN_IN + 1
