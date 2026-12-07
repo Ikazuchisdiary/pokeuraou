@@ -46,7 +46,8 @@ M-C 本番モデルの管理、自己対戦から学習・Q モデル更新・SP
 - **Value のみ:** `tools/encode_dataset.py` で符号化する（Rust エンジンの `encode-games` を使用、並列時は `--jobs N`）。
 - **VPQ（Value＋Policy 1 パス、Phase D-1）:** `tools/encode_vpq.py`（`encode-games --policy-out`）は自己対戦 JSONL を Rust 側で 1 回だけ走査し、Value `.npz`（キャッシュシャード互換）と 64 バイト整列の非圧縮バイナリ **`.vpqp`**（`src/pokeuraou/policy_file.py`）を同時に出力する。50,000 局での旧 2 パス（`encode_sm_policy.py` ＋ `encode_dataset.py`）比 **7.4〜7.8 倍高速**・全 27 配列完全ビット一致。
 - `tools/train_vpq.py` は `.vpqp` を `numpy.memmap` でゼロコピー読み込み（追加メモリ約 4 MB）し、バックグラウンドのプリフェッチスレッドで次バッチを先読みする。
-- **特徴量拡張ウォームスタート（`--grow-mon-inputs AT`）:** `train_value.py` / `train_vpq.py` で明示指定すると、`mon_mlp.0` の新規列をゼロ初期化で拡張し、既存入力での出力を保ったまま次期特徴量へ引き継げる（`mon_at <= _active_feature` のインデックス補正付き）。
+- **チェックポイント統一マニフェスト v1（`src/pokeuraou/ckptinfo.py`）:** Value・Q・VPQ の全保存経路が共通の `manifest` v1（`schema`・`kind`・`regulation`・`encoding`・`config`・`active_feature`）を書き出す。既存チェックポイント（旧形式）は読み込み時に後方互換マニフェストを合成し、旧形式と新形式の混在アンサンブルも `tools/promote.py` で一貫して検証できる。
+- **特徴量拡張ウォームスタート（`--grow-mon-inputs auto|AT|end`）:** `train_value.py` / `train_vpq.py` はマニフェストの列名差分（`diff_mon_columns`）から追加列の位置を自動判定し、`mon_mlp.0` を複数区間にわたりゼロ初期化で拡張できる（`MOVE_ID_FEATURES` 配置検証および `ValueNet.active_feature` 公開プロパティの自動補正付き）。
 - 1 世代 40 万局を一度に符号化すると密配列が 14 GB を超えるため、`--parts 16` で分割処理する。
 - 世代結合は shard からストリーミングコピーするためメモリ約 3 GB で済む（`data/selfplay-mcN-encoded.npz` → `data/selfplay-mc01234567w-encoded.npz`）。
 
@@ -111,7 +112,7 @@ Value モデルが対戦評価で本番採用されたあと、世代ごとに�
   1. **シャドウ蓄積フェーズ（`match_queue.py` は現在この段階）:** `match_queue.py`・`time_match.py` の実行には原則 `--aivat` を付与し、3 値 SPRT での判定と同時に AIVAT の記録を最低 5 件以上蓄積する。各実行後に `sprt.json` のペア単位 z 値（`zC`, `zA0`, `zA1`）が偏っていないことと、`uv run python tools/sprt_replay.py --aivat <dir>` の較正 α/β が 4〜6% 帯に収まることを確認する。
   2. **開発実験での解禁（`time_match.py` は 2026-12-01 に解禁）:** 上記で問題がなければ、開発中の反復実験で `--sprt-aivat`（AIVAT による早期停止）を利用する。
      - `time_match.py`: 実戦ログ 4 件（board-h2h5-w4、board-h2h5-16v4、board-h5-w4、tm-f16。`match_queue.py` の 1 件と合わせて 5 件）で、分散比は 0.16〜0.23、較正 α/β は 3.9〜6.3%、z 値で |z| > 2 は 16 個中 1 個（tm-f16 の C 再開 −2.45）だった。
-     - `match_queue.py`: 実戦ログは 1 件だけである。比べる 2 つの条件がほぼ同じ（行列積の f16 と fp32）だったため補正後の分散がつぶれ、正規 SPRT が burn-in 直後の 30 組で LLR −431 となり、較正 α/β も 0% だった。この壊れ方に対策を入れるまで解禁しない。
+     - `match_queue.py`: 実戦ログは 1 件だけである。比べる 2 つの条件がほぼ同じ（行列積の f16 と fp32）だったため補正後の分散がつぶれ、正規 SPRT が burn-in 直後の 30 組で LLR −431 となり、較正 α/β も 0% だった。Phase E-1b で相対分散フロア（`AIVAT_REL_VAR_FLOOR = 0.05`・`effective_aivat_variance`）とコード強制ガード（`AIVAT_DRIVE_ALLOWED = frozenset({"time_match"})`）を導入し、当該ログの異常 LLR を −4,328.7 → −2.95 へ抑止した。今後は 5 件以上の実戦シャドウログで較正 α/β（4〜6% 帯）を確認してから `match_queue.py` の駆動を解禁する。
   3. **本番昇格ゲートの安全ガード:** `tools/promote.py` は `aivat.drive == "aivat"` の実行を明示的に拒否する（`--aivat` のシャドウ実行は可）。本番昇格ゲートへの切替は、十分な実績確認のうえ明示的な承認を得てから行う。
 - なお、実時間 `time_match.py` で `--other-value` を併用すると参照モデルの評価負荷が片側サーバに偏るため、実時間比較ではカウント時計を推奨する。
 

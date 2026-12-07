@@ -13,9 +13,10 @@
 | Rust エンジン | `rust/`（`pokeuraou-engine`） | 1 ターン解決、ノード評価、HiGHS LP 均衡、追探索、選出、自己対戦・対戦評価ワーカー、GPU 推論サーバ |
 | Python ソルバ・UI・ツール | `src/pokeuraou/`, `tools/` | 局面表現、エンジン IPC（`engine_client.py` / `engine.py`）、対人戦進行（`humanplay.HumanGame`）、検討 UI、Studio API、学習・評価・運用ツール |
 
-### Rust エンジンが扱わない規則の扱い
+### Rust エンジンが扱わない規則とプロトコル v2
 - **注記:** 答えを返しつつ unmodelled の注記を出す。
-- **拒否:** `EngineRefused` で止める。エンジンが `fault` を返した要求は `engine_lp.EngineFault` で理由を出して対局を止め、Python 側で解き直さない。
+- **統一エラーエンベロープとプロトコル v2（`rust/src/protocol.rs`, `src/pokeuraou/engine_client.py`）:** `RustNode` は起動時に `{"kind": "handshake"}` で `protocolVersion >= 2` を検証し、古いバイナリを `EngineUnavailable` で止める（Python から過去バイナリを比較する `tools/diff_turn.py --exes` 等は Phase E-3a 以降のビルドが必要。Rust の対戦ワーカー `candidate_exe.rs` は旧バイナリ互換を維持する）。
+- **例外への写像:** エンジンのエラー応答は `{"err": {"class", "msg", ...}}` に統一され、`raise_for_reply` が `protocol`（`EngineProtocolError` / `EngineUnavailable`）・`refused`（`EngineRefused`、`reason` と `cells` を保持）・`fault`（`EngineFault`）・`tooBig`（`EngineTooBig`）・`invalid`（`EngineInvalid`）・`server`（`ServerOutOfMemory` / `RuntimeError`）へ変換する。スレッド競合の原因だった `node.refusal` は削除し、拒否理由は例外で返す。決定論的エラーで `engine.ask` は再起動しない。
 - **対応ガード:** `rust/src/resolve.rs` の `UNHANDLED_MOVE_FIELDS` はレギュレーションダンプに出ているフィールドしか検査できない。ダンプに無いフィールドは素通りする（IKA-235・IKA-246）。
 - **生成表:** `rust/src/inert.rs`（名前を出さず通してよい id）と `rust/src/modelled.rs`（注記を出さない id）は、dex の `customHooks` とエンジンのソースから `tools/engine_coverage.py` で生成する。
 
@@ -44,7 +45,7 @@
 - **子ノードの候補手:** 推論サーバの Q モデル上位 8 手を使うため、追探索には Q モデルが必須（未設定なら起動時に停止。`--width-only` は追探索しない）。テスト時はスタブ Q（`stubs.stub_q`、`tests/conftest.py`）を使う。
 - **ひんし後の交代（`engine_deepen.REPLACE`、既定 on）:** 広げたセルの枝がひんし後の交代を残す場合、交代局面を Value モデルで解き、均衡が選ぶ交代後の局面を子ノードにする（IKA-476）。
 - **途中交代（とんぼがえり等）:** 交代サイドが Value モデルの値で最善候補を選んで最大 4 段まで読み進める（深さ 1 の利得行列計算と同じ期待値集約。IKA-477）。割引率は既定 `0.3`（`humanplay.PLAY_DISCOUNT`）。
-- `deepen.py` に残る責務は予算管理（`Cost` / `COSTS` / `cells_for_seconds` / `_Meter`）、報告型（`Deepened` / `_lost_options` / `Step` / `Root` / `Grow`）、定数（`MAX_LEVELS` / `ALL_ACTIONS` / `DEFAULT_DEEPEN`）。画面の主な手の組は根の組のみで、追探索した根のセルに `deep` が付く。
+- `deepen.py` に残る責務は型付き探索予算 `SearchBudget`（`WallBudget` / `CountedBudget` / `SimBudget` / `EndlessBudget`、`Price`・`PonderGate`・`Tally`・`Halt`）、報告型（`Deepened` / `_lost_options` / `Step` / `Root` / `Grow`）、定数（`MAX_LEVELS` / `ALL_ACTIONS` / `DEFAULT_DEEPEN`）。画面の主な手の組は根の組のみで、追探索した根のセルに `deep` が付く。
 
 ### M-SM（同時手番 MCTS）・VPQ・ランクマ CTS 推論
 - **M-SM（`rust/src/smmcts.rs`, `smnode.rs`）:** VPQ モデル（Value＋Policy 統合ネットワーク）を事前分布・価値評価に用いる同時手番 MCTS。VP 要求をターン解決と重ねて実行し（`overlap=true`）、バッチ内の中間交代評価は GPU バケット単位でまとめて 1 要求にパックする（`POKEURAOU_REPLACEMENT_PACK`、固定シードで完全一致）。
@@ -63,11 +64,14 @@
 - **K-シート 2 段階 M-SM 選出（`rust/src/selsm.rs`, `ctsSelectionSolve`、オプトイン `--cts-sheets K`）:** `FieldPrior.worlds` で重み付き K 枚の相手シートを生成し、Stage 1 で全シートを評価、Stage 2 で残り実時間予算に応じてコア深化と矩形拡大を交互に行う。失敗時や予算不足時は Stage 1 へ安全にフォールバックする。
 - **対人戦の選出追探索（`selection_deep.py`）:** 90 秒・全コアで答えに関わるセルを深さ 1 で読み直す（`humanplay.PLAY_SELECTION_READING`、`--selection-reading default`）。
 - 自己対戦データ生成と対戦評価の選出は、事前に解いたキャッシュ（`selection-solved/`）を使う。
+- **内容ハッシュ選択キャッシュ（`selection_cache.py`, `poolplay.py`）:** Rust ワーカー共有の `{lo:03d}-{hi:03d}.json` 形式を保ったまま、6 体の編成内容（種族・特性・持ち物・性格・努力値・技・パーティ順・レギュレーション・レベル）から 16 桁 SHA-256 を算出する `team_content_hash` / `pair_cache_key` と、オプトインの `SolvedSelections(content_store=..., leaf_tag=...)` を備える。プール改変時は未変更シート組のみ再利用し、`seed_index_from_content`（ワーカー起動前）と `backfill_content_from_index`（完了後）で Rust 側キャッシュと同期できる。`BookEntry` は対称な `row_*` / `col_*` 読み取りプロパティを提供する。
 
 ---
 
-## 4. 動画・ライブ取り込み・統一棋譜 v2 と Studio API
+## 4. エージェント設定・Web UI・統一棋譜 v2 と Studio API
 
+- **エージェント設定の共通化（`src/pokeuraou/agent_config.py`）:** `play_human.py`・`analyze.py`・`ranked_entry.py`・`time_match.py`・`ranked_position_controls.py` のモデル解決（`AgentConfig.resolve`）、CLI フラグ（`--value`・`--q-model`・`--vpq-model` / `--vpq`）、推論サーバ接続（`build_served_arms`）、Q 候補手設定（`install_agent_menus`）を集約し、ツール間の直接 import を廃止した（`tools/agent_drift.py` で継続監査する）。
+- **共通 HTTP カーネルと `StudioHost`（`src/pokeuraou/http_server.py`, `studio_api.py`）:** `liveview.py` と `rankedweb.py` の HTTP 基盤（上限 64 MB の本文読取、`hmac.compare_digest` による定数時間トークン照合、XSS エスケープ、構造化 `Router`）を `http_server.py` に統合した。`studio_api.py` は `analysis.Service` の非公開属性を参照せず、公開プロトコル `StudioHost` 経由で連携する。
 - `tools/analyze.py --live` は外部キャプチャツールが送るフレームと局面を `/api/*` で受信する。対人戦（`play_human.py --save-match`）、ランクマ入力（`ranked_entry.py --save-match`）、対戦評価（`time_match.py --save-match-dir`）、過去棋譜変換（`show_game.py --export-match-v2`）のすべてが統一形式 **`pokeuraou-match-v2`**（`src/pokeuraou/kifu_v2.py`）を出力する。
 - 記録 v2 は `GameRecord` の全項目に加え `ctsBeliefSummary` を保持し、`analyze.py` と `ranked_entry.py` の共通ビューア **`/matches`**（`web/matches.{html,js,css}`）で勝率推移グラフ・OTS/CTS 表示・手動上書きを含めて閲覧できる。録画からの棋譜化は `tools/extract_video.py` を使う。
 - Studio API（`studio_api.py`）は動画取り込み・AI 同士対局の閲覧・what-if 解析を HTTP で提供する。行動ごとの期待値損失と利得行列は `solve_move(include_payoff=True)` のときだけ計算し、対人戦・対戦評価では計算しない。
