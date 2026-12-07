@@ -17,7 +17,7 @@ import pytest
 
 from pokeuraou import actions
 from pokeuraou.actions import (
-    BATON_HOLD,
+    OPTIONS,
     MoveAction,
     SideAction,
     baton_gate_open,
@@ -98,7 +98,7 @@ def test_side_actions_drops_the_held_baton_rows_and_only_those(menus) -> None:  
     # The ally slot's own Baton Pass is not the holder's: its rows stay (3 of the 6).
     assert _batons(held, slot=1) == 3 and _batons(unheld, slot=1) == 4
     assert len(other_side) == 8 and _batons(other_side) == 2
-    assert BATON_HOLD[0] is None  # the context restored it
+    assert OPTIONS.baton_hold is None  # the context restored it
 
 
 def test_side_actions_keeps_them_once_the_gate_is_open_or_the_holder_is_off(menus) -> None:  # noqa: ANN001
@@ -114,7 +114,7 @@ def test_side_actions_keeps_them_once_the_gate_is_open_or_the_holder_is_off(menu
     assert _batons(side_actions(None, _position(), 0)) == 2  # no hold at all
 
 
-# IKA-444: the drive. With a hold and `BATON_DRIVE`, the holder's slot keeps only Calm Mind
+# IKA-444: the drive. With a hold and `OPTIONS.baton_drive`, the holder's slot keeps only Calm Mind
 # rows while its gate is shut and only Baton Pass rows once it is open (a teammate on the
 # bench); the partner slot stays free; nothing changes without the drive or without a hold.
 
@@ -128,11 +128,11 @@ def _uses(rows: list[SideAction], move: str, slot: int = 0) -> int:
 
 @pytest.fixture
 def drive():  # noqa: ANN201
-    actions.BATON_DRIVE[0] = True
+    actions.set_baton_drive(True)
     try:
         yield
     finally:
-        actions.BATON_DRIVE[0] = False
+        actions.set_baton_drive(False)
 
 
 def test_the_drive_uses_calm_mind_while_the_gate_is_shut(menus, drive) -> None:  # noqa: ANN001, ARG001
@@ -165,11 +165,11 @@ def test_without_the_drive_or_the_hold_nothing_is_steered(menus) -> None:  # noq
     with hold_baton(HOLD_BATON_SPECIES, 0):
         assert len(side_actions(None, shut, 0)) == 6  # the hold alone (negative control)
         assert len(side_actions(None, opened, 0)) == 8
-    actions.BATON_DRIVE[0] = True
+    actions.set_baton_drive(True)
     try:
         assert len(side_actions(None, shut, 0)) == 8  # drive without a hold does nothing
     finally:
-        actions.BATON_DRIVE[0] = False
+        actions.set_baton_drive(False)
 
 
 def test_the_drive_leaves_a_menu_without_calm_mind_alone(menus, drive, monkeypatch) -> None:  # noqa: ANN001, ARG001
@@ -202,15 +202,15 @@ def raichu_menus(monkeypatch):  # noqa: ANN001, ANN201
 
 @pytest.fixture
 def screens():  # noqa: ANN201
-    actions.SCREEN_DRIVE[0] = "raichu"
+    actions.set_screen_drive("raichu")
     try:
         yield
     finally:
-        actions.SCREEN_DRIVE[0] = None
+        actions.set_screen_drive(None)
 
 
 def test_the_screen_drive_sets_a_missing_screen(raichu_menus, screens) -> None:  # noqa: ANN001, ARG001
-    pos = _position({"spa": 1, "spd": 1})  # gate open: the holder is not steered without BATON_DRIVE
+    pos = _position({"spa": 1, "spd": 1})  # gate open: the holder is not steered without the baton drive
     with hold_baton(HOLD_BATON_SPECIES, 0):
         rows = side_actions(None, pos, 0)
         other_side = side_actions(None, pos, 1)

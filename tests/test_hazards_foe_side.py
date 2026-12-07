@@ -172,14 +172,14 @@ def test_the_port_lays_it_on_the_targets_side(reg, oracle: Oracle, bridged: None
 
     actions = _actions(reg, before, [choice, TURN1_B])
     there = node.resolve(before, actions, BUDGET, select=0)
-    assert there is not None and there.position is not None, "the port refused turn 1"
+    assert there.position is not None
     assert len(there.branches) == 1, there.branches
     mine = there.position
     assert _conditions(mine) == _conditions(middle), (name, _conditions(mine), _conditions(middle))
 
     turn2 = [_turn2_a(name), TURN2_B]
     played = node.resolve(mine, _actions(reg, mine, turn2), BUDGET, select=0)
-    assert played is not None and played.position is not None, "the port refused turn 2"
+    assert played.position is not None
     assert len(played.branches) == 1, played.branches
     assert _state(played.position) == _state(after), (name, _state(played.position), _state(after))
     assert _conditions(played.position) == _conditions(after), name

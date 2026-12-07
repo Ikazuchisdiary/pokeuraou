@@ -190,7 +190,7 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
         there = node.resolve(before, actions, BUDGET)
         assert len(there.branches) == 1, there.branches
         picked = node.resolve(before, actions, BUDGET, select=0)
-        assert picked is not None and picked.position is not None
+        assert picked.position is not None
         rust_now = _state(picked.position)
         assert rust_now == theirs, f"{name}: showdown {theirs} != rust {rust_now}"
         return
@@ -199,7 +199,7 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     states = []
     for index in range(len(there.branches)):
         picked = node.resolve(before, actions, budget, select=index)
-        assert picked is not None and picked.position is not None
+        assert picked.position is not None
         states.append(_state(picked.position))
     assert theirs in states, f"{name}: showdown {theirs} is none of the port's branches {states}"
     assert len({tuple(sorted(s.items())) for s in states}) >= 2, "the hit and the miss should differ"

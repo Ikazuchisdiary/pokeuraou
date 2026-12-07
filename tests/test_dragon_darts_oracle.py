@@ -119,11 +119,10 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     actions = _actions(reg, before, choices)
     budget = DRAWN if CASES[name][2] is CHANCE else BUDGET
     there = node.resolve(before, actions, budget)
-    assert there is not None, "the port refused the turn"
     states = []
     for index in range(len(there.branches)):
         picked = node.resolve(before, actions, budget, select=index)
-        assert picked is not None and picked.position is not None
+        assert picked.position is not None
         states.append(_state(picked.position))
     if CASES[name][2] is CHANCE:
         # Showdown's pin answers the chance with yes: the Disable branch, of 1 - 0.7^2.

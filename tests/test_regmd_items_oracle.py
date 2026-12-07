@@ -108,10 +108,9 @@ def resolve(reg, before: Position, choices: list[str]) -> Position:  # noqa: ANN
     node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(before, actions, BUDGET)
-    assert there is not None, "the port refused the turn"
     assert len(there.branches) == 1, there.branches
     picked = node.resolve(before, actions, BUDGET, select=0)
-    assert picked is not None and picked.position is not None
+    assert picked.position is not None
     return picked.position
 
 

@@ -247,7 +247,7 @@ def test_the_port_agrees(
         ported = node.resolve(start, chosen, ChanceConfig.matrix(), select=0)
     finally:
         engine_client.reset()
-    assert ported is not None and ported.position is not None, "the port refused the turn"
+    assert ported.position is not None
     assert _lock(ported.position) == case.locks[step]
     assert _menu(reg, ported.position) == menus[step + 1]
     result = resolve_turn(reg, start, chosen, budget=ChanceConfig.matrix())

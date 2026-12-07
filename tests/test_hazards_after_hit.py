@@ -309,7 +309,7 @@ def test_the_port_plays_showdowns_turns(reg, oracle: Oracle, bridged: None, name
     for turn, choices in enumerate(CASES[name].turns):
         budget, branch, count = _budget_and_branch(name, turn)
         there = node.resolve(mine[-1], _actions(reg, mine[-1], choices), budget, select=branch)
-        assert there is not None and there.position is not None, (name, turn, "the port refused")
+        assert there.position is not None, (name, turn)
         assert len(there.branches) == count, (name, turn, there.branches)
         mine.append(there.position)
         assert _conditions(mine[-1]) == _conditions(showdown[turn + 1]), (

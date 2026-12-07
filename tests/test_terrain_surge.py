@@ -301,9 +301,8 @@ def test_the_port_plays_the_turn_as_showdown_does(reg, oracle: Oracle, bridged: 
     node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(before, actions, BUDGET)
-    assert there is not None, "the port refused the turn"
     assert len(there.branches) >= 1 and not there.suspended
     for index in range(len(there.branches)):
         chosen = node.resolve(before, actions, BUDGET, select=index)
-        assert chosen is not None and chosen.position is not None
+        assert chosen.position is not None
         assert _board(chosen.position) == _board(after)

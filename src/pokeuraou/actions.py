@@ -114,68 +114,111 @@ TRAPPING_ABILITIES = frozenset({"shadowtag", "arenatrap", "magnetpull"})
 #:   (`ALLY_USE_MOVES`).
 #: - ``all``: every one Showdown accepts (for the differential tests and counting).
 ALLY_TARGET_MODES = ("off", "benefit", "all")
-#: The process's mode. A list so `ally_targets` can change it in place; per agent in a
-#: match through `play_game`'s ``ally_targets``.
-ALLY_TARGETS = ["off"]
+BATON_MOVE = "batonpass"
+#: The boosts the Baton Pass holder must have reached before it may pass them.
+BATON_GATE_STATS = ("spa", "spd")
+BATON_GATE_LEVEL = 1
+#: The setup move the baton drive steers a holder with a shut gate to.
+BATON_DRIVE_SETUP = "calmmind"
+SCREEN_MOVES = ("reflect", "lightscreen")
+
+
+@dataclass(slots=True)
+class ActionOptions:
+    """The process's menu switches, one instance (`OPTIONS`). Every default is what ships;
+    change them through the setters and context managers below."""
+
+    #: IKA-181: which ally targets of a `normal` move the menu lists, one of
+    #: `ALLY_TARGET_MODES`. Per agent in a match through `play_game`'s ``ally_targets``.
+    ally_targets: str = "off"
+    #: IKA-419g: the baton hold. ``(species, side)`` while an agent that holds Baton Pass
+    #: back is reading its menus (`hold_baton`), else None. `side_actions` then leaves out,
+    #: for that side, every action in which that species uses Baton Pass while its Special
+    #: Attack and Special Defense are not both at +1 or more.
+    baton_hold: tuple[str, int] | None = None
+    #: IKA-444: the baton drive. While True, a hold also steers the holder: with its gate
+    #: shut it uses `BATON_DRIVE_SETUP` when its menu has it, and with the gate open it uses
+    #: Baton Pass when its menu has it and a teammate is on the bench to receive it. The rest
+    #: of the side's action stays free. It does nothing without a hold.
+    baton_drive: bool = False
+    #: IKA-444: the screen drive. While set to a species id prefix (``"raichu"`` matches
+    #: Raichu and Mega Raichu X), a hold also steers that species on the held side: while one
+    #: of `SCREEN_MOVES` is not up on the side, its slot uses only the rows setting a missing
+    #: screen, when its menu has them. The Mega Evolution stays to `play_game`'s
+    #: ``force_mega``, which picks among the rows left. It does nothing without a hold.
+    screen_drive: str | None = None
+
+
+OPTIONS = ActionOptions()
+
+
+class _OptionView:
+    """One `OPTIONS` field read as ``view[0]``, the one-element-list form the flags had
+    before `ActionOptions`. Read-only: writes go through the setters."""
+
+    __slots__ = ("_field",)
+
+    def __init__(self, field: str) -> None:
+        self._field = field
+
+    def __getitem__(self, index: int) -> object:
+        if index != 0:
+            raise IndexError(index)
+        return getattr(OPTIONS, self._field)
+
+    def __len__(self) -> int:
+        return 1
+
+    def __repr__(self) -> str:
+        return f"[{getattr(OPTIONS, self._field)!r}]"
+
+
+#: `OPTIONS.ally_targets` as ``ALLY_TARGETS[0]``, for the readers that still index it
+#: (`rootmenus`).
+ALLY_TARGETS = _OptionView("ally_targets")
 
 
 def set_ally_targets(mode: str) -> None:
     if mode not in ALLY_TARGET_MODES:
         raise ValueError(f"ally target mode {mode!r} is not one of {ALLY_TARGET_MODES}")
-    ALLY_TARGETS[0] = mode
+    OPTIONS.ally_targets = mode
 
 
 @contextmanager
 def ally_targets(mode: str | None) -> Iterator[None]:
-    """`ALLY_TARGETS` set to ``mode`` inside the block; None leaves it as it is."""
+    """`OPTIONS.ally_targets` set to ``mode`` inside the block; None leaves it as it is."""
     if mode is None:
         yield
         return
-    before = ALLY_TARGETS[0]
+    before = OPTIONS.ally_targets
     set_ally_targets(mode)
     try:
         yield
     finally:
-        ALLY_TARGETS[0] = before
+        OPTIONS.ally_targets = before
 
 
-#: IKA-419g: the baton hold. ``(species, side)`` while an agent that holds Baton Pass back is
-#: reading its menus (`hold_baton`), else None. `side_actions` then leaves out, for that side,
-#: every action in which that species uses Baton Pass while its Special Attack and Special
-#: Defense are not both at +1 or more. Off ships (None).
-BATON_HOLD: list[tuple[str, int] | None] = [None]
-BATON_MOVE = "batonpass"
-#: The boosts the holder must have reached before it may pass them.
-BATON_GATE_STATS = ("spa", "spd")
-BATON_GATE_LEVEL = 1
-#: IKA-444: the baton drive. While True, a hold (`BATON_HOLD`) also steers the holder: with
-#: its gate shut it uses `BATON_DRIVE_SETUP` when its menu has it, and with the gate open it
-#: uses Baton Pass when its menu has it and a teammate is on the bench to receive it. The
-#: rest of the side's action stays free. Off ships (False); it does nothing without a hold.
-BATON_DRIVE: list[bool] = [False]
-BATON_DRIVE_SETUP = "calmmind"
-#: IKA-444: the screen drive. While set to a species id prefix (``"raichu"`` matches Raichu
-#: and Mega Raichu X), a hold (`BATON_HOLD`) also steers that species on the held side: while
-#: one of `SCREEN_MOVES` is not up on the side, its slot uses only the rows setting a missing
-#: screen, when its menu has them. The Mega Evolution stays to `play_game`'s ``force_mega``,
-#: which picks among the rows left. Off ships (None); it does nothing without a hold.
-SCREEN_DRIVE: list[str | None] = [None]
-SCREEN_MOVES = ("reflect", "lightscreen")
+def set_baton_drive(on: bool) -> None:
+    OPTIONS.baton_drive = bool(on)
+
+
+def set_screen_drive(prefix: str | None) -> None:
+    OPTIONS.screen_drive = prefix
 
 
 @contextmanager
 def hold_baton(species: str | None, side: int) -> Iterator[None]:
-    """`BATON_HOLD` set to ``(species, side)`` inside the block; a None species leaves it
-    as it is."""
+    """`OPTIONS.baton_hold` set to ``(species, side)`` inside the block; a None species
+    leaves it as it is."""
     if species is None:
         yield
         return
-    before = BATON_HOLD[0]
-    BATON_HOLD[0] = (species, side)
+    before = OPTIONS.baton_hold
+    OPTIONS.baton_hold = (species, side)
     try:
         yield
     finally:
-        BATON_HOLD[0] = before
+        OPTIONS.baton_hold = before
 
 
 def baton_gate_open(mon) -> bool:  # noqa: ANN001
@@ -211,7 +254,7 @@ def uses_move(action: SideAction, slots: set[int], move_id: str) -> bool:
 
 
 def _driven(pos: Position, side_index: int, species: str, actions: list[SideAction]) -> list[SideAction]:
-    """`BATON_DRIVE`'s steer: per holder slot, only the rows using the move the line asks for,
+    """`OPTIONS.baton_drive`'s steer: per holder slot, only the rows using the move the line asks for,
     when the menu has such rows (else that slot is left as it is)."""
     side = pos.sides[side_index]
     on_field = {party for party in side.active if party is not None}
@@ -227,7 +270,7 @@ def _driven(pos: Position, side_index: int, species: str, actions: list[SideActi
 
 
 def _screened(pos: Position, side_index: int, prefix: str, actions: list[SideAction]) -> list[SideAction]:
-    """`SCREEN_DRIVE`'s steer: per live slot whose species starts with ``prefix``, only the
+    """`OPTIONS.screen_drive`'s steer: per live slot whose species starts with ``prefix``, only the
     rows setting a screen the side does not have up, when the menu has such rows."""
     side = pos.sides[side_index]
     missing = [m for m in SCREEN_MOVES if not side.has_side_condition(m)]
@@ -246,7 +289,7 @@ def _screened(pos: Position, side_index: int, prefix: str, actions: list[SideAct
 
 
 def _without_held_baton(pos: Position, side_index: int, actions: list[SideAction]) -> list[SideAction]:
-    hold = BATON_HOLD[0]
+    hold = OPTIONS.baton_hold
     if hold is None or hold[1] != side_index:
         return actions
     closed = {slot for slot, opened in baton_slots(pos, side_index, hold[0]) if not opened}
@@ -254,10 +297,10 @@ def _without_held_baton(pos: Position, side_index: int, actions: list[SideAction
     # Never leave the menu empty: the holder's other moves are always legal, and this keeps a
     # position with nothing else (Struggle-like locks) the way it was.
     kept = kept or actions
-    if BATON_DRIVE[0]:
+    if OPTIONS.baton_drive:
         kept = _driven(pos, side_index, hold[0], kept)
-    if SCREEN_DRIVE[0] is not None:
-        kept = _screened(pos, side_index, SCREEN_DRIVE[0], kept)
+    if OPTIONS.screen_drive is not None:
+        kept = _screened(pos, side_index, OPTIONS.screen_drive, kept)
     return kept
 
 
@@ -728,7 +771,7 @@ def _targets_for(
     distinct rather than optional.
 
     A `normal` move may also name the ally (IKA-181). Which of those are listed is
-    `ALLY_TARGETS` (off by default): with ``own`` (the user's side) given, a live ally
+    `OPTIONS.ally_targets` (off by default): with ``own`` (the user's side) given, a live ally
     after the foes, as `any` lists it, under ``all`` always and under ``benefit`` where
     `ally_benefits` says so.
 
@@ -764,7 +807,7 @@ def _targets_for(
             for i in range(active_per_side):
                 if i != slot:
                     options.append(-(i + 1))
-        elif target == "normal" and own is not None and ALLY_TARGETS[0] != "off":
+        elif target == "normal" and own is not None and OPTIONS.ally_targets != "off":
             options.extend(_ally_options(reg, move, slot, own, active_per_side, pos))
         return options
 
@@ -783,10 +826,10 @@ def _ally_options(
     reg: Regulation, move, slot: int, own: Side, active_per_side: int,  # noqa: ANN001
     pos: Position | None,
 ) -> list[int]:
-    """The ally targets `ALLY_TARGETS` lists for a `normal` move from ``slot`` (IKA-181):
+    """The ally targets `OPTIONS.ally_targets` lists for a `normal` move from ``slot`` (IKA-181):
     each live ally adjacent to the user (`validTargetLoc`: `Math.abs(targetLoc - sourceLoc)
     === 1` on the user's own side)."""
-    mode = ALLY_TARGETS[0]
+    mode = OPTIONS.ally_targets
     user_party = own.active[slot] if slot < len(own.active) else None
     user = own.pokemon[user_party] if user_party is not None else None
     out: list[int] = []

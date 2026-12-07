@@ -149,10 +149,9 @@ def test_a_mega_that_changes_its_hp_base_keeps_its_maximum_over_there_too(
     evolved = 0
     for ours in megas[:6]:
         there = node.resolve(pos, [ours, theirs], budget)
-        assert there is not None, "the port refused the turn"
         for index in range(len(there.branches)):
             chosen = node.resolve(pos, [ours, theirs], budget, select=index)
-            assert chosen is not None and chosen.position is not None
+            assert chosen.position is not None
             after = chosen.position.sides[0].pokemon[0]
             if after.species == "charizardmegay":
                 evolved += 1

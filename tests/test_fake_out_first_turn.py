@@ -230,7 +230,7 @@ def test_the_port_counts_the_flinched_move(reg, oracle: Oracle, bridged: None) -
     node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(before, actions, BUDGET, select=0)
-    assert there is not None and there.position is not None, "the port refused the turn"
+    assert there.position is not None
     incineroar = next(m for m in there.position.sides[0].pokemon if m.species == "incineroar")
     assert incineroar.active_move_actions == 1
 

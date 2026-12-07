@@ -305,11 +305,10 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     # (IKA-210: the branches used to be picked by Python's events).
     budget = replace(BUDGET, enumerate_accuracy=False)
     there = node.resolve(before, actions, budget)
-    assert there is not None, "the port refused the turn"
     assert there.branches, "no finished outcome"
     for index in range(len(there.branches)):
         picked = node.resolve(before, actions, budget, select=index)
-        assert picked is not None and picked.position is not None
+        assert picked.position is not None
         rust_now = _state(picked.position)
         assert rust_now == theirs, f"{name}, branch {index}: showdown {theirs} != rust {rust_now}"
 

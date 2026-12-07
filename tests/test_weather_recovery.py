@@ -157,7 +157,7 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(before, _actions(reg, before), BUDGET, select=0)
-    assert there is not None and there.position is not None, "the port refused the turn"
+    assert there.position is not None
     assert len(there.branches) == 1, there.branches
     assert not there.unmodelled, there.unmodelled
     rust_now = _hp(there.position)

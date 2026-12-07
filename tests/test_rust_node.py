@@ -583,8 +583,6 @@ def _turn_differences(node: Any, reg: Any, pos: Any, a: Any, b: Any) -> list[str
     budget = ChanceConfig.matrix()
     here = engine.turn(reg, pos, [a, b], budget, full=True)
     there = node.resolve(pos, [a, b], budget)
-    if there is None:
-        return ["the port refused the turn"]
     wrong: list[str] = []
     mine = [branch.probability for branch in here.outcomes]
     if len(mine) != len(there.branches) or any(
@@ -601,7 +599,7 @@ def _turn_differences(node: Any, reg: Any, pos: Any, a: Any, b: Any) -> list[str
     if not wrong:
         for index, branch in enumerate(here.outcomes):
             chosen = node.resolve(pos, [a, b], budget, select=index)
-            assert chosen is not None and chosen.position is not None
+            assert chosen.position is not None
             if chosen.position.to_json() != branch.position.to_json():
                 wrong.append(f"branch {index} position differs")
     return wrong

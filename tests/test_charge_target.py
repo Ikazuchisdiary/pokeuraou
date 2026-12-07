@@ -343,7 +343,7 @@ def test_the_port_stores_and_fires_the_target(reg, oracle: Oracle, bridged: None
     for choices in [_charge_turn(target), ["move 1, move 1", FOES_QUIET]]:
         actions = [_find(reg, pos, side, choices[side]) for side in (0, 1)]
         there = node.resolve(pos, actions, BUDGET, select=0)
-        assert there is not None and there.position is not None, "the port refused the turn"
+        assert there.position is not None
         assert len(there.branches) == 1, there.branches
         pos = there.position
     assert _hurt(start, pos) == {target}

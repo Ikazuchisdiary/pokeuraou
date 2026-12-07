@@ -88,10 +88,8 @@ def test_the_port_matches_showdown(md, oracle: Oracle, bridged: None, name: str)
         actions.append(menu[choice])
     node = engine_client.node_for(md)
     assert node is not None
-    there = node.resolve(before, actions, BUDGET)
-    assert there is not None, "the port refused the turn"
-    picked = node.resolve(before, actions, BUDGET, select=0)
-    assert picked is not None and picked.position is not None
+    picked =node.resolve(before, actions, BUDGET, select=0)
+    assert picked.position is not None
     theirs_hp, ours_hp = _hp(after), _hp(picked.position)
     assert 0 < theirs_hp["p2.corviknight"] < before.sides[1].pokemon[1].hp, "the hit landed"
     assert ours_hp == theirs_hp, f"{name}: showdown {theirs_hp} != rust {ours_hp}"

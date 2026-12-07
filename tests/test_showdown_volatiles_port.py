@@ -110,10 +110,9 @@ def _resolve(reg, pos: Position, choices: list[str]):  # noqa: ANN001, ANN202
     assert node is not None
     actions = _actions(reg, pos, choices)
     there = node.resolve(pos, actions, BUDGET)
-    assert there is not None, "the port refused the turn"
     assert len(there.branches) == 1, there.branches
     picked = node.resolve(pos, actions, BUDGET, select=0)
-    assert picked is not None and picked.position is not None
+    assert picked.position is not None
     return picked
 
 

@@ -142,25 +142,23 @@ def test_the_port_resumes_a_mid_turn_replacement_as_showdown_does(reg, oracle: O
     before, boards = _u_turn_boards(oracle)
     actions = _actions(reg, before, U_TURN)
     turn = node.turn(before, actions, BRANCHING, full=True)
-    assert turn is not None, "the port refused the turn"
     assert turn.pauses and not turn.outcomes
     for k, pause in enumerate(turn.pauses):
         # `select` names this pause as the full answer does, and it crossed as data.
         chosen = node.turn(before, actions, BRANCHING, select=len(turn.outcomes) + k)
-        assert chosen is not None and chosen.pause is not None
+        assert chosen.pause is not None
         assert chosen.pause.raw == pause.raw
         option = next(
             o for o in switch_actions_after_faint(reg, pause.position, 0, [True, False])
             if o.to_choice() == "switch 3, pass"
         )
         resumed = node.resume(pause, [option, PASSES], full=True)
-        assert resumed is not None, "the port refused the rest of the turn"
         got = sorted((b.probability, _board(b.position)) for b in resumed.outcomes)
         assert [p for p, _b in got] == pytest.approx([pause.probability / 2] * 2, abs=1e-15)
         assert {b for _p, b in got} == {boards["first"], boards["last"]}
         for index, outcome in enumerate(resumed.outcomes):
             one = node.resume(pause, [option, PASSES], select=index)
-            assert one is not None and one.position is not None
+            assert one.position is not None
             assert one.position.to_json() == outcome.position.to_json()
         # The node's own walk through the pause: the same chooser and the same turn.
         answered = node.resume_alternatives(pause)
@@ -252,7 +250,6 @@ def test_the_port_places_both_replacements_before_either_ability(reg, oracle: Or
         for side in (0, 1)
     ]
     phase = node.resolve_replacements(before, picks)
-    assert phase is not None, "the port refused the phase"
     assert _intimidated(phase.position) == theirs, f"showdown {theirs} != port {_intimidated(phase.position)}"
 
 
@@ -298,7 +295,6 @@ def test_the_port_runs_the_leads_as_showdown_does(reg, oracle: Oracle, node) -> 
     fresh.sides[0].pokemon[0].ability = "trace"
 
     phase = node.apply_lead_abilities(fresh)
-    assert phase is not None, "the port refused the leads"
     assert _board(phase.position) == boards["first"]
     assert "trace target (the first; not branched)" in phase.unmodelled
     seen = set()
@@ -331,7 +327,6 @@ def test_the_port_runs_the_leads_fastest_first(reg, oracle: Oracle, node) -> Non
         for mon in side.pokemon:
             mon.boosts = {}
     phase = node.apply_lead_abilities(fresh)
-    assert phase is not None, "the port refused the leads"
     assert _board(phase.position) == _board(showdown)
 
 

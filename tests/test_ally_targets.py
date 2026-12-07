@@ -9,7 +9,7 @@ Showdown lets a `normal` single-target move name the ally (`Battle.validTargetLo
 
 and in doubles the ally is adjacent. The menu never offered it (`TARGETS_REQUIRING_FOE`), so
 Stamina, Flash Fire, Unburden and the like were never set off by a partner. The mode
-`actions.ALLY_TARGETS` lists them: ``off`` (ships), ``benefit`` (where the ally gains,
+`actions.OPTIONS.ally_targets` lists them: ``off`` (ships), ``benefit`` (where the ally gains,
 `actions.ally_benefits`), ``all``.
 
 The port had them as a target too, and Sucker Punch aimed at an attacking ally failed
@@ -107,7 +107,7 @@ def test_off_lists_no_ally_target_and_all_lists_every_one(reg, oracle: Oracle) -
     # nothing on Golisopod (Emergency Exit gains nothing).
     assert _ally_choices(reg, pos, "benefit") == {"0:suckerpunch", "0:leechlife"}
     # The mode is put back after the block.
-    assert actions.ALLY_TARGETS[0] == "off"
+    assert actions.OPTIONS.ally_targets == "off"
 
 
 @pytest.mark.oracle
@@ -194,3 +194,17 @@ def test_the_port_resolves_an_ally_target_as_showdown(reg, oracle: Oracle, port,
     assert (ally(ported).hp, ally(ported).boosts.get("def", 0)) == (
         ally(after).hp, ally(after).boosts.get("def", 0)
     )
+
+
+def test_the_mode_lives_on_options_and_reads_as_a_one_element_view() -> None:
+    """`rootmenus` still reads `ALLY_TARGETS[0]`: the view follows `OPTIONS` and takes no writes."""
+    assert actions.ALLY_TARGETS[0] == "off" == actions.OPTIONS.ally_targets
+    with actions.ally_targets("benefit"):
+        assert actions.ALLY_TARGETS[0] == "benefit" == actions.OPTIONS.ally_targets
+        with pytest.raises(ValueError, match="not one of"):
+            actions.set_ally_targets("some")
+    assert actions.ALLY_TARGETS[0] == "off"
+    with pytest.raises(TypeError):
+        actions.ALLY_TARGETS[0] = "all"  # type: ignore[index]
+    with pytest.raises(IndexError):
+        actions.ALLY_TARGETS[1]  # noqa: B018

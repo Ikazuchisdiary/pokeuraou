@@ -273,10 +273,9 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     assert node is not None
     actions = _actions(reg, before, choices)
     there = node.resolve(before, actions, BUDGET)
-    assert there is not None, "the port refused the turn"
     assert len(there.branches) == 1, there.branches
     picked = node.resolve(before, actions, BUDGET, select=0)
-    assert picked is not None and picked.position is not None
+    assert picked.position is not None
     rust_now = _state(picked.position)
     assert rust_now == theirs, f"{name}: showdown {theirs} != rust {rust_now}"
 
@@ -345,7 +344,7 @@ def test_the_menu_matches_showdowns_request(reg, oracle: Oracle, bridged: None, 
     node = engine_client.node_for(reg)
     assert node is not None
     picked = node.resolve(before, _actions(reg, before, choices), BUDGET, select=0)
-    assert picked is not None and picked.position is not None
+    assert picked.position is not None
     # Foe B shares nothing, and the imprisoner's own side is untouched.
     for (side, slot), moves in shown.items():
         assert _our_moves(reg, picked.position, side, slot) == moves, (side, slot)

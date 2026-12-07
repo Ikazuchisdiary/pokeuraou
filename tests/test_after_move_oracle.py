@@ -322,12 +322,11 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     # Python's events, which the port does not keep).
     budget = replace(_budget(name), enumerate_accuracy=False)
     there = node.resolve(before, actions, budget)
-    assert there is not None, "the port refused the turn"
     assert there.branches, "no finished outcome"
     states = []
     for index in range(len(there.branches)):
         picked = node.resolve(before, actions, budget, select=index)
-        assert picked is not None and picked.position is not None
+        assert picked.position is not None
         states.append(_state(picked.position))
     if CASES[name][3] is CHANCE:
         assert theirs in states, f"{name}: showdown {theirs} not among the port's {states}"

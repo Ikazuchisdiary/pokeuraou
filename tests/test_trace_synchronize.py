@@ -364,7 +364,7 @@ def test_the_port_keeps_light_clay_screens_eight_turns(
     node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(pos, actions, BUDGET, select=0)
-    assert there is not None and there.position is not None
+    assert there.position is not None
     screen = there.position.sides[0].side_condition("lightscreen")
     assert screen is not None
     assert screen.duration == 7, screen  # 8, one counted down at the end of this turn

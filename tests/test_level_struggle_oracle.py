@@ -249,10 +249,9 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     assert node is not None
     actions = _actions(reg, before, choices)
     there = node.resolve(before, actions, BUDGET)
-    assert there is not None, "the port refused the turn"
     assert len(there.branches) == 1, there.branches
     picked = node.resolve(before, actions, BUDGET, select=0)
-    assert picked is not None and picked.position is not None
+    assert picked.position is not None
     rust_now = _state(picked.position)
     assert rust_now == theirs, f"{name}: showdown {theirs} != rust {rust_now}"
     notes = [n for n in there.unmodelled if n in NOTED]
@@ -290,7 +289,7 @@ def test_a_level_move_never_crits(reg, oracle: Oracle, bridged: None) -> None:  
     assert there is not None and len(there.branches) >= 2, there
     for index in range(len(there.branches)):
         picked = node.resolve(before, actions, crits, select=index)
-        assert picked is not None and picked.position is not None
+        assert picked.position is not None
         assert _state(picked.position)["p2.garchomp"] == theirs["p2.garchomp"]
 
 

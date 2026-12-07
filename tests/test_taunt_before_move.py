@@ -216,7 +216,7 @@ def test_the_port_stops_it_too(reg, oracle: Oracle, bridged: None, name: str) ->
         assert node is not None
         actions = _actions(reg, start, choices)
         there = node.resolve(start, actions, BUDGET, select=0)
-        assert there is not None and there.position is not None, f"the port refused turn {turn}"
+        assert there.position is not None, turn
         assert len(there.branches) == 1, there.branches
         assert _state(there.position) == _state(positions[turn]), (
             name, turn, _state(there.position), _state(positions[turn]),

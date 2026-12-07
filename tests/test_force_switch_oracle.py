@@ -168,10 +168,9 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     assert node is not None
     actions = _actions(reg, before, choices)
     there = node.resolve(before, actions, BUDGET)
-    assert there is not None, "the port refused the turn"
     assert len(there.branches) == 1 and not there.suspended, (there.branches, there.suspended)
     picked = node.resolve(before, actions, BUDGET, select=0)
-    assert picked is not None and picked.position is not None
+    assert picked.position is not None
     ours = _state(picked.position)
     if name in HP_UNMODELLED:
         who = lambda state: {k: v[0] for k, v in state.items() if k.count('.') == 1 and v}  # noqa: E731
@@ -187,12 +186,11 @@ def test_the_draw_is_one_branch_per_bench_pokemon(reg, oracle: Oracle, bridged: 
     assert node is not None
     actions = _actions(reg, before, choices)
     there = node.resolve(before, actions, DRAWN)
-    assert there is not None, "the port refused the turn"
     assert there.branches == pytest.approx([0.5, 0.5]), there.branches
     states = []
     for index in range(len(there.branches)):
         picked = node.resolve(before, actions, DRAWN, select=index)
-        assert picked is not None and picked.position is not None
+        assert picked.position is not None
         states.append(_state(picked.position))
     assert theirs in states
     assert {s["p2.0"][0] for s in states} == {"incineroar", "sylveon"}

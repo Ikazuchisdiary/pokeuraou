@@ -251,11 +251,10 @@ def test_the_port_stops_moves_at_the_holders_side(
     node = engine_client.node_for(reg)
     assert node is not None
     there = node.resolve(before, actions, BUDGET)
-    assert there is not None, "the port refused the turn"
     assert there.branches
     for index in range(len(there.branches)):
         chosen = node.resolve(before, actions, BUDGET, select=index)
-        assert chosen is not None and chosen.position is not None
+        assert chosen.position is not None
         assert _state(chosen.position, sides=name not in HAZARD_CASES) == theirs, (name, index)
 
 

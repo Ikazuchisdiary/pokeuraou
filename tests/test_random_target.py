@@ -130,7 +130,7 @@ def _port(reg, start: Position, budget: ChanceConfig) -> dict[tuple, float]:  # 
     out: dict[tuple, float] = {}
     for index, weight in enumerate(weights):
         picked = node.resolve(start, actions, budget, select=index)
-        assert picked is not None and picked.position is not None, "the port refused the turn"
+        assert picked.position is not None
         key = _key(_state(picked.position))
         out[key] = out.get(key, 0.0) + weight
     return out

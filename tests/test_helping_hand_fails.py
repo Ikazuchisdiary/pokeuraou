@@ -180,7 +180,7 @@ def test_the_port_fails_it_too(reg, oracle: Oracle, bridged: None, name: str) ->
     for turn, choices in enumerate(CASES[name][1], start=1):
         actions = _actions(reg, mine, choices)
         there = node.resolve(mine, actions, BUDGET, select=0)
-        assert there is not None and there.position is not None, f"the port refused turn {turn}"
+        assert there.position is not None, turn
         assert len(there.branches) == 1, there.branches
         assert _state(there.position) == _state(positions[turn]), (
             name, turn, _state(there.position), _state(positions[turn]),

@@ -73,5 +73,5 @@ def test_the_port_matches_showdown(reg, oracle: Oracle, bridged: None, name: str
     assert node is not None
     actions = [next(a for a in side_actions(reg, before, s) if a.to_choice() == CHOICES[s]) for s in (0, 1)]
     picked = node.resolve(before, actions, BUDGET, select=0)
-    assert picked is not None and picked.position is not None, "the port refused the turn"
+    assert picked.position is not None
     assert _state(picked.position) == theirs
