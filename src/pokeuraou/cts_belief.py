@@ -1264,8 +1264,9 @@ def solve_cts_move(  # noqa: PLR0913 - the worlds, the leaf and the read's setti
     leaf: Any,  # noqa: ANN401 - an inference.RemoteValue
     *,
     budget: Any,  # noqa: ANN401 - ChanceConfig
-    cells: float,
-    cost: Any = None,  # noqa: ANN401 - deepen.Cost, humanplay.WallCost, ...
+    cells: float = 0,
+    cost: Any = None,  # noqa: ANN401 - legacy: a deepen.Cost read with ``cells``
+    search_budget: Any = None,  # noqa: ANN401 - deepen.SearchBudget
     sm: dict[str, Any] | None = None,
     limits: tuple[int, int] = (CTS_MENU_WIDTH, CTS_MENU_WIDTH),
     menus: Any = None,  # noqa: ANN401
@@ -1277,10 +1278,11 @@ def solve_cts_move(  # noqa: PLR0913 - the worlds, the leaf and the read's setti
     """Phase C-1: side ``me``'s move read by M-SM over the CTS worlds ``worlds`` (from
     `build_cts_worlds`): one Bayesian root whose type k is world k at its weight, playing world
     k's own menu (`world_menus`; the port's ``theirsByWorld``), each world filled and resolved on
-    its own position. One world is the plain read of that world. ``cost``/``cells`` are the
-    budget as `humanplay.solve_move` reads it; ``sm`` M-SM's settings (`engine_deepen.sm_settings`
-    keys). The answer is `humanplay.SolvedMove`; its ``q_source`` snapshot holds each world's
-    reply on its own menu (``ysByWorld``) and their mixture (``otherMarginal``)."""
+    its own position. One world is the plain read of that world. ``search_budget`` (or the
+    legacy ``cost``/``cells``) is the budget as `humanplay.solve_move` reads it; ``sm`` M-SM's
+    settings (`engine_deepen.sm_settings` keys). The answer is `humanplay.SolvedMove`; its
+    ``q_source`` snapshot holds each world's reply on its own menu (``ysByWorld``) and their
+    mixture (``otherMarginal``)."""
     from . import humanplay
     from .hidden import Determinization
 
@@ -1293,7 +1295,8 @@ def solve_cts_move(  # noqa: PLR0913 - the worlds, the leaf and the read's setti
     side0, side1 = (ours, other[0]) if me == 0 else (other[0], ours)
     return humanplay.solve_move(
         reg, worlds[0].position if len(worlds) == 1 else pos, me, side0, side1, spreads, leaf,
-        budget=budget, exact=False, cells=cells, cost=cost, search="sm", sm=sm,
+        budget=budget, exact=False, cells=cells, cost=cost, search_budget=search_budget,
+        search="sm", sm=sm,
         other_by_world=other if len(worlds) > 1 else None, progress=progress,
         include_payoff=include_payoff, levels=levels, decided=decided,
     )

@@ -12,9 +12,11 @@ Python's own deepening (this module's tree before IKA-464) was removed in IKA-46
 
 What stays here is what the callers and the port's road share:
 
-* **the budget** (`Cost`, `COSTS`, `cells_for_seconds`, `_Meter`): a budget is cells, or a
-  clock's units when a `Cost` prices each kind of counted work (IKA-293, IKA-342). A game on
-  counted cells is the same game on any machine.
+* **the budget** (`SearchBudget`: `WallBudget`, `CountedBudget`, `SimBudget`,
+  `EndlessBudget`; `Cost`, `COSTS`, `cells_for_seconds`, `_Meter`): a read is given one typed
+  budget, which says which clock it reads. Counted cells, or a clock's units when a `Cost`
+  prices each kind of counted work (IKA-293, IKA-342): a game on counted cells is the same
+  game on any machine.
 * **the report** (`Deepened`): what a deepened move did, written into its decision's record.
 * **the progress** (`Step`, `Root`, `announce_depth1`): what a page reads while the answer
   forms (IKA-332).
@@ -22,6 +24,7 @@ What stays here is what the callers and the port's road share:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -104,9 +107,7 @@ class Cost:
     q: float = 0.0
     #: Each level below the root of a refined cell's node (IKA-342): a step re-solves every
     #: node on the path back to the root and walks a deeper tree, so a deep refinement
-    #: costs more than a shallow one. `_Meter` adds it and `root`; `ms` does not read them
-    #: (the clocks that stand in for a `Cost` -- `humanplay.WallCost`, `analysis.StopCost`
-    #: -- have neither).
+    #: costs more than a shallow one. `_Meter` adds it and `root`; `ms` does not read them.
     level: float = 0.0
     #: Each cell of the root's game, a step (IKA-342): the root's LP is solved again after
     #: every step, and a wide Bayesian root (menus x completions) is most of a step. Since
@@ -193,15 +194,144 @@ def cells_for_seconds(seconds: float, cores: int = 1, *, form: str = "local") ->
     return max(0, int(seconds * 1000.0 / cost.cell))
 
 
-class _Meter:
-    """What a deepening has spent, by kind, and the budget's reading of it.
+#: An endless read's budget (`EndlessBudget` without a cap): more units than any read reaches,
+#: and it fits the page's u32. The reading is this once the read is told to stop.
+ENDLESS = (1 << 31) - 1
 
-    Without a `Cost` the budget counts cells as IKA-33 did (a refined cell's own turn is
+#: A budget's gate (IKA-344's ponder, `humanplay.PonderGate`): called at every reading of the
+#: budget with the units read and the counted work so far (`_Meter.work`), it returns the units
+#: the read sees (below the budget: read on).
+Gate = Callable[[float, int], float]
+
+
+def _amount(name: str, value: float) -> float:
+    """``value`` as a finite, non-negative float, or a ValueError / TypeError naming ``name``."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{name} is a number, not {type(value).__name__}")
+    out = float(value)
+    if not math.isfinite(out) or out < 0:
+        raise ValueError(f"{name} is finite and >= 0, not {value!r}")
+    return out
+
+
+def _predicate(name: str, value: object, *, required: bool = False) -> None:
+    if value is None and not required:
+        return
+    if not callable(value):
+        raise TypeError(f"{name} is a callable, not {type(value).__name__}")
+
+
+@dataclass(frozen=True, slots=True)
+class WallBudget:
+    """Wall-clock search budget in milliseconds since ``start`` (`time.perf_counter` seconds;
+    None: the read's own start). ``stop`` reads the budget as spent once it returns true (the
+    memory brake); ``gate`` filters each reading (`Gate`, the ponder)."""
+
+    ms: float
+    stop: Callable[[], bool] | None = None
+    start: float | None = None
+    gate: Gate | None = None
+
+    def __post_init__(self) -> None:
+        _amount("WallBudget.ms", self.ms)
+        _predicate("WallBudget.stop", self.stop)
+        _predicate("WallBudget.gate", self.gate)
+        if self.start is not None and not math.isfinite(float(self.start)):
+            raise ValueError(f"WallBudget.start is finite, not {self.start!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class CountedBudget:
+    """Deterministic counted-work search budget in cell-equivalent units: ``cells`` counted
+    cells (``prices`` None: the port counts them, IKA-33), or units of one cell at ``prices``
+    (`Cost`; an M-SM read of the vp prior reads `Cost.sm`). ``stop`` and ``gate`` as
+    `WallBudget`'s; a gate reads priced units only."""
+
+    cells: float
+    prices: Cost | None = None
+    stop: Callable[[], bool] | None = None
+    gate: Gate | None = None
+
+    def __post_init__(self) -> None:
+        _amount("CountedBudget.cells", self.cells)
+        if self.prices is not None and not isinstance(self.prices, Cost):
+            raise TypeError(
+                f"CountedBudget.prices is a deepen.Cost or None, not {type(self.prices).__name__} "
+                "(M-SM's SmPrices ride on Cost.sm)")
+        _predicate("CountedBudget.stop", self.stop)
+        _predicate("CountedBudget.gate", self.gate)
+        if self.gate is not None and self.prices is None:
+            raise ValueError("a gate reads priced units: give CountedBudget.prices")
+
+
+@dataclass(frozen=True, slots=True)
+class SimBudget:
+    """Fixed M-SM simulation count budget (the port's ``sims``)."""
+
+    sims: int
+
+    def __post_init__(self) -> None:
+        if isinstance(self.sims, bool) or not isinstance(self.sims, int) or self.sims < 0:
+            raise ValueError(f"SimBudget.sims is an int >= 0, not {self.sims!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class EndlessBudget:
+    """Run until an external ``stop`` predicate fires (the analysis mode), or ``cap_ms``
+    milliseconds since ``start`` if set. Slices are wall time, or one step each when
+    ``stepped`` (a read stopped after a count of steps: the same answer on any machine)."""
+
+    stop: Callable[[], bool]
+    cap_ms: float | None = None
+    start: float | None = None
+    stepped: bool = False
+
+    def __post_init__(self) -> None:
+        _predicate("EndlessBudget.stop", self.stop, required=True)
+        if self.cap_ms is not None:
+            _amount("EndlessBudget.cap_ms", self.cap_ms)
+        if self.start is not None and not math.isfinite(float(self.start)):
+            raise ValueError(f"EndlessBudget.start is finite, not {self.start!r}")
+
+
+#: A read's budget: which clock it reads and how much of it.
+SearchBudget = WallBudget | CountedBudget | SimBudget | EndlessBudget
+
+
+def is_wall_budget(b: SearchBudget) -> bool:
+    """Whether the budget reads the wall clock (not a count: two runs may differ)."""
+    return isinstance(b, WallBudget | EndlessBudget)
+
+
+def budget_seconds(b: SearchBudget) -> float | None:
+    """The wall seconds a budget allows, or None (counted, simulations, or endless uncapped)."""
+    if isinstance(b, WallBudget):
+        return b.ms / 1000.0
+    if isinstance(b, EndlessBudget) and b.cap_ms is not None:
+        return b.cap_ms / 1000.0
+    return None
+
+
+def from_legacy(cost: Cost | None, cells: float) -> CountedBudget:
+    """Legacy compatibility shim: the old ``(cost, cells)`` pair of `engine_deepen.deepen_move`
+    and `humanplay.solve_move` as a typed budget. Only a counted budget can be spelled so; a
+    wall clock, a stop or a gate is a `SearchBudget` built by the caller."""
+    if cost is not None and not isinstance(cost, Cost):
+        raise TypeError(
+            f"a legacy cost is a deepen.Cost or None, not {type(cost).__name__}: "
+            "pass search_budget=WallBudget(...) / EndlessBudget(...) instead")
+    return CountedBudget(cells=cells, prices=cost)
+
+
+class _Meter:
+    """What a deepening has spent, by kind, and its reading in units of one cell.
+
+    Without a `Cost` the reading counts cells as IKA-33 did (a refined cell's own turn is
     one); with one, each fill and refinement is charged its price in cells as well.
-    `engine_deepen` reads the port's counts into one before every step.
+    `engine_deepen` reads the port's counts into one before every step of a `CountedBudget`.
     """
 
-    def __init__(self, cost: Any) -> None:  # noqa: ANN401 - a Cost or a clock in its place
+    def __init__(self, cost: Cost | None) -> None:
         self.cost = cost
         self.fills = 0
         self.refines = 0
@@ -234,22 +364,16 @@ class _Meter:
             ms = self.sm_ms
         else:
             ms = self.cost.ms(self.fills, self.refines, self.cells, self.probed, self.qs)
-            per_level = getattr(self.cost, "level", 0.0)
-            if per_level and self.levels:
-                ms += per_level * self.levels
-            per_root = getattr(self.cost, "root", 0.0)
-            if per_root and self.roots:
-                ms += per_root * self.roots
-        units = ms / self.cost.cell
-        # A cost may hold the reading back (IKA-344's ponder: `humanplay.PonderCost` keeps
-        # a move deepening past its budget until the person has chosen). ``work`` grows at
-        # every step, so a stop point written as it replays the same stop.
-        gate = getattr(self.cost, "gate", None)
-        return units if gate is None else gate(units, self.work)
+            if self.cost.level and self.levels:
+                ms += self.cost.level * self.levels
+            if self.cost.root and self.roots:
+                ms += self.cost.root * self.roots
+        return ms / self.cost.cell
 
     @property
     def work(self) -> int:
-        """Counted work so far: fills, refinements and cells. Every step adds to it."""
+        """Counted work so far: fills, refinements and cells. Every step adds to it, so a
+        budget's `Gate` keyed on it (a ponder's stop point) replays the same stop."""
         return self.fills + self.refines + self.cells
 
 
@@ -474,16 +598,26 @@ __all__ = [
     "ALL_ACTIONS",
     "COSTS",
     "DEFAULT_DEEPEN",
+    "ENDLESS",
     "LINE_STOPS",
     "MAX_LEVELS",
     "SM_LOCAL_1",
     "Cost",
+    "CountedBudget",
     "Deepened",
+    "EndlessBudget",
+    "Gate",
     "Grow",
     "Progress",
     "Root",
+    "SearchBudget",
+    "SimBudget",
     "SmPrices",
     "Step",
+    "WallBudget",
     "announce_depth1",
+    "budget_seconds",
     "cells_for_seconds",
+    "from_legacy",
+    "is_wall_budget",
 ]

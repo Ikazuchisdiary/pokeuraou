@@ -42,8 +42,8 @@ width first, depth with what is left:
 **The deadline.** Two clocks, ``wall`` (the default) and ``count``:
 
 - ``wall`` stops the deepening at the budget by the wall clock: the budget is handed to
-  the deepening as milliseconds and `WallCost` reads the elapsed time where a `deepen.Cost`
-  would read the counted work. The deepening is anytime -- the root is re-solved after
+  the deepening as a `deepen.WallBudget` of milliseconds, read on the elapsed time where a
+  `deepen.CountedBudget` would read the counted work. The deepening is anytime -- the root is re-solved after
   every step -- so the answer at the deadline is the last one solved, and the overrun is
   the last step. If the menus and the depth-1 node already used the budget, no step is
   taken. A game on this clock depends on the machine's speed and is not replayed by seed.
@@ -95,7 +95,7 @@ from . import engine, luck
 from .action_filter import drop_dead_actions
 from .actions import PassAction, SideAction, side_actions, switch_actions_after_faint, target_names
 from .chance import ChanceConfig
-from .deepen import ALL_ACTIONS, COSTS, cells_for_seconds
+from .deepen import ALL_ACTIONS, COSTS, CountedBudget, SearchBudget, WallBudget, cells_for_seconds
 from .equilibrium import EquilibriumError
 from .hidden import (
     DEFAULT_BENCH_DROP,
@@ -247,72 +247,30 @@ def plan_move(
     return MovePlan(budget_ms, width, cells_at(width), predicted, deepen_ms)
 
 
-class WallCost:
-    """A `deepen.Cost` that reads the wall clock instead of the counted work.
+class Halt:
+    """The memory watch's brake on a move (IKA-343) as a budget's ``stop`` predicate
+    (`deepen.WallBudget` / `CountedBudget`): true once ``event`` is set, and remembers that
+    it was (`stopped`, the clock file says so). Unset, it changes no reading, so a game it
+    never stops is the same game. A `MemoryBrake` measures this move's growth from here
+    (IKA-355)."""
 
-    `deepen._Meter.spent` is ``cost.ms(fills, refines, cells, probed, qs) / cost.cell``;
-    with ``cell`` 1 it is the milliseconds since ``start``, so a deepening given the budget
-    in milliseconds stops at the deadline, one step late at most. The counts are ignored:
-    the clock already holds whatever they cost (IKA-322 added ``probed`` and ``qs``).
-    """
-
-    cell = 1.0
-
-    def __init__(self, start: float) -> None:
-        self.start = start
-
-    def ms(  # noqa: ARG002
-        self, fills: int, refines: int, cells: int, probed: int = 0, qs: int = 0
-    ) -> float:
-        return (time.perf_counter() - self.start) * 1000.0
-
-
-class HaltingCost:
-    """A reading of the deepening's budget (`WallCost` or a `deepen.Cost`) that reads as
-    spent once ``stop`` is set: the memory watch's brake on a move (IKA-343). Until then it
-    is ``inner`` to the bit, so a game it never stops is the same game."""
-
-    def __init__(self, inner: Any, stop: Any, cells: int) -> None:  # noqa: ANN401
-        self.inner = inner
-        self.stop = stop
-        # A `MemoryBrake` measures this move's growth from here (IKA-355).
-        begin = getattr(stop, "begin", None)
-        if begin is not None:
-            begin()
-        self.cell = inner.cell
-        #: What the loop reads once stopped: past its budget of ``cells``.
-        self.full = float(cells + 1) * inner.cell
-        #: Whether the brake was read as set (the clock file says so).
+    def __init__(self, event: threading.Event) -> None:
+        self.event = event
+        #: Whether the brake was read as set.
         self.stopped = False
+        if isinstance(event, MemoryBrake):
+            event.begin()
 
-    def ms(
-        self, fills: int, refines: int, cells: int, probed: int = 0, qs: int = 0
-    ) -> float:
-        if self.stop.is_set():
+    def __call__(self) -> bool:
+        if self.event.is_set():
             self.stopped = True
-            return self.full
-        return self.inner.ms(fills, refines, cells, probed, qs)
-
-    def gate(self, units: float, work: int) -> float:
-        """The inner reading's gate (`PonderCost`), unless the brake stopped the move."""
-        if self.stopped:
-            return units
-        inner = getattr(self.inner, "gate", None)
-        return units if inner is None else inner(units, work)
-
-    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
-        """Every other price is ``inner``'s: `deepen._Meter` reads a `deepen.Cost`'s
-        ``level`` and ``root`` (IKA-342) beside `ms`, and a wrapped count clock must charge
-        them as the bare one does (a `WallCost` has neither, and reads as before)."""
-        inner = self.__dict__.get("inner")
-        if inner is None or name.startswith("__"):
-            raise AttributeError(name)
-        return getattr(inner, name)
+            return True
+        return False
 
 
 class MemoryBrake(threading.Event):
     """The memory watch's brake on a person's game (IKA-355): an `Event` the watch sets
-    and clears, which also hears when a move starts deepening (`HaltingCost`), so the watch
+    and clears, which also hears when a move starts deepening (`Halt`), so the watch
     can tell this move's growth from other work's (``on_begin``), and keeps the watch's
     words for the stop (``why``, the page's)."""
 
@@ -326,8 +284,8 @@ class MemoryBrake(threading.Event):
             self.on_begin()
 
 
-class PonderCost:
-    """A reading of the deepening's budget that keeps a move deepening past its own budget
+class PonderGate:
+    """A budget's gate (`deepen.Gate`) that keeps a move deepening past its own budget
     until the other side has chosen (IKA-344, ponder).
 
     Both sides choose at the same time, so the person is asked when the agent starts its
@@ -349,19 +307,14 @@ class PonderCost:
 
     def __init__(
         self,
-        inner: Any,  # noqa: ANN401 - deepen.Cost or WallCost
-        cells: int,
+        cells: float,
         cap: float,
         ready: Callable[[float, int], bool] | None = None,
         *,
         replay: bool = False,
         stop_at: int | None = None,
     ) -> None:
-        import threading
-
-        self.inner = inner
-        self.cell = inner.cell
-        #: The move's own budget, the deepening loop's: in units of one cell.
+        #: The move's own budget, in the budget's units.
         self.cells = cells
         #: Past this many units the move stops, chosen or not.
         self.cap = max(float(cap), float(cells))
@@ -377,11 +330,6 @@ class PonderCost:
         self.floor = threading.Event()
         self._hold = math.nextafter(float(cells), -math.inf)
 
-    def ms(
-        self, fills: int, refines: int, cells: int, probed: int = 0, qs: int = 0
-    ) -> float:
-        return self.inner.ms(fills, refines, cells, probed, qs)
-
     def _is_ready(self, units: float, work: int) -> bool:
         if self.replay:
             if self.stop_at is None or work < self.stop_at:
@@ -396,10 +344,7 @@ class PonderCost:
             return True
         return False
 
-    def gate(self, units: float, work: int) -> float:
-        inner = getattr(self.inner, "gate", None)
-        if inner is not None:
-            units = inner(units, work)
+    def __call__(self, units: float, work: int) -> float:
         if units >= self.cells:
             self.floor.set()
         if self._is_ready(units, work):
@@ -412,48 +357,18 @@ class PonderCost:
             return self._hold
         return units
 
-    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
-        # Every other price is ``inner``'s (as `HaltingCost`).
-        inner = self.__dict__.get("inner")
-        if inner is None or name.startswith("__"):
-            raise AttributeError(name)
-        return getattr(inner, name)
-
 
 class Tally:
-    """A reading of the budget passed through unchanged, keeping the last reading
-    (`last`, in units of one cell): what a move spent when it stopped."""
+    """A budget's gate that keeps the last reading (`last`, in the budget's units: what a
+    move spent when it stopped) and passes it to ``then`` (a `PonderGate`), or through."""
 
-    def __init__(self, inner: Any) -> None:  # noqa: ANN401
-        self.inner = inner
-        self.cell = inner.cell
+    def __init__(self, then: PonderGate | None = None) -> None:
+        self.then = then
         self.last = 0.0
 
-    def ms(
-        self, fills: int, refines: int, cells: int, probed: int = 0, qs: int = 0
-    ) -> float:
-        return self.inner.ms(fills, refines, cells, probed, qs)
-
-    def gate(self, units: float, work: int) -> float:
+    def __call__(self, units: float, work: int) -> float:
         self.last = units
-        inner = getattr(self.inner, "gate", None)
-        return units if inner is None else inner(units, work)
-
-    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
-        # Every other price is ``inner``'s (as `HaltingCost`).
-        inner = self.__dict__.get("inner")
-        if inner is None or name.startswith("__"):
-            raise AttributeError(name)
-        return getattr(inner, name)
-
-
-def _find(cost: Any, kind: type) -> Any:  # noqa: ANN401
-    """The first reading of type ``kind`` in a chain of wrapped readings, or None."""
-    while cost is not None:
-        if isinstance(cost, kind):
-            return cost
-        cost = getattr(cost, "__dict__", {}).get("inner")
-    return None
+        return units if self.then is None else self.then(units, work)
 
 
 CLOCKS = ("wall", "count")
@@ -1240,7 +1155,7 @@ class Agent:
     #: action), or None: no oracle.
     oracle: int | None = None
     #: A `threading.Event` the memory watch sets near a limit (IKA-343): while it is set, a
-    #: move stops deepening at its next step (`HaltingCost`) and plays the answer it has.
+    #: move stops deepening at its next step (`Halt`) and plays the answer it has.
     #: None: no brake. Unset, it changes no move. A `MemoryBrake` also hears each move's
     #: start of deepening, so the watch measures that move's growth (IKA-355).
     halt: Any = None  # noqa: ANN401
@@ -1251,7 +1166,7 @@ class Agent:
     #: every game has played.
     selection_reading: str | None = None
     selection_seconds: float | None = None
-    #: Read on while the person chooses (IKA-344, `PonderCost`): the person is asked when
+    #: Read on while the person chooses (IKA-344, `PonderGate`): the person is asked when
     #: the move starts, and the move deepens until they have chosen -- its budget first,
     #: `ponder_seconds` at most. False: the agent chooses first, then the person is asked.
     ponder: bool = False
@@ -1466,7 +1381,8 @@ def solve_move(
     budget: ChanceConfig,
     exact: bool,
     cells: int = 0,
-    cost: Any = None,  # noqa: ANN401 - deepen.Cost, WallCost or another reading of the budget
+    cost: Any = None,  # noqa: ANN401 - legacy: a deepen.Cost read with ``cells``
+    search_budget: SearchBudget | None = None,
     levels: int | None = None,
     outside: tuple[list[SideAction], list[SideAction]] | None = None,
     progress: Callable[[Any], None] | None = None,
@@ -1487,8 +1403,9 @@ def solve_move(
     """Side ``me``'s answer on the menus ``ours`` (side 0's) x ``theirs`` (side 1's): the
     open game when ``exact`` (one exact completion a side, `open_spreads`), else the
     Bayesian game over the other side's completions in ``spreads``. At depth 1 the port's
-    `beliefNode` (`belief_solve`, only ``me`` solved). ``cells`` > 0 deepens best first in
-    the port (`engine_deepen`, IKA-464), the budget read by ``cost``; ``outside`` adds the
+    `beliefNode` (`belief_solve`, only ``me`` solved). ``search_budget`` (`deepen.SearchBudget`;
+    legacy: ``cells`` > 0 read by ``cost``, `deepen.from_legacy`) deepens best first in the
+    port (`engine_deepen`, IKA-464); ``outside`` adds the
     root's swap oracle; ``levels`` and ``discount`` are the depth guard and the depth
     discount (IKA-342); ``grow`` widens the root mid-read (`deepen.Grow`, IKA-354);
     ``batch`` is the cells a step refines (None: `engine_deepen.BATCH`, IKA-467);
@@ -1505,15 +1422,21 @@ def solve_move(
         # (fills, leaf and LP in one request), as the hidden one.
         spreads = open_spreads(pos)
     assert spreads is not None
-    if other_by_world is not None and not cells:
+    if search_budget is None and cells:
+        from .deepen import from_legacy
+
+        search_budget = from_legacy(cost, cells)
+    elif search_budget is not None and (cells or cost is not None):
+        raise ValueError("give search_budget or the legacy cells/cost, not both")
+    if other_by_world is not None and search_budget is None:
         raise ValueError("per-world menus (a CTS root) are read by M-SM: give cells (a budget)")
-    if cells:
+    if search_budget is not None:
         from . import engine_deepen
 
         items = list(spreads[you])
         got = engine_deepen.deepen_move(
-            reg, pos, me, list(ours), list(theirs), items, leaf, budget=budget, cells=cells,
-            cost=cost, levels=levels, discount=discount, outside=outside, progress=progress,
+            reg, pos, me, list(ours), list(theirs), items, leaf, budget=budget,
+            search_budget=search_budget, levels=levels, discount=discount, outside=outside, progress=progress,
             hidden=not exact, grow=grow, batch=batch, replace=replace, knockouts=knockouts,
             iterative=iterative, decided=decided, child_oracle=child_oracle,
             child_cache=child_cache, search=search, sm=sm, other_by_world=other_by_world,
@@ -1751,7 +1674,7 @@ class HumanGame:
         #: How the two sides are named on the screen, by side index.
         self.side_names = tuple("AI" if s == agent_side else "あなた" for s in (0, 1))
         #: A pondering agent's recorded stop points, one per move decision, to replay a
-        #: game (`PonderCost`'s ``stop_at``; the person's `ponder` when read from a
+        #: game (`PonderGate`'s ``stop_at``; the person's `ponder` when read from a
         #: record), or None: a live game, stopped when the person chooses.
         stops = getattr(person, "ponder", None) if agent.ponder else None
         self.ponder_stops: list[int | None] | None = None if stops is None else list(stops)
@@ -1885,7 +1808,7 @@ class HumanGame:
             legal = side_actions(reg, pos, self.you)
             if self.agent.ponder:
                 # Both choose at the same time: the person is asked as the move starts and
-                # the agent reads on until they have chosen (`PonderCost`).
+                # the agent reads on until they have chosen (`PonderGate`).
                 asker = _Asker(self, "move", legal, pos, seen)
                 replay = self.ponder_stops is not None
                 stop_at = self.ponder_stops.pop(0) if replay and self.ponder_stops else None
@@ -1982,7 +1905,7 @@ class HumanGame:
         stop_at: int | None = None,
     ) -> tuple[SideAction, Decision, dict[str, Any]] | None:
         """The agent's move. With ``agent.ponder``, ``ready`` (or ``replay`` and ``stop_at``)
-        is `PonderCost`'s: the move deepens past its budget until it says the other side
+        is `PonderGate`'s: the move deepens past its budget until it says the other side
         has chosen; ``asker`` is started once the move has its menus (the person is asked
         while it reads). A board passes ``ready`` without an asker (IKA-333)."""
         reg, agent, me, you = self.reg, self.agent, self.me, self.you
@@ -2026,13 +1949,14 @@ class HumanGame:
                 interval_ms=self.interval_ms,
             )
         cells = 0
-        cost: Any = None
+        search_budget: SearchBudget | None = None
+        pondering: PonderGate | None = None
+        tally: Tally | None = None
+        halt: Halt | None = None
         if plan.deepen_ms > 0:
             if agent.clock == "wall":
-                cost = WallCost(started)
                 cells = int(round(plan.budget_ms))
             else:
-                cost = COSTS[agent.form, agent.cores]
                 cells = cells_for_seconds(plan.deepen_ms / 1000.0, agent.cores, form=agent.form)
             if agent.ponder and (ready is not None or replay):
                 if agent.clock == "wall":
@@ -2042,17 +1966,22 @@ class HumanGame:
                         max(0.0, agent.ponder_seconds - plan.predicted_ms / 1000.0),
                         agent.cores, form=agent.form,
                     )
-                cost = PonderCost(cost, cells, cap, ready, replay=replay, stop_at=stop_at)
-            cost = Tally(cost)
+                pondering = PonderGate(cells, cap, ready, replay=replay, stop_at=stop_at)
+            tally = Tally(pondering)
             if agent.halt is not None:
-                cost = HaltingCost(cost, agent.halt, cells)
-        pondering = _find(cost, PonderCost)
+                halt = Halt(agent.halt)
+            if agent.clock == "wall":
+                # The move's whole budget from its start (the menus' time included).
+                search_budget = WallBudget(ms=float(cells), start=started, stop=halt, gate=tally)
+            else:
+                search_budget = CountedBudget(cells=cells, prices=COSTS[agent.form, agent.cores],
+                                              stop=halt, gate=tally)
         if asker is not None:
             asker.start()
         try:
             solved = solve_move(
                 reg, pos, me, ours, theirs, spreads, agent.leaf, budget=budget, exact=exact,
-                cells=cells, cost=cost, levels=agent.max_levels,
+                search_budget=search_budget, levels=agent.max_levels,
                 outside=outside, progress=progress, batch=agent.batch, discount=agent.discount,
                 replace=agent.replace, knockouts=agent.knockouts, iterative=agent.iterative,
                 decided=agent.decided, child_oracle=agent.child_oracle,
@@ -2077,7 +2006,7 @@ class HumanGame:
         #: reads it (`timematch.TimedGame`); nothing here does.
         self.last_read = (me, mine, theirs if me == 0 else ours, strategy, model, None, exact)
         took = time.perf_counter() - started
-        braked = isinstance(cost, HaltingCost) and cost.stopped
+        braked = halt is not None and halt.stopped
         if self.listener is not None:
             self.emit("answer", {
                 # IKA-355: the page says the memory stopped this move's reading, and why.
@@ -2092,7 +2021,6 @@ class HumanGame:
         self.record.unmodelled.extend(unmodelled)
         self.record.search_seconds[me] += took
         report = None if deepened is None else deepened.to_json()
-        tally = _find(cost, Tally)
         extra = {
             "plan": {
                 **plan.to_json(),
@@ -2100,7 +2028,7 @@ class HumanGame:
                 "deepenBudget": cells,
                 "exact": exact,
                 "classes": classes,
-                # The stop point replays the move (`PonderCost`): a count, not seconds.
+                # The stop point replays the move (`PonderGate`): a count, not seconds.
                 # One per move of a pondering agent, deepened or not, so a replay pairs
                 # them with its moves in order (`ScriptPerson.from_record`).
                 **(
@@ -2132,7 +2060,7 @@ class HumanGame:
             "value0": round(float(value), 5),
             # The budget's reading when the move stopped, in its units (the wall clock's
             # milliseconds since the move started, or the count clock's cells): what a
-            # board hands the other side's `PonderCost` (IKA-333).
+            # board hands the other side's `PonderGate` (IKA-333).
             **({"spentUnits": round(tally.last, 3)} if tally is not None else {}),
             **({"deepened": report} if report is not None else {}),
             **({"sm": counts} if (counts := sm_counts(solved)) is not None else {}),
@@ -2697,17 +2625,16 @@ __all__ = [
     "WIDTHS",
     "WIDTH_SHARE",
     "Agent",
-    "HaltingCost",
+    "Halt",
     "HumanGame",
     "MovePlan",
     "NodeTime",
     "Person",
     "PolicyPerson",
-    "PonderCost",
+    "PonderGate",
     "ScriptPerson",
     "TerminalPerson",
     "Tally",
-    "WallCost",
     "agent_pick",
     "board_view",
     "default_threads",

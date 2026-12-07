@@ -5,12 +5,9 @@ test_deepen_qprobe)."""
 
 from __future__ import annotations
 
-import threading
-
 import pytest
 
 from pokeuraou import deepen as deepen_mod
-from pokeuraou import humanplay
 
 
 def test_seconds_turn_into_a_budget_at_measured_prices() -> None:
@@ -25,20 +22,13 @@ def test_seconds_turn_into_a_budget_at_measured_prices() -> None:
     assert local.ms(2, 3, 100) == pytest.approx(2 * local.fill + 3 * local.refine + 100 * local.cell)
 
 
-def test_a_wrapped_count_clock_keeps_the_level_and_root_prices() -> None:
+def test_the_local_count_clock_charges_the_level_and_root_prices() -> None:
     local = deepen_mod.COSTS["local", 1]
-    bare = deepen_mod._Meter(local)  # noqa: SLF001
-    wrapped = deepen_mod._Meter(humanplay.HaltingCost(local, threading.Event(), 10**6))  # noqa: SLF001
-    for meter in (bare, wrapped):
-        meter.refined(12, 2, 5, 3000)
-        meter.refined(3, 1, 11, 3000)
-    # The memory brake's wrapper charges what the bare clock charges (IKA-344 found the
-    # prices read as 0 through it), and the prices are really there.
-    assert wrapped.spent == bare.spent
-    assert bare.spent > local.ms(3, 2, 15) / local.cell
-    # A wall clock has neither price, wrapped or not.
-    wall = deepen_mod._Meter(humanplay.HaltingCost(humanplay.WallCost(0.0), threading.Event(), 5))  # noqa: SLF001
-    assert getattr(wall.cost, "level", 0.0) == 0.0 and getattr(wall.cost, "root", 0.0) == 0.0
+    meter = deepen_mod._Meter(local)  # noqa: SLF001
+    meter.refined(12, 2, 5, 3000)
+    meter.refined(3, 1, 11, 3000)
+    # IKA-344 found these prices read as 0 through the brake's old wrapper; they are there.
+    assert meter.spent > local.ms(3, 2, 15) / local.cell
 
 
 def test_the_meter_prices_a_refined_cell_by_its_level() -> None:
@@ -57,17 +47,10 @@ def test_the_meter_prices_a_refined_cell_by_its_level() -> None:
     # The deepening charges both: a root's cells at each refinement, the cell's level.
     local = deepen_mod.COSTS["local", 1]
     assert local.level > 0 and local.root > 0
-
-    # A clock that stands in for a Cost (no `level`) reads as before.
-    class Clock:
-        cell = 1.0
-
-        def ms(self, fills, refines, cells, probed=0, qs=0):  # noqa: ANN001, ANN202, ARG002
-            return 42.0
-
-    c = deepen_mod._Meter(Clock())  # noqa: SLF001
-    c.refined(3, 1, 9)
-    assert c.spent == 42.0
+    # Without prices the reading is the counted cells (IKA-33): a refined cell's turn is one.
+    bare = deepen_mod._Meter(None)  # noqa: SLF001
+    bare.refined(3, 1, 9)
+    assert bare.spent == 4
 
 
 def test_a_cost_prices_the_probe_apart() -> None:

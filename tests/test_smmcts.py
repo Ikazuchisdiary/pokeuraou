@@ -258,17 +258,20 @@ def test_the_vp_temperature_reaches_the_port_and_moves_the_tree(pool, vp_served)
 
 
 def test_an_sm_read_on_the_wall_clock_stops_on_time(pool, served) -> None:  # noqa: ANN001, F811
-    """On the wall clock (`humanplay.WallCost`) an M-SM read runs slices of wall time and stops
+    """On the wall clock (`deepen.WallBudget`) an M-SM read runs slices of wall time and stops
     near its budget."""
     import time
+
+    from pokeuraou.deepen import WallBudget
 
     pos = _positions(pool, 1, seed=31)[0]
     ours = narrow(pool.reg, pos, 0, limit=6).actions
     theirs = narrow(pool.reg, pos, 1, limit=6).actions
     started = time.perf_counter()
     got = humanplay.solve_move(pool.reg, pos, 0, list(ours), list(theirs), None, served,
-                               budget=ChanceConfig.matrix(), exact=True, cells=600,
-                               cost=humanplay.WallCost(time.perf_counter()), search="sm")
+                               budget=ChanceConfig.matrix(), exact=True,
+                               search_budget=WallBudget(ms=600.0, start=time.perf_counter()),
+                               search="sm")
     took = time.perf_counter() - started
     assert got.deepened.steps > 0 and np.isfinite(got.value)
     assert took < 5.0, took

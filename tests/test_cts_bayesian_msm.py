@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from pokeuraou import engine, engine_deepen, humanplay, selection
+from pokeuraou import deepen, engine, engine_deepen, humanplay, selection
 from pokeuraou.actions import MoveAction, PassAction, SideAction
 from pokeuraou.priors import SampledSet
 from pokeuraou.rankedentry import FieldPrior, RankedError, selection_summary
@@ -506,18 +506,18 @@ def test_a_wall_read_caps_its_tree_by_its_budget(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(engine_deepen, "_q_server", lambda reg, vp=False: {})
     items = [SimpleNamespace(weight=0.5, exact=True, slots=()) for _ in range(2)]
 
-    def start(cost: Any, cells: float, sm: dict[str, Any] | None = None) -> dict[str, Any]:  # noqa: ANN401
-        engine_deepen.deepen_move(None, None, 0, OURS, SCARF, items, None, budget=None, cells=cells,
-                                  cost=cost, search="sm", sm=sm)
+    def start(sb: Any, sm: dict[str, Any] | None = None) -> dict[str, Any]:  # noqa: ANN401
+        engine_deepen.deepen_move(None, None, 0, OURS, SCARF, items, None, budget=None,
+                                  search_budget=sb, search="sm", sm=sm)
         return next(r for r in sent if r["kind"] == "smStart")
 
-    wall = humanplay.WallCost(0.0)
-    assert start(wall, 30_000.0)["sm"]["maxNodes"] == engine_deepen.sm_max_nodes(30.0)
+    wall = deepen.WallBudget(ms=30_000.0, start=0.0)
+    assert start(wall)["sm"]["maxNodes"] == engine_deepen.sm_max_nodes(30.0)
     sent.clear()
-    assert start(wall, 30_000.0, {"maxNodes": 1234})["sm"]["maxNodes"] == 1234
+    assert start(wall, {"maxNodes": 1234})["sm"]["maxNodes"] == 1234
     sent.clear()
     # The control: counted work leaves the port's cap alone.
-    assert "maxNodes" not in start(None, 30_000.0)["sm"]
+    assert "maxNodes" not in start(deepen.CountedBudget(cells=30_000.0))["sm"]
 
 
 def test_the_k_sheet_selection_sends_stage_twos_adaptive_settings(

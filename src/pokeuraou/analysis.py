@@ -11,9 +11,9 @@ recommends for a long read: width first, the rest to deepening with the oracle. 
 deepening is anytime, so the answer after every step is an answer, and the screen of
 IKA-332 shows it as it forms.
 
-**No budget.** The deepening is handed `ENDLESS` cells and a `StopCost` that reads the wall
-clock until a `threading.Event` is set, and the budget's full value after it: the read
-stops at the end of its slice of wall time (`engine_deepen.SLICE_MS`, a quarter second). The
+**No budget.** The deepening is handed a `deepen.EndlessBudget` that reads the wall clock
+until a `threading.Event` is set: the read stops at the end of its slice of wall time
+(`engine_deepen.SLICE_MS`, a quarter second). The
 event is set by the page's Stop button, by ``max_seconds``, by ``max_steps`` (a slice is
 then one step, and the read stops after that many steps -- the same position, settings and
 step count give the same answer, bit for bit, whatever the machine and its load or the
@@ -63,7 +63,7 @@ import numpy as np
 
 from .actions import SideAction
 from .chance import ChanceConfig
-from .deepen import ALL_ACTIONS, MAX_LEVELS, Step
+from .deepen import ALL_ACTIONS, ENDLESS, MAX_LEVELS, EndlessBudget, Step
 from .equilibrium import EquilibriumError
 from .hidden import DEFAULT_BENCH_DROP, completions, seen_slots
 from .humanplay import (
@@ -83,10 +83,6 @@ from .selection_cache import BenchPrior, set_from_json
 from .selfplay import GameRecord, _believed, _bench_weights, _menus, _set_json
 from .teams import Roster
 
-#: The deepening's budget in the analysis mode: more cells than any read reaches (and it
-#: fits the page's u32). `StopCost` reads it as spent once the read is told to stop.
-ENDLESS = (1 << 31) - 1
-
 #: IKA-307's allocation: width first -- the widest menu the human form uses, every legal
 #: action on most turns -- and the rest to deepening with the root's swap oracle over
 #: every legal action (``sall``).
@@ -103,33 +99,6 @@ STOPS = {
     "new": "別の局面に移りました",
     "error": "止まりました（エラー）",
 }
-
-
-class StopCost:
-    """A reading of the deepening's budget (`deepen.Cost`'s place) that does not run out
-    until ``stop`` is set: the milliseconds since ``start`` (``cell`` 1, as `WallCost`),
-    and `ENDLESS` -- the whole budget -- once it is; the counts are not read.
-
-    ``wall`` (a read no step count stops): the port's deepening reads it as the wall clock,
-    in slices of wall time (`engine_deepen.SLICE_MS`), so a stop set inside a slice (the page, a
-    timer, the memory watch) ends the read after that slice. Not ``wall`` (``max_steps``):
-    a slice is one step, and the read stops after the step it was told to, on any machine."""
-
-    cell = 1.0
-
-    def __init__(
-        self, stop: threading.Event, start: float | None = None, *, wall: bool = True
-    ) -> None:
-        self.stop = stop
-        self.start = time.perf_counter() if start is None else start
-        self.wall = wall
-
-    def ms(  # noqa: ARG002
-        self, fills: int, refines: int, cells: int, probed: int = 0, qs: int = 0
-    ) -> float:
-        if self.stop.is_set():
-            return float(ENDLESS)
-        return min((time.perf_counter() - self.start) * 1000.0, float(ENDLESS - 1))
 
 
 # ----------------------------------------------------------------------------- positions
@@ -1103,12 +1072,14 @@ class Analyzer:
                 limits or Limits(rss_gb=0, free_gb=0, gpu_gb=0), session.halt, tick=tick,
                 every=0.5 if max_seconds is None else min(0.5, max(0.01, max_seconds / 10)),
             ).start()
+        # No budget: the stop ends the read. With ``max_steps`` a slice is one step, so the
+        # count of steps stops it on any machine; else slices of wall time.
+        endless = EndlessBudget(stop=stop.is_set, start=started, stepped=max_steps is not None)
         try:
             if worlds is None:
                 solved = solve_move(
                     reg, pos, me, ours, theirs, spreads, self.leaf, budget=budget, exact=exact,
-                    cells=ENDLESS, cost=StopCost(stop, started, wall=max_steps is None),
-                    levels=settings.levels,
+                    search_budget=endless, levels=settings.levels,
                     outside=outside, progress=session, discount=settings.discount,
                     iterative=settings.iterative, grow=session.widen,
                     include_payoff=True, search=settings.search, sm=settings.sm,
@@ -1117,8 +1088,8 @@ class Analyzer:
                 from .cts_belief import solve_cts_move
 
                 solved = solve_cts_move(
-                    reg, pos, worlds, me, self.leaf, budget=budget, cells=ENDLESS,
-                    cost=StopCost(stop, started, wall=max_steps is None), sm=settings.sm,
+                    reg, pos, worlds, me, self.leaf, budget=budget, search_budget=endless,
+                    sm=settings.sm,
                     limits=(settings.width, settings.width), menus=lambda p: world_rank[id(p)],
                     progress=session, include_payoff=True, levels=settings.levels,
                 )
@@ -2069,7 +2040,6 @@ __all__ = [
     "Session",
     "Settings",
     "Source",
-    "StopCost",
     "Widen",
     "game_from_record",
     "gpu_used_gb",

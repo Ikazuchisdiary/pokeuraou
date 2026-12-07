@@ -4,9 +4,9 @@ The only deepening there is (IKA-464 stage A3 removed Python's). The port holds 
 `deepenStart` takes the `beliefNode` request of the root (`beliefnode.node_request`) with the
 deepening's settings, `deepenRun` steps it for a slice of wall time or of counted cells,
 `deepenEnd` lets it go. This module runs the slices, reads the move's budget between them
-with `deepen._Meter` (a `deepen.Cost`, `humanplay.WallCost`, `HaltingCost`, `PonderCost`,
-`analysis.StopCost`), reports each slice to a `progress` callback as a `deepen.Step`, and
-returns what `search.belief_solve` returns for a side that is not deepened.
+(a `deepen.SearchBudget`: `WallBudget`, `CountedBudget` read with `deepen._Meter`,
+`SimBudget`, `EndlessBudget`), reports each slice to a `progress` callback as a
+`deepen.Step`, and returns what `search.belief_solve` returns for a side that is not deepened.
 
 The children's menus are each side's `CHILD_WIDTH` best by the Q (the root's `q-nocover`
 without the cover), not `narrow`'s damage order: the port has no `narrow`. So the Q must be
@@ -26,7 +26,21 @@ import numpy as np
 from . import engine, engine_lp
 from .actions import MoveAction, PassAction, SideAction, SwitchAction
 from .chance import ChanceConfig
-from .deepen import Deepened, Root, Step, _lost_options, _Meter
+from .deepen import (
+    ENDLESS,
+    Cost,
+    CountedBudget,
+    Deepened,
+    EndlessBudget,
+    Root,
+    SearchBudget,
+    SimBudget,
+    Step,
+    WallBudget,
+    _lost_options,
+    _Meter,
+    from_legacy,
+)
 from .equilibrium import BayesianEquilibrium
 from .position import Position
 from .regulation import Regulation
@@ -355,36 +369,40 @@ def _q_server(reg: Regulation, *, vp: bool = False) -> dict[str, Any]:
     }
 
 
-def _is_wall(cost: Any) -> bool:  # noqa: ANN401
-    """Whether the budget's reading is the wall clock (`humanplay.WallCost`, perhaps inside a
-    `HaltingCost` or `PonderCost`, or a reading that says ``wall``: `analysis.StopCost` when
-    no step count stops the read): then a slice is wall time, else a few counted steps."""
-    from .humanplay import WallCost
-
-    seen = cost
-    for _ in range(8):
-        if seen is None:
-            return False
-        if isinstance(seen, WallCost) or getattr(seen, "wall", False) is True:
-            return True
-        seen = getattr(seen, "inner", None)
-    return False
+_BUDGETS = (WallBudget, CountedBudget, SimBudget, EndlessBudget)
 
 
-def _prices(cost: Any) -> Any:  # noqa: ANN401
-    """The `deepen.Cost` a reading of the budget wraps (`Tally`, `HaltingCost`, `PonderCost`
-    keep theirs as ``inner``), or None: read for its prices only, so no reading's own state
-    (a brake's, a tally's) is touched."""
-    from .deepen import Cost
+def resolve_budget(
+    search_budget: SearchBudget | None, cells: float | None, cost: Cost | None,
+) -> SearchBudget:
+    """The read's typed budget: ``search_budget``, or the legacy ``(cost, cells)`` pair
+    (`deepen.from_legacy`), never both."""
+    if search_budget is not None:
+        if cells is not None or cost is not None:
+            raise ValueError("give search_budget or the legacy cells/cost, not both")
+        if not isinstance(search_budget, _BUDGETS):
+            raise TypeError(f"search_budget is a deepen.SearchBudget, not {type(search_budget).__name__}")
+        return search_budget
+    if cells is None:
+        raise ValueError("a deepened read needs a budget: search_budget=... (or the legacy cells=)")
+    return from_legacy(cost, cells)
 
-    seen = cost
-    for _ in range(8):
-        if isinstance(seen, Cost):
-            return seen
-        if seen is None:
-            return None
-        seen = getattr(seen, "__dict__", {}).get("inner")
-    return None
+
+def budget_limit(sb: SearchBudget) -> float:
+    """The budget in its own units, where the read stops: milliseconds (wall, a capped endless
+    read), counted cells or units of one cell, simulations, or `deepen.ENDLESS`."""
+    if isinstance(sb, WallBudget):
+        return float(sb.ms)
+    if isinstance(sb, CountedBudget):
+        return float(sb.cells)
+    if isinstance(sb, SimBudget):
+        return float(sb.sims)
+    return float(ENDLESS) if sb.cap_ms is None else float(sb.cap_ms)
+
+
+def _wall_sliced(sb: SearchBudget) -> bool:
+    """Whether the read runs slices of wall time (else counted steps, cells or simulations)."""
+    return isinstance(sb, WallBudget) or (isinstance(sb, EndlessBudget) and not sb.stepped)
 
 
 @dataclass
@@ -445,8 +463,9 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     leaf: Any,  # noqa: ANN401 - an inference.RemoteValue
     *,
     budget: ChanceConfig,
-    cells: float,
-    cost: Any = None,  # noqa: ANN401 - deepen.Cost, WallCost or a wrapper
+    cells: float | None = None,
+    cost: Cost | None = None,
+    search_budget: SearchBudget | None = None,
     levels: int | None = None,
     discount: float | None = None,
     replace: bool | None = None,
@@ -465,8 +484,9 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     other_by_world: Sequence[Sequence[SideAction]] | None = None,
 ) -> Answer:
     """Side ``me``'s deepened answer on the menus ``ours`` (side 0's) x ``theirs`` over the
-    other side's completions ``items`` (one exact item for an open node), the budget
-    ``cells`` read by ``cost`` as `deepen._Meter` reads it (None: counted cells). ``grow``
+    other side's completions ``items`` (one exact item for an open node), within
+    ``search_budget`` (`deepen.SearchBudget`; the legacy ``cells`` read by ``cost`` is
+    `deepen.from_legacy`'s `CountedBudget`; a `SimBudget` is M-SM's only). ``grow``
     (`deepen.Grow`, IKA-354) is asked before each slice for actions to add to the root.
     ``batch`` is the cells a step refines (None: `BATCH`). ``child_oracle`` is H2's eager
     child oracle (None: `CHILD_ORACLE`, off by default; False: off); ``child_cache`` H5's child
@@ -486,10 +506,14 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     from .encode import rules_of
 
     you = 1 - me
+    begun = time.perf_counter()
+    sb = resolve_budget(search_budget, cells, cost)
     search = SEARCH if search is None else search
     if search not in SEARCHES:
         raise ValueError(f"search is one of {SEARCHES}, not {search!r}")
     with_sm = search == "sm"
+    if isinstance(sb, SimBudget) and not with_sm:
+        raise ValueError("a SimBudget counts M-SM's simulations: search='sm'")
     if other_by_world is not None:
         if not with_sm:
             raise ValueError("per-world menus (a CTS root) are M-SM's: search='sm'")
@@ -534,9 +558,14 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     children = {} if with_sm else child_settings(child_oracle, child_cache)
     start.update(children)
     if settings is not None:
-        if "maxNodes" not in settings and _is_wall(cost):
-            # The wall budget in milliseconds (`cells`); an endless read (analysis) takes the cap.
-            settings["maxNodes"] = sm_max_nodes(float(cells) / 1000.0)
+        if "maxNodes" not in settings:
+            # A wall read's tree is capped by its seconds; an endless one (analysis) by its cap,
+            # or `SM_MAX_NODES`. A counted read (a stepped endless one too) keeps the port's cap.
+            if isinstance(sb, WallBudget):
+                settings["maxNodes"] = sm_max_nodes(sb.ms / 1000.0)
+            elif isinstance(sb, EndlessBudget) and not sb.stepped:
+                settings["maxNodes"] = sm_max_nodes(
+                    math.inf if sb.cap_ms is None else sb.cap_ms / 1000.0)
         start["sm"] = settings
         if vp_prior:
             start["sm"].update(_vp_server())
@@ -552,7 +581,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
         and (settings or {}).get("overlap", True)
     )
     try:
-        got = _run(reg, ident, answer, me, ours, theirs, items, weights, cells=cells, cost=cost,
+        got = _run(reg, ident, answer, me, ours, theirs, items, weights, sb=sb, begun=begun,
                    levels=levels, outside=outside, progress=progress, hidden=hidden, grow=grow,
                    child_cells=CHILD_WIDTH ** 2 if oracle is None else oracle.child_cells(),
                    run_kind="smRun" if with_sm else "deepenRun",
@@ -573,8 +602,8 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
 
 def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
     reg: Regulation, ident: int, answer: dict[str, Any], me: int, ours: list[SideAction],
-    theirs: list[SideAction], items: list[Any], weights: np.ndarray, *, cells: float,
-    cost: Any, levels: int | None, outside: Any, progress: Any, hidden: bool,  # noqa: ANN401
+    theirs: list[SideAction], items: list[Any], weights: np.ndarray, *, sb: SearchBudget,
+    begun: float, levels: int | None, outside: Any, progress: Any, hidden: bool,  # noqa: ANN401
     grow: Any,  # noqa: ANN401
     child_cells: int = CHILD_WIDTH ** 2,
     run_kind: str = "deepenRun",
@@ -583,12 +612,21 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
     """`deepen_move`'s slices on the read ``ident`` the port holds, and its report."""
     from .engine_candidates import _action  # noqa: PLC2701
 
-    def meter(snap: dict[str, Any]) -> float:
-        """`deepen._Meter.spent` of the port's counts: the counted cells, or the cost's units
-        of the work so far (fills, refinements, cells and probed cells, the levels at each
+    prices = sb.prices if isinstance(sb, CountedBudget) else None
+    #: An M-SM read (vp prior, overlap on, infoSet off) on a priced budget reads M-SM's fitted
+    #: prices (`deepen.SmPrices`); other M-SM variants and wall clocks do not.
+    sm_prices = prices.sm if use_sm_prices and prices is not None else None
+    limit = budget_limit(sb)
+    #: Where a wall reading starts: the budget's own start (a move's, menus included), or the read's.
+    clock_start = sb.start if isinstance(sb, WallBudget | EndlessBudget) else None
+    origin = begun if clock_start is None else float(clock_start)
+
+    def counted(snap: dict[str, Any]) -> _Meter:
+        """The port's counts as `deepen._Meter` reads them: the counted cells, or the prices'
+        units of the work so far (fills, refinements, cells and probed cells, the levels at each
         refinement and the root's cells at each step, IKA-467; the port's probe asks no Q, so
         ``qs`` is 0)."""
-        read = _Meter(cost)
+        read = _Meter(prices)
         read.refines = int(snap["refines"])
         read.cells = int(snap["cells"]) - read.refines
         read.fills = int(snap["fills"])
@@ -598,11 +636,25 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
         if sm_prices is not None:
             # M-SM's own kinds, its expansions among them (`deepen.SmPrices`).
             read.sm_ms = sm_prices.ms(snap)
-        return float(read.spent)
+        return read
 
-    #: An M-SM read (vp prior, overlap on, infoSet off) on a priced budget reads M-SM's fitted
-    #: prices (`deepen.SmPrices`); other M-SM variants and wall clocks do not.
-    sm_prices = getattr(_prices(cost), "sm", None) if use_sm_prices else None
+    def meter(snap: dict[str, Any]) -> float:
+        """The budget's reading of the work so far, in its units (`budget_limit`): past
+        ``limit`` once a stop fires, else the clock or the counts through the budget's gate."""
+        if isinstance(sb, SimBudget):
+            return float(snap["sm"]["sims"])
+        if isinstance(sb, EndlessBudget):
+            if sb.stop():
+                return limit
+            ms = (time.perf_counter() - origin) * 1000.0
+            return ms if sb.cap_ms is not None else min(ms, float(ENDLESS - 1))
+        if sb.stop is not None and sb.stop():
+            return limit + 1.0
+        read = counted(snap)
+        units = (time.perf_counter() - origin) * 1000.0 if isinstance(sb, WallBudget) else float(read.spent)
+        # A gate may hold the reading back (IKA-344's ponder keeps a move deepening past its
+        # budget until the person has chosen), keyed on the work so a stop point replays.
+        return units if sb.gate is None else float(sb.gate(units, read.work))
     weights_n = weights / weights.sum()
     index = [0]
 
@@ -620,14 +672,14 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
         if kind not in ("start", "done"):
             index[0] += 1
         progress(Step(
-            index=index[0], kind=kind, root=root, budget=int(cells), spent=float(meter(snap)),
+            index=index[0], kind=kind, root=root, budget=int(limit), spent=float(meter(snap)),
             cells=int(snap["cells"]), fills=int(snap["fills"]), refines=int(snap["refines"]),
             expanded=int(snap["expanded"]), depth=int(snap["depth"]), refused=int(snap["refused"]),
             probed=int(snap["probed"]), widened=int(snap["widened"]), swapped=int(snap["swapped"]),
             grown=int(snap["grown"]),
         ))
 
-    wall = _is_wall(cost)
+    wall = _wall_sliced(sb)
     #: The budget's reading and the refined cells at the last slice's start (a priced step's cap).
     last: list[float] = [0.0, 0]
     walked = [time.perf_counter()]
@@ -638,12 +690,16 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
         if snap.get("exhausted"):
             stop = "exhausted"
             break
-        if meter(snap) >= cells:
+        if meter(snap) >= limit:
             stop = "budget"
             break
         run: dict[str, Any] = {"kind": run_kind, "id": ident}
-        if cost is None:
-            run["cells"] = int(cells)
+        if isinstance(sb, CountedBudget | SimBudget) and prices is None:
+            # The port counts the budget itself: its cells, or M-SM's simulations.
+            if isinstance(sb, SimBudget):
+                run["sims"] = int(sb.sims)
+            else:
+                run["cells"] = int(sb.cells)
             if grow is not None or progress is not None:
                 # Slices of a few steps, so the caller hears and widens as the read goes;
                 # the steps are the same either way (the budget is read before each).
@@ -651,10 +707,11 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
         elif wall:
             # The wall clock: this slice, or what is left of the budget, at least
             # `SLICE_MIN_MS` (a pondering move's gate reads just under its budget).
-            run["ms"] = max(SLICE_MIN_MS, min(SLICE_MS, float(cells) - meter(snap)))
-        elif run_kind == "smRun":
+            run["ms"] = max(SLICE_MIN_MS, min(SLICE_MS, limit - meter(snap)))
+        elif run_kind == "smRun" or isinstance(sb, EndlessBudget):
             # M-SM on a priced budget: one batch a slice, its units read before each
-            # (`deepen.SmPrices` where the cost has them).
+            # (`deepen.SmPrices` where the prices have them). A stepped endless read: one
+            # step a slice, uncapped, so a count of steps stops it on any machine.
             run["steps"] = 1
         else:
             # A cost's units are read before every step, as `deepen._Meter` reads them. A
@@ -673,17 +730,14 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
             else:
                 # The first step has no refined cell to read: one priced refinement of a full
                 # child (a fill, its cells) and the root's cells solved again, in units, at
-                # the prices the readings wrap (`_prices`; none: the step is not capped). A
-                # child is one fill under the child oracle too (`deepen.rs` counts one a child,
-                # its probes in its cells), so ``child_cells`` alone carries the oracle.
-                prices = _prices(cost)
-                per = None
-                if prices is not None:
-                    root_cells = len(snap["own"]) * len(snap["other"]) * max(1, int(snap["classes"]))
-                    ms = prices.ms(1, 1, 1 + child_cells) + prices.root * root_cells
-                    per = ms / prices.cell
-            if per is not None:
-                run["batch"] = max(1, math.ceil((float(cells) - spent) / max(per, 1e-9)))
+                # the budget's prices. A child is one fill under the child oracle too
+                # (`deepen.rs` counts one a child, its probes in its cells), so ``child_cells``
+                # alone carries the oracle.
+                assert prices is not None  # a priced CountedBudget: the only one left here
+                root_cells = len(snap["own"]) * len(snap["other"]) * max(1, int(snap["classes"]))
+                ms = prices.ms(1, 1, 1 + child_cells) + prices.root * root_cells
+                per = ms / prices.cell
+            run["batch"] = max(1, math.ceil((limit - spent) / max(per, 1e-9)))
         wanted = None if grow is None else grow(meter(snap))
         if wanted is not None:
             run["grow"] = [_codes(wanted[0]), _codes(wanted[1])]
@@ -711,7 +765,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
         others = _lost_options(reg, theirs_before, other)
         uncovered = (mine, others) if me == 0 else (others, mine)
     report = Deepened(
-        budget=int(cells), cells=int(snap["cells"]), expanded=int(snap["expanded"]),
+        budget=int(limit), cells=int(snap["cells"]), expanded=int(snap["expanded"]),
         depth=int(snap["depth"]), refused=int(snap["refused"]), oracle=outside is not None,
         probed=int(snap["probed"]), widened=int(snap["widened"]), fills=int(snap["fills"]),
         swap=outside is not None, swapped=int(snap["swapped"]), uncovered=uncovered,
@@ -734,5 +788,6 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
            "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_MAX_NODES", "SM_MIN_NODES",
            "SM_NODES_PER_SECOND", "SM_ROOT", "SM_ROOTS", "Answer",
-           "ChildOracle", "ChildOracleSetting", "child_oracle_label", "child_settings", "deepen_move",
-           "sm_max_nodes", "sm_root", "sm_settings", "union_menus", "world_key"]
+           "ChildOracle", "ChildOracleSetting", "budget_limit", "child_oracle_label", "child_settings",
+           "deepen_move", "resolve_budget", "sm_max_nodes", "sm_root", "sm_settings", "union_menus",
+           "world_key"]

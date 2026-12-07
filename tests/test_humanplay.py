@@ -9,8 +9,8 @@ What these hold:
   record, byte for byte; the record's own inputs, read back as a script, give it again;
   another seed does not (the control that the comparison can fail), and the deepening
   fired in the game compared (the control that the clock's road was on it);
-- **the wall clock stops at the budget**: `WallCost` reads the elapsed milliseconds, and
-  a game on it spends the budget on some move;
+- **the wall clock stops at the budget**: a `deepen.WallBudget` reads the elapsed
+  milliseconds (`test_search_budget`), and a game on it spends the budget on some move;
 - **the person sees their side only**: the opponent's four not yet shown are a count, not
   names;
 - the script and terminal persons read what a person would type.
@@ -41,7 +41,6 @@ from pokeuraou.humanplay import (
     PolicyPerson,
     ScriptPerson,
     TerminalPerson,
-    WallCost,
     parse_choice,
     parse_selection,
     plan_move,
@@ -137,13 +136,6 @@ def test_the_count_clock_needs_measured_prices(pool) -> None:  # noqa: ANN001
     with pytest.raises(ValueError, match="no measured prices|measured prices"):
         _agent(pool, clock="count", cores=8)
     _agent(pool, clock="wall", cores=8)  # the wall clock needs none
-
-
-def test_the_wall_cost_reads_elapsed_milliseconds() -> None:
-    cost = WallCost(time.perf_counter() - 0.25)
-    assert cost.cell == 1.0
-    assert 240.0 <= cost.ms(0, 0, 0) < 5_000.0
-    assert cost.ms(10**6, 10**6, 10**9) < 5_000.0  # counts are not read
 
 
 # ------------------------------------------------------------------------ the person
@@ -555,48 +547,31 @@ def test_the_oracle_game_is_the_same_at_any_thread_count(pool) -> None:  # noqa:
 # ------------------------------------------------------------------------ IKA-344 ponder
 
 
-class _Budget:
-    """A reading of the budget that is the counted cells, one unit a cell."""
-
-    cell = 1.0
-
-    def ms(self, fills, refines, cells, probed=0, qs=0):  # noqa: ANN001, ANN201, ARG002
-        return float(fills + refines + cells)
-
-
-def test_the_ponder_cost_holds_past_the_budget_until_ready_and_replays_by_work() -> None:
+def test_the_ponder_gate_holds_past_the_budget_until_ready_and_replays_by_work() -> None:
     import threading
 
-    from pokeuraou.deepen import _Meter
-
+    # Readings of a budget of 10 units at one unit a counted work: units == work.
     chosen = threading.Event()
-    cost = humanplay.PonderCost(_Budget(), 10, 100, lambda _u, _w: chosen.is_set())
-    meter = _Meter(cost)
-    meter.refined(4, 0)  # work 5
-    assert meter.spent == 5.0 and not cost.floor.is_set()
-    meter.refined(9, 0)  # work 15: past the budget, held under it
-    assert meter.spent < 10 and cost.held and cost.floor.is_set()
-    meter.refined(9, 0)  # work 25
+    gate = humanplay.PonderGate(10, 100, lambda _u, _w: chosen.is_set())
+    assert gate(5.0, 5) == 5.0 and not gate.floor.is_set()
+    # Past the budget, held under it.
+    assert gate(15.0, 15) < 10 and gate.held and gate.floor.is_set()
     chosen.set()
-    assert meter.spent == 25.0 and cost.ready_work == 25
+    assert gate(25.0, 25) == 25.0 and gate.ready_work == 25
     # Replayed with the stop point, ready at the same work; without one, only the cap.
-    again = humanplay.PonderCost(_Budget(), 10, 100, None, replay=True, stop_at=25)
-    meter = _Meter(again)
-    meter.refined(14, 0)
-    assert meter.spent < 10
-    meter.refined(9, 0)
-    assert meter.spent == 25.0 and again.ready_work == 25
-    capped = humanplay.PonderCost(_Budget(), 10, 30, None, replay=True)
-    meter = _Meter(capped)
-    meter.refined(24, 0)
-    assert meter.spent < 10
-    meter.refined(9, 0)
-    assert meter.spent == 35.0 and capped.capped and capped.ready_work is None
+    again = humanplay.PonderGate(10, 100, None, replay=True, stop_at=25)
+    assert again(15.0, 15) < 10
+    assert again(25.0, 25) == 25.0 and again.ready_work == 25
+    capped = humanplay.PonderGate(10, 30, None, replay=True)
+    assert capped(25.0, 25) < 10
+    assert capped(35.0, 35) == 35.0 and capped.capped and capped.ready_work is None
     # Ready before the budget is read: the budget still stops the move.
-    early = humanplay.PonderCost(_Budget(), 10, 100, lambda _u, _w: True)
-    meter = _Meter(early)
-    meter.refined(4, 0)
-    assert meter.spent == 5.0 and early.ready_work == 5 and not early.held
+    early = humanplay.PonderGate(10, 100, lambda _u, _w: True)
+    assert early(5.0, 5) == 5.0 and early.ready_work == 5 and not early.held
+    # The tally keeps the last reading before the ponder's hold.
+    tally = humanplay.Tally(humanplay.PonderGate(10, 100, None))
+    assert tally(15.0, 15) < 10 and tally.last == 15.0
+    assert humanplay.Tally()(3.0, 3) == 3.0
 
 
 class _SlowPerson(PolicyPerson):
