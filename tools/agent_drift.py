@@ -282,10 +282,11 @@ def sm_drift() -> list[str]:
         ours = getattr(base, SM_CONDITION_FIELDS.get(name, name), None)
         if theirs != ours:
             problems.append(f"Agent.{name} defaults to {theirs!r}, a condition's to {ours!r}")
-    q_free = timematch.parse_condition("vp:seconds=1,search=sm,sm_prior=vp,sm_root=vp")
-    if q_free.uses_q:
-        problems.append("a search=sm,sm_prior=vp,sm_root=vp condition asks the Q")
-    for spec in ("q:seconds=1", "q:seconds=1,search=sm,sm_prior=vp",
+    for spec in ("vp:seconds=1,search=sm,sm_prior=vp",
+                 "vp:seconds=1,search=sm,sm_prior=vp,sm_root=vp"):
+        if timematch.parse_condition(spec).uses_q:
+            problems.append(f"{spec.partition(':')[2]} asks the Q")
+    for spec in ("q:seconds=1", "q:seconds=1,search=sm,sm_prior=vp,sm_root=q",
                  "q:seconds=1,search=sm,sm_prior=vp,sm_root=vp,selection=default"):
         if not timematch.parse_condition(spec).uses_q:
             problems.append(f"{spec.partition(':')[2]} plays without the Q it asks")

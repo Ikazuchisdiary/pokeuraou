@@ -50,7 +50,7 @@
 ### M-SM（同時手番 MCTS）・VPQ・ランクマ CTS 推論
 - **M-SM（`rust/src/deepen/sm/`, `rust/src/smnode/`）:** VPQ モデル（Value＋Policy 統合ネットワーク）を事前分布・価値評価に用いる同時手番 MCTS。VP 要求をターン解決と重ねて実行し（`overlap=true`）、バッチ内の中間交代評価は GPU バケット単位でまとめて 1 要求にパックする（`POKEURAOU_REPLACEMENT_PACK`、固定シードで完全一致）。
 - **メモリ共有とノード上限:** 子局面は未変更のポケモン・リストを親と `Rc` 共有し（`Position::share_from`、約 10.7 KB/node）、カウント時計は既定 400k 上限、実時間読みは `clamp(seconds × 30k, 400k, 2M)` で自動拡張する。
-- **ルート候補手の `vp` 事前ランキング（`sm_root=vp`、オプトイン）:** Q モデルなしで VPQ の Policy ロジットから直接ルート候補手を組める（既定は `sm_root=q`）。
+- **ルート候補手の `vp` 事前ランキング（`sm_root=vp`）:** M-SM＋`sm_prior=vp` では既定で `sm_root=vp` を用い、Q モデルなしで VPQ の Policy ロジットから直接ルート候補手を組む（2026-12-07 4 秒カウント時計 `SPRT(-10, 0)` H1 採択・AIVAT +3.2 Elo・VRAM −144 MB。明示指定で `sm_root=q` も選択可）。
 - **CTS 信念推定と単一 Bayesian M-SM ルート（`cts_belief.py`, `cts_likelihood.py`, `rust/src/ctslike.rs`）:**
   - `FieldPrior`（平滑化＋大会データ由来）と決定的ルール、さらに Rust エンジン単一基準の素早さ順・ダメージ尤度（`ctsLikelihood` RPC）で相手持ち物・努力値配分の事後分布を更新する。
   - CTS の 1 手番読みは `theirsByWorld` により単一の Rust Bayesian M-SM ルートで解く（世界別候補手ユニオン＋未公開持ち物・`choicelock` 秘匿）。`tools/analyze.py --search sm --sm-prior vp` も同経路を使用する。

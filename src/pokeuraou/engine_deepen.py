@@ -208,13 +208,17 @@ SM_ROOT = "q"
 
 
 def sm_root(search: str | None, prior: str | None, root: str | None) -> str:
-    """The root menus' ranking a read plays (`SM_ROOTS`): ``vp`` only where it is asked for and
-    the read is M-SM's with the vp prior (the VPQ arm it ranks by is the one it expands by)."""
-    chosen = SM_ROOT if root is None else root
+    """The root menus' ranking a read plays (`SM_ROOTS`): defaults to ``vp`` when
+    ``search="sm"`` and ``prior="vp"`` (2026-12-07 SPRT(-10, 0) H1: AIVAT +3.2 Elo, -144 MB
+    VRAM, no Q required), and ``q`` otherwise; explicit ``root`` overrides the default."""
+    is_sm_vp = (
+        (SEARCH if search is None else search) == "sm"
+        and (SM_PRIOR if prior is None else prior) == "vp"
+    )
+    chosen = ("vp" if is_sm_vp else SM_ROOT) if root is None else root
     if chosen not in SM_ROOTS:
         raise ValueError(f"M-SM's root menus are one of {SM_ROOTS}, not {chosen!r}")
-    if chosen == "vp" and not ((SEARCH if search is None else search) == "sm"
-                               and (SM_PRIOR if prior is None else prior) == "vp"):
+    if chosen == "vp" and not is_sm_vp:
         raise ValueError("vp root menus rank by the vp prior's VPQ arm: they need search=sm and "
                          "sm_prior=vp")
     return chosen

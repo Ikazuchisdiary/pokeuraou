@@ -120,6 +120,8 @@ def test_vp_root_menus_are_the_vpq_arms_ranking(pool, vp_only) -> None:  # noqa:
 
 def test_a_vp_root_needs_the_vp_prior() -> None:
     assert engine_deepen.sm_root("sm", "vp", "vp") == "vp"
+    assert engine_deepen.sm_root("sm", "vp", None) == "vp"
+    assert engine_deepen.sm_root("sm", "vp", "q") == "q"
     assert engine_deepen.sm_root(None, None, None) == "q"
     for search, prior in (("deepen", "vp"), ("sm", "q"), (None, None)):
         with pytest.raises(ValueError, match="sm_prior=vp"):
@@ -133,9 +135,10 @@ def test_a_vp_root_needs_the_vp_prior() -> None:
     vp = timematch.parse_condition("a:seconds=1,search=sm,sm_prior=vp,sm_root=vp")
     assert vp.sm_root == "vp" and not vp.uses_q and vp.to_json()["sm_root"] == "vp"
     assert "M-SM root menus vp" in vp.describe()
-    # Unnamed, the condition is written as every run before it wrote one.
+    # Unnamed, the condition is written as every run before it wrote one; M-SM + vp defaults to vp root.
     assert "sm_root" not in timematch.parse_condition("a:seconds=1").to_json()
-    assert timematch.parse_condition("a:seconds=1,search=sm,sm_prior=vp").uses_q
+    assert not timematch.parse_condition("a:seconds=1,search=sm,sm_prior=vp").uses_q
+    assert timematch.parse_condition("a:seconds=1,search=sm,sm_prior=vp,sm_root=q").uses_q
 
 
 def _vp_cond(name: str, seconds: float, **kwargs) -> timematch.Condition:  # noqa: ANN003
@@ -176,9 +179,9 @@ def test_a_vp_rooted_sm_game_asks_no_q_and_replays_on_the_count_clock(pool, vp_o
         units = r["spentUnits"]
         assert units >= r["deepenBudget"]
         assert units < r["deepenBudget"] + 50.0 / cost.cell, (units, r["deepenBudget"])
-    # The positive control: a condition of the Q's root menus stops without a Q.
+    # The positive control: a condition explicitly asking for Q root menus stops without a Q.
     q_rooted = timematch.Condition(name="q", seconds=0.03, threads=1, clock="count", search="sm",
-                                   sm_prior="vp", sm_batch=16)
+                                   sm_prior="vp", sm_root="q", sm_batch=16)
     with pytest.raises(RuntimeError, match="Q"):
         timematch.play_pair(_match(pool, leaf, q_rooted, _vp_cond("b", 0.03)), 0,
                             (pool.teams[0], pool.teams[1]), games=(0,))

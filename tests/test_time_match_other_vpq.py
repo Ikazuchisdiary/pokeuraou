@@ -228,12 +228,13 @@ def _flag(command: list[str], name: str) -> str | None:
 
 def test_the_driver_gives_each_condition_its_own_server(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
     """Two servers by default (one process tops out below two): each condition's leaf and VPQ under
-    the names a server a person starts uses, and the Q on the tested condition's."""
+    the names a server a person starts uses, and the Q on the tested condition's when asked."""
     from .test_poolplay import _variants, _write_pool
 
     tm = _load_time_match()
     pool = _write_pool(tmp_path / "pool.json", _variants())
     argv = _vpq_vs_vpq_argv(tmp_path, "--parallel", "7", "--pool", str(pool))
+    argv[argv.index("--arm") + 1] = f"cand:{ARM_SPEC},sm_root=q"
     started, commands, ended = _drive(tm, tmp_path, monkeypatch, argv)
     assert len(started) == 2 and ended
     tested, other = started
@@ -256,6 +257,7 @@ def test_one_server_holds_every_arm_with_servers_1(tmp_path: Path, monkeypatch) 
     tm = _load_time_match()
     pool = _write_pool(tmp_path / "pool.json", _variants())
     argv = _vpq_vs_vpq_argv(tmp_path, "--parallel", "3", "--pool", str(pool), "--servers", "1")
+    argv[argv.index("--arm") + 1] = f"cand:{ARM_SPEC},sm_root=q"
     started, commands, ended = _drive(tm, tmp_path, monkeypatch, argv)
     assert len(started) == 1 and ended
     one = started[0]
@@ -276,9 +278,9 @@ def test_one_leaf_is_dealt_over_two_servers_of_the_same_arms(tmp_path: Path, mon
     tm = _load_time_match()
     pool = _write_pool(tmp_path / "pool.json", _variants())
     value, vp, q = _files(tmp_path, "v.pt", "a.pt", "q.pt")
-    argv = ["--arm", f"cand:{ARM_SPEC}", "--arm", f"base:{ARM_SPEC}", "--value", str(value),
-            "--vpq-model", str(vp), "--q-model", str(q), "--served", "--pairs", "2",
-            "--parallel", "7", "--pool", str(pool), "--out", str(tmp_path / "out")]
+    argv = ["--arm", f"cand:{ARM_SPEC},sm_root=q", "--arm", f"base:{ARM_SPEC},sm_root=q",
+            "--value", str(value), "--vpq-model", str(vp), "--q-model", str(q), "--served",
+            "--pairs", "2", "--parallel", "7", "--pool", str(pool), "--out", str(tmp_path / "out")]
     started, commands, ended = _drive(tm, tmp_path, monkeypatch, argv)
     assert len(started) == 2 and ended
     assert started[0]["arms"] == started[1]["arms"] == {"value": [value]}
@@ -373,8 +375,9 @@ def test_vp_rooted_conditions_start_no_q(tmp_path: Path, monkeypatch) -> None:  
     started, _commands, ended = _drive(tm, tmp_path, monkeypatch, argv)
     assert len(started) == 2 and ended
     assert all(one["q_arms"] is None for one in started)
-    # The positive control.
+    # The positive control: one arm explicitly asking for Q root menus brings the Q back.
     mixed = _vpq_vs_vpq_argv(tmp_path, "--parallel", "7", "--pool", str(pool))
     mixed[mixed.index("--arm") + 1] = f"cand:{vp_spec}"
+    mixed[mixed.index("--arm", mixed.index("--arm") + 1) + 1] = f"base:{ARM_SPEC},sm_root=q"
     margs = tm.parse_args(mixed)
     assert tm.needs_q(margs) and tm.files(margs)[1] == tmp_path / "q.pt"
