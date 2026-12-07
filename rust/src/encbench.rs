@@ -10,6 +10,8 @@
 use std::io::{BufRead, Read, Write};
 use std::time::Instant;
 
+#[cfg(feature = "encode-dump")]
+use serde_json::json;
 use serde_json::Value;
 
 use crate::encode::{EncodeRules, Encoder};
