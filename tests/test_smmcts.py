@@ -177,7 +177,8 @@ def test_a_read_is_run_by_its_own_kind(pool, served, monkeypatch) -> None:  # no
         got = humanplay.solve_move(pool.reg, pos, 0, list(ours), list(theirs), None, served,
                                    budget=ChanceConfig.matrix(), exact=True, cells=200, search=kind)
         assert got.deepened.expanded > 0, kind
-    assert all("fault" in faults[k] for k in ("sm", "deepen")), faults
+    assert all(faults[k].get("err", {}).get("class") == "fault" for k in ("sm", "deepen")), faults
+    assert not any("fault" in faults[k] for k in ("sm", "deepen")), faults  # protocol 3: no legacy key
     assert int(ask({"kind": "deepenCounts"})["held"]) == 0
 
 

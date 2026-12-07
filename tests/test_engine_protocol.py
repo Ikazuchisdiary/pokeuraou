@@ -4,7 +4,8 @@
   `engine_client.PROTOCOL_VERSION` is refused (with a fake binary as the positive control
   that the harness itself accepts a current one);
 * every error reply carries one envelope, `{"err": {"class", "msg", ...}}`, and
-  `engine_client.raise_for_reply` raises each class as its own exception;
+  `engine_client.raise_for_reply` raises each class as its own exception; since protocol 3
+  the legacy top-level keys (`fault`, `refused`, `error`, ...) are no longer beside it;
 * a refusal's reason travels in the `EngineRefused` it raises: the node keeps no `refusal`,
   so two threads sharing one node never read each other's reason.
 """
@@ -50,7 +51,7 @@ def _err(cls: str, msg: str = "why", **extra: object) -> dict:
 
 def test_a_reply_without_an_envelope_raises_nothing() -> None:
     raise_for_reply({"payoffs": [[0.5]], "refused": [[0, 1, "a cell"]]})
-    raise_for_reply({"kind": "handshake", "protocolVersion": 2})
+    raise_for_reply({"kind": "handshake", "protocolVersion": 3})
     assert refusal_of({"payoffs": []}) is None
 
 
@@ -145,9 +146,9 @@ def _node(limit: int = 3):
 def test_the_binary_answers_the_protocol_version(bridged: None) -> None:
     reg, *_ = _node()
     node = engine_client.require_node(reg)
-    assert node.protocol_version == engine_client.PROTOCOL_VERSION == 2
+    assert node.protocol_version == engine_client.PROTOCOL_VERSION == 3
     reply = node._exchange({"kind": "handshake"})  # noqa: SLF001
-    assert reply == {"kind": "handshake", "protocolVersion": 2}
+    assert reply == {"kind": "handshake", "protocolVersion": 3}
 
 
 #: A stand-in binary: answers its first line with `REPLY`, then waits for stdin to close.
@@ -172,10 +173,10 @@ def _fake_binary(monkeypatch: pytest.MonkeyPatch, reply: bytes) -> None:
 def test_a_current_fake_binary_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     """The positive control for the refusals below: the stand-in harness itself passes."""
     reg, *_ = _node()
-    _fake_binary(monkeypatch, b'{"kind": "handshake", "protocolVersion": 2}')
+    _fake_binary(monkeypatch, b'{"kind": "handshake", "protocolVersion": 3}')
     node = engine_client.RustNode(reg)
     try:
-        assert node.protocol_version == 2
+        assert node.protocol_version == 3
     finally:
         node.close()
 
@@ -186,13 +187,15 @@ def test_a_current_fake_binary_is_accepted(monkeypatch: pytest.MonkeyPatch) -> N
         # A binary from before the handshake: it answers an unknown kind.
         b'{"error": "unknown request kind \\"handshake\\"", "unknownKind": true}',
         b'{"kind": "handshake", "protocolVersion": 1}',
+        # Phase E-3a: the envelope, but the legacy keys still beside it.
+        b'{"kind": "handshake", "protocolVersion": 2}',
         b"not json",
     ],
 )
 def test_an_older_binary_is_refused(monkeypatch: pytest.MonkeyPatch, reply: bytes) -> None:
     reg, *_ = _node()
     _fake_binary(monkeypatch, reply)
-    with pytest.raises(EngineUnavailable, match=r"this source needs 2 or later.*rebuild it"):
+    with pytest.raises(EngineUnavailable, match=r"this source needs 3 or later.*rebuild it"):
         engine_client.RustNode(reg)
 
 
@@ -241,10 +244,9 @@ def test_a_handshake_timeout_raises_unavailable_and_cleans_up(
 def test_error_replies_carry_the_envelope(bridged: None) -> None:
     reg, *_ = _node()
     node = engine_client.require_node(reg)
-    # fault: the legacy key stays beside the envelope for the readers that still take it.
+    # fault: protocol 3 carries the envelope alone, no legacy `fault` beside it.
     reply = node._exchange({"kind": "deepenRun"})  # noqa: SLF001
-    assert reply["err"] == {"class": "fault", "msg": "deepenRun without an id"}, reply
-    assert reply["fault"] == "deepenRun without an id"
+    assert reply == {"err": {"class": "fault", "msg": "deepenRun without an id"}}, reply
     with pytest.raises(EngineFault, match="`deepenRun`: deepenRun without an id"):
         raise_for_reply(reply, "deepenRun")
     # protocol: raised by every crossing.
@@ -252,6 +254,56 @@ def test_error_replies_carry_the_envelope(bridged: None) -> None:
         node._exchange({"kind": "many"})  # noqa: SLF001
     with pytest.raises(EngineUnavailable, match="does not know this request"):
         node._exchange({"kind": "noSuchKind"})  # noqa: SLF001
+
+
+#: The top-level keys an error reply carried before protocol 3.
+LEGACY_KEYS = ("error", "refused", "fault", "serverError", "tooBig", "invalid", "unknownKind",
+               "oom", "capGb", "broken")
+
+
+def test_wire_replies_carry_no_legacy_error_keys(bridged: None) -> None:
+    reg, pos, row, col = _node()
+    node = engine_client.require_node(reg)
+    actions = [[engine_client.dump_action(a) for a in side.slots] for side in (row[0], col[0])]
+    budget = engine_client.dump_budget(ChanceConfig.matrix())
+    resolve = {"kind": "resolve", "actions": actions, "budget": budget}
+    # The control: the same turn without Ice Face is answered, with no envelope.
+    answered = node._exchange({**resolve, "position": pos.to_json()})  # noqa: SLF001
+    assert "err" not in answered and answered["branches"], answered
+    # refused: the reason rides in the envelope alone.
+    refused = node._exchange({**resolve, "position": _iceface(pos).to_json()})  # noqa: SLF001
+    assert refused["err"]["class"] == "refused" and "iceface" in refused["err"]["msg"], refused
+    assert not set(LEGACY_KEYS) & set(refused), refused
+    # A batch's items are each a reply of their own, envelope included.
+    turn = {**resolve, "kind": "turn", "full": True, "select": None}
+    many = node._exchange({"kind": "many", "requests": [  # noqa: SLF001
+        {**turn, "position": pos.to_json()}, {**turn, "position": _iceface(pos).to_json()}]})
+    first, second = many["answers"]
+    assert "err" not in first, first
+    assert second["err"]["class"] == "refused" and not set(LEGACY_KEYS) & set(second), second
+
+
+def test_a_bad_cts_likelihood_request_is_invalid(bridged: None) -> None:
+    """`ctsLikelihood`'s bad inputs are `invalid` (a `ValueError`), not a protocol error."""
+    from pokeuraou import cts_likelihood
+
+    reg, pos, *_ = _node()
+    node = engine_client.require_node(reg)
+    reply = node.cts_likelihood({"kind": "ctsLikelihood", "position": pos.to_json(),
+                                 "candidates": [], "speed": [], "damage": []})
+    assert reply == {"err": {"class": "invalid", "msg": "`ctsLikelihood` needs `unknown`: [side, party]"}}
+    with pytest.raises(EngineInvalid, match="needs `unknown`") as caught:
+        raise_for_reply(reply, "ctsLikelihood")
+    assert isinstance(caught.value, ValueError)
+    # The reader raises it rather than reading a reply without rows (a KeyError before).
+    import types
+
+    seen = cts_likelihood.SpeedObservation(turn=1, species="x", unknown=(1, 0), first=(0, 0),
+                                           second=(1, 0), first_move=None, second_move=None,
+                                           position=pos.to_json())
+    fake = types.SimpleNamespace(cts_likelihood=lambda _request: reply)
+    with pytest.raises(EngineInvalid, match="needs `unknown`"):
+        cts_likelihood.score(reg, [seen], [types.SimpleNamespace(request=dict)], node=fake)
 
 
 def _iceface(pos: Position) -> Position:

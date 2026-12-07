@@ -150,7 +150,7 @@ def solve_selection(
     from . import engine, engine_client, engine_lp, timing
     from .beliefnode import served_leaf
     from .encode import rules_of
-    from .inference import request_failed
+    from .engine_client import raise_for_reply
 
     if not classes:
         raise ValueError("no spread classes to solve over")
@@ -181,11 +181,7 @@ def solve_selection(
     answer = engine.ask(reg, lambda node: node.selection_solve(request))
     engine_lp.COUNTS["crossings"] += 1
     engine_lp.COUNTS["lps"] += int(answer.get("lps", 0))
-    if "fault" in answer:
-        raise engine_lp.EngineFault("selectionSolve", str(answer["fault"]))
-    if "serverError" in answer:
-        raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
-                              "capGb": answer.get("capGb")}, "inference failed")
+    raise_for_reply(answer, "selectionSolve")
     if "served" not in answer:
         raise RuntimeError("the port did not answer `selectionSolve`; the binary predates it -- rebuild it")
     served = answer["served"]
@@ -319,7 +315,7 @@ def solve_selection_cts(  # noqa: PLR0913 - the sheets, the leaf and stage 2's s
     from .beliefnode import served_leaf
     from .chance import ChanceConfig
     from .encode import rules_of
-    from .inference import request_failed
+    from .engine_client import raise_for_reply
 
     if not classes:
         raise ValueError("no sheets to solve over")
@@ -366,11 +362,7 @@ def solve_selection_cts(  # noqa: PLR0913 - the sheets, the leaf and stage 2's s
             request["maxReads"] = int(max_reads)
     answer = engine.ask(reg, lambda port: port._exchange(request))  # noqa: SLF001
     engine_lp.COUNTS["crossings"] += 1
-    if "fault" in answer:
-        raise engine_lp.EngineFault("ctsSelectionSolve", str(answer["fault"]))
-    if "serverError" in answer:
-        raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
-                              "capGb": answer.get("capGb")}, "inference failed")
+    raise_for_reply(answer, "ctsSelectionSolve")
     n = len(selections)
     flat = np.frombuffer(base64.b64decode(answer["matrices"]), dtype="<f8")
     matrices = [flat[k * n * n:(k + 1) * n * n].reshape(n, n).astype(np.float64) for k in range(len(classes))]

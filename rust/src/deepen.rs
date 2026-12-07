@@ -1515,9 +1515,12 @@ fn filled(reg: &Reg, encoder: &crate::encode::Encoder, request: &Value) -> Fille
     let notes = answer["unmodelled"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
     let wait_us = answer["served"]["waitUs"].as_f64().unwrap_or(0.0);
     let served = answer["served"]["requests"].as_u64().unwrap_or(0);
-    let got = match answer.get("refused") {
-        Some(refused) => Ok(Err(format!("the port refused a cell: {refused}"))),
-        None => f64s(&answer["matrices"]).map(Ok).map_err(|e| json!({ "fault": e })),
+    let got = if let Some(cells) = crate::protocol::refused_cells_of(&answer) {
+        Ok(Err(format!("the port refused a cell: {}", json!(cells))))
+    } else if let Some(("refused", msg)) = crate::protocol::error_of(&answer) {
+        Ok(Err(format!("the port refused a cell: {}", json!(msg))))
+    } else {
+        f64s(&answer["matrices"]).map(Ok).map_err(|e| json!({ "fault": e }))
     };
     Filled { notes, wait_us, served, got }
 }
@@ -1582,14 +1585,13 @@ fn slot_actions(a: &SideAct) -> Vec<SlotAction> {
     a.iter().map(Act::slot_action).collect()
 }
 
-/// The fault answer of a `beliefNode` answer that is not matrices, if it is one.
+/// The fault answer of a `beliefNode` answer that is not matrices, if it is one: any error
+/// but a refusal (which `filled` reads as the cell's own).
 fn failed(answer: &Value) -> Option<Value> {
-    for key in ["fault", "serverError", "tooBig", "invalid"] {
-        if answer.get(key).is_some() {
-            return Some(answer.clone());
-        }
+    match crate::protocol::error_of(answer) {
+        Some((class, _)) if class != "refused" => Some(answer.clone()),
+        _ => None,
     }
-    None
 }
 
 impl Read {

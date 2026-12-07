@@ -316,9 +316,10 @@ def read_cells_sm(
     """Each cell's value (side 0's win probability) read by M-SM, in one port request
     (`selectionSm`): ``cells`` are (our four, their four, (i, j)), the last naming the seeds.
     The leaf and the installed VPQ arm (`vpq.installed`) are the inference server's; no Q."""
-    from . import engine, engine_deepen, engine_lp, vpq
+    from . import engine, engine_deepen, vpq
     from .beliefnode import served_leaf
     from .encode import rules_of
+    from .engine_client import raise_for_reply
     from .rustworker import static_node
     from .selfplay import lead_branches_from_sets
 
@@ -344,8 +345,9 @@ def read_cells_sm(
         ],
     }
     got = engine.ask(reg, lambda port: port._exchange(request))  # noqa: SLF001
-    if "fault" in got or "serverError" in got or "invalid" in got:
-        raise engine_lp.EngineFault("selectionSm", str(got))
+    # Each class as its own exception: a server's CUDA OOM stays `ServerOutOfMemory`, which
+    # the work queue reads to stop a run (IKA-336), instead of becoming a fault.
+    raise_for_reply(got, "selectionSm")
     return [(float(c["value"]), {"branches": len(c["branches"]), "reads": c["branches"]})
             for c in got["cells"]]
 

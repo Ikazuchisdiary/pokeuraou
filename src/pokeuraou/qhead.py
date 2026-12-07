@@ -299,7 +299,8 @@ def port_features(
             ],
         }
     )
-    if response.get("refused"):
+    # A refusal (a position the port does not model) is None; any other error is raised.
+    if engine_client.refusal_of(response, "qfeatures") is not None:
         return None
     if int(response["width"]) != FEATURE_WIDTH:
         raise ValueError(f"the port answers {response['width']} features, this reads {FEATURE_WIDTH}")

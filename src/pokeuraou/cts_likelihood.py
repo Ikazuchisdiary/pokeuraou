@@ -184,9 +184,9 @@ def score(
     errors: list[str | None] = [None] * n_obs
     unmodelled: list[list[str]] = [[] for _ in range(n_obs)]
     if n_obs and n_cand:
-        if node is None:
-            from .engine_client import require_node
+        from .engine_client import raise_for_reply, require_node
 
+        if node is None:
             node = require_node(reg)
         groups: dict[tuple[Any, ...], list[int]] = {}
         for i, obs in enumerate(observations):
@@ -206,6 +206,7 @@ def score(
             if override[0]:
                 request["itemOverride"] = override[1]
             response = node.cts_likelihood(request)
+            raise_for_reply(response, "ctsLikelihood")
             order = [i for i in idx if observations[i].kind == "speed"] + [
                 i for i in idx if observations[i].kind == "damage"]
             rows = list(response["speed"]) + list(response["damage"])

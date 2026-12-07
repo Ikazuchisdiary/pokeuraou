@@ -936,10 +936,11 @@ struct Decided {
 }
 
 fn checked(answer: &Value, mega_from_slots: bool) -> Result<(), Handoff> {
-    for key in ["fault", "serverError", "refused"] {
-        if answer.get(key).is_some() {
-            return Err(Handoff::of(format!("node: {key}")));
-        }
+    if crate::protocol::refused_cells_of(answer).is_some() {
+        return Err(Handoff::of("node: refused"));
+    }
+    if let Some((class, _)) = crate::protocol::error_of(answer) {
+        return Err(Handoff::of(format!("node: {class}")));
     }
     if mega_from_slots && answer["mega"] != json!(true) {
         return Err(Handoff::of("node: the binary encoded with another can_mega rule"));
@@ -1032,8 +1033,18 @@ fn decide_sides(
                 asked["same"] = json!(node.same);
                 let answer = crate::candidate_exe::ask(exe, regulation, &asked)
                     .map_err(|why| Handoff(format!("{FATAL}the executable {exe}: {why}")))?;
-                if let Some(error) = answer.get("fault").or_else(|| answer.get("error")) {
-                    return Err(Handoff(format!("{FATAL}the executable {exe}: {error}")));
+                // The envelope of a v3 binary, or the legacy keys of an older one. A refusal is
+                // the node's to hand off, as `checked` hands off this binary's own; any other
+                // error is the executable's fault.
+                if crate::protocol::refused_cells_of(&answer).is_some() {
+                    return Err(Handoff::of("node: refused"));
+                }
+                match crate::protocol::error_of(&answer) {
+                    Some(("refused", _)) => return Err(Handoff::of("node: refused")),
+                    Some((class, msg)) => {
+                        return Err(Handoff(format!("{FATAL}the executable {exe}: {class}: {msg}")));
+                    }
+                    None => {}
                 }
                 let read = |k: usize| -> Option<Vec<legal::SideAct>> {
                     answer["rootMenus"]["menus"][k]

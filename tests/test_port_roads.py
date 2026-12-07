@@ -58,10 +58,36 @@ def test_a_fault_of_the_port_stops_with_its_words(setup, monkeypatch) -> None:  
     leaf = hp_share_leaf()
     # The control: nothing injected, nothing raised.
     belief_payoffs(reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix(), spreads=spreads)
-    monkeypatch.setattr(engine_client.RustNode, "belief_node", lambda self, request: {"fault": "injected"})
+    monkeypatch.setattr(engine_client.RustNode, "belief_node",
+                        lambda self, request: {"err": {"class": "fault", "msg": "injected"}})
     with pytest.raises(engine_lp.EngineFault, match="beliefNode.*injected") as caught:
         belief_payoffs(reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix(), spreads=spreads)
     assert caught.value.where == "beliefNode" and caught.value.why == "injected"
+
+
+def test_a_cell_refusal_is_booked_then_raised_with_its_cells(setup, monkeypatch) -> None:  # noqa: ANN001, F811
+    """Protocol 3: a `beliefNode` refused cell by cell says so in its envelope alone (`err.cells`,
+    no top-level `refused`); its fills are booked before the refusal is raised, and a server's
+    OOM is raised as `ServerOutOfMemory` before anything is booked."""
+    from pokeuraou.inference import ServerOutOfMemory
+
+    reg, position, ours, theirs, spreads = _node(setup)
+    leaf = hp_share_leaf()
+    booked: list = []
+    monkeypatch.setattr(beliefnode, "book_node", lambda answer, *_args: booked.append(answer["fills"]))
+    cells = [[0, 1, "ability: iceface"]]
+    reply: dict = {"err": {"class": "refused", "msg": "the port refused 1 cell(s)", "cells": cells},
+                   "fills": ["booked"]}
+    monkeypatch.setattr(engine_client.RustNode, "belief_node", lambda self, request: reply)
+    with pytest.raises(engine.EngineRefused, match="iceface") as caught:
+        belief_payoffs(reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix(), spreads=spreads)
+    assert caught.value.cells == [(0, 1, "ability: iceface")]
+    assert booked == [["booked"]]
+    booked.clear()
+    reply = {"err": {"class": "server", "msg": "cuda full", "oom": True, "capGb": 12.0}}
+    with pytest.raises(ServerOutOfMemory, match="cuda full"):
+        belief_payoffs(reg, position, ours, theirs, leaf, budget=ChanceConfig.matrix(), spreads=spreads)
+    assert booked == []
 
 
 def test_the_lps_fault_stops_too(setup, monkeypatch) -> None:  # noqa: ANN001, F811
@@ -83,7 +109,7 @@ def test_the_advance_of_a_turn_stops_on_a_fault(setup, monkeypatch) -> None:  # 
 
     def exchange(self: engine_client.RustNode, request: dict) -> dict:
         if request.get("kind") == "advanceTurn":
-            return {"fault": "injected", "err": {"class": "fault", "msg": "injected"}}
+            return {"err": {"class": "fault", "msg": "injected"}}
         return original(self, request)
 
     monkeypatch.setattr(engine_client.RustNode, "_exchange", exchange)

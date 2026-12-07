@@ -43,7 +43,6 @@ def solve(  # noqa: PLR0913 - the node's pieces
     (`rust/src/replacenode.rs`); a person's game asks the agent's side's only (`humanplay`)."""
     from .beliefnode import served_leaf
     from .encode import rules_of
-    from .inference import request_failed
 
     sides = tuple(sorted(set(sides)))
     if not sides or not set(sides) <= {0, 1}:
@@ -100,11 +99,7 @@ def solve(  # noqa: PLR0913 - the node's pieces
     answer = engine.ask(reg, lambda node: node.replacement_node(request))
     engine_lp.COUNTS["crossings"] += 1
     engine_lp.COUNTS["lps"] += int(answer.get("lps", 0))
-    if "fault" in answer:
-        raise engine_lp.EngineFault("replacementNode", str(answer["fault"]))
-    if "serverError" in answer:
-        raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
-                              "capGb": answer.get("capGb")}, "inference failed")
+    engine_client.raise_for_reply(answer, "replacementNode")
     if "served" not in answer:
         raise RuntimeError("the port did not answer `replacementNode`; the binary predates it -- rebuild it")
     for owner, served in zip(owners, answer["served"], strict=True):

@@ -37,7 +37,9 @@ Python behind it until IKA-212 deleted it). `require_node` is every road's door.
 Phase E-3a: a process is asked its `protocolVersion` once when it starts (`RustNode`), and
 every error reply carries one envelope, `{"err": {"class", "msg", ...}}` (`rust/src/protocol.rs`),
 which `raise_for_reply` turns into one exception per class. A refusal's reason travels in the
-`EngineRefused` it raises; nothing about the last request is kept on the node.
+`EngineRefused` it raises; nothing about the last request is kept on the node. Protocol 3 drops
+the legacy top-level error keys (`fault`, `refused`, `serverError`, ...) from the wire: every
+reader goes through `raise_for_reply` / `refusal_of`.
 """
 
 from __future__ import annotations
@@ -653,8 +655,9 @@ def disable(reason: str) -> bool:
 
 
 #: The wire protocol this source speaks (`rust/src/protocol.rs`'s `PROTOCOL_VERSION`). A
-#: binary whose handshake answers less is refused when its process starts.
-PROTOCOL_VERSION = 2
+#: binary whose handshake answers less is refused when its process starts. 3: the envelope
+#: alone, without the legacy top-level error keys beside it.
+PROTOCOL_VERSION = 3
 
 
 class EngineUnavailable(RuntimeError):

@@ -560,3 +560,49 @@ def test_the_selection_workers_are_made_for_the_selection_and_closed_after_it(  
     # first cell is read and closed before the reading is announced done (so before any move)
     assert log == ["person asked", "made 3", "closed", "reading done"]
     assert lazy.inner is None
+
+
+@pytest.mark.parametrize(
+    ("err", "raised"),
+    [
+        ({"class": "server", "msg": "cuda full", "oom": True, "capGb": 12.0}, "ServerOutOfMemory"),
+        ({"class": "server", "msg": "broken pipe"}, "RuntimeError"),
+        ({"class": "fault", "msg": "no tree"}, "EngineFault"),
+        ({"class": "tooBig", "msg": "past the cap"}, "EngineTooBig"),
+        ({"class": "invalid", "msg": "a bad view"}, "EngineInvalid"),
+        ({"class": "refused", "msg": "ability: iceface"}, "EngineRefused"),
+    ],
+)
+def test_an_sm_read_raises_each_error_class_as_its_own(monkeypatch, err, raised) -> None:  # noqa: ANN001
+    """`read_cells_sm`'s reply goes through `raise_for_reply`: a server's CUDA OOM stays
+    `ServerOutOfMemory` (which the work queue reads to stop a run) instead of an `EngineFault`."""
+    import types
+
+    from pokeuraou import beliefnode, encode, engine, engine_client, engine_deepen, rustworker, selfplay, vpq
+    from pokeuraou.inference import ServerOutOfMemory
+
+    replies: list[dict] = []
+    arm = types.SimpleNamespace(properties=False, encoder=types.SimpleNamespace(
+        rules=types.SimpleNamespace(mega_from_slots=False)), server_json=lambda: {})
+    monkeypatch.setattr(beliefnode, "served_leaf", lambda leaf, _why: leaf)
+    monkeypatch.setattr(vpq, "installed", lambda: arm)
+    monkeypatch.setattr(rustworker, "static_node", lambda *args: {})
+    monkeypatch.setattr(encode, "rules_of", lambda _owner: None)
+    monkeypatch.setattr(engine_deepen, "sm_settings", lambda **_kwargs: {})
+    monkeypatch.setattr(selfplay, "lead_branches_from_sets", lambda _reg, pairs: [[] for _ in pairs])
+    monkeypatch.setattr(engine, "ask", lambda _reg, _ask: replies[-1])
+    leaf = types.SimpleNamespace(encoder=None)
+    reading = types.SimpleNamespace(width=2, sm_batch=1, sm_k0=1, vp_temp=1.0, sims=1, seed=0)
+    cells = [((), (), (0, 0))]
+    # The control: an answer is read, not raised.
+    replies.append({"cells": [{"value": 0.25, "branches": []}]})
+    assert selection_deep.read_cells_sm(None, cells, leaf, reading) == [(0.25, {"branches": 0, "reads": []})]
+    replies.append({"err": err})
+    with pytest.raises(Exception) as caught:  # noqa: PT011 - the class is checked below
+        selection_deep.read_cells_sm(None, cells, leaf, reading)
+    expected = {"ServerOutOfMemory": ServerOutOfMemory, "RuntimeError": RuntimeError,
+                "EngineFault": engine_client.EngineFault, "EngineTooBig": engine_client.EngineTooBig,
+                "EngineInvalid": engine_client.EngineInvalid,
+                "EngineRefused": engine_client.EngineRefused}[raised]
+    assert type(caught.value) is expected, caught.value
+    assert err["msg"] in str(caught.value)

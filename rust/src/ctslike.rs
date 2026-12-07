@@ -355,10 +355,10 @@ fn hit_one(reg: &Reg, pos: &Position, obs: &Value) -> Result<(f64, Vec<String>),
 pub fn cts_likelihood(reg: &Reg, value: &Value) -> Value {
     let pos = crate::held::position(&value["position"]);
     if &*pos.format != reg.format_id.as_str() {
-        return json!({ "error": format!("position is {} but the regulation is {}", pos.format, reg.format_id) });
+        return json!({ "invalid": format!("position is {} but the regulation is {}", pos.format, reg.format_id) });
     }
     let Some(unknown) = value.get("unknown").and_then(Value::as_array) else {
-        return json!({ "error": "`ctsLikelihood` needs `unknown`: [side, party]" });
+        return json!({ "invalid": "`ctsLikelihood` needs `unknown`: [side, party]" });
     };
     let side = unknown.first().and_then(Value::as_u64).unwrap_or(9) as usize;
     let party = unknown.get(1).and_then(Value::as_u64).unwrap_or(99) as usize;
@@ -368,7 +368,7 @@ pub fn cts_likelihood(reg: &Reg, value: &Value) -> Value {
         .unwrap_or_else(|| Ok(Vec::new()));
     let candidates = match candidates {
         Ok(c) => c,
-        Err(reason) => return json!({ "error": reason }),
+        Err(reason) => return json!({ "invalid": reason }),
     };
     let item = item_override(value);
     let positions: Vec<Result<Position, String>> =

@@ -318,7 +318,7 @@ def _node_in_port(  # noqa: PLR0913 - the node's pieces
     from types import SimpleNamespace
 
     from . import engine_lp
-    from .inference import request_failed
+    from .engine_client import refusal_of
 
     request, jobs, asks = node_request(reg, leaf, position, row, col, budget, rules, hidden,
                                        spreads, solve, encoder)
@@ -327,16 +327,18 @@ def _node_in_port(  # noqa: PLR0913 - the node's pieces
     wall = timing.clock() - started
     engine_lp.COUNTS["crossings"] += 1
     engine_lp.COUNTS["lps"] += int(answer.get("lps", 0))
-    if "fault" in answer:
-        raise engine_lp.EngineFault(request["kind"], str(answer["fault"]))
-    if "serverError" in answer:
-        raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
-                              "capGb": answer.get("capGb")}, "inference failed")
+    # Every error class but a refusal raises here; a refusal is raised after its fills are
+    # booked, as the cells the port did fill were work done.
+    refused = refusal_of(answer, request["kind"])
+    if refused is not None and "fills" not in answer:
+        raise refused
     if "fills" not in answer:
         raise RuntimeError("the port did not answer `beliefNode`; the binary predates it -- rebuild it")
     book_node(answer, leaf, encoder, wall)
-    if "refused" in answer:
-        engine.raise_refused([(int(i), int(j), str(why)) for i, j, why in answer["refused"]])
+    if refused is not None:
+        if refused.cells:
+            engine.raise_refused(refused.cells)
+        raise refused
     if rules.mega_from_slots and answer["mega"] is not True:
         # A binary that predates the field encoded with the current rule.
         return _NOT_ON_THIS_BINARY

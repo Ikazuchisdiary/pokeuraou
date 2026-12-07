@@ -32,9 +32,15 @@ def given(pos: Position) -> Position:
     return out
 
 
+def _refusal(reply: dict[str, Any]) -> str | None:
+    """The refusal reason in ``reply``'s `err` envelope, or None; any other error is raised."""
+    refused = engine_client.refusal_of(reply, "resolve")
+    return None if refused is None else refused.reason
+
+
 def _refuse(reply: dict[str, Any], pos: Position) -> None:
     """Fail on a refusal, naming the volatiles when that is the reason."""
-    reason = reply.get("refused")
+    reason = _refusal(reply)
     if not reason:
         return
     if reason == "position carries unmodelled volatiles":
@@ -50,7 +56,7 @@ def port_reply(
     budget: ChanceConfig,
     select: int | None = None,
 ) -> dict[str, Any]:
-    """The port's raw answer; a refusal keeps its reason, which `RustNode.resolve` drops."""
+    """The port's raw answer; a refusal's reason rides in its `err` envelope (`_refusal`)."""
     return node._exchange(  # noqa: SLF001
         {
             "kind": "resolve",
@@ -111,7 +117,7 @@ def port_turn(
     """
     budget = budget or ChanceConfig.deterministic(0)
     reply = port_reply(node, pos, actions, budget, select=0)
-    if reply.get("refused") == "branch index out of range":
+    if _refusal(reply) == "branch index out of range":
         reply = port_reply(node, pos, actions, budget)
     _refuse(reply, pos)
     assert not reply.get("suspended"), "the port stopped at a mid-turn replacement"

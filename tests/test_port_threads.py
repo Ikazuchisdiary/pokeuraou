@@ -124,7 +124,7 @@ def test_the_answers_are_the_same_bytes_at_one_and_at_four_threads(processes) ->
     for request in requests:
         alone, alone_body = _ask(one, request)
         spread, spread_body = _ask(many, request)
-        assert "error" not in alone, alone
+        assert "err" not in alone, alone
         assert spread == alone, f"{request.get('kind', 'fill')}: the headers differ"
         assert spread_body == alone_body, f"{request.get('kind', 'fill')}: the arrays differ"
         folded += len(alone.get("folded", []))

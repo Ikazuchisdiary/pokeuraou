@@ -648,11 +648,10 @@ fn play_one(ctx: &Run, index: u64, number: u64, compact: bool, stats: &mut Stats
         });
     }
     let played = crate::playgame::play_game(reg, ctx.encoder, &play);
-    if let Some(fault) = played.get("fault") {
-        return Err(format!("playGame: {fault}"));
-    }
-    if let Some(error) = played.get("serverError") {
-        return Err(format!("inference failed: {error}"));
+    match crate::protocol::error_of(&played) {
+        Some(("server", msg)) => return Err(format!("inference failed: {msg}")),
+        Some((class, msg)) => return Err(format!("playGame: {class}: {msg}")),
+        None => {}
     }
     let mut notes: BTreeSet<String> = BTreeSet::new();
     let take_notes = |list: &Value, notes: &mut BTreeSet<String>| {

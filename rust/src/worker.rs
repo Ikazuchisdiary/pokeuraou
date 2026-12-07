@@ -390,8 +390,8 @@ fn play_one(
     if let Some(stop) = answer.get("stop") {
         return Err(stop.as_str().unwrap_or_default().to_string());
     }
-    if let Some(fault) = answer.get("fault") {
-        return Err(format!("prepGame: {fault}"));
+    if let Some((class, msg)) = crate::protocol::error_of(&answer) {
+        return Err(format!("prepGame: {class}: {msg}"));
     }
     let a = answer["teams"][0].as_u64().ok_or("prepGame without teams")? as usize;
     let b = answer["teams"][1].as_u64().ok_or("prepGame without teams")? as usize;
@@ -445,11 +445,10 @@ fn play_one(
     }
     let played = crate::playgame::play_game(reg, encoder, &play);
     stats.play_seconds += began.elapsed().as_secs_f64();
-    if let Some(fault) = played.get("fault") {
-        return Err(format!("playGame: {fault}"));
-    }
-    if let Some(error) = played.get("serverError") {
-        return Err(format!("inference failed: {error}"));
+    match crate::protocol::error_of(&played) {
+        Some(("server", msg)) => return Err(format!("inference failed: {msg}")),
+        Some((class, msg)) => return Err(format!("playGame: {class}: {msg}")),
+        None => {}
     }
     let mut notes: BTreeSet<String> = BTreeSet::new();
     let take_notes = |list: &Value, notes: &mut BTreeSet<String>| {

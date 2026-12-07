@@ -75,7 +75,7 @@ def _check(reg, pos: Position, chosen: list, *, seed: int, control: str = "") ->
         })
 
     answer = engine.ask(reg, call)
-    assert "fault" not in answer and "refused" not in answer, answer
+    assert "err" not in answer, answer
     return answer
 
 

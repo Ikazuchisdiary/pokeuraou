@@ -67,9 +67,9 @@ class Plan:
         self.menus: tuple[list[SideAction], list[SideAction]] = ([], [])
 
     def finish(self, answer: dict[str, Any]) -> None:
-        """Book what the port did, as the Python road books it, and keep the menus."""
-        from .inference import request_failed
-
+        """Book what the port did, as the Python road books it, and keep the menus. An error
+        reply is raised after its server time is booked (`EngineTooBig` is a `RuntimeError`,
+        `EngineInvalid` a `ValueError`, a server's OOM `ServerOutOfMemory`)."""
         model = self.model
         encoder = model.encoder
         served = answer.get("served") or {}
@@ -79,13 +79,7 @@ class Plan:
         model.waited += waited
         model.calls += int(answer.get("requests", 0))
         model.trips += int(served.get("requests", 0))
-        if "tooBig" in answer:
-            raise RuntimeError(str(answer["tooBig"]))
-        if "serverError" in answer:
-            raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
-                                  "capGb": answer.get("capGb")}, "Q request failed")
-        if "invalid" in answer:
-            raise ValueError(str(answer["invalid"]))
+        engine_client.raise_for_reply(answer, "rootMenus")
         if "menus" not in answer:
             raise RuntimeError("the port did not answer `rootMenus`; the binary predates it -- rebuild it")
         asked = int(answer["requests"])
@@ -144,7 +138,6 @@ def vp_menus(
     prior expands with and M-SM self-play's root menus, so no Q is asked. ``model`` is the arm
     (None: `vpq.installed`). A menu of a width is the first actions of a wider one."""
     from . import actions, vpq
-    from .inference import request_failed
 
     if actions.ALLY_TARGETS[0] != "off":
         raise ValueError("the port's legal pools list no ally target (IKA-181): vp root menus "
@@ -164,21 +157,14 @@ def vp_menus(
     }
     answer = engine.ask(reg, lambda node: node.root_menus(request))
     engine_lp.COUNTS["crossings"] += 1
-    if "fault" in answer:
-        raise engine_lp.EngineFault("rootMenus", str(answer["fault"]))
     served = answer.get("served") or {}
     waited = float(served.get("waitUs", 0.0)) / 1e6
     # The server's share of the port's answer is the VPQ's clock, as the Q's is on its road.
     engine_client.PORT_WAITED[0] -= waited
     model.waited += waited
     model.calls += int(served.get("requests", 0))
-    if "tooBig" in answer:
-        raise RuntimeError(str(answer["tooBig"]))
-    if "serverError" in answer:
-        raise request_failed({"error": answer["serverError"], "oom": answer.get("oom"),
-                              "capGb": answer.get("capGb")}, "VP request failed")
-    if "invalid" in answer:
-        raise ValueError(str(answer["invalid"]))
+    # Every error class, raised after the server time is booked.
+    engine_client.raise_for_reply(answer, "rootMenus")
     if "menus" not in answer:
         raise RuntimeError("the port did not answer `rootMenus` by a VPQ; the binary predates it "
                            "-- rebuild it")
@@ -202,7 +188,5 @@ def menus(  # noqa: PLR0913 - the node's pieces
     answer = engine.ask(reg, lambda node: node.root_menus(request))
     engine_lp.COUNTS["crossings"] += 1
     engine_lp.COUNTS["lps"] += int(answer.get("lps", 0))
-    if "fault" in answer:
-        raise engine_lp.EngineFault("rootMenus", str(answer["fault"]))
     planned.finish(answer)
     return planned.menus

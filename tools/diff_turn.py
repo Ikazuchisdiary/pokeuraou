@@ -432,13 +432,24 @@ def port_exchange(
     )
 
 
+def port_refusal(reply: dict[str, Any], where: str = "resolve") -> str | None:
+    """The port's refusal reason in ``reply`` (its `err` envelope), or None for an answer.
+
+    Any other error class (a fault, a server error, a request the port could not read) is
+    raised, so it is never counted as a turn with no outcomes."""
+    from pokeuraou import engine_client
+
+    refused = engine_client.refusal_of(reply, where)
+    return None if refused is None else refused.reason
+
+
 def refusal_reason(reply: dict[str, Any], before: Position) -> str:
     """The port's reason, with the volatiles named when it is "unmodelled volatiles".
 
     The port says only that there are some; which ones is what the fix needs, and the
     position that was sent has them.
     """
-    reason = str(reply["refused"])
+    reason = str(port_refusal(reply))
     if reason == "position carries unmodelled volatiles":
         names = sorted(
             {v for side in before.sides for m in side.pokemon for v in m.unmodelled_volatiles}
@@ -491,7 +502,7 @@ def compare_port_turn(
     before = port_position(given)
     budget = ChanceConfig.deterministic(roll)
     reply = port_exchange(node, before, chosen, budget, select=0)
-    if reply.get("refused") == "branch index out of range":
+    if port_refusal(reply) == "branch index out of range":
         # No finished branch: the turn stopped. `turn` hands the pause itself back with
         # the weights, so it can be carried on -- still two requests, as before (IKA-217).
         reply = port_turn_exchange(
@@ -502,7 +513,7 @@ def compare_port_turn(
                 "budget": _dumped_budget(budget),
             },
         )
-    if reply.get("refused"):
+    if port_refusal(reply, "turn"):
         port.refused[refusal_reason(reply, before)] += 1
         return "refused"
     weights = list(reply.get("branches", []))
@@ -852,8 +863,8 @@ def _resume_port(
         port.skipped[picks] += 1
         return "skip"
     reply = port_turn_exchange(node, {"pause": pending.pause, "choices": _dumped(picks)})
-    if reply.get("refused"):
-        port.refused[f"resume: {reply['refused']}"] += 1
+    if (refused := port_refusal(reply, "turn")):
+        port.refused[f"resume: {refused}"] += 1
         return "refused"
     pending.log += list(after["log"])
     pending.unmodelled.update(reply.get("unmodelled", []))

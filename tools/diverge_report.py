@@ -443,7 +443,7 @@ def _score_port(
     given = diff_turn.port_position(before.to_json())
     budget = ChanceConfig.deterministic(roll)
     reply = diff_turn.port_exchange(node, given, chosen, budget, select=0)
-    if reply.get("refused") == "branch index out of range":
+    if diff_turn.port_refusal(reply) == "branch index out of range":
         # The turn stopped: `turn` hands the pause back with the weights (IKA-217).
         from pokeuraou import engine_client
 
@@ -455,7 +455,7 @@ def _score_port(
                 "budget": engine_client.dump_budget(budget),
             },
         )
-    if reply.get("refused"):
+    if diff_turn.port_refusal(reply, "turn"):
         agg.skipped[f"refused: {diff_turn.refusal_reason(reply, given)}"] += 1
         return
     stopped = bool(reply.get("suspended"))

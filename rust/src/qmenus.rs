@@ -994,7 +994,7 @@ pub(crate) fn move_node_over(
     asked["rowFeat"] = Value::Array(kept[0].iter().map(|a| action_feature(reg, a)).collect());
     asked["colFeat"] = Value::Array(kept[1].iter().map(|a| action_feature(reg, a)).collect());
     let mut answer = crate::beliefplan::belief_node(reg, encoder, &asked);
-    if answer.get("fault").is_some() || answer.get("serverError").is_some() {
+    if crate::protocol::error_of(&answer).is_some() || crate::protocol::refused_cells_of(&answer).is_some() {
         return answer;
     }
     answer["rootMenus"] = menus_answer;
