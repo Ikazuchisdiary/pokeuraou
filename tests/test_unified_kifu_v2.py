@@ -463,9 +463,12 @@ def test_the_ranked_server_saves_the_kifu_and_serves_the_viewer(world, tmp_path)
     board.start([0, 1, 2, 3], OPP[:2], [])
     server = RankedServer(app, "127.0.0.1", 0).start()
     try:
-        def call(path, body=None, method=None):  # noqa: ANN001, ANN202
+        def call(path, body=None, method=None, content_type="application/json"):  # noqa: ANN001, ANN202
             data = None if body is None else json.dumps(body).encode()
-            req = urllib.request.Request(server.url.rstrip("/") + path, data=data, method=method)
+            headers = {"Content-Type": content_type} if data is not None and content_type else {}
+            req = urllib.request.Request(
+                server.url.rstrip("/") + path, data=data, headers=headers, method=method,
+            )
             try:
                 with urllib.request.urlopen(req) as resp:
                     return resp.status, json.loads(resp.read())
@@ -573,3 +576,50 @@ def test_the_viewer_is_served_behind_the_token_and_parses(reg, tmp_path) -> None
             done = subprocess.run([node, "--check", str(ROOT / "src" / "pokeuraou" / "web" / name)],
                                   capture_output=True, check=False)
             assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+
+
+def test_review_fixes_security_and_corrupt_match_resilience(reg, world, tmp_path) -> None:  # noqa: ANN001
+    """Regression checks for Phase B-2B review findings (XSS, CSRF Content-Type, corrupt files)."""
+    from pokeuraou.match_store import MatchStore
+    from pokeuraou.rankedweb import RankedServer
+
+    # M1: matches.js escapes playedRank, likelihood, cand.index, and evidence counts.
+    js = (ROOT / "src" / "pokeuraou" / "web" / "matches.js").read_text(encoding="utf-8")
+    assert "${a.playedRank}" not in js
+    assert "${e.likelihood[0]}" not in js and "${e.likelihood[1]}" not in js
+    assert 'data-cand="${c.index}"' not in js
+    assert "${ev.speed || 0}" not in js and "${ev.damage || 0}" not in js
+
+    # M2: ranked server rejects non-JSON Content-Type on POST (415) so cross-origin no-cors fails.
+    app = _ranked_app(world, match_target=tmp_path / "matches")
+    app.board.start([0, 1, 2, 3], OPP[:2], [])
+    server = RankedServer(app, "127.0.0.1", 0).start()
+    try:
+        req = urllib.request.Request(
+            server.url.rstrip("/") + "/api/matches/import",
+            data=b'{"schema": "pokeuraou-match-v2"}',
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(req)
+        assert err.value.code == 415
+    finally:
+        server.close()
+
+    # SF3 & SF4: malformed searchValue / turn fails import BEFORE writing any file, and a corrupt
+    # file already on disk does not break MatchStore.list_summaries().
+    service = _service(reg, tmp_path / "svc")
+    bad = {"schema": SCHEMA_V2, "id": "bad-search-value", "decisions": [{"turn": 1, "searchValue": "x"}]}
+    with pytest.raises(ValueError):
+        service.handle_http("POST", "/api/matches/import", json.dumps(bad).encode())
+    assert list((tmp_path / "svc" / "matches").glob("*.json")) == []
+
+    store = MatchStore(tmp_path / "svc" / "matches")
+    corrupt = {"schema": SCHEMA_V2, "id": "corrupt", "decisions": [{"turn": 1, "searchValue": "x"}]}
+    (store.root / "corrupt.json").write_bytes(json.dumps(corrupt).encode())
+    good = _record(reg)
+    st, saved = service.handle_http("POST", "/api/matches/import", json.dumps(good).encode())
+    assert st == 200
+    listed = store.list_summaries()
+    assert [m["id"] for m in listed] == [saved["matchId"]]

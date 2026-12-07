@@ -593,8 +593,11 @@ def main(argv: list[str] | None = None) -> None:
         humanplay.write_line(args.out, payload)
         humanplay.write_line(humanplay.clock_path(args.out), clock)
         if args.save_match is not None:
-            saved = save_human_match(payload, reg, loc, args.save_match, index, args.games)
-            print(f"棋譜（pokeuraou-match-v2）: {saved}", file=sys.stderr)
+            try:
+                saved = save_human_match(payload, reg, loc, args.save_match, index, args.games)
+                print(f"棋譜（pokeuraou-match-v2）: {saved}", file=sys.stderr)
+            except Exception as exc:  # noqa: BLE001 - keep playing remaining games
+                print(f"警告: 棋譜を保存できませんでした ({type(exc).__name__}: {exc})", file=sys.stderr)
         outcome = payload["outcome"]
         you = 1 - agent_side
         result = ("引き分け・打ち切り" if outcome is None

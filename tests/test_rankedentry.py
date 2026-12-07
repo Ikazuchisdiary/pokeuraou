@@ -449,7 +449,8 @@ def test_the_server_answers_json_and_refuses_bad_input(world) -> None:  # noqa: 
     try:
         def call(path, body=None):  # noqa: ANN001, ANN202
             data = None if body is None else json.dumps(body).encode()
-            req = urllib.request.Request(server.url.rstrip("/") + path, data=data)
+            headers = {"Content-Type": "application/json"} if data is not None else {}
+            req = urllib.request.Request(server.url.rstrip("/") + path, data=data, headers=headers)
             try:
                 with urllib.request.urlopen(req) as resp:
                     return resp.status, json.loads(resp.read())

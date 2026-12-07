@@ -61,7 +61,8 @@ function readHash() {
   const out = {};
   for (const part of location.hash.replace(/^#/, "").split("&")) {
     const [k, v] = part.split("=");
-    if (k) out[decodeURIComponent(k)] = decodeURIComponent(v || "");
+    if (!k) continue;
+    try { out[decodeURIComponent(k)] = decodeURIComponent(v || ""); } catch (_) { /* malformed */ }
   }
   return out;
 }
@@ -162,7 +163,9 @@ function evalCurve(m) {
 const view = (v) => (v == null ? null : PERSP === 0 ? v : 1 - v);
 function resultTag(m, persp) {
   if (m.outcome == null) return `<span class="kv-tag res-none">${m.endReason ? esc(END_JA[m.endReason] || m.endReason) : "結果なし"}</span>`;
-  const won = (Number(m.outcome) >= 0.5) === (persp === 0);
+  const val = Number(m.outcome);
+  if (val === 0.5) return `<span class="kv-tag res-none">引き分け</span>`;
+  const won = (val > 0.5) === (persp === 0);
   return `<span class="kv-tag ${won ? "res-win" : "res-lose"}">${won ? "勝ち" : "負け"}</span>`;
 }
 function sourceTag(src) {
@@ -205,7 +208,7 @@ function renderList() {
     const fmt = m.format === "cts" ? "cts" : "ots";
     return `<li><button type="button" class="kv-item" data-id="${esc(m.id)}" aria-current="${MATCH && STORED && MATCH.id === m.id}">
       <span class="kv-item-title">${esc(m.label || m.id)}</span>
-      <span class="kv-item-sub">${sourceTag(src)}${fmtTag(fmt)}${resultTag(m, 0)}<span class="n">${m.turns} T</span>${m.hasCtsBelief ? '<span class="kv-tag fmt-cts">推定</span>' : ""}<span>${esc(when(m.createdAt || m.recordedAt))}</span></span>
+      <span class="kv-item-sub">${sourceTag(src)}${fmtTag(fmt)}${resultTag(m, humanSide(m) ?? 0)}<span class="n">${esc(m.turns)} T</span>${m.hasCtsBelief ? '<span class="kv-tag fmt-cts">推定</span>' : ""}<span>${esc(when(m.createdAt || m.recordedAt))}</span></span>
       ${six ? `<span class="kv-item-sub">相手: ${esc(six)}</span>` : ""}
       ${spark(m.winRates || [])}
     </button></li>`;
@@ -246,8 +249,7 @@ function show(match, stored, curve, keepTurn) {
   CURVE = curve || evalCurve(match);
   MOVES = (match.decisions || []).map((d, i) => ((d.kind || "move") === "move" ? i : null)).filter((i) => i != null);
   const human = humanSide(match);
-  PERSP = human != null ? human : 0;
-  if (!keepTurn) { CUR = 0; CTS_WHEN = "match"; }
+  if (!keepTurn) { PERSP = human != null ? human : 0; CUR = 0; CTS_WHEN = "match"; }
   CUR = Math.max(0, Math.min(CUR, MOVES.length - 1));
   $("placeholder").hidden = true; $("matchView").hidden = false;
   renderHead(); renderCurve(); renderTurn(); renderCts(); renderSheets(); renderList();
@@ -374,7 +376,8 @@ function renderCurve() {
 function tipText(p) {
   const v = view(p.value);
   const d = p.delta == null ? null : (PERSP === 0 ? p.delta : -p.delta);
-  const lines = [p.final ? `結果: ${v >= 0.5 ? "勝ち" : "負け"}` : `ターン ${p.turn}: 勝率 ${pct(v)}${d != null ? `（${signed(d)}）` : ""}`];
+  const resText = v === 0.5 ? "引き分け" : v > 0.5 ? "勝ち" : "負け";
+  const lines = [p.final ? `結果: ${resText}` : `ターン ${p.turn}: 勝率 ${pct(v)}${d != null ? `（${signed(d)}）` : ""}`];
   if (p.foeValue != null) lines.push(`側 1 の読み ${pct(view(p.foeValue))}`);
   if (p.playedLabel) lines.push(`実際の手: ${p.playedLabel}${p.playedGrade ? `（${GRADE_JA[p.playedGrade] || p.playedGrade}）` : ""}`);
   if (p.bestLabel && p.bestLabel !== p.playedLabel) lines.push(`読みの一番手: ${p.bestLabel}`);
@@ -479,7 +482,7 @@ function renderRead(d) {
   if (a) {
     if (a.playedLabel) {
       html += `<p class="kv-note">実際の手: <b>${esc(a.playedLabel)}</b>${a.playedGrade ? ` <span class="kv-grade ${esc(a.playedGrade)}">${esc(GRADE_JA[a.playedGrade] || a.playedGrade)}</span>` : ""}`
-        + `${a.playedRank ? `（読みの ${a.playedRank} 番手${a.playedProb != null ? `・${pct(a.playedProb, 1)}` : ""}）` : ""}</p>`;
+        + `${a.playedRank ? `（読みの ${esc(Number(a.playedRank))} 番手${a.playedProb != null ? `・${pct(a.playedProb, 1)}` : ""}）` : ""}</p>`;
     }
     if (a.topChoices && a.topChoices.length) html += `<div class="kv-sub">${esc(names[0])}の手の配分</div>` + bars(a.topChoices);
     if (a.foeTopChoices && a.foeTopChoices.length) {
@@ -599,7 +602,7 @@ function ctsCard(sid, s, raw, override, canOverride) {
   if (raw && raw.observedMega) badges.push('<span class="kv-tag src-video">メガシンカ</span>');
   const ev = s.evidence || {};
   const evItems = (ev.items || []).map((e) => `<li class="${e.applied ? "" : "skip"}"><span class="k">${e.kind === "speed" ? "素早さ" : "ダメージ"}</span>
-    <span>${esc(e.label || "")}${e.likelihood ? ` <span class="n kv-dim">[${e.likelihood[0]}–${e.likelihood[1]}]</span>` : ""}${e.applied ? "" : `（使っていない${e.error ? `: ${esc(e.error)}` : ""}）`}</span></li>`);
+    <span>${esc(e.label || "")}${e.likelihood ? ` <span class="n kv-dim">[${esc(Number(e.likelihood[0]))}–${esc(Number(e.likelihood[1]))}]</span>` : ""}${e.applied ? "" : `（使っていない${e.error ? `: ${esc(e.error)}` : ""}）`}</span></li>`);
   const skipItems = (ev.skippedItems || []).map((e) => `<li class="skip"><span class="k">${e.kind === "speed" ? "素早さ" : "ダメージ"}</span>
     <span>ターン ${esc(e.turn)}: 判断できないので外した（${esc(e.reason)}）</span></li>`);
   const joint = (s.joint || []).slice(0, 5).map((j) => ({
@@ -609,7 +612,7 @@ function ctsCard(sid, s, raw, override, canOverride) {
   let controls = "";
   if (canOverride) {
     const cands = ((raw && raw.candidates) || []).filter((c) => c.source !== "override").slice(0, 3);
-    controls = `<div class="kv-ov">${cands.map((c) => `<button type="button" class="kv-btn kv-ghost" data-ov="${esc(sid)}" data-cand="${c.index}"
+    controls = `<div class="kv-ov">${cands.map((c) => `<button type="button" class="kv-btn kv-ghost" data-ov="${esc(sid)}" data-cand="${esc(Number(c.index))}"
       title="${esc((c.moves || []).map(mv).join("・"))}">${esc(c.item ? it(c.item) : "持ち物なし")}（${pct(c.prob)}）に固定</button>`).join("")}
       <input type="text" data-ov-item="${esc(sid)}" placeholder="持ち物を入れて固定" aria-label="${esc(sp(sid))}の持ち物">
       <button type="button" class="kv-btn kv-ghost" data-ov-set="${esc(sid)}">固定</button>
@@ -623,7 +626,7 @@ function ctsCard(sid, s, raw, override, canOverride) {
     <h4>技</h4>${probRows(s.moves, mv)}
     <h4>配分の傾向</h4>${probRows((s.spArchetypes || []).map((r) => ({ id: r.label, prob: r.prob })), (k) => ARCHETYPE_JA[k] || k)}
     ${joint.length ? `<h4>持ち物と配分の組み合わせ</h4>${bars(joint, "belief")}` : ""}
-    <h4>手がかり（素早さ ${ev.speed || 0}・ダメージ ${ev.damage || 0}${ev.skipped ? `・外した ${ev.skipped}` : ""}）</h4>
+    <h4>手がかり（素早さ ${esc(Number(ev.speed || 0))}・ダメージ ${esc(Number(ev.damage || 0))}${ev.skipped ? `・外した ${esc(Number(ev.skipped))}` : ""}）</h4>
     ${evItems.length || skipItems.length ? `<ul class="kv-ev">${evItems.join("")}${skipItems.join("")}</ul>` : `<p class="kv-note">まだありません</p>`}
     ${controls}</article>`;
 }

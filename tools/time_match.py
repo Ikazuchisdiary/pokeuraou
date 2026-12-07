@@ -533,7 +533,7 @@ def settings(args: argparse.Namespace, tested, other, values, q_path) -> dict:  
         # IKA-384: only when set, so a run without them keeps its settings.
         **({"adjudicate": [int(args.adjudicate[0]), args.adjudicate[1]]}
            if args.adjudicate is not None else {}),
-        **({"transcript": True} if args.transcript else {}),
+        **({"transcript": True} if (args.transcript or args.save_match_dir is not None) else {}),
         # Phase 2-B: only when set, so a run without it keeps its settings.
         **({"aivat": aivat_settings(args, values)} if args.aivat else {}),
         **({"selectionPool": True} if args.selection_pool else {}),
@@ -715,11 +715,28 @@ def worker(args: argparse.Namespace) -> None:
                         for head in heads:
                             handle.write((json.dumps(head, ensure_ascii=False) + "\n").encode("utf-8"))
                 if args.save_match_dir is not None:
-                    from pokeuraou.kifu_v2 import match_from_transcript, save_match
+                    from pokeuraou.kifu_v2 import match_from_transcript
+                    from pokeuraou.match_store import MatchStore
 
-                    for head in heads:
-                        save_match(match_from_transcript(head, reg, loc=match.loc, run=args.out.name),
-                                   args.save_match_dir)
+                    if args.save_match_dir.suffix.lower() == ".json":
+                        print(
+                            "警告: --save-match-dir はディレクトリを指定してください: "
+                            f"{args.save_match_dir}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        store = MatchStore(args.save_match_dir)
+                        for head in heads:
+                            try:
+                                store.save(match_from_transcript(
+                                    head, reg, loc=match.loc, run=args.out.name,
+                                ))
+                            except Exception as exc:  # noqa: BLE001 - never crash a match worker
+                                print(
+                                    f"警告: pair {pair} game {head.get('game')} の棋譜保存に失敗: "
+                                    f"{type(exc).__name__}: {exc}",
+                                    file=sys.stderr,
+                                )
             braked = sum(line["memoryStops"] for line in lines)
             if braked and not args.allow_memory_stops:
                 # A move the memory watch stopped did not read what its condition says: the

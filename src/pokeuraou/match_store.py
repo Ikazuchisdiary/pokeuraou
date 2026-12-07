@@ -782,32 +782,37 @@ class MatchStore:
                     continue
         out: list[dict[str, Any]] = []
         for f, m in loaded:
-            decs = m.get("decisions") or []
-            win_rates = [
-                (round(float(d["searchValue"]), 4) if d.get("searchValue") is not None else None)
-                for d in decs
-            ]
-            analyzed = sum(1 for d in decs if d.get("analysis") is not None)
-            out.append(
-                {
-                    "id": m.get("id", f.stem),
-                    "label": m.get("label", f.stem),
-                    "recordedAt": m.get("recordedAt", ""),
-                    "format": m.get("format", "cts"),
-                    "outcome": m.get("outcome"),
-                    "turns": len(decs),
-                    "analyzedTurns": analyzed,
-                    "analysisStatus": m.get("analysisStatus", "pending"),
-                    "ownSix": m.get("ownSix") or [],
-                    "foeSix": m.get("foeSix") or [],
-                    "ownPick": m.get("ownPick") or [],
-                    "leads": m.get("leads") or [[], []],
-                    "winRates": win_rates,
-                    "verification": m.get("verification"),
-                    "names": m.get("names") or {},
-                    **summary_fields(m),
-                }
-            )
+            try:
+                if not isinstance(m, dict):
+                    continue
+                decs = m.get("decisions") or []
+                win_rates = [
+                    (round(float(d["searchValue"]), 4) if d.get("searchValue") is not None else None)
+                    for d in decs
+                ]
+                analyzed = sum(1 for d in decs if d.get("analysis") is not None)
+                out.append(
+                    {
+                        "id": m.get("id", f.stem),
+                        "label": m.get("label", f.stem),
+                        "recordedAt": m.get("recordedAt", ""),
+                        "format": m.get("format", "cts"),
+                        "outcome": m.get("outcome"),
+                        "turns": len(decs),
+                        "analyzedTurns": analyzed,
+                        "analysisStatus": m.get("analysisStatus", "pending"),
+                        "ownSix": m.get("ownSix") or [],
+                        "foeSix": m.get("foeSix") or [],
+                        "ownPick": m.get("ownPick") or [],
+                        "leads": m.get("leads") or [[], []],
+                        "winRates": win_rates,
+                        "verification": m.get("verification"),
+                        "names": m.get("names") or {},
+                        **summary_fields(m),
+                    }
+                )
+            except (TypeError, ValueError, KeyError, AttributeError):
+                continue
         out.sort(key=lambda item: str(item.get("recordedAt", "")), reverse=True)
         return out
 

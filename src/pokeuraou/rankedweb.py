@@ -146,6 +146,11 @@ class RankedApp:
         #: Where the typed-in match's kifu is saved (`kifu_v2.save_match`): a directory (a
         #: `MatchStore`, which the viewer lists) or one ``.json`` file. None: not saved.
         self.match_target = match_target
+        self._match_store: Any = None
+        if match_target is not None and match_target.suffix.lower() != ".json":
+            from .match_store import MatchStore
+
+            self._match_store = MatchStore(match_target)
 
     # -- the kifu
     def save_match(self) -> dict[str, Any]:
@@ -155,17 +160,16 @@ class RankedApp:
         if self.match_target is None:
             raise RankedError("棋譜の保存先がありません（--save-match で指定します）")
         match = self.board.export_match()
-        saved = save_match(match, self.match_target)
+        if self._match_store is not None:
+            saved = self._match_store.save(match)
+        else:
+            saved = save_match(match, self.match_target)
         return {"ok": True, "matchId": match["id"], "path": str(saved),
-                "viewer": f"/matches#id={match['id']}" if self.match_store() is not None else None}
+                "viewer": f"/matches#id={match['id']}" if self._match_store is not None else None}
 
     def match_store(self) -> Any:  # noqa: ANN401 - match_store.MatchStore | None
-        """The `MatchStore` the viewer lists: ``match_target`` when it is a directory."""
-        from .match_store import MatchStore
-
-        if self.match_target is None or self.match_target.suffix.lower() == ".json":
-            return None
-        return MatchStore(self.match_target)
+        """The shared `MatchStore` the viewer lists: ``match_target`` when it is a directory."""
+        return self._match_store
 
     # -- names
     def _species_names(self) -> dict[str, str]:
@@ -487,6 +491,9 @@ class RankedServer:
                 except (KeyError, ValueError, TypeError) as exc:
                     self._json(400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
                     return True
+                except Exception as exc:  # noqa: BLE001 - never drop socket without response
+                    self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return True
                 if answered is None:
                     self._json(404, {"ok": False, "error": "その API はありません"})
                 else:
@@ -538,7 +545,23 @@ class RankedServer:
                     self.send_error(404)
 
             def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length") or 0)
+                from .liveview import MAX_BODY
+
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    self._json(415, {"ok": False, "error": "Content-Type は application/json にしてください"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    self._json(400, {"ok": False, "error": "Content-Length が不正です"})
+                    return
+                if length < 0:
+                    self._json(400, {"ok": False, "error": "Content-Length が負です"})
+                    return
+                if length > MAX_BODY:
+                    self._json(413, {"ok": False, "error": "送信データが大きすぎます"})
+                    return
                 raw = self.rfile.read(length) if length > 0 else b""
                 if self._matches("POST", raw):
                     return

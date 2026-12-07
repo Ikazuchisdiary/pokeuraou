@@ -389,6 +389,8 @@ class BoardApp:
         each turn's position, who had been seen, the screen's read of it (while the position is
         the one read), what happened, and the CTS belief per turn and at the last turn
         (``ctsBelief`` / ``ctsBeliefSummary``)."""
+        import copy
+
         from .cts_belief import cts_belief_summary
         from .kifu_v2 import match_from_ranked_board
         from .selfplay import _set_json
@@ -397,40 +399,89 @@ class BoardApp:
             board, derived = self._need_board(), self.derived
             assert derived is not None and self.app.mine is not None
             reg = self.app.reg
-            turns: list[dict[str, Any]] = []
-            last: dict[str, Any] = {}
+            prior = self.app.prior
+            loc = self.app.loc
+            model_name = self.app.model
+            read_seconds = self.seconds
+            mine = board.mine
+            mine_sheet = [_set_json(reg, s) for s in mine.sets]
+            foe_sheet = [_set_json(reg, derived.sets[sid]) for sid in board.opp_six]
+            own_six = [to_id(s.species) for s in mine.sets]
+            foe_six = list(board.opp_six)
+            own_pick = list(board.brought)
+            leads = [[to_id(mine.sets[i].species) for i in board.brought[:2]], list(board.opp_leads)]
+            overrides: dict[str, dict[str, Any] | None] = {}
+            for sid in foe_six:
+                picked = self.choices.get(sid)
+                overrides[sid] = None if picked is None else {
+                    "item": picked[0], "nature": picked[1], "moves": list(picked[2]),
+                }
             observed = rp.cts_observations(reg, board, lambda k: derived.built[k]) if evidence else {}
+            snap_turns: list[dict[str, Any]] = []
             for t, form in enumerate(board.turns):
-                game, point, _built = self.game_and_point(t)
-                beliefs = self.cts_beliefs(t, evidence=evidence, node=node, observed=observed)
-                last = beliefs
+                _game, point, built = self.game_and_point(t)
                 read = self.reads.get(t)
                 if read is not None and read["position"] != json.dumps(point.position, sort_keys=True):
                     read = None
-                turns.append({
+                seen = rp.seen_union(board, t)
+                obs_by_sid: dict[str, dict[str, Any] | None] = {}
+                for sid in foe_six:
+                    obs = seen.get(sid)
+                    state = form["theirs"].get(sid) or {}
+                    obs_by_sid[sid] = None if obs is None else {
+                        "moves": sorted(obs.moves), "item": obs.item, "ability": obs.ability,
+                        "mega": bool(state.get("mega")),
+                    }
+                snap_turns.append({
+                    "t": t,
                     "turn": int(form["turn"]),
                     "position": point.position,
                     "shown": [sorted(point.seen[0]), sorted(point.seen[1])],
-                    "read": read,
+                    "read": copy.deepcopy(read) if read is not None else None,
                     "timeline": self._turn_timeline(t),
-                    "ctsBelief": {k: v.to_json() for k, v in beliefs.items()},
+                    "problems": list(built.problems),
+                    "obs": obs_by_sid,
                 })
-                del game
-            mine = board.mine
-            return match_from_ranked_board(
-                reg,
-                mine_sheet=[_set_json(reg, s) for s in mine.sets],
-                foe_sheet=[_set_json(reg, derived.sets[sid]) for sid in board.opp_six],
-                own_six=[to_id(s.species) for s in mine.sets],
-                foe_six=list(board.opp_six),
-                own_pick=list(board.brought),
-                leads=[[to_id(mine.sets[i].species) for i in board.brought[:2]], list(board.opp_leads)],
-                turns=turns,
-                cts_belief={k: v.to_json() for k, v in last.items()},
-                cts_belief_summary=cts_belief_summary(last),
-                loc=self.app.loc,
-                extra_source={"model": self.app.model, "readSeconds": self.seconds},
-            )
+        # Run CTS likelihood scoring outside app.lock so HTTP state polls and reads stay responsive.
+        from .cts_belief import build_species_belief
+
+        turns: list[dict[str, Any]] = []
+        last: dict[str, Any] = {}
+        for st in snap_turns:
+            t = st["t"]
+            beliefs: dict[str, Any] = {}
+            for sid in foe_six:
+                ev = [o for o in observed.get(sid, []) if o.turn < t]
+                beliefs[sid] = build_species_belief(
+                    reg, prior, sid, foe_six, obs_dict=st["obs"][sid], override=overrides.get(sid),
+                    evidence=ev or None, node=node,
+                )
+            last = beliefs
+            entry: dict[str, Any] = {
+                "turn": st["turn"],
+                "position": st["position"],
+                "shown": st["shown"],
+                "read": st["read"],
+                "timeline": st["timeline"],
+                "ctsBelief": {k: v.to_json() for k, v in beliefs.items()},
+            }
+            if st["problems"]:
+                entry["problems"] = st["problems"]
+            turns.append(entry)
+        return match_from_ranked_board(
+            reg,
+            mine_sheet=mine_sheet,
+            foe_sheet=foe_sheet,
+            own_six=own_six,
+            foe_six=foe_six,
+            own_pick=own_pick,
+            leads=leads,
+            turns=turns,
+            cts_belief={k: v.to_json() for k, v in last.items()},
+            cts_belief_summary=cts_belief_summary(last),
+            loc=loc,
+            extra_source={"model": model_name, "readSeconds": read_seconds},
+        )
 
     # -- views
     def state(self) -> dict[str, Any]:

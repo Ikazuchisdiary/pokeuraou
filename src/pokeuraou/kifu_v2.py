@@ -115,9 +115,13 @@ def selection_of(match: dict[str, Any]) -> dict[str, Any]:
 
 
 def result_of(match: dict[str, Any]) -> dict[str, Any]:
-    """The result: side 0's outcome, why the game ended, and the winner's side (None: none)."""
+    """The result: side 0's outcome, why the game ended, and the winner's side (None: none/draw)."""
     outcome = match.get("outcome")
-    winner = None if outcome is None else (0 if float(outcome) >= 0.5 else 1)
+    if outcome is None:
+        winner = None
+    else:
+        val = float(outcome)
+        winner = None if val == 0.5 else (0 if val > 0.5 else 1)
     return {"outcome": outcome, "endReason": match.get("endReason"), "winner": winner}
 
 
@@ -994,8 +998,16 @@ def handle_match_api(
             payload = payload["match"]
         match = convert_any(payload, reg, loc=loc, taken=lambda mid: store.get(mid) is not None)
         add_belief_names(reg, match, loc)
+        # Validate every decision's numeric fields & curve before persisting so malformed files never remain.
+        for dec in match.get("decisions") or []:
+            if not isinstance(dec, dict):
+                raise ValueError("各判断はオブジェクトにしてください")
+            for key in ("searchValue", "foeSearchValue"):
+                if dec.get(key) is not None:
+                    dec[key] = float(dec[key])
+        curve = eval_curve(match)
         store.save(match)
-        return 200, {"ok": True, "matchId": match["id"], "match": match, "evalCurve": eval_curve(match)}
+        return 200, {"ok": True, "matchId": match["id"], "match": match, "evalCurve": curve}
     if not path.startswith("/api/matches/"):
         return None
     parts = path[len("/api/matches/"):].strip("/").split("/")
