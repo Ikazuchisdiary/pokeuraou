@@ -11,10 +11,10 @@ person is shown and how the agent spends its seconds). This file loads the piece
 * the teams: two of the M-C pool's (``--human-team`` / ``--agent-team``, by index or id;
   both drawn from the seed when neither is given) or a roster file each
   (``--human-team-file`` / ``--agent-team-file``, `teams.load_roster`'s shape);
-* the leaf: the M-C ensemble (`DEFAULT_VALUE`) when it is there, ``--value`` to name
-  another, ``--hp-share`` for none -- said at the start either way;
-* the menus: ``q-nocover`` when a Q is there (``--q-model``, default `DEFAULT_Q`), the
-  default fill otherwise, with a note; ``--rank-fill`` overrides. Unlike generation and the
+* the leaf: the pool's regulation's shipped ensemble (`shipped.for_regulation`) when it is
+  there, ``--value`` to name another, ``--hp-share`` for none -- said at the start either way;
+* the menus: ``q-nocover`` when a Q is there (``--q-model``, default the regulation's shipped
+  Q), the default fill otherwise, with a note; ``--rank-fill`` overrides. Unlike generation and the
   board, which stop without the Q (IKA-338), a person's game falls back and says so, as it
   does for a missing leaf: the note is printed at the start and the record names the fill;
 * the cores: ``--cores`` prices the budget rule and spreads a move over that many threads
@@ -77,16 +77,10 @@ from pokeuraou.search import DEFAULT_RANK_FILL, SHIPPED_RANK_FILL, parse_rank_fi
 from pokeuraou.selfplay import MAX_TURNS  # noqa: E402
 from pokeuraou.teams import load_roster  # noqa: E402
 
-#: The M-C leaf that ships (CLAUDE.md): the two-model ensemble. value-mc7x2 (gen-0..7w,
-#: from scratch) since IKA-451 (value-mc6x2 from IKA-438, value-mc5x2 from IKA-432,
-#: value-mc4bindauxx2 from IKA-430, value-mc4stx2 from IKA-427,
-#: value-mc4x2 from IKA-409, value-mc3x2 from IKA-402/405,
-#: value-mc2x2 from IKA-400, value-mc1x2 from IKA-346, value-mc0x2 before it).
-DEFAULT_VALUE = shipped.DEFAULT_VALUE
-#: Where the Q that q-nocover ranks by is looked for when --q-model is not given: the same
-#: file generation and the board rank by (IKA-338). Without it the menus fall back, with a
-#: note -- here, not in generation or on the board, which stop.
-DEFAULT_Q = qrank.DEFAULT_Q
+#: The leaf, the Q and the VPQ a game reads when no flag names them: the pool's regulation's
+#: in `configs/shipped.json` (`shipped.for_regulation`). Without the Q the menus fall back,
+#: with a note -- here, not in generation or on the board, which stop (IKA-338).
+SHIPPED_DEFAULT = "the pool's regulation's shipped one (configs/shipped.json)"
 #: The fill the user chose on 9/26 for boards and human play (IKA-274 stage 2), and M-C
 #: generation's since IKA-338.
 Q_FILL = SHIPPED_RANK_FILL
@@ -389,12 +383,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--ponder-seconds", type=float, default=humanplay.PLAY_PONDER_SECONDS,
                     help="with --ponder on: the longest a move reads, from its start")
     ap.add_argument("--value", type=Path, nargs="+", default=None,
-                    help=f"the agent's leaf (one model or an ensemble). Default: {' '.join(DEFAULT_VALUE)}")
+                    help=f"the agent's leaf (one model or an ensemble). Default: {SHIPPED_DEFAULT}")
     ap.add_argument("--hp-share", action="store_true", help="no leaf: the hp-share proxy")
     ap.add_argument("--rank-fill", default=None,
                     help=f"how the agent's menus are ranked. Default: {Q_FILL} when a Q is there, "
                     f"else {NO_Q_FILL} with a note")
-    ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {DEFAULT_Q}")
+    ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {SHIPPED_DEFAULT}")
     ap.add_argument("--vpq-model", type=Path, nargs="+", default=None,
                     help="Phase S3: VPQ file(s) (`vpq.save_vpq`), served as arm 'vpq' and read by "
                     "a `stage=sm` --selection-reading (its cells read by M-SM). With --inference "

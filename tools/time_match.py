@@ -13,8 +13,9 @@ seats read, what is outside the clock and what a pair is). A condition is
 ``selection`` and ``batch`` (the cells a deepening step refines, IKA-467). A key left out is
 the human-play default -- what ``tools/play_human.py``
 plays with no flag (IKA-343) -- and so are the leaf
-(`play_human.DEFAULT_VALUE`), the menus (``q-nocover`` by `qrank.DEFAULT_Q`; a match stops
-without the Q, as a board does, IKA-338) and the bench belief. **The first --arm is the
+(the pool's regulation's shipped one, `shipped.for_regulation`), the menus (``q-nocover`` by
+that regulation's shipped Q; a match stops without the Q, as a board does, IKA-338), a VPQ
+when a condition reads one and the regulation ships one, and the bench belief. **The first --arm is the
 tested condition**: the Elo is its, and ``--sprt E0 E1`` tests it (`pokeuraou.sprt`: H1
 is "it is worth E1 or more"). ``--pairs`` is the cap.
 
@@ -80,9 +81,9 @@ from pokeuraou import openmp  # noqa: E402
 
 openmp.quiet_wait()  # before anything loads torch (IKA-360); the processes it starts inherit it
 
-from play_human import DEFAULT_VALUE, Q_FILL, leaf_name, memory_watch  # noqa: E402
+from play_human import Q_FILL, SHIPPED_DEFAULT, leaf_name, memory_watch  # noqa: E402
 
-from pokeuraou import analysis, humanplay, qrank, timematch  # noqa: E402
+from pokeuraou import analysis, humanplay, qrank, shipped, timematch  # noqa: E402
 from pokeuraou.hidden import DEFAULT_BENCH_DROP, parse_bench_drop  # noqa: E402
 from pokeuraou.selfplay import MAX_TURNS  # noqa: E402
 from pokeuraou.sprt import AIVAT_BURN_IN, NormalSprt, Sprt, aivat_state, aivat_statistics  # noqa: E402
@@ -114,7 +115,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "or none. Default: the machine split evenly when --parallel > 1, else none")
     ap.add_argument("--pool", default="regmc-matchupweb")
     ap.add_argument("--value", type=Path, nargs="+", default=None,
-                    help=f"the leaf. Default: {' '.join(DEFAULT_VALUE)}")
+                    help=f"the leaf. Default: {SHIPPED_DEFAULT}")
     ap.add_argument("--other-value", type=Path, nargs="+", default=None,
                     help="IKA-398: the second condition's own leaf (the first --arm reads --value, "
                     "the second this). Served only, and threads=1 in both conditions. With "
@@ -126,7 +127,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--q-inference", default=None, metavar="HOST:PORT",
                     help="a running server holding the Q (--q-model) as arm 'q', asked for the "
                     "menus of both conditions; default: the --inference server")
-    ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {qrank.DEFAULT_Q}")
+    ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {SHIPPED_DEFAULT}")
     ap.add_argument("--vpq-model", type=Path, nargs="+", default=None,
                     help="Milestone 2A-1: VPQ files (`vpq.save_vpq`), served as arm 'vpq' beside the "
                     "Q and read by a condition with sm_prior=vp (M-SM's expansion by its policy "
@@ -351,12 +352,65 @@ def needs_q(args: argparse.Namespace) -> bool:
     return any(timematch.parse_condition(spec).uses_q for spec in args.arm)
 
 
-def files(args: argparse.Namespace) -> tuple[list[Path], Path | None]:
-    """The leaf's files and the Q's (None: no condition asks a Q, `needs_q`)."""
+def pool_regulation(pool: str) -> str:
+    """The pool's format id, read from its file (no roster check)."""
+    from pokeuraou.pool import find_pool
+
+    return str(json.loads(find_pool(pool).read_bytes().decode("utf-8"))["regulation"])
+
+
+def shipped_models(args: argparse.Namespace) -> dict:
+    """The shipped models of the pool's regulation: what --value, --q-model and --vpq-model
+    default to. Never another regulation's (`shipped.for_regulation` raises instead)."""
+    return shipped.for_regulation(pool_regulation(args.pool))
+
+
+def reads_vp(condition: timematch.Condition) -> bool:
+    """Whether the condition's games read a VPQ arm: M-SM with the vp prior, or a
+    ``stage=sm`` selection reading."""
+    from pokeuraou import engine_deepen, selection_deep
+
+    search = engine_deepen.SEARCH if condition.search is None else condition.search
+    prior = engine_deepen.SM_PRIOR if condition.sm_prior is None else condition.sm_prior
+    if search == "sm" and prior == "vp":
+        return True
+    return (condition.selection is not None
+            and selection_deep.parse_reading(condition.selection).stage == selection_deep.SM_STAGE)
+
+
+def default_vpq(args: argparse.Namespace) -> None:
+    """``--vpq-model`` left off while a condition that reads it reads a VPQ: the pool's
+    regulation's shipped VPQ, when it ships one (set in place, before `conditions` checks it).
+    The other condition reads ``--vpq-model`` only without ``--other-vpq-model``."""
+    if getattr(args, "vpq_model", None) is not None:
+        return
+    try:
+        parsed = [timematch.parse_condition(spec) for spec in args.arm]
+    except ValueError:
+        return  # `conditions` says what is wrong
+    readers = parsed[:1] if getattr(args, "other_vpq_model", None) is not None else parsed
+    if not any(reads_vp(c) for c in readers):
+        return
     from pokeuraou.regulation import repo_root
 
-    values = args.value or [repo_root() / p for p in DEFAULT_VALUE]
-    q_path = (args.q_model or (repo_root() / qrank.DEFAULT_Q)) if needs_q(args) else None
+    own = shipped_models(args).get("vpq")
+    if own:
+        args.vpq_model = [repo_root() / p for p in own]
+
+
+def files(args: argparse.Namespace) -> tuple[list[Path], Path | None]:
+    """The leaf's files and the Q's (None: no condition asks a Q, `needs_q`). Left off, each
+    is the pool's regulation's shipped one (`shipped_models`)."""
+    from pokeuraou.regulation import repo_root
+
+    values = args.value
+    q_path = args.q_model if needs_q(args) else None
+    if values is None or (needs_q(args) and q_path is None):
+        own = shipped_models(args)
+        if values is None:
+            values = [repo_root() / p for p in own["value"]]
+        if needs_q(args) and q_path is None:
+            q_path = repo_root() / own["q"]
     missing = [str(p) for p in [*values, *([q_path] if q_path is not None else [])]
                if not Path(p).exists()]
     if missing:
@@ -549,6 +603,8 @@ def settings(args: argparse.Namespace, tested, other, values, q_path) -> dict:  
 
 def worker(args: argparse.Namespace) -> None:
     import numpy as np
+
+    default_vpq(args)
 
     from pokeuraou.damage import register_mega_stones
     from pokeuraou.pool import draw_pair, load_pool
@@ -982,6 +1038,7 @@ def summary(out: Path, tested, other, monitor: Monitor, outcome: dict,  # noqa: 
 
 
 def driver(args: argparse.Namespace, argv: list[str]) -> int:
+    default_vpq(args)
     tested, other = conditions(args)
     values, q_path = files(args)
     parse_bench_drop(args.bench_drop)

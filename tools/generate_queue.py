@@ -259,6 +259,10 @@ def main() -> None:
     )
 
     extra = args.rest[1:] if args.rest and args.rest[0] == "--" else args.rest
+    # The servers build their encoder from the pool's regulation, and its shipped Q is the default.
+    from pokeuraou.pool import find_pool
+
+    pool_regulation = json.loads(find_pool(args.pool).read_bytes().decode("utf-8"))["regulation"]
     if args.q_model is None and not args.sm:
         from pokeuraou import qrank
 
@@ -266,15 +270,11 @@ def main() -> None:
         # tail names another fill. Found here, not in each worker, so that the servers
         # hold it and a missing file stops the run before any worker starts.
         if qrank.tail_wants_default_q(extra):
-            q_path = qrank.default_q()
+            q_path = qrank.default_q(pool_regulation)
             if not q_path.exists():
                 raise SystemExit(qrank.missing_q(q_path))
             args.q_model = str(q_path)
 
-    # The servers build their encoder from the pool's regulation.
-    from pokeuraou.pool import find_pool
-
-    pool_regulation = json.loads(find_pool(args.pool).read_bytes().decode("utf-8"))["regulation"]
     print("  selection: solved per pair with the leaf, in each worker", file=sys.stderr)
 
     out_dir: Path = args.out

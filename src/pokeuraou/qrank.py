@@ -490,7 +490,8 @@ def add_q_flags(ap: Any) -> None:  # noqa: ANN401 - an ArgumentParser
     ap.add_argument(
         "--q-model", type=Path, default=None,
         help="the same Q loaded here instead (torch in this worker). With neither, a q "
-        f"rank fill loads {DEFAULT_Q} here, and stops if it is not there (IKA-338)",
+        "rank fill loads the default regulation's shipped Q (configs/shipped.json) here, "
+        "and stops if it is not there (IKA-338)",
     )
     ap.add_argument(
         "--q-arm-named", nargs=2, action="append", default=[], metavar=("NAME", "ARM"),
@@ -506,21 +507,22 @@ def add_q_flags(ap: Any) -> None:  # noqa: ANN401 - an ArgumentParser
     )
 
 
-#: Where the default Q is, from the repository root: the Q of M-C's shipped leaf
+#: The default Q (`default_q`): the Q of M-C's shipped leaf
 #: (q-mc6 since IKA-438: taught by value-mc6 x2's cells, its trunk reads the state and bind
 #: columns; q-mc5 from IKA-432, q-mc4bindaux from IKA-430, q-mc4st from IKA-427, q-mc4 from IKA-409,
 #: q-mc3 from IKA-402, q-mc2 from IKA-400, q-mc0, IKA-274 stage 3, before it). What a
 #: q fill ranks by when no Q is named, in generation, on the board and in human play
 #: (IKA-338; `search.SHIPPED_RANK_FILL`).
-#: Read from `configs/shipped.json` (`pokeuraou.shipped`).
-DEFAULT_Q = _shipped.DEFAULT_Q
+#: Read from `configs/shipped.json` (`pokeuraou.shipped.for_regulation`), per regulation.
 
 
-def default_q() -> Path:
-    """`DEFAULT_Q` in this checkout (it may not exist: `missing_q` says what to do)."""
+def default_q(format_id: str | None = None) -> Path:
+    """The shipped Q of `format_id` (None: the registry's default regulation) in this
+    checkout (it may not exist: `missing_q` says what to do). A regulation the registry
+    does not list raises `shipped.UnknownRegulation`."""
     from .regulation import repo_root
 
-    return repo_root() / DEFAULT_Q
+    return repo_root() / _shipped.for_regulation(format_id)["q"]
 
 
 def missing_q(path: Path) -> str:
@@ -650,7 +652,6 @@ def describe_installed(models: dict[str, Any]) -> list[str]:
 
 
 __all__ = [
-    "DEFAULT_Q",
     "add_q_flags",
     "default_q",
     "missing_q",

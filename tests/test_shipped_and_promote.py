@@ -20,14 +20,19 @@ from ._harness import load_tool
 # ------------------------------------------------------------------ the registry
 
 
+MC = "gen9championsvgc2026regmc"
+MD = "gen9championsvgc2026regmd"
+
+
 def test_the_registry_loads_and_names_the_shipped_models() -> None:
     data = shipped.load_shipped()
     assert data == json.loads(shipped.SHIPPED_PATH.read_bytes())
-    assert tuple(data["value"]) == shipped.DEFAULT_VALUE
-    assert data["q"] == shipped.DEFAULT_Q
-    assert data["pool"] == shipped.DEFAULT_POOL
-    assert data["expandedPool"] == shipped.EXPANDED_POOL
-    assert set(shipped.GATES) == {"value", "q"}
+    assert data["schema"] == 2 and shipped.default_regulation() == MC
+    assert sorted(data["regulations"]) == [MC, MD]
+    for entry in data["regulations"].values():
+        assert set(shipped.ENTRY_KEYS) <= set(entry)
+    assert set(shipped.GATES) == {"value", "q", "vpq"}
+    assert shipped.GATES["vpq"] == shipped.GATES["value"]
     for name in shipped.GATES:
         elo0, elo1, alpha, beta = shipped.gate_params(name)
         assert elo1 > elo0 and 0 < alpha < 0.5 and 0 < beta < 0.5
@@ -39,10 +44,30 @@ def test_the_registry_file_is_lf() -> None:
     assert b"\r\n" not in shipped.SHIPPED_PATH.read_bytes()
 
 
+def test_the_shipped_models_are_the_pre_schema_2_ones() -> None:
+    """The v2 migration moved every path, pool and gate without changing one."""
+    data = shipped.load_shipped()
+    assert data["gates"]["value"] == {"elo0": 0.0, "elo1": 10.0, "alpha": 0.05, "beta": 0.05}
+    assert data["gates"]["q"] == {"elo0": -10.0, "elo1": 0.0, "alpha": 0.05, "beta": 0.05}
+    assert data["regulations"][MC] == {
+        "value": ["data/models/value-mc7.pt", "data/models/value-mc7-s1.pt"],
+        "q": "data/models/q-mc6.pt", "pool": "regmc-matchupweb", "expandedPool": "pool120"}
+    assert data["regulations"][MD] == {
+        "value": ["data/models/value-md2.pt", "data/models/value-md2-s1.pt"],
+        "vpq": ["data/models/vpq-md2.pt", "data/models/vpq-md2-s1.pt"],
+        "q": "data/models/q-mc6.pt", "pool": "regmd-eval", "expandedPool": "regmd-limitless",
+        "inherits": {"q": MC}}
+
+
+def test_a_save_of_the_registry_is_byte_identical(tmp_path: Path) -> None:
+    shipped.save_shipped(shipped.load_shipped(), tmp_path / "s.json")
+    assert (tmp_path / "s.json").read_bytes() == shipped.SHIPPED_PATH.read_bytes()
+
+
 def test_save_and_load_round_trip_as_lf(tmp_path: Path) -> None:
     path = tmp_path / "shipped.json"
     data = shipped.load_shipped()
-    data["value"] = ["data/models/x.pt"]
+    data["regulations"][MC]["value"] = ["data/models/x.pt"]
     shipped.save_shipped(data, path)
     raw = path.read_bytes()
     assert b"\r\n" not in raw and raw.endswith(b"\n")
@@ -50,31 +75,67 @@ def test_save_and_load_round_trip_as_lf(tmp_path: Path) -> None:
     assert [p.name for p in tmp_path.iterdir()] == ["shipped.json"], "a temporary file was left"
 
 
-def test_for_regulation_returns_regmd_override_and_falls_back_for_mc() -> None:
-    mc = shipped.for_regulation("gen9championsvgc2026regmc")
-    assert tuple(mc["value"]) == shipped.DEFAULT_VALUE
-    assert mc["q"] == shipped.DEFAULT_Q
-    assert mc["pool"] == shipped.DEFAULT_POOL
+def test_for_regulation_reads_each_regulation_entry() -> None:
+    mc = shipped.for_regulation(MC)
+    assert mc["regulation"] == MC
+    assert mc["value"] == ["data/models/value-mc7.pt", "data/models/value-mc7-s1.pt"]
+    assert mc["q"] == "data/models/q-mc6.pt" and mc["pool"] == "regmc-matchupweb"
+    assert "vpq" not in mc and "inherits" not in mc
+    assert shipped.for_regulation() == mc == shipped.for_regulation("regmc")
 
-    md = shipped.for_regulation("gen9championsvgc2026regmd")
-    assert md["regulation"] == "gen9championsvgc2026regmd"
+    md = shipped.for_regulation(MD)
+    assert md == shipped.for_regulation("M-D")
+    assert md["regulation"] == MD
     assert md["value"] == ["data/models/value-md2.pt", "data/models/value-md2-s1.pt"]
     assert md["vpq"] == ["data/models/vpq-md2.pt", "data/models/vpq-md2-s1.pt"]
     assert md["pool"] == "regmd-eval"
     assert md["expandedPool"] == "regmd-limitless"
+    assert md["inherits"] == {"q": MC}
+    # A fresh copy: changing it does not change the registry.
+    md["value"].append("x.pt")
+    assert len(shipped.for_regulation(MD)["value"]) == 2
 
 
-@pytest.mark.parametrize("broken", [
-    {"value": []},
-    {"q": ""},
-    {"gates": {"value": {"elo0": 0.0, "elo1": 10.0, "alpha": 0.05}}},
-    {"gates": {"value": {"elo0": 5.0, "elo1": 5.0, "alpha": 0.05, "beta": 0.05}}},
-    {"regulations": "bad"},
-    {"regulations": {"gen9championsvgc2026regmd": {"value": []}}},
-    {"regulations": {"gen9championsvgc2026regmd": {"vpq": []}}},
+@pytest.mark.parametrize("name", ["gen9unknown", "gen9championsvgc2026regmb", "regmb", "zz"])
+def test_an_unlisted_regulation_never_gets_mc_models(name: str) -> None:
+    """The live M-D bug's class: an unlisted regulation used to inherit M-C's leaf."""
+    for error in (KeyError, ValueError):
+        with pytest.raises(error, match="no shipped models"):
+            shipped.for_regulation(name)
+    assert not shipped.has_regulation(name)
+
+
+def _broken(edit):  # noqa: ANN001, ANN202
+    data = shipped.load_shipped()
+    edit(data)
+    return data
+
+
+@pytest.mark.parametrize("edit", [
+    lambda d: d.update(schema=1),
+    lambda d: d.pop("schema"),
+    lambda d: d.pop("defaultRegulation"),
+    lambda d: d.update(defaultRegulation="gen9championsvgc2026regmb"),
+    lambda d: d.update(value=["data/models/x.pt"]),  # a schema-1 top-level model
+    lambda d: d["gates"].pop("vpq"),
+    lambda d: d["gates"]["value"].pop("beta"),
+    lambda d: d["gates"]["value"].update(elo0=10.0),
+    lambda d: d.update(regulations="bad"),
+    lambda d: d.update(regulations={}),
+    lambda d: d["regulations"][MC].update(value=[]),
+    lambda d: d["regulations"][MC].update(q=""),
+    lambda d: d["regulations"][MC].pop("pool"),
+    lambda d: d["regulations"][MC].pop("expandedPool"),
+    lambda d: d["regulations"][MC].update(junk=1),
+    lambda d: d["regulations"][MD].update(vpq=[]),
+    lambda d: d["regulations"][MD].update(pool=""),
+    lambda d: d["regulations"][MD].update(inherits={}),
+    lambda d: d["regulations"][MD].update(inherits={"q": MD}),
+    lambda d: d["regulations"][MD].update(inherits={"q": "gen9championsvgc2026regmb"}),
+    lambda d: d["regulations"][MC].update(inherits={"vpq": MD}),  # MC ships no vpq
 ])
-def test_a_malformed_registry_is_refused(tmp_path: Path, broken: dict) -> None:
-    data = {**shipped.load_shipped(), **broken}
+def test_a_malformed_registry_is_refused(tmp_path: Path, edit) -> None:  # noqa: ANN001
+    data = _broken(edit)
     with pytest.raises(ValueError):
         shipped.save_shipped(data, tmp_path / "s.json")
     assert not (tmp_path / "s.json").exists()
@@ -109,39 +170,47 @@ def test_a_save_retries_a_move_windows_refused(tmp_path: Path, monkeypatch) -> N
 
 
 def test_the_tools_default_to_the_registry() -> None:
-    assert qrank.DEFAULT_Q == shipped.DEFAULT_Q
-    assert load_tool("selection_diag").DEFAULT_VALUE == shipped.DEFAULT_VALUE
-    assert load_tool("selection_diag").DEFAULT_POOL == shipped.DEFAULT_POOL
+    root = shipped.SHIPPED_PATH.parents[1]
+    assert qrank.default_q() == root / shipped.for_regulation()["q"]
+    assert qrank.default_q(MD) == root / shipped.for_regulation(MD)["q"]
+    with pytest.raises(KeyError):
+        qrank.default_q("gen9championsvgc2026regmb")
+    assert shipped.for_regulation()["pool"] == load_tool("selection_diag").DEFAULT_POOL
+    assert shipped.default_regulation() == load_tool("ranked_entry").FORMAT_ID
+    for gone in ("DEFAULT_VALUE", "DEFAULT_Q", "DEFAULT_POOL", "EXPANDED_POOL", "REGULATION",
+                 "MODEL_KINDS"):
+        assert not hasattr(shipped, gone), gone
+    assert not hasattr(qrank, "DEFAULT_Q")
     human = load_tool("play_human")
-    assert human.DEFAULT_VALUE == shipped.DEFAULT_VALUE
-    assert human.DEFAULT_Q == shipped.DEFAULT_Q
+    assert not hasattr(human, "DEFAULT_VALUE") and not hasattr(human, "DEFAULT_Q")
 
 
 def test_data_relative_paths_keep_the_data_directory_semantics() -> None:
     """`ranked_entry` / `ranked_position_controls` join the shipped paths to a data directory."""
     assert shipped.data_relative("data/models/value-mc7.pt") == "models/value-mc7.pt"
-    assert [shipped.data_relative(p) for p in shipped.DEFAULT_VALUE] == [
-        p.removeprefix("data/") for p in shipped.DEFAULT_VALUE]
+    values = shipped.for_regulation()["value"]
+    assert [shipped.data_relative(p) for p in values] == [p.removeprefix("data/") for p in values]
     with pytest.raises(ValueError):
         shipped.data_relative("models/x.pt")
 
 
 def test_no_tool_keeps_its_own_copy_of_the_shipped_paths() -> None:
     root = shipped.SHIPPED_PATH.parents[1]
+    models = {m for entry in shipped.load_shipped()["regulations"].values()
+              for kind in ("value", "vpq", "q") for m in (
+                  entry.get(kind) if isinstance(entry.get(kind), list) else [entry.get(kind)])
+              if m}
     for name in ("tools/play_human.py", "tools/selection_diag.py", "tools/ranked_entry.py",
-                 "tools/ranked_position_controls.py", "src/pokeuraou/qrank.py"):
+                 "tools/ranked_position_controls.py", "src/pokeuraou/qrank.py",
+                 "tools/time_match.py", "tools/analyze.py", "tools/agent_drift.py"):
         text = (root / name).read_bytes().decode("utf-8")
         code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-        for model in (*shipped.DEFAULT_VALUE, shipped.DEFAULT_Q):
+        for model in sorted(models):
             assert f'"{Path(model).name}"' not in code, (name, model)
             assert f'"{model}"' not in code, (name, model)
 
 
 # ------------------------------------------------------------------ promote
-
-
-MC = "gen9championsvgc2026regmc"
-MD = "gen9championsvgc2026regmd"
 
 
 def _ckpt(path: Path, kind: str, regulation: str, *, seed: int = 0, vocab: str = "v1",
@@ -224,8 +293,10 @@ def test_apply_copies_the_seeds_and_rewrites_the_registry(promote, world, capsys
     assert (world["models"] / "value-mc8.pt").read_bytes() == (world["cand"] / "a.pt").read_bytes()
     assert (world["models"] / "value-mc8-s1.pt").read_bytes() == (world["cand"] / "b.pt").read_bytes()
     data = shipped.load_shipped(world["registry"])
-    assert [Path(p).name for p in data["value"]] == ["value-mc8.pt", "value-mc8-s1.pt"]
-    assert data["q"] == shipped.DEFAULT_Q, "a value promotion touched the Q"
+    mc = data["regulations"][MC]
+    assert [Path(p).name for p in mc["value"]] == ["value-mc8.pt", "value-mc8-s1.pt"]
+    assert mc["q"] == shipped.for_regulation(MC)["q"], "a value promotion touched the Q"
+    assert data["regulations"][MD] == shipped.load_shipped()["regulations"][MD]
     assert b"\r\n" not in world["registry"].read_bytes()
     # A second apply of the same bytes is a no-op, not a refusal.
     assert promote.main(_argv(world, "--sprt", str(world["match"]), "--name", "value-mc8",
@@ -242,8 +313,10 @@ def test_a_q_is_promoted_under_its_own_gate(promote, world) -> None:  # noqa: AN
     assert promote.main(_argv(world, "--sprt", str(world["match"]), "--name", "q-mc7",
                               "--apply", kind="q", models=("q.pt",))) == 0
     data = shipped.load_shipped(world["registry"])
-    assert Path(data["q"]).name == "q-mc7.pt"
-    assert data["value"] == list(shipped.DEFAULT_VALUE)
+    assert Path(data["regulations"][MC]["q"]).name == "q-mc7.pt"
+    assert data["regulations"][MC]["value"] == shipped.for_regulation(MC)["value"]
+    # M-D's Q is its own entry: an M-C Q promotion does not move it.
+    assert data["regulations"][MD]["q"] == shipped.for_regulation(MD)["q"]
 
 
 def test_a_q_promotion_is_one_file(promote, world, capsys) -> None:  # noqa: ANN001
@@ -357,7 +430,7 @@ def test_a_vpq_ensemble_is_promoted_under_a_regulation(promote, world, capsys) -
                               models=("v0.pt", "v1.pt", "v2.pt")))
     out = capsys.readouterr()
     assert code == 0, out.err
-    assert f"regulations[{MD}]" in out.out and "value gate" in out.out
+    assert f"regulations[{MD}]" in out.out and "vpq gate" in out.out
     data = shipped.load_shipped(world["registry"])
     assert [Path(p).name for p in data["regulations"][MD]["vpq"]] == [
         "vpq-md3.pt", "vpq-md3-s1.pt", "vpq-md3-s2.pt"]
@@ -368,7 +441,7 @@ def test_a_vpq_ensemble_is_promoted_under_a_regulation(promote, world, capsys) -
     merged = shipped.for_regulation(MD, world["registry"])
     assert merged["vpq"] == data["regulations"][MD]["vpq"]
     assert merged["value"] == before["regulations"][MD]["value"]
-    assert shipped.for_regulation(MC, world["registry"])["value"] == before["value"]
+    assert shipped.for_regulation(MC, world["registry"])["value"] == before["regulations"][MC]["value"]
     for i, name in enumerate(("vpq-md3.pt", "vpq-md3-s1.pt", "vpq-md3-s2.pt")):
         assert (world["models"] / name).read_bytes() == (world["cand"] / f"v{i}.pt").read_bytes()
     assert b"\r\n" not in world["registry"].read_bytes()
@@ -390,7 +463,7 @@ def test_apply_and_dry_run_contradict(promote, world) -> None:  # noqa: ANN001
         promote.main(_argv(world, "--force", "--apply", "--dry-run"))
 
 
-def test_a_vpq_gate_of_its_own_is_used_when_present(promote, world, capsys) -> None:  # noqa: ANN001
+def test_a_vpq_is_judged_by_gates_vpq(promote, world, capsys) -> None:  # noqa: ANN001
     _md_world(world)
     data = shipped.load_shipped(world["registry"])
     data["gates"]["vpq"] = {"elo0": 0.0, "elo1": 20.0, "alpha": 0.05, "beta": 0.05}
@@ -399,6 +472,12 @@ def test_a_vpq_gate_of_its_own_is_used_when_present(promote, world, capsys) -> N
     assert promote.main(_argv(world, "--regulation", "regmd", "--sprt", str(world["match"]),
                               kind="vpq", models=("v0.pt",))) == 1
     assert "weaker than the vpq gate" in capsys.readouterr().err
+    # The vpq gate's own run passes, though the value gate stays as it was.
+    _sprt(world["match"], "H1", data["gates"]["vpq"])
+    assert promote.main(_argv(world, "--regulation", "regmd", "--sprt", str(world["match"]),
+                              kind="vpq", models=("v0.pt",))) == 0
+    assert "vpq gate" in capsys.readouterr().out
+    assert not hasattr(promote, "GATE_FALLBACK")
 
 
 def test_a_value_promotion_under_a_regulation_keeps_its_vpq(promote, world) -> None:  # noqa: ANN001
@@ -410,25 +489,39 @@ def test_a_value_promotion_under_a_regulation_keeps_its_vpq(promote, world) -> N
     assert [Path(p).name for p in data["regulations"][MD]["value"]] == [
         "value-md3.pt", "value-md3-s1.pt"]
     assert data["regulations"][MD]["vpq"] == shipped.load_shipped()["regulations"][MD]["vpq"]
-    assert data["value"] == list(shipped.DEFAULT_VALUE)
+    assert data["regulations"][MC] == shipped.load_shipped()["regulations"][MC]
 
 
-def test_the_default_regulation_is_the_top_level(promote, world) -> None:  # noqa: ANN001
-    assert promote.main(_argv(world, "--regulation", "regmc", "--force", "--name", "value-mc9",
-                              "--apply")) == 0
+@pytest.mark.parametrize(("flag", "fmt", "seeds"), [
+    ((), MC, MC), (("--regulation", "regmc"), MC, MC), (("--regulation", MC), MC, MC),
+    (("--regulation", "regmd"), MD, MD), (("--regulation", "M-D"), MD, MD),
+])
+def test_promotion_writes_regulations_fmt_for_every_regulation(
+        promote, world, capsys, flag, fmt, seeds) -> None:  # noqa: ANN001
+    """M-C (the default) and M-D are written the same way: regulations[fmt][kind], no top level."""
+    _ckpt(world["cand"] / "s0.pt", "value", seeds, seed=0)
+    _ckpt(world["cand"] / "s1.pt", "value", seeds, seed=1)
+    before = shipped.load_shipped(world["registry"])
+    assert promote.main(_argv(world, *flag, "--force", "--name", "value-x9", "--apply",
+                              models=("s0.pt", "s1.pt"))) == 0
+    assert f"regulations[{fmt}]" in capsys.readouterr().out
     data = shipped.load_shipped(world["registry"])
-    assert [Path(p).name for p in data["value"]] == ["value-mc9.pt", "value-mc9-s1.pt"]
-    assert MC not in data["regulations"]
+    expect = json.loads(json.dumps(before))
+    expect["regulations"][fmt]["value"] = ["value-x9.pt", "value-x9-s1.pt"]
+    data["regulations"][fmt]["value"] = [Path(p).name for p in data["regulations"][fmt]["value"]]
+    assert data == expect
+    assert set(data) == {"schema", "defaultRegulation", "gates", "regulations"}
 
 
-def test_a_new_regulation_entry_is_created_and_merges_over_defaults(promote, world, capsys) -> None:  # noqa: ANN001
+def test_a_regulation_without_an_entry_is_refused(promote, world, capsys) -> None:  # noqa: ANN001
+    """No silent new entry whose missing kinds would fall back to M-C's models."""
     _ckpt(world["cand"] / "vb.pt", "vpq", "gen9championsvgc2026regmb")
+    before = world["registry"].read_bytes()
     assert promote.main(_argv(world, "--regulation", "regmb", "--force", "--apply",
-                              kind="vpq", models=("vb.pt",))) == 0
-    assert "new regulation entry" in capsys.readouterr().out
-    merged = shipped.for_regulation("gen9championsvgc2026regmb", world["registry"])
-    assert [Path(p).name for p in merged["vpq"]] == ["vb.pt"]
-    assert merged["value"] == list(shipped.DEFAULT_VALUE)
+                              kind="vpq", models=("vb.pt",))) == 1
+    assert "has no entry for gen9championsvgc2026regmb" in capsys.readouterr().err
+    assert world["registry"].read_bytes() == before
+    assert list(world["models"].iterdir()) == []
 
 
 def test_the_wrong_kind_of_checkpoint_is_refused(promote, world, capsys) -> None:  # noqa: ANN001
@@ -468,7 +561,29 @@ def test_a_model_of_another_regulation_needs_the_flag(promote, world, capsys) ->
     assert "trained on gen9championsvgc2026regmc" in capsys.readouterr().err
     assert promote.main(_argv(world, "--regulation", "regmd", "--force", "--apply",
                               "--allow-regulation-mismatch", kind="q", models=("q.pt",))) == 0
-    assert Path(shipped.load_shipped(world["registry"])["regulations"][MD]["q"]).name == "q.pt"
+    md = shipped.load_shipped(world["registry"])["regulations"][MD]
+    assert Path(md["q"]).name == "q.pt"
+    # Still a model taken from another regulation: the provenance note stays.
+    assert md["inherits"] == {"q": MC}
+
+
+def test_a_native_model_drops_its_inherits_note(promote, world, capsys) -> None:  # noqa: ANN001
+    _ckpt(world["cand"] / "qmd.pt", "q", MD)
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force", "--apply",
+                              kind="q", models=("qmd.pt",))) == 0
+    assert f"drops inherits[q] ({MC})" in capsys.readouterr().out
+    md = shipped.load_shipped(world["registry"])["regulations"][MD]
+    assert Path(md["q"]).name == "qmd.pt"
+    assert "inherits" not in md, "an emptied inherits is removed"
+    # A native value under M-D has no note to drop and leaves the Q's alone.
+    data = shipped.load_shipped(world["registry"])
+    data["regulations"][MD]["inherits"] = {"q": MC}
+    shipped.save_shipped(data, world["registry"])
+    _ckpt(world["cand"] / "m0.pt", "value", MD)
+    assert promote.main(_argv(world, "--regulation", "regmd", "--force", "--apply",
+                              models=("m0.pt",))) == 0
+    assert "drops inherits" not in capsys.readouterr().out
+    assert shipped.load_shipped(world["registry"])["regulations"][MD]["inherits"] == {"q": MC}
 
 
 @pytest.mark.parametrize(("other", "why"), [
@@ -481,24 +596,6 @@ def test_an_ensemble_of_mixed_models_is_refused(promote, world, capsys, other, w
     assert promote.main(_argv(world, "--regulation", "regmd", "--force", kind="vpq",
                               models=("v0.pt", "odd.pt"))) == 1
     assert why in capsys.readouterr().err
-
-
-def test_the_default_regulation_with_its_own_override_is_ambiguous(promote, world, capsys) -> None:  # noqa: ANN001
-    data = shipped.load_shipped(world["registry"])
-    data["regulations"][MC] = {"pool": "regmc-matchupweb"}
-    shipped.save_shipped(data, world["registry"])
-    assert promote.main(_argv(world, "--regulation", "regmc", "--force")) == 1
-    assert "ambiguous" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("broken", [
-    {"vpq": []},
-    {"regulations": {MD: {"pool": ""}}},
-])
-def test_new_schema_fields_are_checked(tmp_path: Path, broken: dict) -> None:
-    data = {**shipped.load_shipped(), **broken}
-    with pytest.raises(ValueError):
-        shipped.save_shipped(data, tmp_path / "s.json")
 
 
 def test_the_checkpoint_reader_runs_no_code_from_the_file(tmp_path: Path) -> None:
@@ -562,12 +659,9 @@ def test_ckptinfo_rejects_corrupt_zip_cyclic_dict_and_mixed_keys(tmp_path: Path)
         inspect_checkpoint(mixed)
 
 
-def test_promote_refuses_default_regulation_override_even_without_flag(promote) -> None:  # noqa: ANN001
-    """SF2: omitting --regulation still refuses when regulations[<default>] exists."""
-    import copy
-
-    reg = copy.deepcopy(shipped.load_shipped())
-    default_fmt = reg["regulation"]
-    reg.setdefault("regulations", {})[default_fmt] = {"value": ["data/models/override.pt"]}
-    with pytest.raises(promote.Refused, match="ambiguous"):
-        promote.target_scope(reg, None)
+def test_promote_targets_the_default_regulation_without_a_flag(promote) -> None:  # noqa: ANN001
+    reg = shipped.load_shipped()
+    assert promote.target_format(reg, None) == MC
+    assert promote.target_format(reg, "md") == MD
+    with pytest.raises(promote.Refused):
+        promote.target_format(reg, "gen9unknown")

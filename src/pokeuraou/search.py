@@ -74,7 +74,7 @@ DEFAULT_REFERENCES = 2
 DEFAULT_RANK_FILL = f"refs{DEFAULT_REFERENCES}"
 
 #: The fill of a leaf-ranked menu that names none, in M-C generation and on the board
-#: (IKA-338): rank by the default Q (`qrank.DEFAULT_Q`) without the cover.
+#: (IKA-338): rank by the default Q (`qrank.default_q`) without the cover.
 #:
 #:     2026-09-27, IKA-331: from pools made in the same wall clock (IKA-73's form),
 #:     q-nocover's pool made 1.18x the games (1,243 against 1,056 a minute) and the leaf

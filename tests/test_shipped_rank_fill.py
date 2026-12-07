@@ -6,7 +6,7 @@ IKA-331 judged it (the leaf learned from q-nocover's pool is not weaker, and the
 - **the default resolves to q-nocover**: a leaf-ranked arm that names no fill plays
   q-nocover -- in the generation worker, in both arms of a board worker -- and a
   damage-ranked arm keeps refs2, which it never reads;
-- **the Q is the default one**: an unnamed Q is `qrank.DEFAULT_Q`, loaded by the worker or
+- **the Q is the default one**: an unnamed Q is `qrank.default_q()`, loaded by the worker or
   handed by the launchers to the workers;
 - **a missing Q stops**: generation and the board stop before any game (and the launchers
   before any worker) with a message that names the file and ``--rank-fill refs2``; they
@@ -58,7 +58,7 @@ def q_here(tmp_path, monkeypatch):  # noqa: ANN001, ANN201
     path.parent.mkdir()
     path.write_bytes(b"")
     FakeQ.loaded = []
-    monkeypatch.setattr(qrank, "default_q", lambda: path)
+    monkeypatch.setattr(qrank, "default_q", lambda format_id=None: path)
     monkeypatch.setattr(qrank, "LocalQ", FakeQ)
     return path
 
@@ -67,7 +67,7 @@ def q_here(tmp_path, monkeypatch):  # noqa: ANN001, ANN201
 def no_q(tmp_path, monkeypatch):  # noqa: ANN001, ANN201
     path = tmp_path / "nowhere" / "q-mc0.pt"
     FakeQ.loaded = []
-    monkeypatch.setattr(qrank, "default_q", lambda: path)
+    monkeypatch.setattr(qrank, "default_q", lambda format_id=None: path)
     monkeypatch.setattr(qrank, "LocalQ", FakeQ)
     return path
 
@@ -79,7 +79,7 @@ def pool_file(tmp_path):  # noqa: ANN001, ANN201
 
 def test_the_default_fill_is_q_nocover() -> None:
     assert SHIPPED_RANK_FILL == "q-nocover"
-    assert qrank.DEFAULT_Q == "data/models/q-mc6.pt"
+    assert qrank.default_q().as_posix().endswith("data/models/q-mc6.pt")
     assert resolve_rank_fill(None, True) == "q-nocover"
     # A damage-ranked arm reads no fill: it keeps the library's, so it needs no Q.
     assert resolve_rank_fill(None, False) == DEFAULT_RANK_FILL == "refs2"

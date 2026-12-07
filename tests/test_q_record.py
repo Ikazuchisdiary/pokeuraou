@@ -46,7 +46,7 @@ def q_file(tmp_path, monkeypatch):  # noqa: ANN001, ANN201
     path.parent.mkdir()
     path.write_bytes(Q_BYTES)
     FakeQ.loaded = []
-    monkeypatch.setattr(qrank, "default_q", lambda: path)
+    monkeypatch.setattr(qrank, "default_q", lambda format_id=None: path)
     monkeypatch.setattr(qrank, "LocalQ", FakeQ)
     return path
 

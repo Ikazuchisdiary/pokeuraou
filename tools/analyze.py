@@ -44,10 +44,9 @@ from pokeuraou import openmp  # noqa: E402
 openmp.quiet_wait()  # before anything loads torch (IKA-360)
 
 from play_human import (  # noqa: E402
-    DEFAULT_Q,
-    DEFAULT_VALUE,
     NO_Q_FILL,
     Q_FILL,
+    SHIPPED_DEFAULT,
     _oracle_width,
     install_deepening_q,
     install_menus,
@@ -115,12 +114,12 @@ def main(argv: list[str] | None = None) -> None:
                     "cells ahead, a big game's two LPs at once): a count, physical (the "
                     "physical cores) or all (every logical core); they change no answer")
     ap.add_argument("--value", type=Path, nargs="+", default=None,
-                    help=f"the leaf (one model or an ensemble). Default: {' '.join(DEFAULT_VALUE)}")
+                    help=f"the leaf (one model or an ensemble). Default: {SHIPPED_DEFAULT}")
     ap.add_argument("--hp-share", action="store_true", help="no leaf: the hp-share proxy")
     ap.add_argument("--rank-fill", default=None,
                     help=f"how the menus are ranked. Default: {Q_FILL} when a Q is there, "
                     f"else {NO_Q_FILL} with a note")
-    ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {DEFAULT_Q}")
+    ap.add_argument("--q-model", type=Path, default=None, help=f"the Q. Default: {SHIPPED_DEFAULT}")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
     ap.add_argument("--search", choices=("deepen", "sm"), default=None,
                     help="the search below the root (default: engine_deepen.SEARCH, deepen)")

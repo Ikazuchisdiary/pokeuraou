@@ -1,8 +1,7 @@
 """Promote a model that passed its adoption gate into `data/models/` and `configs/shipped.json`.
 
-The gate is the SPRT of `configs/shipped.json` for the model's kind (`gates.value` or
-`gates.q`; a `vpq` model replaces the value net, so it takes `gates.vpq` when the registry
-has one and `gates.value` otherwise), run by `tools/match_queue.py --gate KIND`. A promotion
+The gate is the SPRT of `configs/shipped.json` for the model's kind (`gates.value`,
+`gates.q` or `gates.vpq`), run by `tools/match_queue.py --gate KIND`. A promotion
 needs that run's `sprt.json` to say H1 under a test at least as strict as the gate (elo0 and
 elo1 no lower, alpha no higher), and the run not to have been stopped by a failed worker
 (`workers.json`). A run whose stop the AIVAT test drove (``aivat.drive`` "aivat") is
@@ -14,13 +13,16 @@ refused; a shadow is not.
     uv run python tools/promote.py --kind vpq --regulation regmd \\
         --model vpq-a.pt vpq-b.pt --name vpq-md3 --sprt data/matches/gate-md3 --apply
 
-`--regulation` (a format id or an alias such as `regmd` / `M-D`) writes the entry under
-``regulations[<format id>]`` instead of the top level; the registry's own default
-regulation is the top level. Each model file is read (torch-free, `pokeuraou.ckptinfo`)
-and must be a checkpoint of `--kind`, trained on the target regulation's vocabulary, and,
-for an ensemble, of one architecture; `--no-check-model` skips that, and
-`--allow-regulation-mismatch` takes a model trained on another regulation (one whose
-vocabulary the target extends, as `q-mc6` under M-D).
+A promotion always writes ``regulations[<format id>][<kind>]``: `--regulation` (a format id
+or an alias such as `regmd` / `M-D`) names it, and without it the registry's
+``defaultRegulation``. The regulation must already have an entry (a new regulation's entry
+is written by hand, with every key). A native model replaces an ``inherits[<kind>]``
+provenance note; a model taken with `--allow-regulation-mismatch` keeps it.
+
+Each model file is read (torch-free, `pokeuraou.ckptinfo`) and must be a checkpoint of
+`--kind`, trained on the target regulation's vocabulary, and, for an ensemble, of one
+architecture; `--no-check-model` skips that, and `--allow-regulation-mismatch` takes a model
+trained on another regulation (one whose vocabulary the target extends, as `q-mc6` under M-D).
 
 `--force` skips the gate (for a registry repair, not a promotion). Nothing is overwritten: a
 destination that exists with other bytes stops the promotion.
@@ -48,8 +50,6 @@ from pokeuraou.workqueue import RUN_RECORD  # noqa: E402
 KINDS = ("value", "q", "vpq")
 #: Kinds shipped as an ensemble list (`NAME.pt`, `NAME-s1.pt`, ...); the rest are one file.
 ENSEMBLE_KINDS = ("value", "vpq")
-#: The gate a kind falls back to when the registry has none of its own.
-GATE_FALLBACK = {"vpq": "value"}
 #: Config keys that are training settings, not architecture: an ensemble's seeds may differ.
 TRAINING_KEYS = frozenset({
     "seed", "split_seed", "lr", "epochs", "batch_size", "patience", "ema_decay", "swa_from",
@@ -96,15 +96,6 @@ def registry_path(path: Path) -> str:
 def sprt_record(path: Path) -> Path:
     path = Path(path)
     return path / "sprt.json" if path.is_dir() else path
-
-
-def gate_for(kind: str, gates: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """``(gate name, gate)`` for `kind`: its own, else its fallback (`GATE_FALLBACK`)."""
-    for name in (kind, GATE_FALLBACK.get(kind)):
-        if name is not None and name in gates:
-            return name, gates[name]
-    raise Refused(f"the registry has no {kind!r} gate"
-                  + (f" nor a {GATE_FALLBACK[kind]!r} one" if kind in GATE_FALLBACK else ""))
 
 
 def check_gate(kind: str, gate: dict[str, Any], record_path: Path) -> dict[str, Any]:
@@ -181,28 +172,22 @@ def check_models(kind: str, models: list[Path], format_id: str,
     return infos
 
 
-def target_scope(registry: dict[str, Any], regulation: str | None) -> tuple[str, str | None]:
-    """``(format id, regulations key or None for the top level)``."""
-    default = str(registry["regulation"])
+def target_format(registry: dict[str, Any], regulation: str | None) -> str:
+    """The format id whose ``regulations`` entry the promotion writes."""
     if regulation is None:
-        fmt = default
-    else:
-        try:
-            fmt = shipped.resolve_format_id(regulation, registry)
-        except ValueError as error:
-            raise Refused(str(error)) from error
-    if fmt == default:
-        if fmt in (registry.get("regulations") or {}):
-            raise Refused(f"{fmt} is the registry's default and also has an override entry; "
-                          "which one a promotion means is ambiguous -- edit by hand")
-        return fmt, None
-    return fmt, fmt
+        return shipped.default_regulation(registry)
+    try:
+        fmt = shipped.resolve_format_id(regulation, registry)
+    except ValueError as error:
+        raise Refused(str(error)) from error
+    if fmt not in registry["regulations"]:
+        raise Refused(f"the registry has no entry for {fmt}: add regulations[{fmt!r}] by hand "
+                      "with every key (value, q, pool, expandedPool) first")
+    return fmt
 
 
-def current_entry(registry: dict[str, Any], kind: str, scope: str | None) -> Any:  # noqa: ANN401
-    if scope is None:
-        return registry.get(kind)
-    return ((registry.get("regulations") or {}).get(scope) or {}).get(kind)
+def current_entry(registry: dict[str, Any], kind: str, format_id: str) -> Any:  # noqa: ANN401
+    return registry["regulations"][format_id].get(kind)
 
 
 def plan(args: argparse.Namespace) -> dict[str, Any]:
@@ -214,8 +199,8 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
     if args.kind not in ENSEMBLE_KINDS and len(models) != 1:
         raise Refused(f"a {args.kind} promotion is one model, got {len(models)}")
     registry = shipped.load_shipped(args.shipped_file)
-    format_id, scope = target_scope(registry, args.regulation)
-    gate_name, gate = gate_for(args.kind, registry["gates"])
+    format_id = target_format(registry, args.regulation)
+    gate_name, gate = args.kind, registry["gates"][args.kind]
     infos = ([] if args.no_check_model
              else check_models(args.kind, models, format_id, args.allow_regulation_mismatch))
     state = None
@@ -243,13 +228,17 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
     paths = [registry_path(c["target"]) for c in copies]
     entry: str | list[str] = paths if args.kind in ENSEMBLE_KINDS else paths[0]
     updated = copy.deepcopy(registry)
-    if scope is None:
-        updated[args.kind] = entry
-    else:
-        updated.setdefault("regulations", {}).setdefault(scope, {})[args.kind] = entry
+    target = updated["regulations"][format_id]
+    target[args.kind] = entry
+    dropped = None
+    inherits = target.get("inherits") or {}
+    if args.kind in inherits and not args.allow_regulation_mismatch:
+        # A model trained on this regulation is native: the provenance note no longer holds.
+        dropped = inherits.pop(args.kind)
+        if not inherits:
+            del target["inherits"]
     return {"registry": registry, "updated": updated, "copies": copies, "verdict": verdict,
-            "state": state, "format_id": format_id, "scope": scope, "infos": infos,
-            "new_entry": scope is not None and scope not in (registry.get("regulations") or {})}
+            "state": state, "format_id": format_id, "infos": infos, "dropped_inherit": dropped}
 
 
 def _copy(source: Path, target: Path) -> None:
@@ -276,10 +265,11 @@ def apply(args: argparse.Namespace, done: dict[str, Any]) -> None:
 
 
 def report(args: argparse.Namespace, done: dict[str, Any]) -> str:
-    where = (f"regulations[{done['scope']}]" if done["scope"] is not None else "top level")
+    where = f"regulations[{done['format_id']}]"
     lines = [f"promote {args.kind} ({done['format_id']}, {where}): SPRT {done['verdict']}"]
-    if done["new_entry"]:
-        lines.append(f"  new regulation entry {done['scope']} (other kinds fall back to the defaults)")
+    if done["dropped_inherit"] is not None:
+        lines.append(f"  drops inherits[{args.kind}] ({done['dropped_inherit']}): the model is "
+                     "this regulation's own")
     for info in done["infos"]:
         lines.append(f"  checked {Path(info.path).name}: {info.kind}, {info.regulation}, "
                      f"vocab {info.vocab_fingerprint}")
@@ -289,8 +279,8 @@ def report(args: argparse.Namespace, done: dict[str, Any]) -> str:
         action = "copy" if item["copy"] else "already there"
         lines.append(f"  {item['source']} -> {item['target']} ({action})")
         lines.append(f"    sha256 {item['sha256']}")
-    before = current_entry(done["registry"], args.kind, done["scope"])
-    after = current_entry(done["updated"], args.kind, done["scope"])
+    before = current_entry(done["registry"], args.kind, done["format_id"])
+    after = current_entry(done["updated"], args.kind, done["format_id"])
     lines.append(f"  shipped {args.kind}: {json.dumps(before)} -> {json.dumps(after)}")
     if args.backup_dir is not None:
         lines.append(f"  backup: {args.backup_dir}")
@@ -305,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", nargs="+", required=True, help="the model file(s) to promote")
     ap.add_argument("--regulation", default=None,
                     help="write under regulations[<format id>] (format id or alias: regmd, M-D); "
-                    "default: the top level")
+                    "default: the registry's defaultRegulation")
     ap.add_argument("--sprt", type=Path, default=None,
                     help="the gate match's directory (or its sprt.json); required unless --force")
     ap.add_argument("--name", default=None,

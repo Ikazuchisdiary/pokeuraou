@@ -34,7 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from pokeuraou.qrank import DEFAULT_Q  # noqa: E402
+from pokeuraou import shipped  # noqa: E402
 from pokeuraou.search import SHIPPED_RANK_FILL  # noqa: E402
 
 #: The options that name a leaf-ranked menu's fill. M-C generation's worker leaves them
@@ -296,7 +296,8 @@ def main(argv: list[str] | None = None) -> int:
               f"{WORKER_AGENT}, by value (IKA-458 stage 3.7)")
     # IKA-338: the fill and the Q a tool plays when they are left off, beside the arguments
     # it passes. The reference is M-C generation's worker, held to the same rule.
-    print(f"  an unnamed fill of a leaf-ranked menu (M-C): {SHIPPED_RANK_FILL} by {DEFAULT_Q} "
+    default_q = shipped.for_regulation()["q"]
+    print(f"  an unnamed fill of a leaf-ranked menu (M-C): {SHIPPED_RANK_FILL} by {default_q} "
           "(search.resolve_rank_fill, qrank.tail_wants_default_q)")
     unresolved: list[str] = []
     for path in sorted(glob.glob(str(ROOT / "tools/**/*.py"), recursive=True)):

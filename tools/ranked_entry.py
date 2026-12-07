@@ -45,7 +45,7 @@ from pokeuraou.rankedentry import FieldPrior, load_learned_ids  # noqa: E402
 from pokeuraou.rankedweb import RankedApp, RankedServer  # noqa: E402
 from pokeuraou.regulation import load_regulation  # noqa: E402
 
-FORMAT_ID = shipped.REGULATION
+FORMAT_ID = shipped.default_regulation()
 
 
 def _play_human() -> object:

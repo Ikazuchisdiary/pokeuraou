@@ -316,13 +316,19 @@ def best(a: dict) -> tuple:
     return sorted(a.items(), key=lambda kv: (-kv[1], str(kv[0])))[0][0]
 
 
+def default_pool_file(args) -> Path:  # noqa: ANN001
+    """The default regulation's shipped pool under ``--data``."""
+    return args.data / "pool" / f"{shipped.for_regulation()['pool']}.json"
+
+
 def load_analyzer(args):  # noqa: ANN001, ANN201
     import ranked_entry
 
-    reg = load_pool(args.data / "pool" / f"{shipped.DEFAULT_POOL}.json").reg
+    reg = load_pool(default_pool_file(args)).reg
     register_mega_stones(reg)
-    values = [args.data / shipped.data_relative(m) for m in shipped.DEFAULT_VALUE]
-    q_path = args.data / shipped.data_relative(shipped.DEFAULT_Q)
+    own = shipped.for_regulation(reg.meta.format_id)
+    values = [args.data / shipped.data_relative(m) for m in own["value"]]
+    q_path = args.data / shipped.data_relative(own["q"])
     say = lambda t: print(t, file=sys.stderr)  # noqa: E731
     # IKA-460: the leaf is the Rust inference server's (it needs a CUDA card).
     address = humanplay.inference_address_or_start(None, reg, values, q_path, say)
@@ -363,7 +369,7 @@ def choose_positions(reg, records: list[Path], count: int, seed: int, pool) -> l
 
 def run(args) -> None:  # noqa: ANN001
     reg, analyzer = load_analyzer(args)
-    pool = load_pool(args.data / "pool" / f"{shipped.DEFAULT_POOL}.json")
+    pool = load_pool(default_pool_file(args))
     prior_all = FieldPrior.load(reg, args.data)
     files = sorted(args.records.glob("games-worker*.jsonl"))
     chosen = choose_positions(reg, files, args.positions, args.seed, pool)
@@ -500,8 +506,8 @@ def flatten(form: dict, prefix: str = "") -> dict[str, object]:
 def inputs(args) -> None:  # noqa: ANN001
     """How much a person types: the fields that changed from one turn's form to the next (the
     form carries the rest over), over the recorded games' turns, against the fields in a form."""
-    reg = load_pool(args.data / "pool" / f"{shipped.DEFAULT_POOL}.json").reg
-    pool = load_pool(args.data / "pool" / f"{shipped.DEFAULT_POOL}.json")
+    pool = load_pool(default_pool_file(args))
+    reg = pool.reg
     pools = {pool.id: pool}
     refused: dict[str, int] = defaultdict(int)
     changes: list[int] = []

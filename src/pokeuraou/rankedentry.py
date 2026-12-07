@@ -721,12 +721,13 @@ def spread_pool_names(format_id: str) -> list[str]:
     """The pools the spreads are read from: the regulation's own (``pool``, then
     ``expandedPool`` in ``configs/shipped.json``), then the shipped default ones as a
     reference (spreads do not depend on the regulation; a newer one's pools mostly fill
-    theirs from the older pools by rule)."""
-    from .shipped import for_regulation, load_shipped
+    theirs from the older pools by rule). A regulation the registry does not list reads the
+    default ones only."""
+    from .shipped import for_regulation, has_regulation
 
     names: list[str] = []
-    own = for_regulation(format_id)
-    base = load_shipped()
+    own = for_regulation(format_id) if has_regulation(format_id) else {}
+    base = for_regulation()
     for name in (own.get("pool"), own.get("expandedPool"), base.get("pool"), base.get("expandedPool")):
         if name and str(name) not in names:
             names.append(str(name))
@@ -765,8 +766,10 @@ def _spread_sets_from_pool_files(
 def _pool_tournament_ids(root: Path, format_id: str) -> list[str] | None:
     """The Limitless events the regulation's pools were built from (their
     ``source.tournaments``): the fetch tool's own M-D verdicts. ``None`` when no pool says."""
-    from .shipped import for_regulation
+    from .shipped import for_regulation, has_regulation
 
+    if not has_regulation(format_id):
+        return None
     own = for_regulation(format_id)
     ids: list[str] = []
     for name in (own.get("expandedPool"), own.get("pool")):

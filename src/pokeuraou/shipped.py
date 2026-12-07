@@ -4,6 +4,15 @@ Every tool that defaults to "the shipped leaf", "the shipped Q" or "the generati
 takes it from here, so a promotion (`tools/promote.py`) changes one file instead of a copy
 in each tool. Model paths are relative to the repository root (`data/models/...`).
 
+Schema 2: every regulation is one entry under ``regulations[<format id>]`` with the same keys
+(``value``, ``q``, ``pool``, ``expandedPool``; optional ``vpq`` and ``inherits``), and
+``defaultRegulation`` names the one a tool uses when it has no regulation of its own. There
+is no top-level model: a regulation the registry does not list has no shipped models
+(`for_regulation` raises) rather than silently taking another regulation's.
+
+``inherits`` records provenance only: ``{"q": "<format id>"}`` says the entry's Q was taken
+from that regulation (a vocabulary the entry's extends). The entry still names the file.
+
 `gates` holds the SPRT each kind of model must pass to be promoted:
 `(elo0, elo1, alpha, beta)` for `tools/match_queue.py --gate` and `tools/promote.py`.
 """
@@ -19,8 +28,19 @@ from .regulation import repo_root
 
 SHIPPED_PATH = repo_root() / "configs" / "shipped.json"
 
+#: The registry schema this module reads and writes.
+SCHEMA = 2
 #: The keys a gate must carry, in `gate_params` order.
 GATE_KEYS = ("elo0", "elo1", "alpha", "beta")
+#: The gates every registry carries, one per promotable model kind.
+GATE_NAMES = ("value", "q", "vpq")
+#: The keys every regulation entry carries, and the optional ones.
+ENTRY_KEYS = ("value", "q", "pool", "expandedPool")
+OPTIONAL_ENTRY_KEYS = ("vpq", "inherits", "notes")
+#: Schema 1's top-level model keys: refused, so a half-migrated file cannot load.
+V1_TOP_LEVEL_KEYS = ("regulation", "value", "q", "vpq", "pool", "expandedPool")
+#: Model kinds kept as an ensemble list; `q` is one path.
+LIST_KINDS = ("value", "vpq")
 
 
 def load_shipped(path: Path | None = None) -> dict[str, Any]:
@@ -36,49 +56,77 @@ def save_shipped(data: dict[str, Any], path: Path | None = None) -> None:
     write_bytes_atomic(Path(path or SHIPPED_PATH), json_bytes(data, indent=2))
 
 
-def _check(data: dict[str, Any]) -> None:
-    missing = [k for k in ("regulation", "value", "q", "pool", "expandedPool", "gates")
-               if k not in data]
+def _check_entry(fmt: str, entry: Any, regs: dict[str, Any]) -> None:  # noqa: ANN401
+    where = f"shipped regulations[{fmt!r}]"
+    if not isinstance(entry, dict):
+        raise ValueError(f"{where} must be a mapping")
+    missing = [k for k in ENTRY_KEYS if k not in entry]
+    if missing:
+        raise ValueError(f"{where} lacks {missing}")
+    unknown = sorted(set(entry) - set(ENTRY_KEYS) - set(OPTIONAL_ENTRY_KEYS))
+    if unknown:
+        raise ValueError(f"{where} has unknown keys {unknown}")
+    for kind in LIST_KINDS:
+        if kind in entry and (not isinstance(entry[kind], list) or not entry[kind]
+                              or not all(isinstance(p, str) and p for p in entry[kind])):
+            raise ValueError(f"{where}[{kind!r}] must be a non-empty list of model paths")
+    if not isinstance(entry["q"], str) or not entry["q"]:
+        raise ValueError(f"{where}['q'] must be one model path")
+    for key in ("pool", "expandedPool"):
+        if not isinstance(entry[key], str) or not entry[key]:
+            raise ValueError(f"{where}[{key!r}] must be a pool name")
+    if "inherits" in entry:
+        inherits = entry["inherits"]
+        if not isinstance(inherits, dict) or not inherits:
+            raise ValueError(f"{where}['inherits'] must be a non-empty mapping (or absent)")
+        for kind, source in inherits.items():
+            if kind not in GATE_NAMES or kind not in entry:
+                raise ValueError(f"{where}['inherits'] names {kind!r}, which the entry lacks")
+            if source == fmt or source not in regs:
+                raise ValueError(f"{where}['inherits'][{kind!r}] must name another "
+                                 f"regulation of the registry, not {source!r}")
+
+
+def _check(data: Any) -> None:  # noqa: ANN401
+    if not isinstance(data, dict):
+        raise ValueError("shipped registry must be a mapping")
+    if data.get("schema") != SCHEMA:
+        raise ValueError(f"shipped registry schema is {data.get('schema')!r}, not {SCHEMA}")
+    missing = [k for k in ("defaultRegulation", "gates", "regulations") if k not in data]
     if missing:
         raise ValueError(f"shipped registry lacks {missing}")
-    if not isinstance(data["value"], list) or not data["value"]:
-        raise ValueError("shipped 'value' must be a non-empty list of model paths")
-    if not isinstance(data["q"], str) or not data["q"]:
-        raise ValueError("shipped 'q' must be one model path")
-    for name, gate in data["gates"].items():
-        absent = [k for k in GATE_KEYS if k not in gate]
-        if absent:
-            raise ValueError(f"gate {name!r} lacks {absent}")
+    stray = sorted(set(data) & set(V1_TOP_LEVEL_KEYS))
+    if stray:
+        raise ValueError(f"shipped registry has schema-1 top-level keys {stray} "
+                         "(models live under regulations[<format id>])")
+    gates = data["gates"]
+    if not isinstance(gates, dict):
+        raise ValueError("shipped 'gates' must be a mapping")
+    absent = [g for g in GATE_NAMES if g not in gates]
+    if absent:
+        raise ValueError(f"shipped 'gates' lacks {absent}")
+    for name, gate in gates.items():
+        if not isinstance(gate, dict):
+            raise ValueError(f"gate {name!r} must be a mapping")
+        lacking = [k for k in GATE_KEYS if k not in gate]
+        if lacking:
+            raise ValueError(f"gate {name!r} lacks {lacking}")
         if not float(gate["elo1"]) > float(gate["elo0"]):
             raise ValueError(f"gate {name!r}: elo1 must exceed elo0")
-    regs = data.get("regulations")
-    if regs is not None:
-        if not isinstance(regs, dict):
-            raise ValueError("shipped 'regulations' must be a mapping")
-        for fmt, entry in regs.items():
-            if not isinstance(entry, dict):
-                raise ValueError(f"shipped regulations[{fmt!r}] must be a mapping")
-            if "value" in entry and (not isinstance(entry["value"], list) or not entry["value"]):
-                raise ValueError(f"shipped regulations[{fmt!r}]['value'] must be a non-empty list")
-            if "vpq" in entry and (not isinstance(entry["vpq"], list) or not entry["vpq"]):
-                raise ValueError(f"shipped regulations[{fmt!r}]['vpq'] must be a non-empty list")
-            if "q" in entry and (not isinstance(entry["q"], str) or not entry["q"]):
-                raise ValueError(f"shipped regulations[{fmt!r}]['q'] must be one model path")
-            for key in ("pool", "expandedPool"):
-                if key in entry and (not isinstance(entry[key], str) or not entry[key]):
-                    raise ValueError(f"shipped regulations[{fmt!r}][{key!r}] must be a pool name")
-    if "vpq" in data and (not isinstance(data["vpq"], list) or not data["vpq"]):
-        raise ValueError("shipped 'vpq' must be a non-empty list of model paths")
-
-
-#: The model kinds the registry names, and the shape each takes: an ensemble list or one path.
-MODEL_KINDS: dict[str, type] = {"value": list, "vpq": list, "q": str}
+    regs = data["regulations"]
+    if not isinstance(regs, dict) or not regs:
+        raise ValueError("shipped 'regulations' must be a non-empty mapping")
+    for fmt, entry in regs.items():
+        _check_entry(fmt, entry, regs)
+    if data["defaultRegulation"] not in regs:
+        raise ValueError(f"shipped defaultRegulation {data['defaultRegulation']!r} "
+                         "is not one of its regulations")
 
 
 def known_format_ids(data: dict[str, Any] | None = None) -> list[str]:
     """Every format id the registry or `configs/regulations/` knows, sorted."""
     data = _SHIPPED if data is None else data
-    found = {str(data["regulation"]), *(data.get("regulations") or {})}
+    found = set(data["regulations"])
     found |= {p.stem for p in (repo_root() / "configs" / "regulations").glob("*.json")}
     return sorted(found)
 
@@ -111,20 +159,66 @@ def data_relative(path: str) -> str:
     return str(PurePosixPath(*parts[1:]))
 
 
+def _registry(registry: dict[str, Any] | Path | None) -> dict[str, Any]:
+    if registry is None:
+        return _SHIPPED
+    if isinstance(registry, dict):
+        return registry
+    return load_shipped(Path(registry))
+
+
+def default_regulation(registry: dict[str, Any] | Path | None = None) -> str:
+    """The format id a tool uses when it has no regulation of its own."""
+    return str(_registry(registry)["defaultRegulation"])
+
+
+def has_regulation(format_id: str, registry: dict[str, Any] | Path | None = None) -> bool:
+    """Whether the registry ships models for exactly `format_id` (no alias, no fallback)."""
+    return format_id in _registry(registry)["regulations"]
+
+
+class UnknownRegulation(KeyError, ValueError):
+    """`for_regulation` was asked for a regulation the registry ships nothing for."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
+
+
+def for_regulation(format_id: str | None = None,
+                   registry: dict[str, Any] | Path | None = None) -> dict[str, Any]:
+    """The shipped models and pools of `format_id` (an id or an alias; None: the default).
+
+    A regulation the registry does not list raises `UnknownRegulation` (a `KeyError` and a
+    `ValueError`): it never falls back to
+    another regulation's models. The result is a fresh copy, safe to change."""
+    data = _registry(registry)
+    regs = data["regulations"]
+    if format_id is None:
+        fmt = str(data["defaultRegulation"])
+    elif format_id in regs:
+        fmt = format_id
+    else:
+        try:
+            fmt = resolve_format_id(format_id, data)
+        except ValueError as error:
+            raise UnknownRegulation(
+                f"no shipped models for regulation {format_id!r}: {error}") from None
+        if fmt not in regs:
+            raise UnknownRegulation(f"no shipped models for regulation {fmt!r} "
+                           f"(configs/shipped.json lists {sorted(regs)})")
+    entry = json.loads(json.dumps(regs[fmt]))
+    return {"regulation": fmt, **entry}
+
+
 _SHIPPED = load_shipped()
 
-REGULATION: str = _SHIPPED["regulation"]
-DEFAULT_VALUE: tuple[str, ...] = tuple(_SHIPPED["value"])
-DEFAULT_Q: str = _SHIPPED["q"]
-DEFAULT_POOL: str = _SHIPPED["pool"]
-EXPANDED_POOL: str = _SHIPPED["expandedPool"]
 GATES: dict[str, dict[str, float]] = {
     name: {k: float(gate[k]) for k in GATE_KEYS} for name, gate in _SHIPPED["gates"].items()
 }
 
 
 def gate_params(name: str) -> tuple[float, float, float, float]:
-    """`(elo0, elo1, alpha, beta)` of the adoption gate `name` (`value` or `q`)."""
+    """`(elo0, elo1, alpha, beta)` of the adoption gate `name` (`value`, `q` or `vpq`)."""
     try:
         gate = GATES[name]
     except KeyError:
@@ -132,40 +226,20 @@ def gate_params(name: str) -> tuple[float, float, float, float]:
     return gate["elo0"], gate["elo1"], gate["alpha"], gate["beta"]
 
 
-def for_regulation(format_id: str, path: Path | None = None) -> dict[str, Any]:
-    """Shipped models and pools for `format_id` (regulation override merged over defaults)."""
-    data = _SHIPPED if path is None else load_shipped(path)
-    base: dict[str, Any] = {
-        "regulation": format_id,
-        "value": list(data["value"]),
-        "q": data["q"],
-        "pool": data["pool"],
-        "expandedPool": data["expandedPool"],
-    }
-    if "vpq" in data:
-        base["vpq"] = list(data["vpq"])
-    override = (data.get("regulations") or {}).get(format_id)
-    if override:
-        base.update(override)
-        base["value"] = list(base["value"])
-        if "vpq" in base:
-            base["vpq"] = list(base["vpq"])
-    return base
-
-
 __all__ = [
-    "DEFAULT_POOL",
-    "DEFAULT_Q",
-    "DEFAULT_VALUE",
-    "EXPANDED_POOL",
+    "ENTRY_KEYS",
     "GATES",
     "GATE_KEYS",
-    "REGULATION",
+    "GATE_NAMES",
+    "LIST_KINDS",
+    "SCHEMA",
     "SHIPPED_PATH",
+    "UnknownRegulation",
     "data_relative",
+    "default_regulation",
     "for_regulation",
     "gate_params",
-    "MODEL_KINDS",
+    "has_regulation",
     "known_format_ids",
     "load_shipped",
     "resolve_format_id",

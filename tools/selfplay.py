@@ -68,7 +68,8 @@ def add_pool_flags(ap: argparse.ArgumentParser) -> None:
         "--rank-fill",
         default=None,
         help="with --rank-leaf: how the leaf ranking fills its cells. The Rust worker plays "
-        f"a q-nocover fill only. Default {SHIPPED_RANK_FILL} (IKA-338), by {qrank.DEFAULT_Q} "
+        f"a q-nocover fill only. Default {SHIPPED_RANK_FILL} (IKA-338), by the default "
+        "regulation's shipped Q (configs/shipped.json) "
         "unless --q-arm / --q-model names a Q.",
     )
     ap.add_argument(

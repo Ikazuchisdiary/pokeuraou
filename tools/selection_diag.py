@@ -48,8 +48,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pokeuraou import shipped  # noqa: E402
 
-DEFAULT_POOL = shipped.DEFAULT_POOL
-DEFAULT_VALUE = shipped.DEFAULT_VALUE
+#: The pool a run reads when --pool is left off: the default regulation's shipped pool.
+DEFAULT_POOL = shipped.for_regulation()["pool"]
 
 #: The `pool` object of a record, whatever scalar keys (id, sha256, pair) come before `teams`.
 _POOL_RE = re.compile(rb'"pool": \{[^{}\[\]]*?"teams": \["([0-9a-f]+)", "([0-9a-f]+)"\]')
@@ -224,6 +224,9 @@ def cmd_solve(args: argparse.Namespace) -> None:
     from pokeuraou.pool import load_pool
 
     pool = load_pool(args.pool)
+    if args.value is None:
+        # The pool's regulation's shipped leaf, never another regulation's.
+        args.value = list(shipped.for_regulation(pool.reg.meta.format_id)["value"])
     teams = _teams_for(pool, args.team_file)
     n_pool, n_all = len(pool.teams), len(teams)
     if args.team_file:
@@ -502,7 +505,8 @@ def main() -> None:
     w.set_defaults(func=cmd_winrates)
     s = sub.add_parser("solve", help="solve the selection game of each pair with the leaf")
     s.add_argument("--pool", default=DEFAULT_POOL)
-    s.add_argument("--value", nargs="+", default=list(DEFAULT_VALUE))
+    s.add_argument("--value", nargs="+", default=None,
+                   help="the leaf; default: the pool's regulation's shipped one")
     s.add_argument("--team-file", action="append", default=[],
                    help="a build outside the pool (pool-team JSON)")
     s.add_argument("--inference", default=None,
