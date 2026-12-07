@@ -196,6 +196,45 @@ def test_an_older_binary_is_refused(monkeypatch: pytest.MonkeyPatch, reply: byte
         engine_client.RustNode(reg)
 
 
+def test_a_crashing_binary_reports_stderr_and_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    reg, *_ = _node()
+    real = subprocess.Popen
+    spawned: list[int] = []
+
+    def popen(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        proc = real(
+            [sys.executable, "-c", "import sys; sys.stderr.write('missing dll\\n'); sys.exit(1)"],
+            **kwargs,
+        )
+        spawned.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(engine_client.subprocess, "Popen", popen)
+    with pytest.raises(EngineUnavailable, match="missing dll") as caught:
+        engine_client.RustNode(reg)
+    assert "rebuild it" not in str(caught.value)
+    assert spawned and spawned[0] not in engine_client.PORT_PIDS
+
+
+def test_a_handshake_timeout_raises_unavailable_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reg, *_ = _node()
+    real = subprocess.Popen
+    spawned: list[int] = []
+
+    def popen(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        proc = real([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+        spawned.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(engine_client.subprocess, "Popen", popen)
+    monkeypatch.setattr(engine_client, "NODE_TIMEOUT", 0.2)
+    with pytest.raises(EngineUnavailable, match="stopped during handshake"):
+        engine_client.RustNode(reg)
+    assert spawned and spawned[0] not in engine_client.PORT_PIDS
+
+
 # -- The envelope over the real wire.
 
 

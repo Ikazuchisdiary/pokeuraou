@@ -872,41 +872,66 @@ class RustNode:
     def _handshake(self) -> int:
         """Ask the binary its protocol version; stop on one older than this source's."""
         try:
-            self._process.stdin.write(b'{"kind": "handshake"}\n')
-            self._process.stdin.flush()
-            line = self._with_deadline(self._process.stdout.readline, "handshake")
-        except OSError as exc:
-            line = b""
-            failure = str(exc)
-        else:
-            failure = ""
-        reply: dict[str, Any] = {}
-        if line:
             try:
-                reply = json.loads(line.decode("utf-8"))
+                self._process.stdin.write(b'{"kind": "handshake"}\n')
+                self._process.stdin.flush()
+                line = self._with_deadline(self._process.stdout.readline, "handshake")
+            except (OSError, RuntimeError) as exc:
+                stderr = self._stderr_text()
+                detail = f"{exc}; {stderr}" if stderr and stderr not in str(exc) else str(exc)
+                raise EngineUnavailable(f"{self.binary} stopped during handshake ({detail})") from None
+            if not line:
+                stderr = self._stderr_text()
+                raise EngineUnavailable(
+                    f"{self.binary} stopped before answering handshake: {stderr or 'no output'}"
+                )
+            reply: dict[str, Any] = {}
+            try:
+                parsed = json.loads(line.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    reply = parsed
             except ValueError:
                 reply = {}
-        version = reply.get("protocolVersion")
-        if isinstance(version, int) and version >= PROTOCOL_VERSION:
-            return version
-        said = self._stderr_text() if not line else line.decode("utf-8", "replace").strip()
-        self.close()
-        raise EngineUnavailable(
-            f"{self.binary} answers protocol {version!r}, this source needs {PROTOCOL_VERSION} "
-            f"or later ({failure or said}); rebuild it (`cd rust && cargo build --release`)"
-        )
+            version = reply.get("protocolVersion")
+            if isinstance(version, int) and version >= PROTOCOL_VERSION:
+                return version
+            if self._process.poll() is not None and not reply:
+                stderr = self._stderr_text()
+                said = line.decode("utf-8", "replace").strip()
+                detail = f"{said}; {stderr}" if stderr else said
+                raise EngineUnavailable(
+                    f"{self.binary} stopped before answering handshake: {detail}"
+                )
+            said = line.decode("utf-8", "replace").strip()
+            raise EngineUnavailable(
+                f"{self.binary} answers protocol {version!r}, this source needs {PROTOCOL_VERSION} "
+                f"or later ({said}); rebuild it (`cd rust && cargo build --release`)"
+            )
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         with self._lock:
-            if self._process.poll() is None:
-                self._process.stdin.close()
-                self._process.wait(timeout=5)
-            PORT_PIDS.discard(self._process.pid)
-            self._reader.shutdown(wait=False)
-            self._errors.close()
-            # After the child is gone, so nothing is reading it when the pages go away.
-            _release(self._shm)
-            self._shm = None
+            try:
+                if self._process.poll() is None:
+                    try:
+                        if self._process.stdin is not None:
+                            self._process.stdin.close()
+                    except OSError:
+                        pass
+                    try:
+                        self._process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._process.kill()
+                        self._process.wait(timeout=5)
+            finally:
+                PORT_PIDS.discard(self._process.pid)
+                self._reader.shutdown(wait=False)
+                self._errors.close()
+                # After the child is gone, so nothing is reading it when the pages go away.
+                _release(self._shm)
+                self._shm = None
 
     def _stderr_text(self) -> str:
         """Whatever the child has written to stderr so far. Never blocks."""

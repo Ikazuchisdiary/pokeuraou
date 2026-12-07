@@ -36,6 +36,7 @@ from .engine_client import (
     EncodedAlternatives,
     EngineFault,
     EngineInvalid,
+    EngineProtocolError,
     EngineRefused,
     EngineUnavailable,
     PortPause,
@@ -71,7 +72,7 @@ def ask[T](reg: Regulation, call: Callable[[RustNode], T]) -> T:
         node = engine_client.require_node(reg)
         try:
             return call(node)
-        except (EngineRefused, EngineFault, EngineInvalid, EngineUnavailable):
+        except (EngineRefused, EngineFault, EngineInvalid, EngineProtocolError, EngineUnavailable):
             # The process answered (an `err` envelope) or there is none: a restart is the same
             # binary and the same answer.
             raise
