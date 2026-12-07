@@ -8,12 +8,13 @@ M-C 本番モデルの管理、自己対戦から学習・Q モデル更新・SP
 
 本番モデル・構築プール・SPRT 採用ゲートの既定値は **`configs/shipped.json`**（ローダー: `src/pokeuraou/shipped.py`）を単一正本とする。各ツールはここを参照するため、昇格時の手動書き換えは不要。
 
-| 役割 | 現行値（`configs/shipped.json`） | 概要・根拠 |
+| 役割 | 現行値（`configs/shipped.json` schema v2） | 概要・根拠 |
 |---|---|---|
-| Value モデル（2 シードアンサンブル） | `data/models/value-mc7.pt`<br>`data/models/value-mc7-s1.pt` | `value-mc7x2`（対戦評価名 `value-mc7wx2`）。gen-0〜6 + gen-7w（120 構築プール 399,998 局）の計 2,279,967 局・27,059,262 決定をゼロから 30 エポック学習。120 構築で `value-mc6x2` に SPRT(0, 10) H1（+11.8 Elo）。IKA-451 |
-| Q モデル | `data/models/q-mc6.pt` | `value-mc6x2` の教師データで学習（状態入力＋縛り特徴量あり）。`value-mc7x2` 上で `q-mc7` は非劣性が決まらなかったため `q-mc6` を継続採用。IKA-438・IKA-451 |
-| 構築プール | `regmc-matchupweb`（65 構築）<br>拡張: `pool120`（120 構築） | M-C 構築プール |
-| Reg M-D 本番モデル（`regulations.gen9championsvgc2026regmd`） | `vpq-md2` / `vpq-md2-s1`<br>`value-md2` / `value-md2-s1` | M-D 第 2 世代（2 シードアンサンブル）。`regmd-eval` 400 ペア 4 秒実時間で `md1` に +15.7 Elo（AIVAT +15.0 Elo [+4.7, +25.3]） |
+| M-C Value モデル（`regulations.gen9championsvgc2026regmc`） | `data/models/value-mc7.pt`<br>`data/models/value-mc7-s1.pt` | `value-mc7x2`（対戦評価名 `value-mc7wx2`）。gen-0〜6 + gen-7w（120 構築プール 399,998 局）の計 2,279,967 局・27,059,262 決定をゼロから 30 エポック学習。120 構築で `value-mc6x2` に SPRT(0, 10) H1（+11.8 Elo）。IKA-451 |
+| M-C Q モデル（同上） | `data/models/q-mc6.pt` | `value-mc6x2` の教師データで学習（状態入力＋縛り特徴量あり）。`value-mc7x2` 上で `q-mc7` は非劣性が決まらなかったため `q-mc6` を継続採用。IKA-438・IKA-451 |
+| M-C 構築プール | `regmc-matchupweb`（65 構築）<br>拡張: `pool120`（120 構築） | M-C 構築プール |
+| M-D 本番モデル（`regulations.gen9championsvgc2026regmd`） | `vpq-md2` / `vpq-md2-s1`<br>`value-md2` / `value-md2-s1`<br>Q: `q-mc6.pt`（`inherits.q` 明示） | M-D 第 2 世代（2 シードアンサンブル）。`regmd-eval` 400 ペア 4 秒実時間で `md1` に +15.7 Elo（AIVAT +15.0 Elo [+4.7, +25.3]）。評価プール `regmd-eval`・拡張 `regmd-limitless` |
+| SPRT ゲート（`gates`） | `value` / `vpq`: SPRT(0, 10)<br>`q`: SPRT(-10, 0) | 3 種別を明示定義。未知レギュは `UnknownRegulation` で拒否 |
 | レーティング原点 | `hp-share/w12/hidden-bench` | M-B と M-C は別尺度。`inference-server --hp-share-arm`（`--baseline-hp-share`）でモデルを使わず HP 比を返す |
 
 ---

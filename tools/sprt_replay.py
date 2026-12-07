@@ -327,6 +327,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--json", type=Path, default=None,
                     help="with --aivat: also write the reports to this file")
     args = ap.parse_args(argv)
+    if not (0.0 <= args.rel_floor < 1.0):
+        ap.error(f"--rel-floor must be in [0, 1), got {args.rel_floor}")
     pairs_of_bounds = [tuple(b) for b in (args.bounds or [(0.0, 10.0), (0.0, 15.0)])]
     rng = np.random.default_rng(args.seed)
     if args.aivat:

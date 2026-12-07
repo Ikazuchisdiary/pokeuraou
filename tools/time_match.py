@@ -234,8 +234,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = ap.parse_args(argv)
     args.parallel = resolve_parallel(args.parallel, args.arm)
     if args.sprt_aivat:
-        if args.sprt is None:
-            ap.error("--sprt-aivat drives the stop of a registered test: it needs --sprt")
+        from pokeuraou import sprt
+
+        try:
+            sprt.validate_aivat_flags(
+                "time_match",
+                aivat=True,
+                sprt_aivat=True,
+                registered=args.sprt is not None,
+            )
+        except ValueError as err:
+            ap.error(str(err))
         args.aivat = True
     if args.aivat_leaf == "other" and args.other_value is None:
         ap.error("--aivat-leaf other names the --other-value leaf: give --other-value")
@@ -899,7 +908,7 @@ class Monitor:
             self.trail.append(round(self.test.llr, 4))
             if self.shadow is not None:
                 self.corrected.append(corrected[pair])
-                self.shadow.add(corrected[pair].corrected)
+                self.shadow.add(corrected[pair].corrected, raw=corrected[pair].raw)
                 self.shadow_trail.append(round(self.shadow.llr, 4))
                 if self.shadow_stopped is None and self.shadow.decision is not None:
                     self.shadow_stopped = (self.shadow.pairs, pair)
@@ -984,7 +993,9 @@ def aivat_summary(lines: list[dict], bounds: tuple[float, float] | None,
     ordered = [pairs[p] for p in sorted(pairs)]
     out = aivat_statistics(ordered)
     elo0, elo1 = bounds if bounds is not None else (0.0, 10.0)
-    path = sprt.llr_normal_path([p.corrected for p in ordered], elo0, elo1)
+    path = sprt.llr_normal_path(
+        [p.corrected for p in ordered], elo0, elo1, raw=[p.raw for p in ordered],
+    )
     lower, upper = sprt.bounds(alpha, beta)
     stop = sprt.first_crossing(path, lower, upper)
     out["replay"] = {"elo0": elo0, "elo1": elo1, "burnIn": AIVAT_BURN_IN,

@@ -232,8 +232,8 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
     target[args.kind] = entry
     dropped = None
     inherits = target.get("inherits") or {}
-    if args.kind in inherits and not args.allow_regulation_mismatch:
-        # A model trained on this regulation is native: the provenance note no longer holds.
+    if args.kind in inherits and not args.allow_regulation_mismatch and not args.no_check_model:
+        # A model verified native to this regulation no longer needs the inherited provenance note.
         dropped = inherits.pop(args.kind)
         if not inherits:
             del target["inherits"]

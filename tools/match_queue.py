@@ -522,7 +522,7 @@ def main() -> None:
         # another fill -- the player M-C generation ships. Found here so that the servers
         # hold it and a missing file stops the board before any worker starts.
         if qrank.tail_wants_default_q(extra):
-            q_path = qrank.default_q()
+            q_path = qrank.default_q(pool_regulation)
             if not q_path.exists():
                 raise SystemExit(qrank.missing_q(q_path))
             args.q_model = q_path

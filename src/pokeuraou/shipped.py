@@ -82,7 +82,7 @@ def _check_entry(fmt: str, entry: Any, regs: dict[str, Any]) -> None:  # noqa: A
         for kind, source in inherits.items():
             if kind not in GATE_NAMES or kind not in entry:
                 raise ValueError(f"{where}['inherits'] names {kind!r}, which the entry lacks")
-            if source == fmt or source not in regs:
+            if not isinstance(source, str) or source == fmt or source not in regs:
                 raise ValueError(f"{where}['inherits'][{kind!r}] must name another "
                                  f"regulation of the registry, not {source!r}")
 
