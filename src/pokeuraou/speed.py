@@ -42,7 +42,7 @@ could have changed. :func:`speed_changing_effects` names the effects that requir
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -57,7 +57,6 @@ from .regulation import Regulation, to_id
 ORDER_SWITCH = 103
 ORDER_MEGA = 104
 ORDER_MOVE = 200
-ORDER_RESIDUAL = 300
 
 #: Showdown caps Speed at 10000 unless the format sets ``battle.trunc``; the Champions VGC
 #: formats do not, so the cap applies.
@@ -83,9 +82,6 @@ _SPEED_ITEMS: dict[str, tuple[float, float]] = {
     "powerband": (0.5, 1.0),
     "poweranklet": (0.5, 1.0),
 }
-
-#: Priority added by an ability, given the move.
-_PRIORITY_ABILITIES = ("prankster", "galewings", "triage")
 
 #: Fractional priority, which breaks ties within a priority bracket without changing it.
 #: Quick Claw and Quick Draw are random; the rest are deterministic.
@@ -500,27 +496,6 @@ def build_queue(
     return branches
 
 
-#: Effects that can change an active Pokemon's Speed mid-turn, and therefore require the
-#: remaining queue to be re-sorted. Used by the resolver to decide when to re-sort, and by
-#: the order test to tell an unpredictable turn from a wrong prediction.
-SPEED_CHANGING_EFFECTS = frozenset(
-    {
-        # Speed stat changes
-        "boost:spe", "unboost:spe",
-        # Side conditions
-        "tailwind", "grasspledge",
-        # Status
-        "par",
-        # Weather and terrain, through the Speed abilities
-        "weather", "terrain",
-        # Item gain or loss, through Choice Scarf, Iron Ball, Unburden
-        "item",
-        # Ability change, through the Speed abilities
-        "ability",
-    }
-)
-
-
 #: Effects that replace a queued action after the turn has started, which reorders the
 #: queue for a reason that is not a Speed change. These are Showdown IDs; a turn's protocol
 #: names them in display form ("move: After You", "ability: Dancer"), so a line is read
@@ -610,49 +585,3 @@ def speed_changing_effects(protocol_lines: list[str]) -> set[str]:
             # predictor working from the pre-turn position alone cannot.
             found.add("mega")
     return found
-
-
-@dataclass(slots=True)
-class SpeedReport:
-    """Turn-order facts worth showing a human.
-
-    The comparisons, not the raw numbers, are what a player reasons about: whether a
-    Pokemon outspeeds, and how much of the belief says so.
-    """
-
-    #: (our slot, their slot) -> probability that ours moves first at equal priority.
-    outspeed_probability: dict[tuple[int, int], float] = field(default_factory=dict)
-    #: (our slot, their slot) -> probability of an exact Speed tie.
-    tie_probability: dict[tuple[int, int], float] = field(default_factory=dict)
-
-
-def speed_comparison_report(
-    ours: list[Battler | None],
-    theirs: list[Battler | None],
-    weights: np.ndarray,
-    *,
-    trick_room: bool,
-) -> SpeedReport:
-    """Pairwise Speed comparisons, weighted by the belief.
-
-    ``weights`` are the particle probabilities of the *opponent's* spread; our own Speed is
-    known, so a comparison is uncertain only through theirs.
-    """
-    report = SpeedReport()
-    w = np.asarray(weights, dtype=np.float64)
-    w = w / w.sum() if w.sum() > 0 else w
-    for i, mine in enumerate(ours):
-        if mine is None:
-            continue
-        my_speed = int(mine.stat("spe")[0])
-        for j, other in enumerate(theirs):
-            if other is None:
-                continue
-            their_speed = other.stat("spe")
-            faster = my_speed > their_speed
-            if trick_room:
-                faster = my_speed < their_speed
-            tie = my_speed == their_speed
-            report.outspeed_probability[(i, j)] = float((w * faster).sum())
-            report.tie_probability[(i, j)] = float((w * tie).sum())
-    return report

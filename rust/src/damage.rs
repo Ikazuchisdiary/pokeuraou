@@ -225,7 +225,7 @@ fn collect(slot: Slot, ctx: &Ctx, a: &Battler, d: &Battler, field: &FieldState) 
         mods.push(&FLASH_FIRE_BOOST);
     }
 
-    let mut consider = |ability: &str, from_defender: bool, out: &mut Small<&'static ModDef, 8>| {
+    let consider = |ability: &str, from_defender: bool, out: &mut Small<&'static ModDef, 8>| {
         for md in ability_modifiers(ability) {
             if md.slot != slot || md.from_defender != from_defender {
                 continue;

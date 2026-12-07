@@ -27,7 +27,6 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from pathlib import Path
 from typing import Any
 
 from .regulation import repo_root
@@ -423,26 +422,10 @@ def write_game(
     handle.flush()
 
 
-def open_games(path: Path | None) -> Any:  # noqa: ANN401
-    """The output file, or a sink that drops everything when no path was given."""
-    if path is None:
-        class _Sink:
-            def write(self, _text: str) -> None: ...
-            def flush(self) -> None: ...
-            def close(self) -> None: ...
-            def __enter__(self) -> Any: return self  # noqa: ANN401
-            def __exit__(self, *_exc: object) -> None: ...
-
-        return _Sink()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path.open("a", encoding="utf-8")
-
-
 __all__ = [
     "SELF_PLAY",
     "agent_name",
     "engine_fingerprint",
-    "open_games",
     "q_identity",
     "provenance",
     "write_game",

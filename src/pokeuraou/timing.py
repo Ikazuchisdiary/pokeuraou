@@ -1060,23 +1060,6 @@ def serving() -> None:
     _SERVED[0] = True
 
 
-def set_total(name: str, seconds: float, *, calls: int = 0) -> None:
-    """Set a borrowed row to a running total, rather than adding to it.
-
-    For a counter somebody else keeps cumulatively. The inference server is killed with
-    `TerminateProcess` when its launcher is done -- on Windows that is not a signal and
-    no `atexit` handler runs -- so it writes its report over and over while it lives, and
-    a row it re-reports must replace the last one rather than pile on top of it.
-    """
-    if not ON:
-        return
-    found = _STAGES.get(name)
-    if found is None:
-        found = _STAGES[name] = _Stage(name)
-    found.wall = seconds
-    found.calls = calls
-
-
 def snapshot() -> dict[str, Any]:
     """The report as it stands, for a caller that runs the workload in its own process."""
     return {
@@ -1204,7 +1187,6 @@ __all__ = [
     "region",
     "repeat",
     "serving",
-    "set_total",
     "snapshot",
     "stage",
     "timed",

@@ -226,7 +226,6 @@ fn entering(party: &Party, hidden: &HashSet<usize>, switches: &[(usize, String)]
 /// A fill this node made and kept: its spans by cell, once something borrows from them.
 struct OwnFill {
     ticket: u64,
-    leaves: usize,
     bytes: Vec<u8>,
     count: usize,
     total: usize,
@@ -245,7 +244,6 @@ enum Borrowed {
 
 struct Job {
     side: usize,
-    slots: Vec<usize>,
     exact: bool,
     root: bool,
     party: Party,
@@ -370,7 +368,7 @@ fn gather(
         })
         .unwrap_or_default();
     hold_owned(ticket, false, encoded, &header);
-    job.filled = Some(OwnFill { ticket, leaves, bytes, count, total, folded, spans, by_cell: None, fold_cells });
+    job.filled = Some(OwnFill { ticket, bytes, count, total, folded, spans, by_cell: None, fold_cells });
     parts.push((leaves, json!({ "ticket": ticket })));
     job.dirty_part = Some(parts.len() - 1);
     Ok(None)
@@ -545,7 +543,6 @@ fn node(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
         };
         let mut job = Job {
             side,
-            slots: slots.clone(),
             exact: jd["exact"].as_bool().unwrap_or(false),
             root: jd["root"].as_bool().unwrap_or(false),
             party,

@@ -10,7 +10,7 @@
 use std::io::{BufRead, Read, Write};
 use std::time::Instant;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::encode::{EncodeRules, Encoder};
 use crate::position::Position;

@@ -552,8 +552,6 @@ pub struct Slot {
     _workspace: CudaSlice<u8>,
     /// graphs[arm][bucket]
     graphs: Vec<Vec<CudaGraph>>,
-    /// The stages of the last `debug` run, for tests.
-    pub debug_names: Vec<&'static str>,
 }
 
 // A slot is used by one thread at a time (the server hands it out under a lock).
@@ -741,7 +739,6 @@ impl Slot {
             host_out: Pinned::new(r * 8)?,
             _workspace: workspace,
             graphs: (0..arms).map(|_| Vec::new()).collect(),
-            debug_names: Vec::new(),
             stream,
             blas,
             gemm: std::cell::Cell::new(GemmMode::Fp32),

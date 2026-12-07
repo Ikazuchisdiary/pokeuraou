@@ -5600,14 +5600,9 @@ pub(crate) fn residual_order(turn: &Turn) -> Result<(Vec<Slot>, Vec<(usize, usiz
     Ok((entries.into_iter().map(|(_, _, _, slot, side)| (side, slot)).collect(), ties))
 }
 
-/// End-of-turn effects, in Showdown's residual order.
-pub(crate) fn residuals(reg: &Reg, turn: &mut Turn) -> Result<(), String> {
-    residuals_in(reg, turn, None)
-}
-
-/// `residuals`, in `given` order when there is one: a Speed tie's order that the caller
-/// branches on (IKA-352), and so not noted. Without one, the canonical order, and a tie
-/// is noted as before -- the budgets that do not enumerate ties.
+/// End-of-turn effects, in Showdown's residual order: in `given` order when there is one, a
+/// Speed tie's order that the caller branches on (IKA-352), and so not noted. Without one, the
+/// canonical order, and a tie is noted as before -- the budgets that do not enumerate ties.
 fn residuals_in(reg: &Reg, turn: &mut Turn, given: Option<&[Slot]>) -> Result<(), String> {
     crate::resolve::RESIDUALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = reg;
@@ -6063,13 +6058,18 @@ pub fn settle_outcome(pos: &mut Position, wipe_order: &[usize]) {
     pos.winner = ordered.last().map(|index| pos.sides[*index].id.clone());
 }
 
+/// Residual amounts, as (numerator, denominator) of max HP.
 const BURN_DAMAGE: (i64, i64) = (1, 16);
 const POISON_DAMAGE: (i64, i64) = (1, 8);
 const SANDSTORM_DAMAGE: (i64, i64) = (1, 16);
 const LEECH_SEED_DRAIN: (i64, i64) = (1, 8);
 const LEFTOVERS_HEAL: (i64, i64) = (1, 16);
 const PARTIAL_TRAP_DAMAGE: (i64, i64) = (1, 8);
-// The champions mod's Salt Cure, half the base game's (IKA-159); see resolve.rs.
+// The champions mod's Salt Cure, half the base game's 1/8 and 1/4 (IKA-159):
+//     saltcure: { condition: { onResidual(pokemon) {
+//         this.damage(pokemon.baseMaxhp / (pokemon.hasType(['Water', 'Steel']) ? 8 : 16));
+// (vendor/pokemon-showdown/data/mods/champions/moves.ts). No other residual fraction is
+// changed by the mod.
 const SALT_CURE_DAMAGE: (i64, i64) = (1, 16);
 const SALT_CURE_DAMAGE_WEAK: (i64, i64) = (1, 8);
 

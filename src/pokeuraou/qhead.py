@@ -35,7 +35,7 @@ from typing import Any
 import numpy as np
 
 from .actions import MoveAction, SideAction, SwitchAction, side_actions
-from .encode import Encoded, Vocabulary
+from .encode import Vocabulary
 from .position import Position
 
 #: Columns of one slot of an encoded action.
@@ -716,14 +716,6 @@ def q_matrices(net: Any, requests: list[dict[str, np.ndarray]], device: Any) -> 
     return [got[n, :n0, :n1].copy() for n, (n0, n1) in enumerate(sizes)]
 
 
-def encoded_row(encoded: Encoded, index: int) -> dict[str, np.ndarray]:
-    """One position's arrays, as the teaching shards store them."""
-    return {
-        name: getattr(encoded, name)[index]
-        for name in ("species", "ability", "item", "moves", "mon", "mask", "side", "field")
-    }
-
-
 __all__ = [
     "ACTION_FIELDS",
     "KIND_MOVE",
@@ -741,7 +733,6 @@ __all__ = [
     "port_features",
     "decision_views",
     "encode_actions",
-    "encoded_row",
     "legal_pool",
     "load_q",
     "q_matrix",

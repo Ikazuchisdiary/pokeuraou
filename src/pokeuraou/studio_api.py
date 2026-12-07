@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .kifu_to_record import _party_entries_to_roster, parse_pokepaste
-from .kifu_v2 import match_from_game_record, outcome_timeline
+from .kifu_v2 import match_from_game_record
 from .match_store import (
     MatchStore,
     build_match_v2,
@@ -147,17 +147,6 @@ def list_selfplay_games(
                 }
             )
     return {"file": rel, "total": total, "offset": offset, "games": summaries}
-
-
-def _synth_selfplay_timeline(
-    reg: Regulation,
-    pos: Position,
-    next_pos: Position | None,
-    dec: dict[str, Any],
-    loc: Localiser,
-) -> list[dict[str, Any]]:
-    """Build a readable action->effects timeline from a native self-play Decision + next Position."""
-    return outcome_timeline(reg, pos, next_pos, dec, loc)
 
 
 def game_record_to_studio(

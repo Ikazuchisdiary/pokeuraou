@@ -40,13 +40,12 @@
 //! not logging formats nothing and allocates nothing for them.
 
 use crate::battler::{Battler, FieldState};
-use crate::damage::{self, crit_probability};
+use crate::damage;
 use crate::effects::survive_chance_item;
 pub(crate) use crate::events::{EventLog, Name};
 use crate::id::Id;
-use crate::moveinfo::MoveContext;
 use crate::position::{boost_index, Effect, Pokemon, Position, Types, BOOST_IDS};
-use crate::reg::{Move, Reg};
+use crate::reg::Reg;
 use std::rc::Rc;
 
 use crate::speed::{
@@ -84,23 +83,6 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// The setting a matrix is filled with: the median roll, no crit branch, everything
-    /// else enumerated. `Budget.matrix()` in Python.
-    pub fn matrix() -> Budget {
-        Budget {
-            damage_rolls: -1 - 8,
-            enumerate_crit: false,
-            enumerate_accuracy: true,
-            enumerate_status_checks: true,
-            enumerate_secondary: true,
-            enumerate_speed_ties: true,
-            pinned_policy: false,
-            max_branches: 16,
-            merge_duplicates: true,
-            enumerate_knockouts: false,
-        }
-    }
-
     /// The budget the fixture recorded for this call. A generated game uses two -- the
     /// matrix budget for the search and an exact one to advance the game -- and reading
     /// the recorded fields is what keeps the comparison an equality test.
@@ -974,21 +956,6 @@ pub const CONFUSION_SELF_HIT_CHANCE: f64 = 0.33;
 /// so this one is not independently confirmed the way paralysis is.
 pub const THAW_CHANCE: f64 = 0.25;
 
-/// Residual amounts, as (numerator, denominator) of max HP.
-const BURN_DAMAGE: (i64, i64) = (1, 16);
-const POISON_DAMAGE: (i64, i64) = (1, 8);
-const SANDSTORM_DAMAGE: (i64, i64) = (1, 16);
-const LEECH_SEED_DRAIN: (i64, i64) = (1, 8);
-const LEFTOVERS_HEAL: (i64, i64) = (1, 16);
-const PARTIAL_TRAP_DAMAGE: (i64, i64) = (1, 8);
-// The champions mod's Salt Cure, half the base game's 1/8 and 1/4 (IKA-159):
-//     saltcure: { condition: { onResidual(pokemon) {
-//         this.damage(pokemon.baseMaxhp / (pokemon.hasType(['Water', 'Steel']) ? 8 : 16));
-// (vendor/pokemon-showdown/data/mods/champions/moves.ts). No other residual fraction is
-// changed by the mod.
-const SALT_CURE_DAMAGE: (i64, i64) = (1, 16);
-const SALT_CURE_DAMAGE_WEAK: (i64, i64) = (1, 8);
-
 pub(crate) fn grounded(turn: &Turn, mon: &Pokemon) -> bool {
     grounded_ignoring(turn, mon, false)
 }
@@ -1816,7 +1783,7 @@ fn sample_turn_inner<'a>(
     }
     while !remaining.is_empty() {
         let started = phase_start();
-        let ordered = resort(reg, &turn, &remaining)?;
+        let ordered = resort(&turn, &remaining)?;
         phase_end(5, started);
         let action = ordered[0].clone();
         let rest: Vec<QueuedAction> = ordered[1..].to_vec();
@@ -2448,7 +2415,7 @@ fn run_queue<'a>(
                 continue;
             }
             let started = phase_start();
-            let mut rest = resort(reg, &item.turn, &item.remaining)?;
+            let mut rest = resort(&item.turn, &item.remaining)?;
             phase_end(5, started);
             let action = rest.remove(0);
             item.turn.actions_remaining = rest.len();
@@ -3174,6 +3141,7 @@ fn encore_override(
 /// never around anything in the innermost loop, where it would measure itself.
 pub static PHASE_NS: [std::sync::atomic::AtomicU64; 17] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 17];
+#[cfg(feature = "profile")]
 pub const PHASE_NAMES: [&str; 17] = [
     "supported",
     "build_queue",
@@ -3224,7 +3192,7 @@ fn allocations_now() -> usize {
     crate::counting_alloc::ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(not(feature = "count-allocations"))]
+#[cfg(all(feature = "profile", not(feature = "count-allocations")))]
 fn allocations_now() -> usize {
     0
 }
@@ -3271,7 +3239,6 @@ pub static RESIDUALS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// `Battle#runAction`, where Speed is recomputed and the queue re-sorted before each move,
 /// so a Speed change earlier in the turn reorders what is left -- in this branch only.
 fn resort(
-    reg: &Reg,
     turn: &Turn,
     remaining: &[QueuedAction],
 ) -> Result<Vec<QueuedAction>, String> {

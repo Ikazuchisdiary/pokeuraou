@@ -452,7 +452,7 @@ fn play_one(
         return Err(format!("inference failed: {error}"));
     }
     let mut notes: BTreeSet<String> = BTreeSet::new();
-    let mut take_notes = |list: &Value, notes: &mut BTreeSet<String>| {
+    let take_notes = |list: &Value, notes: &mut BTreeSet<String>| {
         for note in list.as_array().into_iter().flatten() {
             if let Some(text) = note.as_str() {
                 notes.insert(text.to_string());

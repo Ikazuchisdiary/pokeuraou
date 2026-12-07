@@ -521,11 +521,6 @@ PLAY_SELECTION_READING = "rects=8-11,confirm=2,shift=add"
 PLAY_SELECTION_SECONDS = 90.0
 
 
-#: The thread presets a tool's ``--threads`` (and a condition's ``threads=``) takes besides a
-#: count: the machine's physical cores, or all its logical ones (M-SM Milestone 1C).
-THREAD_PRESETS = ("physical", "all")
-
-
 def physical_cores() -> int:
     """The machine's physical cores (``psutil``, a dev dependency), else half its logical ones
     (``os.cpu_count`` counts hyper-threads), at least 1."""
@@ -2010,7 +2005,7 @@ class HumanGame:
         else:
             ours, theirs = _menus(
                 reg, pos, limits, agent.leaf, budget, agent.rank_by_leaf,
-                None, spreads, rank_fill=agent.rank_fill, wide=wide, wider=wider,
+                spreads, rank_fill=agent.rank_fill, wide=wide, wider=wider,
             )
             outside = wider.get(agent.oracle) if agent.oracle is not None else None
         if not ours or not theirs:

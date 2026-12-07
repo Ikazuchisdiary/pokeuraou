@@ -662,10 +662,6 @@ class EngineUnavailable(RuntimeError):
     """The production roads were asked for the port and there is none to ask (IKA-209)."""
 
 
-#: Backward-compatible name (before the engine rename).
-PortUnavailable = EngineUnavailable
-
-
 def require_node(reg: Regulation) -> RustNode:
     """The warm process for this regulation, or a stop that says why there is none.
 

@@ -33,10 +33,6 @@ _STATS_MEMO: dict[tuple[object, ...], np.ndarray] = {}
 STATS_MEMO_LIMIT = 4096
 
 
-def clear_stats_memo() -> None:
-    _STATS_MEMO.clear()
-
-
 def _cached_stats(
     reg: Regulation, species_id: str, nature: str, sp: dict[str, int], level: int
 ) -> np.ndarray:

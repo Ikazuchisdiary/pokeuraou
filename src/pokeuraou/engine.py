@@ -57,10 +57,6 @@ class EngineRefused(RuntimeError):
     """The port declined a turn, and there is no Python resolver to hand it to."""
 
 
-#: Backward-compatible name (before the engine rename).
-PortRefused = EngineRefused
-
-
 def ask[T](reg: Regulation, call: Callable[[RustNode], T]) -> T:
     """`call` on the warm node; a failure restarts the process and asks again.
 
@@ -823,7 +819,6 @@ __all__ = [
     "PORTED_OBJECTIVES",
     "HeldLeaves",
     "EngineRefused",
-    "PortRefused",
     "alternatives_encoded",
     "apply_lead_abilities",
     "ask",

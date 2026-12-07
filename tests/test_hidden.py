@@ -406,7 +406,7 @@ def test_the_menu_is_ranked_from_the_heaviest_completion_not_the_first(
     asked = _ranking_by_world(monkeypatch, theirs[4].position)
 
     ours, _ = selfplay._menus(
-        reg, position, (6, 6), None, ChanceConfig.matrix(), True, None, spreads, rank_fill="refs2"
+        reg, position, (6, 6), None, ChanceConfig.matrix(), True, spreads, rank_fill="refs2"
     )
 
     side0 = [at for side, at in asked if side == 0]
@@ -438,7 +438,7 @@ def test_the_old_rule_is_kept_and_uniform_weights_pick_the_first(
 
     used: dict = {}
     selfplay._menus(
-        reg, position, (6, 6), None, ChanceConfig.matrix(), True, None, spreads,
+        reg, position, (6, 6), None, ChanceConfig.matrix(), True, spreads,
         rank_view="first", used=used,
         rank_fill="refs2",
     )
@@ -448,7 +448,7 @@ def test_the_old_rule_is_kept_and_uniform_weights_pick_the_first(
     asked.clear()
     used = {}
     selfplay._menus(
-        reg, position, (6, 6), None, ChanceConfig.matrix(), True, None, spreads, used=used,
+        reg, position, (6, 6), None, ChanceConfig.matrix(), True, spreads, used=used,
         rank_fill="refs2",
     )
     assert used[0] == (4, theirs[4].species)
@@ -458,7 +458,7 @@ def test_the_old_rule_is_kept_and_uniform_weights_pick_the_first(
 
     with pytest.raises(ValueError, match="rank_view"):
         selfplay._menus(
-            reg, position, (6, 6), None, ChanceConfig.matrix(), True, None, spreads,
+            reg, position, (6, 6), None, ChanceConfig.matrix(), True, spreads,
             rank_view="sampled",
             rank_fill="refs2",
         )

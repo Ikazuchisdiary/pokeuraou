@@ -58,6 +58,7 @@ from pokeuraou.value import (
     load_dataset,
     load_model,
     parse_aux_targets,
+    parse_mon_at,
     predict,
     save_model,
     split_for,
@@ -198,18 +199,6 @@ def learning_curve(
         )
 
 
-def mon_at(value: str | None) -> tuple[bool, int | None]:
-    """`--grow-mon-inputs`: (widen?, the file's column the new ones go before, None at the end)."""
-    if value is None:
-        return False, None
-    if value == "end":
-        return True, None
-    try:
-        return True, int(value)
-    except ValueError:
-        raise SystemExit(f"--grow-mon-inputs {value}: an integer column or `end`") from None
-
-
 def warm_start(
     path: Path, encoder: Encoder, run: dict, *, grow_mon: str | None = None
 ) -> tuple[torch.nn.Module, dict, ValueConfig]:
@@ -224,7 +213,11 @@ def warm_start(
     """
     from dataclasses import replace
 
-    grow, at = mon_at(grow_mon)
+    grow = grow_mon is not None
+    try:
+        at = parse_mon_at(grow_mon)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     net, meta = load_model(path, encoder, grow_mon=grow, mon_at=at)
     blob = torch.load(path, map_location="cpu", weights_only=False)
     config = replace(ValueConfig(**blob["config"]), **run)

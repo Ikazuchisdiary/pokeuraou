@@ -158,10 +158,6 @@ USER_HP_DAMAGE_MOVES = frozenset({"finalgambit"})
 #: Moves that bring the target down to the user's HP (``damageCallback``).
 ENDEAVOR_MOVES = frozenset({"endeavor"})
 
-#: Damage-callback moves that depend on what hit the user this turn, which a single-turn
-#: calculation cannot know on its own.
-COUNTER_MOVES = frozenset({"counter", "mirrorcoat", "metalburst", "comeuppance"})
-
 
 def fixed_damage(
     move_id: str, attacker: Battler, defender: Battler

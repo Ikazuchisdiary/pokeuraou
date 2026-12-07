@@ -640,18 +640,6 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
-def mon_at(value: str | None) -> tuple[bool, int | None]:
-    """`--grow-mon-inputs`: (widen?, the file's column the new ones go before, None at the end)."""
-    if value is None:
-        return False, None
-    if value == "end":
-        return True, None
-    try:
-        return True, int(value)
-    except ValueError:
-        raise SystemExit(f"--grow-mon-inputs {value}: an integer column or `end`") from None
-
-
 def dims_given(args: argparse.Namespace, names: tuple[str, ...]) -> dict[str, int]:
     """The capacity flags among `names` that were set."""
     return {name: getattr(args, name) for name in names if getattr(args, name) is not None}
@@ -682,6 +670,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         final_material_targets,
         load_dataset,
         parse_aux_targets,
+        parse_mon_at,
     )
 
     torch.manual_seed(args.seed)
@@ -693,7 +682,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     trunk_dims = dims_given(args, TRUNK_DIMS)
     policy_dims = dims_given(args, POLICY_DIMS)
     config = vpq.VPQConfig(properties=args.properties, **policy_dims)
-    grow_mon, grow_at = mon_at(args.grow_mon_inputs)
+    grow_mon = args.grow_mon_inputs is not None
+    try:
+        grow_at = parse_mon_at(args.grow_mon_inputs)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
 
     # ---- the net
     if args.init_vpq is not None:

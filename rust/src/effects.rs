@@ -21,6 +21,7 @@ pub enum Slot {
     Speed,
 }
 
+#[allow(dead_code)] // Mirrors Python Ctx fields for parity
 pub struct Ctx<'a> {
     pub move_id: &'a str,
     pub move_type: Id,

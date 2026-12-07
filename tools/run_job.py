@@ -1,6 +1,6 @@
 """Runs a long job and records how it ended, on Windows and Linux alike.
 
-The cross-platform successor to `tools/run_and_report.sh`: starting and watching are one
+The cross-platform successor to the retired `tools/run_and_report.sh`: starting and watching are one
 step, so the ending is written down whatever it was.
 
     uv run python tools/run_job.py --out DIR [--expect-games] [--log PATH] -- COMMAND [ARGS...]

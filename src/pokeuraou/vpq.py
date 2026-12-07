@@ -473,14 +473,6 @@ def copy_policy_layers(net: Any, source: Any) -> list[str]:  # noqa: ANN401
     return copied
 
 
-def mirror_batch(batch: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
-    """The position arrays with the two sides exchanged (the field is both sides')."""
-    out = {}
-    for name, value in batch.items():
-        out[name] = value if name == "field" else value.flip(1)
-    return out
-
-
 def _padded(requests: Sequence[dict[str, np.ndarray]], key: str, dtype: Any) -> np.ndarray:  # noqa: ANN401
     longest = max(len(r[key]) for r in requests)
     first = np.asarray(requests[0][key])
@@ -677,7 +669,6 @@ __all__ = [
     "installed",
     "is_vpq_file",
     "load_vpq",
-    "mirror_batch",
     "save_vpq",
     "using",
     "vp_outputs",

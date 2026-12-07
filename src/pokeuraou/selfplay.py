@@ -57,7 +57,6 @@ from .hidden import (
     shown_species,
 )
 from .payoff import HP_SHARE, Objective
-from .policy import policy_ranking
 from .position import Field, MoveSlot, Pokemon, Position, Side
 from .priors import SampledSet
 from .provenance import (
@@ -291,7 +290,8 @@ class GameRecord:
     #: A training set that mixes the two without knowing is mixing two conditionings, and
     #: the value of a position is always conditional on the play that produced it.
     information: str = "open"
-    #: Which ranking chose the candidates: "damage", "leaf" or "policy". Recorded because
+    #: Which ranking chose the candidates: "damage" or "leaf" ("policy", a retired learned
+    #: ordering, only in old records; `tools/reread.py` refuses them). Recorded because
     #: it is not a detail of how a game was played but a property of the agent that played
     #: it -- measured over 20 recorded positions at width 24, the damage ordering kept 58%
     #: of the full game's equilibrium mass against the leaf ordering's 93%, and gave up 2.5
@@ -300,7 +300,7 @@ class GameRecord:
     #: It was not recorded anywhere before, so which ranking produced generations 9 and 10
     #: cannot be recovered from their files or their logs.
     ranking: str = "damage"
-    #: Which completion each side's leaf or policy ranking read under a hidden bench
+    #: Which completion each side's leaf ranking read under a hidden bench
     #: (`RANK_VIEWS`): "heaviest" since IKA-143, "first" before it. Written only for a
     #: hidden-bench game, so a record without it is either open or older than the rule.
     rank_view: list[str] = field(default_factory=lambda: ["heaviest", "heaviest"])
@@ -709,7 +709,7 @@ def _sample_index(rng: np.random.Generator, weights: np.ndarray) -> int:
     return int(rng.choice(len(weights), p=weights / total))
 
 
-#: Which completion of the opponent's unseen slots a leaf or policy ranking reads
+#: Which completion of the opponent's unseen slots a leaf ranking reads
 #: (`_menus.views`). "heaviest" ships; "first" is the rule before IKA-143.
 RANK_VIEWS = ("heaviest", "first")
 
@@ -753,7 +753,6 @@ def _menus(
     evaluate: LeafEvaluator,
     budget: ChanceConfig,
     rank_by_leaf: bool,
-    policy: Any = None,
     spreads: dict[int, list] | None = None,
     rank_view: str = "heaviest",
     used: dict[int, tuple[int, tuple[str, ...]]] | None = None,
@@ -770,14 +769,9 @@ def _menus(
     settings differ -- handing one agent's menu to the other would make a ranking
     comparison measure nothing.
 
-    Three orderings, not two. ``policy`` -- a model from :func:`pokeuraou.policy.load_policy`
-    -- supersedes ``rank_by_leaf`` when it is given, because both answer the same question
-    and an agent asks it once. It is a supersession rather than an error so that an agent
-    can be described by adding one setting to an existing pair rather than by rewriting it.
-
     ``rank_fill`` is how the leaf ranking fills its cells (`search.parse_rank_fill`,
     IKA-268): how many damage replies each candidate is resolved against, and whether at
-    this budget or at `ChanceConfig.fast`. It changes nothing with the damage or policy ranking.
+    this budget or at `ChanceConfig.fast`. It changes nothing with the damage ranking.
     A ``-nocover`` label (IKA-323) builds the leaf-ranked menus -- the wider ones too --
     from the ranking alone, with no cover of every slot option first; what that leaves
     off is in each `Narrowed.uncovered` and tallied in `action_filter.COVERLESS`. A ``q`` or
@@ -794,14 +788,14 @@ def _menus(
     """
     if rank_view not in RANK_VIEWS:
         raise ValueError(f"rank_view {rank_view!r} is not one of {RANK_VIEWS}")
-    rank_fill = resolve_rank_fill(rank_fill, rank_by_leaf and policy is None)
+    rank_fill = resolve_rank_fill(rank_fill, rank_by_leaf)
     references, fast_fill = parse_rank_fill(rank_fill)
     cover = rank_fill_covers(rank_fill)
     rank_budget = ChanceConfig.fast() if fast_fill else budget
     widths = sorted(set(wide))
     if widths and wider is None:
         raise ValueError("wide menus need a `wider` to be written into")
-    if policy is None and not rank_by_leaf:
+    if not rank_by_leaf:
         # The damage score reads only the active Pokemon, so it has nothing to be blind
         # about and the true position costs nothing here.
         menus = (
@@ -847,7 +841,7 @@ def _menus(
         """
         return [(ranking_view(pos, spreads, side, rank_view, used), 1.0)]
 
-    if policy is None and is_q(rank_fill) and not widths and not cover:
+    if is_q(rank_fill) and not widths and not cover:
         # IKA-457 stage 2.3: both menus in one request to the port, where its road goes.
         from . import rootmenus
 
@@ -863,27 +857,21 @@ def _menus(
             reg, pos, (_one_view(views(0)), _one_view(views(1))),
             qrank.installed(qrank.q_name(rank_fill)),
         )
-        if policy is None and is_q(rank_fill)
+        if is_q(rank_fill)
         else {}
     )
 
     def ranker(side: int) -> Any:  # noqa: ANN401
-        if policy is None and is_q(rank_fill):
+        if is_q(rank_fill):
             # IKA-274: a Q's solve on the same view, no cell filled by the leaf.
             return _q_ranker(reg, views(side), side, rank_fill, q_given.get(side))
         parts = [
             (
-                policy_ranking(policy, at, side)
-                if policy is not None
-                else leaf_ranking(
-                    reg, at, side, evaluate, budget=rank_budget, references=references
-                ),
+                leaf_ranking(reg, at, side, evaluate, budget=rank_budget, references=references),
                 weight,
             )
             for at, weight in views(side)
         ]
-        if policy is not None:
-            return believed_ranking(parts)
         # IKA-278: the ranking itself unless a generation worker is recording it.
         return rank_scores.watch(
             believed_ranking(parts), side, used, spreads, [w for _r, w in parts]

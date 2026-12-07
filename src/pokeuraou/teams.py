@@ -468,27 +468,6 @@ def sample_metagame_team(
     return out
 
 
-def archetype_weights(archetypes: list[Archetype]) -> np.ndarray:
-    """Sampling weights from observed tournament counts.
-
-    Proportional to the observed count, with archetypes that have no observation at zero.
-    No smoothing: a floor would be a number nobody measured, and the honest statement is
-    "this archetype was not in the standings I have", which the caller can report.
-    """
-    weights = np.array([float(a.observed_count) for a in archetypes], dtype=np.float64)
-    total = weights.sum()
-    if total <= 0:
-        raise TeamError(
-            "no archetype carries an observed tournament count; use the uniform pool or "
-            "add a standings source"
-        )
-    return weights / total
-
-
-def sample_archetype_index(rng: np.random.Generator, weights: np.ndarray) -> int:
-    return int(rng.choice(len(weights), p=weights))
-
-
 def usable_archetypes(
     prior: MetagamePrior, archetypes: list[Archetype]
 ) -> tuple[list[Archetype], list[tuple[Archetype, tuple[str, ...]]]]:
@@ -592,13 +571,6 @@ def all_selections(team_size: int = 6, size: int = 4) -> list[tuple[int, ...]]:
         for back in itertools.combinations(rest, size - 2):
             out.append(tuple(front) + tuple(back))
     return out
-
-
-def selection_from_indices(
-    six: list[SampledSet], selection: tuple[int, ...]
-) -> list[SampledSet]:
-    """The sets for one ordered selection, leads first."""
-    return [six[i] for i in selection]
 
 
 __all__ = [

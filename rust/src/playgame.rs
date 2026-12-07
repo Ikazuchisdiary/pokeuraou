@@ -271,10 +271,6 @@ fn choices(menu: &[legal::SideAct]) -> Vec<String> {
     menu.iter().map(legal::choice).collect()
 }
 
-fn strings(side: &[String]) -> Value {
-    json!(side)
-}
-
 /// What one move node needs of a step: the completions as typed items, who each side ranks from,
 /// and the request `beliefNode` reads over them.
 struct Node {

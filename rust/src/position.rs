@@ -513,10 +513,6 @@ impl Pokemon {
     pub fn has_volatile(&self, vid: &str) -> bool {
         self.volatile(vid).is_some()
     }
-
-    pub fn boost(&self, stat: &str) -> i8 {
-        boost_index(stat).map(|i| self.boosts[i]).unwrap_or(0)
-    }
 }
 
 /// `baseAbility` and `baseMoves`, which the bridge writes only for a transformed Pokemon.

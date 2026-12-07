@@ -17,7 +17,6 @@ from typing import Any
 STAT_IDS: tuple[str, ...] = ("hp", "atk", "def", "spa", "spd", "spe")
 STAT_INDEX: dict[str, int] = {s: i for i, s in enumerate(STAT_IDS)}
 BOOST_IDS: tuple[str, ...] = ("atk", "def", "spa", "spd", "spe", "accuracy", "evasion")
-BOOST_INDEX: dict[str, int] = {s: i for i, s in enumerate(BOOST_IDS)}
 
 
 @cache

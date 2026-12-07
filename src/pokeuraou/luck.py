@@ -374,12 +374,6 @@ def saw_resumed(result: Any, index: int) -> None:  # noqa: ANN401
     ledger.seconds += perf_counter() - started
 
 
-def game_terms(block: dict[str, Any]) -> tuple[float, float, float, float]:
-    """(C, A, A0, A1) of a game's ``aivat`` block, in side 0's units."""
-    return (float(block["C"]), float(block["A"]), float(block.get("A0", 0.0)),
-            float(block.get("A1", 0.0)))
-
-
 __all__ = [
     "ACTION_STATUSES",
     "CHANCE_STATUSES",
@@ -389,7 +383,6 @@ __all__ = [
     "active",
     "charge",
     "collecting",
-    "game_terms",
     "neutral_correction",
     "saw_mixtures",
     "saw_resumed",

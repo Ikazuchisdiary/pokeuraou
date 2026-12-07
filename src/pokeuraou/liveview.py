@@ -737,7 +737,6 @@ SPRITE_URL = "https://play.pokemonshowdown.com/sprites/gen5/{id}.png"
 #: (socket, frames, strings -- no drawing) and the drawing half. A designed page replaces
 #: the look and the drawing and keeps the data half.
 WEB = Path(__file__).resolve().parent / "web"
-PAGE = WEB / "live.html"
 FILES = {
     "/": ("live.html", "text/html; charset=utf-8"),
     "/live.html": ("live.html", "text/html; charset=utf-8"),
@@ -1217,7 +1216,6 @@ class Replay:
 __all__ = [
     "EVENT",
     "FILES",
-    "PAGE",
     "WEB",
     "STATUS",
     "STEP",

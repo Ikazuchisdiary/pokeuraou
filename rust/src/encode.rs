@@ -125,15 +125,13 @@ const HP_SCALE: f64 = 250.0;
 const TURN_CLIP: f64 = 40.0;
 
 pub struct Vocabulary {
-    pub species: HashMap<String, i32>,
-    pub abilities: HashMap<String, i32>,
-    pub items: HashMap<String, i32>,
     pub moves: HashMap<String, i32>,
     pub types: Vec<String>,
     type_index: IdMap<usize>,
     volatile_index: IdMap<usize>,
-    /// IKA-472: the four maps above under `Id` keys and a word hasher, for the encoder. The
-    /// same entries: a name longer than an `Id` holds is left out, since no `Id` can name it.
+    /// IKA-472: the species, ability, item and move numbers under `Id` keys and a word hasher,
+    /// for the encoder (`moves` keeps its `String` keys as well). A name longer than an `Id`
+    /// holds is left out, since no `Id` can name it.
     species_by_id: IdMap<i32>,
     abilities_by_id: IdMap<i32>,
     items_by_id: IdMap<i32>,
@@ -177,9 +175,6 @@ impl Vocabulary {
             abilities_by_id: by_id(abilities.iter().map(|(k, v)| (k.as_str(), *v))),
             items_by_id: by_id(items.iter().map(|(k, v)| (k.as_str(), *v))),
             moves_by_id: by_id(moves.iter().map(|(k, v)| (k.as_str(), *v))),
-            species,
-            abilities,
-            items,
             moves,
             types: reg.species_types.clone(),
             type_index: by_id(reg.species_types.iter().enumerate().map(|(i, t)| (t.as_str(), i))),

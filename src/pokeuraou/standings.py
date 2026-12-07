@@ -380,21 +380,6 @@ def cluster_core(group: list[TournamentTeam], *, top: int = 3) -> list[tuple[str
     return [(sid, n / len(group)) for sid, n in ranked]
 
 
-def label_for(group: list[TournamentTeam], reg: Regulation) -> str:
-    """A readable, stable name for a cluster, from its most common members.
-
-    The best placement in the cluster is appended as a disambiguator: two clusters can
-    genuinely share their three most common Pokemon while being different decks, and a
-    per-archetype win rate that silently merged them would be reporting an average of two
-    matchups as though it were one.
-    """
-    core = cluster_core(group)
-    if not core:
-        return "unknown"
-    names = "+".join(sorted(reg.species[sid].name for sid, _ in core))
-    return f"{names} #{min(t.place for t in group)}"
-
-
 # ---------------------------------------------------------------------------------------
 # Limitless open team sheets (Reg M-D's first events are online grassroots ones)
 
@@ -610,7 +595,6 @@ __all__ = [
     "classify_limitless_title",
     "cluster_teams",
     "find_cached_standings",
-    "label_for",
     "load_limitless_standings",
     "load_standings",
     "parse_limitless_decklist",

@@ -321,7 +321,7 @@ pub static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// within 9.87e-8 (records/IKA-470.md).
 const FAST_TOLERANCE: f64 = 1e-8;
 
-/// The tests' hook: this thread's fast solves fail.
+// The tests' hook: this thread's fast solves fail.
 #[cfg(test)]
 thread_local! {
     static FAIL_FAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -674,7 +674,7 @@ fn ways() -> (bool, bool) {
     })
 }
 
-/// The tests' and the bench's hook: this thread's (prune, duals), or the default.
+// The tests' and the bench's hook: this thread's (prune, duals), or the default.
 #[cfg(any(test, feature = "lp-dump"))]
 thread_local! {
     static WAYS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };

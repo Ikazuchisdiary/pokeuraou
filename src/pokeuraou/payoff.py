@@ -149,6 +149,4 @@ FAINTS: Objective = _Objective(
 
 OBJECTIVES: dict[str, Objective] = {HP_SHARE.name: HP_SHARE, FAINTS.name: FAINTS}
 
-DEFAULT_OBJECTIVE = HP_SHARE
-
-__all__ = ["DEFAULT_OBJECTIVE", "FAINTS", "HP_SHARE", "OBJECTIVES", "Objective"]
+__all__ = ["FAINTS", "HP_SHARE", "OBJECTIVES", "Objective"]

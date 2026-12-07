@@ -124,10 +124,6 @@ class EngineFault(RuntimeError):
         self.why = why
 
 
-#: Backward-compatible name (before the engine rename).
-PortFault = EngineFault
-
-
 def _error(answer: dict[str, Any]) -> Exception | None:
     if "failed" in answer:
         return EquilibriumError(str(answer["failed"]))
@@ -227,5 +223,5 @@ def counts() -> dict[str, int]:
     return dict(COUNTS)
 
 
-__all__ = ["COUNTS", "EngineFault", "PortFault", "bayesian_answer", "counts", "solve_bayesian_many",
+__all__ = ["COUNTS", "EngineFault", "bayesian_answer", "counts", "solve_bayesian_many",
            "solve_many"]

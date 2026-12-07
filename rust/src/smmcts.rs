@@ -7,7 +7,7 @@
 //! values the depth-1 prices, its rows the reading side's), each child a node of one
 //! position. A cell's turn is `Read::turn_prep`'s (the `branches` likeliest kept with their
 //! ties and every finished game, the mid-turn and post-faint replacements read on), a leaf is
-//! the value server's, an expansion is the Q's ranking of both legal pools (`qmenus::ranked_of`:
+//! the value server's, an expansion is the Q's ranking of both legal pools (`qmenus::rank_finish_with`:
 //! the priors a softmax of the Q's scores, the first-play values the Q's matrix).
 //!
 //! **The vp prior** (Milestone 2A-1, `"prior": "vp"`): an expansion asks a served VPQ arm

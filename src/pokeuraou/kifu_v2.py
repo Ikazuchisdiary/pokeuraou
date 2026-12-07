@@ -36,9 +36,6 @@ from .regulation import Regulation, to_id
 
 SCHEMA_V2 = "pokeuraou-match-v2"
 
-#: The ``source.kind`` values a match can carry.
-SOURCE_KINDS = ("video", "live", "human_play", "ranked_entry", "time_match", "selfplay", "import")
-
 #: Labels the viewer shows for each source kind.
 SOURCE_LABELS_JA = {
     "video": "動画",
@@ -1028,7 +1025,6 @@ def handle_match_api(
 
 __all__ = [
     "SCHEMA_V2",
-    "SOURCE_KINDS",
     "SOURCE_LABELS_JA",
     "SWING",
     "add_belief_names",

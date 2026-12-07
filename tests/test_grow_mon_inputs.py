@@ -22,6 +22,7 @@ from pokeuraou.value import (  # noqa: E402
     grow_mon_inputs,
     load_model,
     mon_layer_index,
+    parse_mon_at,
     save_model,
     widen_mon_state,
 )
@@ -264,3 +265,12 @@ def test_a_narrower_value_net_loads_widened(reg, encoder, requests, tmp_path, wh
     )
     with pytest.raises(ValueError, match="feature widths"):
         load_model(other, wide_encoder, grow_mon=True)
+
+
+def test_parse_mon_at_reads_the_flag() -> None:
+    """`--grow-mon-inputs`' column: an integer, or None for ``end`` and for no flag."""
+    assert parse_mon_at(None) is None
+    assert parse_mon_at("end") is None
+    assert parse_mon_at("7") == 7
+    with pytest.raises(ValueError, match="an integer column or `end`"):
+        parse_mon_at("middle")

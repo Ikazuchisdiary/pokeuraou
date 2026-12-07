@@ -1717,12 +1717,6 @@ impl Read {
         Ok(out)
     }
 
-    /// The best unrefined cell with a positive priority, or None (`deepen._best`); the cells in
-    /// `pending` are set aside.
-    fn best(&mut self, pending: &Pending) -> Option<Target> {
-        self.best_scored(pending).map(|(_, t)| t)
-    }
-
     /// The depth guard the read opens cells under: `levels`, or under the iterative reading
     /// (IKA-477) the level it has reached so far.
     fn guard(&self) -> usize {
@@ -1733,8 +1727,9 @@ impl Read {
         }
     }
 
-    /// `best` with the picked cell's priority; `last_blocked` keeps the best priority the guard
-    /// held back.
+    /// The best unrefined cell with a positive priority and that priority, or None
+    /// (`deepen._best`); the cells in `pending` are set aside. `last_blocked` keeps the best
+    /// priority the guard held back.
     fn best_scored(&mut self, pending: &Pending) -> Option<(f64, Target)> {
         let guard = self.guard();
         let mut best: Option<(f64, Target)> = None;

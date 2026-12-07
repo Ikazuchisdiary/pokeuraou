@@ -154,4 +154,3 @@ impl Hasher for FnvHasher {
 }
 
 pub type FnvBuild = std::hash::BuildHasherDefault<FnvHasher>;
-pub type IdMap<V> = std::collections::HashMap<Id, V, FnvBuild>;

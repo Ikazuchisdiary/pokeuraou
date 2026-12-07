@@ -92,11 +92,6 @@ thread_local! {
     static IN_MAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether this thread is one of a pool's workers (not the thread that asked for the map).
-pub fn on_worker() -> bool {
-    ON_WORKER.with(|w| w.get())
-}
-
 impl Pool {
     /// A pool of `threads` in all: the asker and `threads - 1` workers. Leaked: its
     /// workers never exit (see `Handoff`).

@@ -136,10 +136,6 @@ def _sun(c: Ctx) -> bool:
     return c.weather in ("sunnyday", "desolateland")
 
 
-def _rain(c: Ctx) -> bool:
-    return c.weather in ("raindance", "primordialsea")
-
-
 # ---------------------------------------------------------------------------
 # Abilities
 # ---------------------------------------------------------------------------

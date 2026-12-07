@@ -59,7 +59,6 @@ TERRAINS = ("electricterrain", "grassyterrain", "mistyterrain", "psychicterrain"
 TIMED = {"reflect": 5, "lightscreen": 5, "auroraveil": 5, "tailwind": 4}
 #: Hazards with layers, and the most layers.
 LAYERED = {"stealthrock": 1, "spikes": 3, "toxicspikes": 2, "stickyweb": 1}
-HP_MODES = ("low", "mid", "high")
 #: The stats an observation can narrow, by what reads them.
 SPREAD_MOVES = {"bodypress": "def"}
 

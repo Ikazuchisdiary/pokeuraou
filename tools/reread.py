@@ -171,7 +171,7 @@ def reread_game(
             spreads[side] = completions(reg, pos, side, sheets[side], seen=shown[side], weights=weights)
         spreads = _believed(spreads, (LEGACY_BENCH_DROP, LEGACY_BENCH_DROP))
         ours, theirs = _menus(
-            reg, pos, limits, evaluate, budget, ranked, None, spreads,
+            reg, pos, limits, evaluate, budget, ranked, spreads,
             rank_view=view, used={}, rank_fill=fill,
         )
         answers = belief_solve(reg, pos, ours, theirs, spreads, {0: evaluate, 1: evaluate},

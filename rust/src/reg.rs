@@ -14,7 +14,6 @@ pub fn to_id(name: &str) -> String {
 }
 
 pub struct Species {
-    pub id: String,
     pub types: Vec<String>,
     pub weightkg: f64,
     /// hp, atk, def, spa, spd, spe.
@@ -250,7 +249,6 @@ impl TypeSlots {
 
 pub struct Reg {
     pub format_id: String,
-    pub stat_ids: Vec<String>,
     /// FNV rather than SipHash, keyed by inline id; looked up by `&str` all the same.
     pub species: HashMap<Id, Species, FnvBuild>,
     pub moves: HashMap<Id, Move, FnvBuild>,
@@ -455,7 +453,6 @@ impl Reg {
             species.insert(
                 checked_id(&id)?,
                 Species {
-                    id,
                     types,
                     weightkg: entry["weightkg"].as_f64().unwrap_or(0.0),
                     base_stats,
@@ -745,12 +742,6 @@ impl Reg {
             active_per_side: doc["meta"]["activePerSide"].as_u64().unwrap_or(2) as usize,
             picked_team_size: doc["meta"]["pickedTeamSize"].as_u64().unwrap_or(4) as usize,
             format_id: doc["meta"]["formatId"].as_str().unwrap_or_default().to_string(),
-            stat_ids: doc["statIds"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|s| s.as_str()).map(String::from).collect())
-                .unwrap_or_else(|| {
-                    ["hp", "atk", "def", "spa", "spd", "spe"].iter().map(|s| s.to_string()).collect()
-                }),
             species,
             moves,
             type_chart,

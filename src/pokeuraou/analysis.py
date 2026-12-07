@@ -1022,7 +1022,7 @@ class Analyzer:
         if worlds is None:
             ours, theirs = _menus(
                 reg, pos, (settings.width, settings.width), self.leaf, budget,
-                settings.rank_by_leaf, None, spreads, rank_fill=settings.rank_fill,
+                settings.rank_by_leaf, spreads, rank_fill=settings.rank_fill,
                 wide=[oracle] if oracle is not None else [], wider=wider,
             )
             outside = wider.get(oracle) if oracle is not None else None
@@ -1055,7 +1055,7 @@ class Analyzer:
 
         def build(width: int) -> tuple[list[SideAction], list[SideAction]]:
             return _menus(
-                reg, pos, (width, width), self.leaf, budget, settings.rank_by_leaf, None,
+                reg, pos, (width, width), self.leaf, budget, settings.rank_by_leaf,
                 spreads, rank_fill=settings.rank_fill,
             )
 

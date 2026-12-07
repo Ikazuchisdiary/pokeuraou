@@ -693,6 +693,18 @@ def mon_layer_index(config: ValueConfig, mon_width: int, mon_column: int) -> int
     return start + (end - k) + k * config.move_dim + (mon_column - end)
 
 
+def parse_mon_at(raw: str | None) -> int | None:
+    """`--grow-mon-inputs`'s column: the file's per-Pokemon column the new ones go before, or
+    None for the end (``end``, or no flag; whether to widen at all is ``raw is not None``).
+    ValueError on anything else."""
+    if raw is None or raw == "end":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"--grow-mon-inputs {raw}: an integer column or `end`") from None
+
+
 def grow_mon_inputs(
     state: dict[str, Any], target_mon_in: int, *, at: int | None = None
 ) -> dict[str, Any]:
@@ -2096,6 +2108,7 @@ __all__ = [
     "load_model",
     "mon_layer_index",
     "move_property_table",
+    "parse_mon_at",
     "predict",
     "save_dataset",
     "save_model",

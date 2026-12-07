@@ -337,7 +337,7 @@ pub(crate) struct Ranked {
     pub(crate) value: Option<f64>,
 }
 
-/// One position's half of `ranked_of` before the server: its two legal pools and, where both
+/// One position's half of a Q ranking before the server: its two legal pools and, where both
 /// have an action, its arrays. It holds no part of the position, so another thread may make it
 /// (M-SM's batch threads, `smmcts.rs`).
 pub(crate) struct RankPrep {
@@ -383,12 +383,6 @@ pub(crate) fn rank_ask(server: &Server, preps: &[RankPrep], chunk: usize, stats:
     Ok(out)
 }
 
-/// A prep's `Ranked` on its Q matrix `q`: the game solved, each side's first `width` by
-/// score. Pure arithmetic: another thread may make it.
-pub(crate) fn rank_finish(prep: &RankPrep, q: &[f64], width: usize, eps: f64) -> Ranked {
-    rank_finish_with(prep, q, width, eps, None)
-}
-
 /// The pool's indices of the actions of choice texts `texts`, in that order (each pool action
 /// stands for one text at most; a text the pool lacks is left out).
 fn given(pool: &[SideAct], texts: &[String]) -> Vec<usize> {
@@ -404,9 +398,10 @@ fn given(pool: &[SideAct], texts: &[String]) -> Vec<usize> {
         .collect()
 }
 
-/// `rank_finish`, or with side `forced.0`'s menu given (M-SM's information sets, Milestone
-/// 3-B): that side's actions are those of choice texts `forced.1`, in that order, the other
-/// side's its first `width` by score.
+/// A prep's `Ranked` on its Q matrix `q`: the game solved, each side's first `width` by
+/// score. Pure arithmetic: another thread may make it. With `forced`, side `forced.0`'s menu
+/// is given (M-SM's information sets, Milestone 3-B): that side's actions are those of choice
+/// texts `forced.1`, in that order.
 pub(crate) fn rank_finish_with(prep: &RankPrep, q: &[f64], width: usize, eps: f64, forced: Option<(usize, &[String])>) -> Ranked {
     let pools = &prep.pools;
     let (m, n) = (pools[0].len(), pools[1].len());
@@ -608,31 +603,6 @@ pub(crate) fn vp_menus(
         "requests": asked.len(),
         "served": { "requests": stats.requests, "waitUs": stats.wait_ns as f64 / 1e3, "copyUs": stats.copy_ns as f64 / 1e3 },
     }), kept))
-}
-
-/// `Ranked` of each of `positions` (None where a side has no legal action), with `menus_of`'
-/// pools, arrays, requests and ranking, and what the server was asked.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ranked_of(
-    reg: &Reg,
-    encoder: &Encoder,
-    positions: &[&Position],
-    width: usize,
-    server: &Server,
-    rules: EncodeRules,
-    properties: bool,
-    eps: f64,
-    chunk: usize,
-) -> Result<(Vec<Option<Ranked>>, Stats), Value> {
-    let mut preps = Vec::with_capacity(positions.len());
-    for pos in positions {
-        preps.push(rank_prep(reg, encoder, rules, pos, properties).map_err(|e| json!({ "invalid": e }))?);
-    }
-    let mut stats = Stats::default();
-    let matrices = rank_ask(server, &preps, chunk, &mut stats)?;
-    let out = preps.iter().zip(&matrices).map(|(prep, q)| q.as_ref().map(|q| rank_finish(prep, q, width, eps))).collect();
-    MENUS.fetch_add(positions.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    Ok((out, stats))
 }
 
 /// `legal`: both sides' legal pools of each position, as `qhead.legal_pool` lists them --

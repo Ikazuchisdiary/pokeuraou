@@ -309,10 +309,6 @@ impl FieldState {
     pub fn trick_room(&self) -> bool {
         self.pseudo_weather.iter().any(|p| p.as_str() == "trickroom")
     }
-
-    pub fn has_side_condition(&self, side: usize, name: &str) -> bool {
-        self.side_conditions[side].iter().any(|c| c.as_str() == name)
-    }
 }
 
 #[derive(Debug)]

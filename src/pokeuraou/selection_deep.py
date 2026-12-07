@@ -288,7 +288,7 @@ def read_cell(  # noqa: PLR0913 - a cell and how it is read
     weight = 0.0
     for w, pos in branches:
         ours, theirs = _menus(reg, pos, (reading.width, reading.width), leaf, ChanceConfig.matrix(),
-                              rank_by_leaf, None, None, rank_fill=rank_fill)
+                              rank_by_leaf, None, rank_fill=rank_fill)
         if not ours or not theirs:
             raise RuntimeError("a selection cell has no menu")
         solved = humanplay.solve_move(

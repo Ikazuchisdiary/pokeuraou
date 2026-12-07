@@ -52,8 +52,4 @@ def json_bytes(data: Any, *, indent: int | None = 1) -> bytes:  # noqa: ANN401 -
     return (json.dumps(data, indent=indent, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def write_json_atomic(path: Path, data: Any, *, indent: int | None = 1) -> None:  # noqa: ANN401
-    write_bytes_atomic(path, json_bytes(data, indent=indent))
-
-
-__all__ = ["json_bytes", "replace_atomic", "write_bytes_atomic", "write_json_atomic"]
+__all__ = ["json_bytes", "replace_atomic", "write_bytes_atomic"]

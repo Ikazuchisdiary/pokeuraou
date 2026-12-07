@@ -347,7 +347,6 @@ def close_all() -> None:
 
 
 _HP_LEAF: list[RemoteValue] = []
-_HP_CLOSE: list[Callable[[], None]] = []
 
 
 def hp_share_leaf() -> RemoteValue:
