@@ -443,7 +443,7 @@ def build_net(  # noqa: C901, PLR0915
                 )
                 mon = mon + self.mon_props(pooled)
             present = batch["mask"].unsqueeze(-1)
-            is_active = batch["mon"][..., t._active_feature].unsqueeze(-1)  # noqa: SLF001
+            is_active = batch["mon"][..., t.active_feature].unsqueeze(-1)
             active = present * is_active
             bench = present * (1.0 - is_active)
             from .value import _masked_max, _masked_mean
@@ -538,6 +538,26 @@ def load_trunk(net: Any, path: str | Path, encoder: Any) -> None:  # noqa: ANN40
 
 def config_dict(config: QConfig) -> dict[str, Any]:
     return asdict(config)
+
+
+def q_manifest(net: Any, encoder: Any, config: QConfig, regulation: str) -> dict[str, Any]:  # noqa: ANN401
+    """The schema-1 manifest (`ckptinfo.build_manifest`) of a Q file: the full config, the
+    columns its trunk reads and the trunk's active column by name."""
+    from .ckptinfo import active_column, build_manifest, encoder_columns
+    from .encode import ENCODING_REVISION
+
+    widths = dict(net.trunk.in_widths)
+    columns = encoder_columns(encoder, widths)
+    return build_manifest(
+        kind="q",
+        regulation=regulation,
+        vocab_fingerprint=encoder.vocab.fingerprint(),
+        vocab_sizes=dict(encoder.vocab.sizes),
+        encoding_revision=ENCODING_REVISION,
+        columns=columns,
+        config={"config": config_dict(config), "widths": widths},
+        active_feature=active_column(columns, int(net.trunk.active_feature)),
+    )
 
 
 #: The trunk's embedding table of each vocabulary (`value._EMBEDDINGS` under "trunk."), in a
@@ -728,6 +748,7 @@ __all__ = [
     "View",
     "build_net",
     "config_dict",
+    "q_manifest",
     "load_trunk",
     "move_table",
     "port_features",

@@ -521,9 +521,11 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         metavar="AT",
         help="Phase D-1: a warm start whose per-Pokemon block is narrower than this encoder's "
         "loads widened, the new columns with zero weights (value.grow_mon_inputs), so the net "
-        "answers as the file did wherever they are 0. AT is required: the file's per-Pokemon "
-        "column the new ones go before (an integer), or `end` after its last. Without the flag "
-        "such a file is refused",
+        "answers as the file did wherever they are 0. AT is required: `auto` places them by "
+        "the file's manifest column names (one or several runs; a legacy file without names is "
+        "refused), an integer is the file's per-Pokemon column the new ones go before (checked "
+        "against the names when the file has them), `end` after its last (for a file with names, "
+        "the names decide, as with `auto`). Without the flag such a file is refused",
     )
     ap.add_argument(
         "--properties",
@@ -748,7 +750,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         vc = net.value_config
         vc.aux_weight, vc.aux_targets = args.aux_weight, args.aux_targets
         grown = build(encoder, vc)
-        grown._active_feature = net.trunk._active_feature  # noqa: SLF001
+        grown.active_feature = net.trunk.active_feature
         grown.load_state_dict(net.trunk.state_dict(), strict=False)
         net.trunk = grown
     net = net.to(device)

@@ -270,7 +270,11 @@ def is_vpq_file(path: str | Path) -> bool:
 def save_vpq(path: str | Path, net: Any, encoder: Any, *, meta: dict[str, Any] | None = None) -> None:  # noqa: ANN401
     """Write `net` (`build_vpq`) with what reads it back: the configs, the regulation, the
     vocabulary's fingerprint, the move table (with properties) and the weights (the trunk's
-    training-only heads dropped, as `value.save_model` drops them for use)."""
+    training-only heads dropped, as `value.save_model` drops them for use), and the schema-1
+    manifest (`ckptinfo.build_manifest`) naming the columns the trunk reads."""
+    from .ckptinfo import active_column, build_manifest, encoder_columns
+    from .encode import ENCODING_REVISION
+
     torch = _torch()
     state = {
         k: v.detach().cpu()
@@ -280,6 +284,8 @@ def save_vpq(path: str | Path, net: Any, encoder: Any, *, meta: dict[str, Any] |
     vc = asdict(net.value_config)
     vc["aux_weight"] = 0.0
     vc["aux_targets"] = ""
+    active = int(net.trunk.active_feature)
+    columns = encoder_columns(encoder, net.trunk.in_widths)
     blob = {
         "kind": KIND,
         "regulation": encoder.vocab.format_id,
@@ -289,10 +295,20 @@ def save_vpq(path: str | Path, net: Any, encoder: Any, *, meta: dict[str, Any] |
         "vocab_sizes": dict(encoder.vocab.sizes),
         "config": asdict(net.config),
         "value_config": vc,
-        "active_feature": int(net.trunk._active_feature),  # noqa: SLF001
+        "active_feature": active,
         "move_table": None if not net.config.properties else net.move_props.detach().cpu().numpy(),
         "state": state,
         "meta": dict(meta or {}),
+        "manifest": build_manifest(
+            kind=KIND,
+            regulation=encoder.vocab.format_id,
+            vocab_fingerprint=encoder.vocab.fingerprint(),
+            vocab_sizes=dict(encoder.vocab.sizes),
+            encoding_revision=ENCODING_REVISION,
+            columns=columns,
+            config={"config": asdict(net.config), "value_config": vc},
+            active_feature=active_column(columns, active),
+        ),
     }
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -330,7 +346,7 @@ def load_vpq(  # noqa: C901
     *,
     encoder: Any = None,  # noqa: ANN401
     grow_mon: bool = False,
-    mon_at: int | None = None,
+    mon_at: int | str | None = None,
 ) -> Any:  # noqa: ANN401
     """A saved VPQ in eval mode on `device`, for `encoder`'s vocabulary (the file's own
     regulation's when omitted).
@@ -345,16 +361,20 @@ def load_vpq(  # noqa: C901
     trunk's first layer is widened with zero columns (`value.widen_mon_state`, inserted before
     the file's column `mon_at`, default after its last) and ``meta["mon_inputs_grown_from"]``
     is the file's per-Pokemon width; every other weight must fit as it is. Without it a wider
-    encoder is refused.
+    encoder is refused. A file whose manifest names its columns places the new ones by name
+    (`value.mon_insertions`, ``mon_at`` None or `value.AUTO`; an explicit one must agree); the
+    active column is looked up by name (`value.resolve_active`).
     """
     torch = _torch()
+    from .ckptinfo import manifest_of
     from .encode import Encoder
     from .regulation import load_regulation
-    from .value import ValueConfig, mon_layer_index, widen_mon_state
+    from .value import ValueConfig, mon_insertions, mon_layer_index, resolve_active, widen_mon_state
 
     blob = torch.load(Path(path), map_location="cpu", weights_only=False)
     if blob.get("kind") != KIND:
         raise ValueError(f"{path} is not a VPQ file (kind {blob.get('kind')!r})")
+    manifest = manifest_of(blob)
     if encoder is None:
         encoder = Encoder(load_regulation(blob["regulation"]))
     state, move_table, meta = blob["state"], blob.get("move_table"), blob.get("meta", {})
@@ -363,7 +383,7 @@ def load_vpq(  # noqa: C901
     net = build_vpq(
         encoder, VPQConfig(**blob["config"]), ValueConfig(**blob["value_config"]), move_table
     )
-    net.trunk._active_feature = int(blob["active_feature"])  # noqa: SLF001
+    runs: list[tuple[int, int]] = []
     key = "trunk.mon_mlp.0.weight"
     have = int(state[key].shape[1]) if key in state else None
     want = int(net.state_dict()[key].shape[1])
@@ -376,11 +396,16 @@ def load_vpq(  # noqa: C901
             )
         added = want - have
         mon_width = net.trunk.in_widths["mon"] - added
-        at = None if mon_at is None else mon_layer_index(net.value_config, mon_width, mon_at)
-        state, _added = widen_mon_state(net, state, at=at)
-        if mon_at is not None and mon_at <= net.trunk._active_feature:  # noqa: SLF001
-            net.trunk._active_feature += added  # noqa: SLF001
+        old_cols = (manifest["encoding"]["columns"] or {}).get("mon")
+        new_cols = list(encoder.mon_names)[: net.trunk.in_widths["mon"]]
+        runs = mon_insertions(old_cols, new_cols, added, mon_at)
+        inserts = [(mon_layer_index(net.value_config, mon_width, at), n) for at, n in runs]
+        state, _added = widen_mon_state(net, state, inserts=inserts)
         meta = {**(meta or {}), "mon_inputs_grown_from": mon_width}
+    stored_active = manifest["active_feature"]
+    net.trunk.active_feature = resolve_active(
+        blob["active_feature"] if stored_active is None else stored_active, encoder.mon_names, runs
+    )
     missing, unexpected = net.load_state_dict(state, strict=False)
     allowed = {"move_props"}
     if unexpected or any(k not in allowed for k in missing):
@@ -399,7 +424,7 @@ def bootstrap(
     value_config: Any = None,  # noqa: ANN401
     seed: int = 0,
     grow_mon: bool = False,
-    mon_at: int | None = None,
+    mon_at: int | str | None = None,
 ) -> Any:  # noqa: ANN401
     """A fresh VPQ, warm where files are given: the trunk (and its value head) from the value
     net `value`, and the policy branch's layers from the Q `q` (`attend`, `context`, `kind`,
@@ -426,7 +451,7 @@ def bootstrap(
     if leaf is not None:
         state = {k: v for k, v in leaf.state_dict().items() if not k.startswith(("aux", "move_props"))}
         net.trunk.load_state_dict(state, strict=False)
-        net.trunk._active_feature = leaf._active_feature  # noqa: SLF001
+        net.trunk.active_feature = leaf.active_feature
         if leaf_meta.get("mon_inputs_grown_from") is not None:
             net.meta = {"mon_inputs_grown_from": leaf_meta["mon_inputs_grown_from"]}
     if q is not None:

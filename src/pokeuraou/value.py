@@ -421,7 +421,7 @@ class ValueNet(nn.Module):
         present = batch["mask"].unsqueeze(-1)
         if self.config.attention:
             mon = self.mon_attention(mon, present)
-        is_active = batch["mon"][..., self._active_feature].unsqueeze(-1)
+        is_active = batch["mon"][..., self.active_feature].unsqueeze(-1)
         active = present * is_active
         bench = present * (1.0 - is_active)
         pooled = torch.cat(
@@ -511,6 +511,15 @@ class ValueNet(nn.Module):
     #: Index of `is_active` inside the per-Pokemon numeric block. Set by :func:`build`.
     _active_feature: int = 0
 
+    @property
+    def active_feature(self) -> int:
+        """The per-Pokemon column (`is_active`) that splits a side into active and bench."""
+        return self._active_feature
+
+    @active_feature.setter
+    def active_feature(self, index: int) -> None:
+        self._active_feature = int(index)
+
 
 def _masked_mean(values: Tensor, mask: Tensor) -> Tensor:
     return (values * mask).sum(dim=2) / mask.sum(dim=2).clamp(min=1.0)
@@ -553,7 +562,7 @@ def net_widths(encoder: Encoder, config: ValueConfig) -> dict[str, int]:
 
 def build(encoder: Encoder, config: ValueConfig) -> ValueNet:
     net = ValueNet(encoder, config)
-    net._active_feature = encoder.mon_names.index("is_active")
+    net.active_feature = encoder.mon_names.index("is_active")
     return net
 
 
@@ -597,7 +606,7 @@ def widen_net(net: ValueNet, encoder: Encoder, factor: int, *, seed: int = 0) ->
     )
     torch.manual_seed(seed)
     wide = build(encoder, wide_config)
-    wide._active_feature = net._active_feature
+    wide.active_feature = net.active_feature
     widths = net.in_widths
     d, s, h = config.mon_dim, config.side_dim, config.head_dim
     big_d, big_s, big_h = wide_config.mon_dim, wide_config.side_dim, wide_config.head_dim
@@ -693,20 +702,112 @@ def mon_layer_index(config: ValueConfig, mon_width: int, mon_column: int) -> int
     return start + (end - k) + k * config.move_dim + (mon_column - end)
 
 
-def parse_mon_at(raw: str | None) -> int | None:
-    """`--grow-mon-inputs`'s column: the file's per-Pokemon column the new ones go before, or
-    None for the end (``end``, or no flag; whether to widen at all is ``raw is not None``).
-    ValueError on anything else."""
+#: `--grow-mon-inputs auto` / ``mon_at=AUTO``: the places come from the checkpoint's manifest
+#: column names (`diff_mon_columns`); a legacy file without them is refused.
+AUTO = "auto"
+
+
+def parse_mon_at(raw: str | None) -> int | str | None:
+    """`--grow-mon-inputs`'s column: the file's per-Pokemon column the new ones go before,
+    `AUTO` for ``auto`` (from the file's column names), or None for ``end`` and no flag
+    (whether to widen at all is ``raw is not None``; with column names in the file, None also
+    reads them). ValueError on anything else."""
     if raw is None or raw == "end":
         return None
+    if raw == AUTO:
+        return AUTO
     try:
         return int(raw)
     except ValueError:
-        raise ValueError(f"--grow-mon-inputs {raw}: an integer column or `end`") from None
+        raise ValueError(f"--grow-mon-inputs {raw}: an integer column, `end` or `auto`") from None
+
+
+def diff_mon_columns(old_cols: Sequence[str], new_cols: Sequence[str]) -> list[tuple[int, int]]:
+    """Where `new_cols` inserts columns into `old_cols`: ``[(old column the run goes before,
+    count)]`` in ascending order, ``len(old_cols)`` meaning after the last. Empty when equal.
+
+    `old_cols` must be a subsequence of `new_cols` (every old column kept, in its order) and no
+    new column may reuse an old name: ValueError when a column was removed, renamed or
+    reordered, or a block repeats a name."""
+    old, new = list(old_cols), list(new_cols)
+    for label, names in (("old", old), ("new", new)):
+        repeated = sorted(name for name, n in Counter(names).items() if n > 1)
+        if repeated:
+            raise ValueError(f"the {label} per-Pokemon columns repeat {repeated}")
+    known = set(old)
+    runs: list[tuple[int, int]] = []
+    i = 0
+    for name in new:
+        if i < len(old) and name == old[i]:
+            i += 1
+        elif name in known:
+            raise ValueError(
+                f"per-Pokemon column {name!r} comes before {old[i]!r} in the new block and after "
+                "it in the checkpoint: the columns were reordered or one was removed"
+            )
+        elif runs and runs[-1][0] == i:
+            runs[-1] = (i, runs[-1][1] + 1)
+        else:
+            runs.append((i, 1))
+    if i < len(old):
+        raise ValueError(
+            f"the checkpoint's per-Pokemon columns {old[i:]} are not in the new block: a column "
+            "was removed or renamed, which widening cannot do"
+        )
+    return runs
+
+
+def mon_insertions(
+    old_cols: Sequence[str] | None, new_cols: Sequence[str], added: int, mon_at: int | str | None
+) -> list[tuple[int, int]]:
+    """The runs of new per-Pokemon columns, ``[(file column they go before, count)]``.
+
+    With the file's column names (`old_cols`, a schema-1 manifest's) the runs are
+    `diff_mon_columns` against `new_cols` (the columns the widened net reads); an explicit
+    integer `mon_at` must agree with them (one run of `added` before it), else ValueError.
+    Without names (a legacy file) the run is `added` columns before `mon_at` (None: after the
+    last); `AUTO` is then a ValueError."""
+    mon_from = len(new_cols) - added
+    if old_cols is None:
+        if mon_at == AUTO:
+            raise ValueError(
+                "--grow-mon-inputs auto needs the checkpoint's per-Pokemon column names (a "
+                "schema-1 manifest); this file has none: give the column (an integer) or `end`"
+            )
+        return [(mon_from if mon_at is None else int(mon_at), added)]
+    if len(old_cols) != mon_from:
+        raise ValueError(
+            f"the checkpoint names {len(old_cols)} per-Pokemon columns and reads {mon_from}"
+        )
+    runs = diff_mon_columns(old_cols, new_cols)
+    if mon_at is not None and mon_at != AUTO and runs != [(int(mon_at), added)]:
+        raise ValueError(
+            f"--grow-mon-inputs {mon_at}: the checkpoint's column names put the new columns at "
+            f"{runs} ([(file column, count)]), not {added} before column {mon_at}"
+        )
+    return runs
+
+
+def resolve_active(stored: str | int, mon_names: Sequence[str], runs: Sequence[tuple[int, int]] = ()) -> int:
+    """The widened net's `active_feature`: a stored column name looked up in `mon_names`, or a
+    legacy stored index moved right by every run of new columns inserted at or before it."""
+    if isinstance(stored, str):
+        try:
+            return list(mon_names).index(stored)
+        except ValueError:
+            raise ValueError(
+                f"the checkpoint's active column {stored!r} is not in this encoder's per-Pokemon block"
+            ) from None
+    index = int(stored)
+    return index + sum(count for at, count in runs if at <= index)
 
 
 def grow_mon_inputs(
-    state: dict[str, Any], target_mon_in: int, *, at: int | None = None
+    state: dict[str, Any],
+    target_mon_in: int,
+    *,
+    at: int | None = None,
+    inserts: Sequence[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """`state` (a value net's, or a VPQ's with its ``trunk.`` prefix) with the per-Pokemon first
     layer (`mon_mlp.0.weight`) widened to `target_mon_in` input columns.
@@ -715,7 +816,12 @@ def grow_mon_inputs(
     column of the encoder's per-Pokemon block into one; default: after the last). Every other
     tensor is the same object, so on any input whose new columns are 0 the widened net answers
     as the narrow one (the layer's sum gains only exact-zero terms). A target narrower than the
-    state's, or a state without exactly one such layer, is a ValueError; an equal one is a copy."""
+    state's, or a state without exactly one such layer, is a ValueError; an equal one is a copy.
+
+    `inserts` (instead of `at`): several runs ``[(input index, count)]``, ascending, whose counts
+    sum to the columns added; each run goes before that input index of the narrow layer."""
+    if at is not None and inserts is not None:
+        raise ValueError("give `at` or `inserts`, not both")
     keys = _mon_layer_keys(state)
     if len(keys) != 1:
         raise ValueError(f"the state has {len(keys)} per-Pokemon first layers (mon_mlp.0.weight): {keys}")
@@ -732,16 +838,31 @@ def grow_mon_inputs(
     out = dict(state)
     if target_mon_in == have:
         return out
-    where = have if at is None else int(at)
-    if not 0 <= where <= have:
-        raise ValueError(f"insert at {where}: outside the layer's {have} input columns")
-    zeros = weight.new_zeros(weight.shape[0], target_mon_in - have)
-    out[key] = torch.cat([weight[:, :where], zeros, weight[:, where:]], dim=1)
+    runs = [(have if at is None else int(at), target_mon_in - have)] if inserts is None else [
+        (int(w), int(n)) for w, n in inserts
+    ]
+    if sum(n for _w, n in runs) != target_mon_in - have or any(n <= 0 for _w, n in runs):
+        raise ValueError(f"inserts {runs} do not add the {target_mon_in - have} columns")
+    places = [w for w, _n in runs]
+    if places != sorted(set(places)):
+        raise ValueError(f"inserts {runs} are not in ascending order of distinct places")
+    pieces, last = [], 0
+    for where, count in runs:
+        if not 0 <= where <= have:
+            raise ValueError(f"insert at {where}: outside the layer's {have} input columns")
+        pieces += [weight[:, last:where], weight.new_zeros(weight.shape[0], count)]
+        last = where
+    pieces.append(weight[:, last:])
+    out[key] = torch.cat(pieces, dim=1)
     return out
 
 
 def widen_mon_state(
-    net: nn.Module, state: dict[str, Any], *, at: int | None = None
+    net: nn.Module,
+    state: dict[str, Any],
+    *,
+    at: int | None = None,
+    inserts: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """`state` made to fit `net` (a `ValueNet` or a VPQ) whose per-Pokemon first layer reads
     more columns: `grow_mon_inputs` to the net's width, and every other tensor `net` has must
@@ -754,7 +875,7 @@ def widen_mon_state(
         )
     target = int(own[keys[0]].shape[1])
     have = int(state[keys[0]].shape[1])
-    grown = grow_mon_inputs(state, target, at=at)
+    grown = grow_mon_inputs(state, target, at=at, inserts=inserts)
     wrong = [
         f"{k} {tuple(v.shape)} (the net's {tuple(own[k].shape)})"
         for k, v in grown.items()
@@ -772,7 +893,7 @@ def _grown_inputs(net: ValueNet, encoder: Encoder, config: ValueConfig) -> Value
     """`net` rebuilt under `config`, whose first layers read more columns, each appended
     after the ones `net` read: old weights copied to the old places, the new ones 0."""
     grown = build(encoder, config)
-    grown._active_feature = net._active_feature
+    grown.active_feature = net.active_feature
     old_state, new_state = net.state_dict(), grown.state_dict()
     d, s = net.config.mon_dim, net.config.side_dim
     old_w, new_w = net.in_widths, grown.in_widths
@@ -1878,8 +1999,19 @@ def save_model(
     config: ValueConfig,
     meta: dict[str, Any],
     widths: dict[str, int] | None = None,
+    *,
+    columns: dict[str, Sequence[str]] | None = None,
 ) -> None:
-    """Writes weights with the fingerprint of the vocabulary they were trained on."""
+    """Writes weights with the fingerprint of the vocabulary they were trained on.
+
+    `columns` (`ckptinfo.encoder_columns`): the names of the columns each block reads, for the
+    manifest (`ckptinfo.build_manifest`), which records the full config and the active column
+    by name; without it the manifest names neither."""
+    from .ckptinfo import active_column, build_manifest
+    from .encode import ENCODING_REVISION
+
+    used = dict(widths or net.in_widths)
+    named = None if columns is None else {k: list(v) for k, v in columns.items()}
     torch.save(
         {
             "weights": weights,
@@ -1897,10 +2029,20 @@ def save_model(
             # vocabulary back to before comparing fingerprints (IKA-82). A model saved
             # before this key existed is read from its embedding shapes instead.
             "vocab_sizes": dict(vocab.sizes),
-            "active_feature": net._active_feature,
+            "active_feature": net.active_feature,
             # The columns the net reads (`ValueNet.in_widths`) unless told otherwise.
-            "widths": dict(widths or net.in_widths),
+            "widths": used,
             "meta": meta,
+            "manifest": build_manifest(
+                kind="value",
+                regulation=vocab.format_id,
+                vocab_fingerprint=vocab.fingerprint(),
+                vocab_sizes=dict(vocab.sizes),
+                encoding_revision=ENCODING_REVISION,
+                columns=named,
+                config={"config": asdict(config), "widths": used},
+                active_feature=active_column(named, net.active_feature),
+            ),
         },
         Path(path),
     )
@@ -1989,7 +2131,7 @@ def _checked_move_props(stored: Tensor, encoder: Encoder) -> Tensor:
 
 
 def load_model(
-    path: str | Path, encoder: Encoder, *, grow_mon: bool = False, mon_at: int | None = None
+    path: str | Path, encoder: Encoder, *, grow_mon: bool = False, mon_at: int | str | None = None
 ) -> tuple[ValueNet, dict[str, Any]]:
     """Loads weights, refusing a vocabulary they were not trained against.
 
@@ -2011,9 +2153,15 @@ def load_model(
     every other width the same) loads widened (`grow_mon_inputs`): the new columns, before the
     model's column `mon_at` (default: after its last), read with zero weights, so the net
     answers as the model did wherever they are 0. ``meta["mon_inputs_grown_from"]`` is the
-    model's width. Without it such a model is refused, as before.
+    model's width. Without it such a model is refused, as before. A file with a manifest naming
+    its columns places them by name (`mon_insertions`: one or several runs; an explicit
+    `mon_at` must agree); a legacy file needs `mon_at` or appends (`AUTO` refuses it).
+    The active column is the manifest's name looked up in the encoder (`resolve_active`).
     """
+    from .ckptinfo import manifest_of
+
     blob = torch.load(Path(path), map_location="cpu", weights_only=False)
+    manifest = manifest_of(blob)
     weights = blob["weights"]
     if blob["format_id"] != encoder.vocab.format_id:
         _refuse_unless_extended(blob, encoder)
@@ -2071,7 +2219,7 @@ def load_model(
         weights = dict(weights)
         weights["move_props"] = _checked_move_props(weights["move_props"], encoder)
     net = build(encoder, config)
-    net._active_feature = int(blob["active_feature"])
+    runs: list[tuple[int, int]] = []
     if grow:
         have = int(weights["mon_mlp.0.weight"].shape[1])
         added = int(net.mon_mlp[0].in_features) - have
@@ -2082,11 +2230,15 @@ def load_model(
                     f"per-Pokemon layer grew by {added} inputs but widths['mon'] grew from "
                     f"{stored['mon']} to {expected['mon']} (non-1:1 feature widening is not supported)"
                 )
-            at = None if mon_at is None else mon_layer_index(config, mon_from, mon_at)
-            weights, _added = widen_mon_state(net, weights, at=at)
-            if mon_at is not None and mon_at <= net._active_feature:
-                net._active_feature += added
+            old_cols = (manifest["encoding"]["columns"] or {}).get("mon")
+            runs = mon_insertions(old_cols, list(encoder.mon_names)[: expected["mon"]], added, mon_at)
+            inserts = [(mon_layer_index(config, mon_from, at), n) for at, n in runs]
+            weights, _added = widen_mon_state(net, weights, inserts=inserts)
             blob["meta"] = {**(blob.get("meta") or {}), "mon_inputs_grown_from": mon_from}
+    stored_active = manifest["active_feature"]
+    net.active_feature = resolve_active(
+        blob["active_feature"] if stored_active is None else stored_active, encoder.mon_names, runs
+    )
     net.load_state_dict(weights)
     net.eval()
     return net, blob.get("meta", {})
@@ -2099,17 +2251,21 @@ __all__ = [
     "ValueConfig",
     "ValueNet",
     "auc",
+    "AUTO",
     "build",
+    "diff_mon_columns",
     "grow_bind_inputs",
     "grow_mon_inputs",
     "grow_state_inputs",
     "net_widths",
     "load_dataset",
     "load_model",
+    "mon_insertions",
     "mon_layer_index",
     "move_property_table",
     "parse_mon_at",
     "predict",
+    "resolve_active",
     "save_dataset",
     "save_model",
     "split_for",

@@ -10,6 +10,12 @@ is the top-level dict with its plain values (strings, numbers, nested dicts) int
 * ``vpq``: ``kind == "vpq"`` (`vpq.save_vpq`);
 * ``value``: ``weights`` + ``format_id`` + ``vocab_fingerprint`` (`value.save_model`);
 * ``q``: ``state`` + ``widths`` + ``vocab_fingerprint`` and no ``kind`` (`tools/q_train.py`).
+
+Since Phase E-2a every writer also sets ``blob["manifest"]`` (`build_manifest`, schema 1): the
+kind, regulation, vocabulary, encoding revision, the column names each block reads, the full
+config and the active-column name, in one shape for all three kinds. `manifest_of` returns it,
+or synthesises the same shape from a legacy file's top-level keys (which the writers still set,
+for `rust/src/rnet.rs` and older readers).
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ import io
 import pickle
 import zipfile
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -111,6 +118,8 @@ class CheckpointInfo:
     vocab_fingerprint: str | None
     #: The architecture: the config dicts with plain values only.
     config: dict[str, Any] = field(default_factory=dict)
+    #: `manifest_of` the file (stored, or synthesised for a legacy file).
+    manifest: dict[str, Any] = field(default_factory=dict, compare=False)
 
 
 def _plain(value: Any, *, seen: set[int] | None = None, depth: int = 0) -> Any:  # noqa: ANN401
@@ -160,25 +169,161 @@ def checkpoint_kind(blob: dict[str, Any]) -> str | None:
     return None
 
 
-def inspect_checkpoint(path: str | Path) -> CheckpointInfo:
-    blob = read_skeleton(path)
+MANIFEST_SCHEMA = 1
+KINDS = ("value", "q", "vpq")
+#: The blocks whose column names a manifest records, in `Encoder`'s names.
+BLOCKS = ("mon", "side", "field")
+#: Top-level keys a legacy file keeps its architecture under (`inspect_checkpoint`'s config).
+_LEGACY_CONFIG_KEYS = ("config", "value_config", "widths")
+
+
+def build_manifest(
+    *,
+    kind: str,
+    regulation: str,
+    vocab_fingerprint: str,
+    vocab_sizes: dict[str, int] | None = None,
+    encoding_revision: int | None = None,
+    columns: dict[str, Sequence[str]] | None = None,
+    config: dict[str, Any],
+    active_feature: str | int | None = None,
+) -> dict[str, Any]:
+    """The schema-1 manifest every checkpoint writer stores as ``blob["manifest"]``.
+
+    `config` holds the architecture dicts under the blob's own key names (``config``,
+    ``value_config``, ``widths``), every field written (no default elided). `columns` maps
+    each block the net reads to its column names in order; `active_feature` is the name of
+    the per-Pokemon column that marks the active Pokemon (an int only when no names are known).
+    """
+    if kind not in KINDS:
+        raise ValueError(f"manifest kind {kind!r} is not one of {KINDS}")
+    cols = None
+    if columns is not None:
+        unknown = sorted(set(columns) - set(BLOCKS))
+        if unknown:
+            raise ValueError(f"manifest columns name unknown blocks {unknown}")
+        cols = {k: [str(n) for n in v] for k, v in columns.items()}
+    if isinstance(active_feature, str) and cols is not None and active_feature not in cols.get("mon", []):
+        raise ValueError(f"active feature {active_feature!r} is not a per-Pokemon column")
+    return {
+        "schema": MANIFEST_SCHEMA,
+        "kind": kind,
+        "regulation": str(regulation),
+        "encoding": {
+            "vocab_fingerprint": str(vocab_fingerprint),
+            "vocab_sizes": None if vocab_sizes is None else {str(k): int(v) for k, v in vocab_sizes.items()},
+            "revision": None if encoding_revision is None else int(encoding_revision),
+            "columns": cols,
+        },
+        "config": _plain(dict(config)),
+        "active_feature": active_feature,
+    }
+
+
+def encoder_columns(encoder: Any, widths: dict[str, int]) -> dict[str, list[str]] | None:  # noqa: ANN401
+    """The column names a net reading `widths` (the leading columns of each block) reads under
+    `encoder`, or None when the encoder names fewer columns than a block's width."""
+    out: dict[str, list[str]] = {}
+    for block in BLOCKS:
+        if block not in widths:
+            continue
+        names = list(getattr(encoder, f"{block}_names"))
+        width = int(widths[block])
+        if width > len(names):
+            return None
+        out[block] = names[:width]
+    return out
+
+
+def active_column(columns: dict[str, list[str]] | None, index: int) -> str | int:
+    """The manifest's `active_feature`: the column name at `index`, or `index` without names."""
+    mon = (columns or {}).get("mon")
+    if mon is None or not 0 <= index < len(mon):
+        return int(index)
+    return mon[index]
+
+
+def _check_manifest(manifest: Any, blob: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
+    if not isinstance(manifest, dict):
+        raise CheckpointError("the checkpoint's manifest is not a dict")
+    if manifest.get("schema") != MANIFEST_SCHEMA:
+        raise CheckpointError(f"manifest schema {manifest.get('schema')!r} is not {MANIFEST_SCHEMA}")
+    missing = [k for k in ("kind", "regulation", "encoding", "config", "active_feature") if k not in manifest]
+    if missing:
+        raise CheckpointError(f"the manifest lacks {missing}")
+    if manifest["kind"] not in KINDS:
+        raise CheckpointError(f"manifest kind {manifest['kind']!r} is not one of {KINDS}")
+    legacy = checkpoint_kind(blob)
+    if legacy is not None and legacy != manifest["kind"]:
+        raise CheckpointError(f"the manifest says {manifest['kind']!r} and the file's keys {legacy!r}")
+    encoding = manifest["encoding"]
+    if not isinstance(encoding, dict) or "vocab_fingerprint" not in encoding:
+        raise CheckpointError("the manifest's encoding lacks vocab_fingerprint")
+    if not isinstance(manifest["config"], dict):
+        raise CheckpointError("the manifest's config is not a dict")
+    out = _plain(manifest)
+    out["encoding"] = {"vocab_sizes": None, "revision": None, "columns": None, **out["encoding"]}
+    return out
+
+
+def manifest_of(blob: dict[str, Any]) -> dict[str, Any]:
+    """The checkpoint's schema-1 manifest: stored (validated), or synthesised in the same shape
+    from a legacy Value / Q / VPQ file's top-level keys. CheckpointError when neither."""
+    if "manifest" in blob:
+        return _check_manifest(blob["manifest"], blob)
     kind = checkpoint_kind(blob)
     if kind is None:
         keys = sorted(map(str, blob))[:12]
-        raise CheckpointError(f"{path}: not a value, q or vpq checkpoint (keys {keys})")
-    config: dict[str, Any] = {}
-    for key in ("config", "value_config", "widths", "active_feature"):
-        if key in blob:
-            config[key] = _plain(blob[key])
+        raise CheckpointError(f"not a value, q or vpq checkpoint (keys {keys})")
     regulation = blob.get("regulation") or blob.get("format_id")
     fingerprint = blob.get("vocab_fingerprint")
+    sizes = blob.get("vocab_sizes")
+    active = blob.get("active_feature")
+    return {
+        "schema": MANIFEST_SCHEMA,
+        "kind": kind,
+        "regulation": regulation if isinstance(regulation, str) else None,
+        "encoding": {
+            "vocab_fingerprint": fingerprint if isinstance(fingerprint, str) else None,
+            "vocab_sizes": _plain(dict(sizes)) if isinstance(sizes, dict) else None,
+            "revision": None,
+            "columns": None,
+        },
+        "config": {k: _plain(blob[k]) for k in _LEGACY_CONFIG_KEYS if k in blob},
+        "active_feature": active if isinstance(active, (int, str)) else None,
+    }
+
+
+def inspect_checkpoint(path: str | Path) -> CheckpointInfo:
+    blob = read_skeleton(path)
+    try:
+        manifest = manifest_of(blob)
+    except CheckpointError as error:
+        raise CheckpointError(f"{path}: {error}") from error
+    config = dict(manifest["config"])
+    if manifest["active_feature"] is not None:
+        config["active_feature"] = manifest["active_feature"]
+    regulation = manifest["regulation"]
+    fingerprint = manifest["encoding"]["vocab_fingerprint"]
     return CheckpointInfo(
         path=str(path),
-        kind=kind,
+        kind=manifest["kind"],
         regulation=str(regulation) if isinstance(regulation, str) else None,
         vocab_fingerprint=str(fingerprint) if isinstance(fingerprint, str) else None,
         config=config,
+        manifest=manifest,
     )
 
 
-__all__ = ["CheckpointError", "CheckpointInfo", "checkpoint_kind", "inspect_checkpoint", "read_skeleton"]
+__all__ = [
+    "MANIFEST_SCHEMA",
+    "CheckpointError",
+    "CheckpointInfo",
+    "active_column",
+    "build_manifest",
+    "checkpoint_kind",
+    "encoder_columns",
+    "inspect_checkpoint",
+    "manifest_of",
+    "read_skeleton",
+]

@@ -96,6 +96,18 @@ def test_a_run_cut_into_calls_ends_with_the_weights_of_one_call(reg, tmp_path):
         moved += 0 if tensor.dtype == torch.bool else 1
     assert moved > 10
     assert [h["train_bce"] for h in a["history"]] == [h["train_bce"] for h in b["history"]]
+    # Phase E-2a: the writer's schema-1 manifest names the trunk's columns and active column.
+    from pokeuraou.ckptinfo import inspect_checkpoint, manifest_of
+
+    manifest = manifest_of(a)
+    encoder = Encoder(reg)
+    assert manifest["kind"] == "q" and manifest["schema"] == 1
+    assert manifest["regulation"] == a["regulation"]
+    assert manifest["encoding"]["vocab_fingerprint"] == a["vocab_fingerprint"]
+    assert manifest["config"]["config"] == a["config"] and manifest["config"]["widths"] == a["widths"]
+    assert manifest["encoding"]["columns"]["mon"] == list(encoder.mon_names)[: a["widths"]["mon"]]
+    assert manifest["active_feature"] == "is_active"
+    assert inspect_checkpoint(whole).manifest == manifest
 
 
 def test_a_checkpoint_of_another_run_is_refused(reg, tmp_path):

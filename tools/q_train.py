@@ -372,7 +372,7 @@ def main(argv: list[str] | None = None) -> None:  # noqa: PLR0915, C901
     import torch
 
     from pokeuraou.encode import Encoder
-    from pokeuraou.qhead import QConfig, build_net, config_dict, load_trunk, move_table
+    from pokeuraou.qhead import QConfig, build_net, config_dict, load_trunk, move_table, q_manifest
     from pokeuraou.regulation import load_regulation
 
     torch.manual_seed(args.seed)
@@ -516,6 +516,7 @@ def main(argv: list[str] | None = None) -> None:  # noqa: PLR0915, C901
         "args": {k: str(v) for k, v in vars(args).items()},
         # The epoch each call started from: [0] for one call, [0, 12, 24] for three.
         "calls": calls,
+        "manifest": q_manifest(net, encoder, config, args.regulation),
     }
     torch.save(blob, args.out)
     print(f"saved {args.out} after {time.perf_counter() - started:.1f}s")

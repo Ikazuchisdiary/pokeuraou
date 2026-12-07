@@ -13,14 +13,18 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from pokeuraou import qhead, qrank, vpq  # noqa: E402
+from pokeuraou import qhead, qrank, rustnet, vpq  # noqa: E402
+from pokeuraou.ckptinfo import encoder_columns, inspect_checkpoint  # noqa: E402
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.encode import Encoder  # noqa: E402
 from pokeuraou.value import (  # noqa: E402
+    AUTO,
     ValueConfig,
     build,
+    diff_mon_columns,
     grow_mon_inputs,
     load_model,
+    mon_insertions,
     mon_layer_index,
     parse_mon_at,
     save_model,
@@ -164,7 +168,7 @@ def test_a_narrower_vpq_loads_widened_and_answers_the_same(
     with pytest.raises(ValueError, match="per-Pokemon"):
         vpq.load_vpq(path, encoder=wide_encoder)
     wide = vpq.load_vpq(path, encoder=wide_encoder, grow_mon=True, mon_at=at)
-    assert wide.trunk._active_feature == wide_encoder.mon_names.index("is_active")  # noqa: SLF001
+    assert wide.trunk.active_feature == wide_encoder.mon_names.index("is_active")
     assert wide.meta["mon_inputs_grown_from"] == encoder.widths["mon"]
     assert wide.trunk.mon_mlp[0].in_features == narrow.trunk.mon_mlp[0].in_features + EXTRA
     here = vpq.vp_outputs(narrow, asked, "cpu")
@@ -242,7 +246,7 @@ def test_a_narrower_value_net_loads_widened(reg, encoder, requests, tmp_path, wh
     with pytest.raises(ValueError, match="feature widths"):
         load_model(path, wide_encoder)
     wide, meta = load_model(path, wide_encoder, grow_mon=True, mon_at=at)
-    assert wide._active_feature == wide_encoder.mon_names.index("is_active")  # noqa: SLF001
+    assert wide.active_feature == wide_encoder.mon_names.index("is_active")
     assert meta["mon_inputs_grown_from"] == encoder.widths["mon"]
     batch = {k: torch.from_numpy(np.concatenate([r[k] for r in requests])) for k in qhead.POSITION_ARRAYS}
     wide_batch = {
@@ -272,5 +276,200 @@ def test_parse_mon_at_reads_the_flag() -> None:
     assert parse_mon_at(None) is None
     assert parse_mon_at("end") is None
     assert parse_mon_at("7") == 7
-    with pytest.raises(ValueError, match="an integer column or `end`"):
+    assert parse_mon_at("auto") == AUTO
+    with pytest.raises(ValueError, match="an integer column, `end` or `auto`"):
         parse_mon_at("middle")
+
+
+# --------------------------------------------------------------------------------------
+# Phase E-2a: the places read off the manifest's column names (`--grow-mon-inputs auto`)
+
+
+class _Spliced:
+    """`base` with runs of new per-Pokemon columns, ``{file column (None: after the last):
+    count}``, or with the block's names replaced outright (`names`, for the refusals)."""
+
+    def __init__(self, base: Encoder, runs: dict[int | None, int], names: list[str] | None = None) -> None:
+        self._base = base
+        old = list(base.mon_names)
+        if names is None:
+            names = []
+            for i, name in enumerate(old):
+                names += [f"new_{i}_{k}" for k in range(runs.get(i, 0))]
+                names.append(name)
+            names += [f"new_end_{k}" for k in range(runs.get(None, 0))]
+        self.mon_names = tuple(names)
+        self._all = len(names) - len(old)
+        self._inner = self._all - runs.get(None, 0)
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._base, name)
+
+    def _grown(self, widths: dict[str, int], extra: int) -> dict[str, int]:
+        return {**widths, "mon": widths["mon"] + extra}
+
+    @property
+    def widths(self) -> dict[str, int]:
+        return self._grown(self._base.widths, self._all)
+
+    @property
+    def state_widths(self) -> dict[str, int]:
+        return self._grown(self._base.state_widths, self._inner)
+
+    @property
+    def base_widths(self) -> dict[str, int]:
+        return self._grown(self._base.base_widths, self._inner)
+
+
+def _spliced(requests: list[dict], runs: dict[int | None, int], fill: float = 0.0) -> list[dict]:
+    out = []
+    for r in requests:
+        mon = r["mon"]
+        width = mon.shape[-1]
+        for at in sorted(runs, key=lambda a: width if a is None else a, reverse=True):
+            where = width if at is None else at
+            new = np.full((*mon.shape[:-1], runs[at]), fill, dtype=mon.dtype)
+            mon = np.concatenate([mon[..., :where], new, mon[..., where:]], axis=-1)
+        out.append({**r, "mon": mon})
+    return out
+
+
+def _runs(encoder: Encoder, where: str) -> dict[int | None, int]:
+    vol = encoder.mon_names.index("volatile_other")
+    assert vol < encoder.mon_names.index("locked_move_id")  # before the move ids: a plain place
+    return {"start": {0: 2}, "volatile": {vol: 2}, "split": {0: 1, vol: 2, None: 1}}[where]
+
+
+def test_diff_mon_columns_reads_runs_and_refuses_what_widening_cannot_do() -> None:
+    assert diff_mon_columns(["a", "b", "c"], ["a", "b", "c"]) == []
+    assert diff_mon_columns(["a", "b", "c"], ["x", "a", "b", "y", "z", "c", "w"]) == [(0, 1), (2, 2), (3, 1)]
+    with pytest.raises(ValueError, match="reordered or one was removed"):
+        diff_mon_columns(["a", "b", "c"], ["a", "c", "x"])  # b removed
+    with pytest.raises(ValueError, match="reordered or one was removed"):
+        diff_mon_columns(["a", "b"], ["b", "a", "x"])  # reordered
+    with pytest.raises(ValueError, match="removed or renamed"):
+        diff_mon_columns(["a", "b"], ["a", "q", "r"])  # b renamed
+    with pytest.raises(ValueError, match="repeat"):
+        diff_mon_columns(["a", "b"], ["a", "b", "a"])
+
+
+def test_mon_insertions_checks_an_explicit_column_and_refuses_auto_without_names() -> None:
+    old, new = ["a", "b", "c"], ["a", "x", "y", "b", "c"]
+    assert mon_insertions(old, new, 2, None) == [(1, 2)]
+    assert mon_insertions(old, new, 2, AUTO) == [(1, 2)]
+    assert mon_insertions(old, new, 2, 1) == [(1, 2)]
+    with pytest.raises(ValueError, match="column names put the new columns at"):
+        mon_insertions(old, new, 2, 0)
+    assert mon_insertions(None, new, 2, None) == [(3, 2)]  # legacy: after the last
+    assert mon_insertions(None, new, 2, 1) == [(1, 2)]
+    with pytest.raises(ValueError, match="needs the checkpoint's per-Pokemon column names"):
+        mon_insertions(None, new, 2, AUTO)
+
+
+@pytest.mark.parametrize("where", ["start", "volatile", "split"])
+@pytest.mark.parametrize("mon_at", [None, AUTO])
+def test_a_vpq_widens_itself_from_its_manifest(reg, encoder, requests, tmp_path, where, mon_at) -> None:
+    """No column given: the places come from the file's names, `is_active` is found by name
+    even when columns land before it, and the widened net answers exactly as the narrow one."""
+    narrow = _net(reg, encoder, False)
+    asked = [{k: v for k, v in r.items() if not k.startswith("feats")} for r in requests]
+    path = tmp_path / "narrow.pt"
+    vpq.save_vpq(path, narrow, encoder)
+    manifest = inspect_checkpoint(path).manifest
+    assert manifest["encoding"]["columns"]["mon"] == list(encoder.mon_names)
+    assert manifest["active_feature"] == "is_active"
+    runs = _runs(encoder, where)
+    wide_encoder = _Spliced(encoder, runs)
+    wide = vpq.load_vpq(path, encoder=wide_encoder, grow_mon=True, mon_at=mon_at)
+    assert wide.trunk.active_feature == wide_encoder.mon_names.index("is_active")
+    if 0 in runs:
+        assert wide.trunk.active_feature != narrow.trunk.active_feature
+    assert wide.meta["mon_inputs_grown_from"] == encoder.widths["mon"]
+    assert wide.trunk.mon_mlp[0].in_features == narrow.trunk.mon_mlp[0].in_features + sum(runs.values())
+    # The Rust export reads the resolved index.
+    assert rustnet.net_header(wide.trunk, wide_encoder)["active_feature"] == wide.trunk.active_feature
+    here = vpq.vp_outputs(narrow, asked, "cpu")
+    for fill in (0.0, 0.75):
+        there = vpq.vp_outputs(wide, _spliced(asked, runs, fill), "cpu")
+        for (v, l0, l1), (w, m0, m1) in zip(here, there, strict=True):
+            assert abs(v - w) < 1e-7
+            assert np.abs(l0 - m0).max() < 1e-6 and np.abs(l1 - m1).max() < 1e-6
+    # The control that can fail: the same file widened at the wrong place answers otherwise.
+    wrong = _Spliced(encoder, {None: sum(runs.values())}) if None not in runs else _Spliced(encoder, {0: 4})
+    moved = vpq.load_vpq(path, encoder=wrong, grow_mon=True)
+    first = vpq.vp_outputs(moved, _spliced(asked, runs, 1.0), "cpu")
+    assert max(abs(v - w) for (v, _a, _b), (w, _c, _d) in zip(here, first, strict=True)) > 1e-4
+
+
+def test_an_explicit_column_must_agree_with_the_manifest(reg, encoder, tmp_path) -> None:
+    narrow = _net(reg, encoder, False)
+    path = tmp_path / "narrow.pt"
+    vpq.save_vpq(path, narrow, encoder)
+    runs = _runs(encoder, "volatile")
+    vol = next(iter(runs))
+    wide_encoder = _Spliced(encoder, runs)
+    assert vpq.load_vpq(path, encoder=wide_encoder, grow_mon=True, mon_at=vol).trunk.active_feature == (
+        wide_encoder.mon_names.index("is_active")
+    )
+    with pytest.raises(ValueError, match="column names put the new columns at"):
+        vpq.load_vpq(path, encoder=wide_encoder, grow_mon=True, mon_at=0)
+
+
+@pytest.mark.parametrize("change", ["removed", "reordered"])
+def test_a_removed_or_reordered_column_is_refused(reg, encoder, tmp_path, change) -> None:
+    narrow = _net(reg, encoder, False)
+    path = tmp_path / "narrow.pt"
+    vpq.save_vpq(path, narrow, encoder)
+    names = list(encoder.mon_names)
+    if change == "removed":
+        names = names[:3] + names[4:] + ["new_a", "new_b"]  # one gone, two appended: wider by 1
+    else:
+        names[2], names[3] = names[3], names[2]
+        names.append("new_a")
+    with pytest.raises(ValueError, match="reordered or one was removed|removed or renamed"):
+        vpq.load_vpq(path, encoder=_Spliced(encoder, {None: 1}, names), grow_mon=True)
+
+
+def test_a_legacy_file_without_names_refuses_auto_and_widens_as_before(reg, encoder, tmp_path) -> None:
+    narrow = _net(reg, encoder, False)
+    path = tmp_path / "legacy.pt"
+    vpq.save_vpq(path, narrow, encoder)
+    blob = torch.load(path, map_location="cpu", weights_only=False)
+    del blob["manifest"]
+    torch.save(blob, path)
+    assert inspect_checkpoint(path).manifest["encoding"]["columns"] is None
+    wide_encoder = _Spliced(encoder, {0: 2})
+    with pytest.raises(ValueError, match="needs the checkpoint's per-Pokemon column names"):
+        vpq.load_vpq(path, encoder=wide_encoder, grow_mon=True, mon_at=AUTO)
+    wide = vpq.load_vpq(path, encoder=wide_encoder, grow_mon=True, mon_at=0)
+    assert wide.trunk.active_feature == narrow.trunk.active_feature + 2  # the integer, shifted
+
+
+@pytest.mark.parametrize("where", ["start", "split"])
+def test_a_value_net_widens_itself_from_its_manifest(reg, encoder, requests, tmp_path, where) -> None:
+    torch.manual_seed(5)
+    config = ValueConfig(state_inputs=True, bind_inputs=True)
+    narrow = build(encoder, config).eval()
+    with torch.no_grad():
+        for module in narrow.modules():
+            if isinstance(module, torch.nn.LayerNorm):
+                module.bias.add_(0.3 * torch.randn_like(module.bias))
+    path = tmp_path / "leaf.pt"
+    save_model(path, narrow, narrow.state_dict(), encoder.vocab, config, {},
+               widths=narrow.in_widths, columns=encoder_columns(encoder, narrow.in_widths))
+    runs = _runs(encoder, where)
+    wide_encoder = _Spliced(encoder, runs)
+    wide, meta = load_model(path, wide_encoder, grow_mon=True, mon_at=AUTO)
+    assert wide.active_feature == wide_encoder.mon_names.index("is_active") == narrow.active_feature + runs[0]
+    assert meta["mon_inputs_grown_from"] == encoder.widths["mon"]
+    batch = {k: torch.from_numpy(np.concatenate([r[k] for r in requests])) for k in qhead.POSITION_ARRAYS}
+    wide_batch = {
+        k: torch.from_numpy(np.concatenate([r[k] for r in _spliced(requests, runs, 0.5)]))
+        for k in qhead.POSITION_ARRAYS
+    }
+    with torch.no_grad():
+        assert float((narrow(batch) - wide(wide_batch)).abs().max()) < 1e-7
+    net = vpq.bootstrap(wide_encoder, vpq.VPQConfig(properties=False), value=path, grow_mon=True).eval()
+    assert net.trunk.active_feature == wide.active_feature
+    with torch.no_grad():
+        assert float((narrow(batch) - net.forward_value(wide_batch)).abs().max()) < 1e-7

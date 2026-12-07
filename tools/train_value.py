@@ -41,6 +41,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pokeuraou import value_graph
+from pokeuraou.ckptinfo import encoder_columns
 from pokeuraou.encode import ENCODING_REVISION, Encoder
 from pokeuraou.regulation import load_regulation
 from pokeuraou.slotswap import SwapSlots, position_reader_rows
@@ -227,7 +228,7 @@ def warm_start(
         # branch's own layer is initialised from --seed, not from whatever ran before.
         torch.manual_seed(config.seed)
         grown = build(encoder, config)
-        grown._active_feature = net._active_feature
+        grown.active_feature = net.active_feature
         missing, unexpected = grown.load_state_dict(net.state_dict(), strict=False)
         new = {"move_props", *(k for k in grown.state_dict() if k.startswith("move_prop_"))}
         if unexpected or set(missing) != new:
@@ -250,7 +251,7 @@ def warm_start(
         # were grown from an attention net, which the guard above refused).
         torch.manual_seed(config.seed)
         grown = build(encoder, config)
-        grown._active_feature = net._active_feature
+        grown.active_feature = net.active_feature
         missing, unexpected = grown.load_state_dict(net.state_dict(), strict=False)
         # (`config` also names the auxiliary heads, so a net built from it has those too.)
         if unexpected or any(not k.startswith(("mon_attention.", "aux.", "aux_heads.")) for k in missing):
@@ -264,7 +265,7 @@ def warm_start(
         # initialisation is drawn from --seed. IKA-428: the same for the `aux_heads`.
         torch.manual_seed(config.seed)
         grown = build(encoder, config)
-        grown._active_feature = net._active_feature
+        grown.active_feature = net.active_feature
         missing, unexpected = grown.load_state_dict(net.state_dict(), strict=False)
         if unexpected or any(not k.startswith(("aux.", "aux_heads.")) for k in missing):
             raise SystemExit(f"warm start into the aux head: missing {missing}, unexpected {unexpected}")
@@ -357,9 +358,11 @@ def main() -> None:
         metavar="AT",
         help="Phase D-1: a warm start whose per-Pokemon block is narrower than this encoder's "
         "loads widened, the new columns with zero weights (value.grow_mon_inputs), so the net "
-        "answers as the file did wherever they are 0. AT is required: the file's per-Pokemon "
-        "column the new ones go before (an integer), or `end` after its last. Without the flag "
-        "such a file is refused",
+        "answers as the file did wherever they are 0. AT is required: `auto` places them by "
+        "the file's manifest column names (one or several runs; a legacy file without names is "
+        "refused), an integer is the file's per-Pokemon column the new ones go before (checked "
+        "against the names when the file has them), `end` after its last (for a file with names, "
+        "the names decide, as with `auto`). Without the flag such a file is refused",
     )
     ap.add_argument("--keep", choices=("best", "last"), default=None,
                     help="default: ValueConfig's. best = early stopping at the best epoch; "
@@ -872,6 +875,7 @@ def main() -> None:
             config,
             # The columns the net reads: revision 2's prefix unless --state-inputs (IKA-425).
             widths=net.in_widths,
+            columns=encoder_columns(encoder, net.in_widths),
             meta={
                 "data": str(args.data),
                 "decisions": len(dataset),
