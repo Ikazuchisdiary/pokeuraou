@@ -705,15 +705,20 @@ def mon_layer_index(config: ValueConfig, mon_width: int, mon_column: int) -> int
 #: `--grow-mon-inputs auto` / ``mon_at=AUTO``: the places come from the checkpoint's manifest
 #: column names (`diff_mon_columns`); a legacy file without them is refused.
 AUTO = "auto"
+#: `--grow-mon-inputs end` / ``mon_at=END``: append after the last column (checked against the
+#: column names when the file carries a schema-1 manifest).
+END = "end"
 
 
 def parse_mon_at(raw: str | None) -> int | str | None:
     """`--grow-mon-inputs`'s column: the file's per-Pokemon column the new ones go before,
-    `AUTO` for ``auto`` (from the file's column names), or None for ``end`` and no flag
-    (whether to widen at all is ``raw is not None``; with column names in the file, None also
-    reads them). ValueError on anything else."""
-    if raw is None or raw == "end":
+    `AUTO` for ``auto`` (from the file's column names), `END` for explicit ``end`` (verified
+    against manifest column names when present), or None when no flag was passed. ValueError on
+    anything else."""
+    if raw is None:
         return None
+    if raw == END:
+        return END
     if raw == AUTO:
         return AUTO
     try:
@@ -764,9 +769,9 @@ def mon_insertions(
 
     With the file's column names (`old_cols`, a schema-1 manifest's) the runs are
     `diff_mon_columns` against `new_cols` (the columns the widened net reads); an explicit
-    integer `mon_at` must agree with them (one run of `added` before it), else ValueError.
-    Without names (a legacy file) the run is `added` columns before `mon_at` (None: after the
-    last); `AUTO` is then a ValueError."""
+    integer `mon_at` or `END` must agree with them, else ValueError. Without names (a legacy
+    file) the run is `added` columns before `mon_at` (None or `END`: after the last); `AUTO`
+    is then a ValueError."""
     mon_from = len(new_cols) - added
     if old_cols is None:
         if mon_at == AUTO:
@@ -774,18 +779,42 @@ def mon_insertions(
                 "--grow-mon-inputs auto needs the checkpoint's per-Pokemon column names (a "
                 "schema-1 manifest); this file has none: give the column (an integer) or `end`"
             )
-        return [(mon_from if mon_at is None else int(mon_at), added)]
+        return [(mon_from if mon_at in (None, END) else int(mon_at), added)]
     if len(old_cols) != mon_from:
         raise ValueError(
             f"the checkpoint names {len(old_cols)} per-Pokemon columns and reads {mon_from}"
         )
     runs = diff_mon_columns(old_cols, new_cols)
-    if mon_at is not None and mon_at != AUTO and runs != [(int(mon_at), added)]:
+    if mon_at == END:
+        if runs != [(mon_from, added)]:
+            raise ValueError(
+                f"--grow-mon-inputs end: the checkpoint's column names put the new columns at "
+                f"{runs} ([(file column, count)]), not {added} appended after column {mon_from}"
+            )
+    elif mon_at is not None and mon_at != AUTO and runs != [(int(mon_at), added)]:
         raise ValueError(
             f"--grow-mon-inputs {mon_at}: the checkpoint's column names put the new columns at "
             f"{runs} ([(file column, count)]), not {added} before column {mon_at}"
         )
     return runs
+
+
+def check_widened_mon_layout(net: ValueNet, new_cols: Sequence[str]) -> None:
+    """Verify `new_cols` still places `MOVE_ID_FEATURES` where `ValueNet.mon_inputs` embeds them."""
+    k = net._move_ids  # noqa: SLF001
+    if not k:
+        return
+    cols = list(new_cols)
+    if net._bind:  # noqa: SLF001
+        end = net._ids_end  # noqa: SLF001
+        got = cols[end - k : end]
+    else:
+        got = cols[-k:]
+    if got != list(MOVE_ID_FEATURES):
+        raise ValueError(
+            f"widened per-Pokemon columns place {got} where ValueNet expects move ids "
+            f"{list(MOVE_ID_FEATURES)}; cannot safely align move embeddings"
+        )
 
 
 def resolve_active(stored: str | int, mon_names: Sequence[str], runs: Sequence[tuple[int, int]] = ()) -> int:
@@ -2231,7 +2260,9 @@ def load_model(
                     f"{stored['mon']} to {expected['mon']} (non-1:1 feature widening is not supported)"
                 )
             old_cols = (manifest["encoding"]["columns"] or {}).get("mon")
-            runs = mon_insertions(old_cols, list(encoder.mon_names)[: expected["mon"]], added, mon_at)
+            new_cols = list(encoder.mon_names)[: expected["mon"]]
+            runs = mon_insertions(old_cols, new_cols, added, mon_at)
+            check_widened_mon_layout(net, new_cols)
             inserts = [(mon_layer_index(config, mon_from, at), n) for at, n in runs]
             weights, _added = widen_mon_state(net, weights, inserts=inserts)
             blob["meta"] = {**(blob.get("meta") or {}), "mon_inputs_grown_from": mon_from}
@@ -2245,14 +2276,16 @@ def load_model(
 
 
 __all__ = [
+    "AUTO",
     "BatchedValue",
     "Dataset",
+    "END",
     "EpochReport",
     "ValueConfig",
     "ValueNet",
     "auc",
-    "AUTO",
     "build",
+    "check_widened_mon_layout",
     "diff_mon_columns",
     "grow_bind_inputs",
     "grow_mon_inputs",

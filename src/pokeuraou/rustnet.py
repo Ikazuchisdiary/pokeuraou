@@ -74,7 +74,7 @@ def net_header(net: Any, encoder: Any) -> dict[str, Any]:  # noqa: ANN401
         "field_cut": int(widths["field"]),
         "id_lo": int(id_lo),
         "n_ids": k,
-        "active_feature": int(net._active_feature),  # noqa: SLF001
+        "active_feature": int(net.active_feature),
         "mon_in": int(mon_in),
         "pooled": int(4 * config.mon_dim + widths["side"]),
         "head_in": int(2 * config.side_dim + widths["field"]),

@@ -398,7 +398,10 @@ def load_vpq(  # noqa: C901
         mon_width = net.trunk.in_widths["mon"] - added
         old_cols = (manifest["encoding"]["columns"] or {}).get("mon")
         new_cols = list(encoder.mon_names)[: net.trunk.in_widths["mon"]]
+        from .value import check_widened_mon_layout
+
         runs = mon_insertions(old_cols, new_cols, added, mon_at)
+        check_widened_mon_layout(net.trunk, new_cols)
         inserts = [(mon_layer_index(net.value_config, mon_width, at), n) for at, n in runs]
         state, _added = widen_mon_state(net, state, inserts=inserts)
         meta = {**(meta or {}), "mon_inputs_grown_from": mon_width}

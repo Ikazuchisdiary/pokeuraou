@@ -246,8 +246,9 @@ def active_column(columns: dict[str, list[str]] | None, index: int) -> str | int
 def _check_manifest(manifest: Any, blob: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
     if not isinstance(manifest, dict):
         raise CheckpointError("the checkpoint's manifest is not a dict")
-    if manifest.get("schema") != MANIFEST_SCHEMA:
-        raise CheckpointError(f"manifest schema {manifest.get('schema')!r} is not {MANIFEST_SCHEMA}")
+    schema = manifest.get("schema")
+    if type(schema) is not int or schema != MANIFEST_SCHEMA:
+        raise CheckpointError(f"manifest schema {schema!r} is not {MANIFEST_SCHEMA}")
     missing = [k for k in ("kind", "regulation", "encoding", "config", "active_feature") if k not in manifest]
     if missing:
         raise CheckpointError(f"the manifest lacks {missing}")
@@ -263,6 +264,44 @@ def _check_manifest(manifest: Any, blob: dict[str, Any]) -> dict[str, Any]:  # n
         raise CheckpointError("the manifest's config is not a dict")
     out = _plain(manifest)
     out["encoding"] = {"vocab_sizes": None, "revision": None, "columns": None, **out["encoding"]}
+    fp = out["encoding"]["vocab_fingerprint"]
+    if fp is not None and not isinstance(fp, str):
+        raise CheckpointError(f"manifest vocab_fingerprint must be str or None, got {type(fp).__name__}")
+    top_fp = blob.get("vocab_fingerprint")
+    if isinstance(fp, str) and isinstance(top_fp, str) and fp != top_fp:
+        raise CheckpointError(f"manifest vocab_fingerprint {fp!r} disagrees with top-level {top_fp!r}")
+    cols = out["encoding"]["columns"]
+    if cols is not None:
+        if not isinstance(cols, dict):
+            raise CheckpointError("manifest encoding.columns must be a dict or None")
+        for block, names in cols.items():
+            if block not in BLOCKS:
+                raise CheckpointError(f"manifest encoding.columns has unknown block {block!r}")
+            if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                raise CheckpointError(f"manifest encoding.columns[{block!r}] must be a list of str")
+        top_widths = blob.get("widths")
+        if (
+            isinstance(top_widths, dict)
+            and "mon" in top_widths
+            and "mon" in cols
+            and isinstance(top_widths["mon"], int)
+            and not isinstance(top_widths["mon"], bool)
+            and len(cols["mon"]) != top_widths["mon"]
+        ):
+            raise CheckpointError(
+                f"manifest columns['mon'] has {len(cols['mon'])} entries, top-level widths['mon'] is "
+                f"{top_widths['mon']}"
+            )
+    active = out["active_feature"]
+    if active is not None:
+        if isinstance(active, bool) or not isinstance(active, (int, str)):
+            raise CheckpointError(f"manifest active_feature must be str, int or None, got {active!r}")
+        if isinstance(active, str):
+            mon_cols = (cols or {}).get("mon")
+            if mon_cols is None or active not in mon_cols:
+                raise CheckpointError(
+                    f"manifest active_feature {active!r} is not in encoding.columns['mon']"
+                )
     return out
 
 
@@ -290,7 +329,9 @@ def manifest_of(blob: dict[str, Any]) -> dict[str, Any]:
             "columns": None,
         },
         "config": {k: _plain(blob[k]) for k in _LEGACY_CONFIG_KEYS if k in blob},
-        "active_feature": active if isinstance(active, (int, str)) else None,
+        "active_feature": (
+            active if isinstance(active, (int, str)) and not isinstance(active, bool) else None
+        ),
     }
 
 
@@ -300,9 +341,16 @@ def inspect_checkpoint(path: str | Path) -> CheckpointInfo:
         manifest = manifest_of(blob)
     except CheckpointError as error:
         raise CheckpointError(f"{path}: {error}") from error
-    config = dict(manifest["config"])
-    if manifest["active_feature"] is not None:
-        config["active_feature"] = manifest["active_feature"]
+    # Keep `info.config` consistent across legacy and schema-1 checkpoints for ensemble architecture
+    # checks (`tools/promote.py`): prefer the canonical top-level keys when present, falling back to
+    # `manifest["config"]` only for manifest-only files.
+    top_config = {k: _plain(blob[k]) for k in (*_LEGACY_CONFIG_KEYS, "active_feature") if k in blob}
+    if top_config:
+        config = top_config
+    else:
+        config = dict(manifest["config"])
+        if manifest["active_feature"] is not None:
+            config["active_feature"] = manifest["active_feature"]
     regulation = manifest["regulation"]
     fingerprint = manifest["encoding"]["vocab_fingerprint"]
     return CheckpointInfo(

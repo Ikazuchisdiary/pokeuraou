@@ -65,7 +65,7 @@ def test_a_value_file_carries_its_manifest(encoder, tmp_path) -> None:
     assert blob["active_feature"] == net.active_feature  # the legacy integer is kept
     info = inspect_checkpoint(path)
     assert info.kind == "value" and info.manifest == manifest_of(blob) == manifest
-    assert info.config == {**manifest["config"], "active_feature": "is_active"}
+    assert info.config == {k: blob[k] for k in ("config", "widths", "active_feature")}
     loaded, _meta = load_model(path, encoder)
     assert loaded.active_feature == net.active_feature
 
@@ -141,3 +141,45 @@ def test_a_bad_manifest_is_refused(tmp_path) -> None:
     with pytest.raises(ValueError, match="not a per-Pokemon column"):
         build_manifest(kind="q", regulation="r", vocab_fingerprint="v", config={},
                        columns={"mon": ["a"]}, active_feature="is_active")
+    # S3: strict manifest type validation.
+    with pytest.raises(CheckpointError, match="schema"):
+        manifest_of({**blob, "manifest": {**good, "schema": True}})
+    with pytest.raises(CheckpointError, match="active_feature"):
+        manifest_of({**blob, "manifest": {**good, "active_feature": True}})
+    with pytest.raises(CheckpointError, match="active_feature"):
+        manifest_of({**blob, "manifest": {**good, "active_feature": [1, 2]}})
+    with pytest.raises(CheckpointError, match="active_feature"):
+        manifest_of({**blob, "manifest": {**good, "active_feature": "nope"}})
+    with pytest.raises(CheckpointError, match="columns"):
+        bad_enc = {"vocab_fingerprint": "v1", "columns": {"mon": "abc"}}
+        manifest_of({**blob, "manifest": {**good, "encoding": bad_enc}})
+    with pytest.raises(CheckpointError, match="vocab_fingerprint"):
+        manifest_of({**blob, "manifest": {**good, "encoding": {"vocab_fingerprint": "other"}}})
+
+
+def test_mixed_legacy_and_manifest_ensemble_shares_architecture(tmp_path) -> None:
+    """M1: a pre-E-2a file and a schema-1 file with the same architecture match in promote.py."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "promote_tool_m1", Path(__file__).resolve().parents[1] / "tools" / "promote.py",
+    )
+    assert spec is not None and spec.loader is not None
+    promote = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(promote)
+
+    legacy_blob = dict(LEGACY["value"])
+    new_blob = {
+        **LEGACY["value"],
+        "manifest": build_manifest(
+            kind="value",
+            regulation="regX",
+            vocab_fingerprint="v1",
+            config={"config": {"mon_dim": 160, "head_layers": 2}, "widths": {"mon": 100}},
+            columns={"mon": ["is_active"] + [f"f{i}" for i in range(99)]},
+            active_feature="is_active",
+        ),
+    }
+    p_old = _zip(tmp_path / "old.pt", legacy_blob)
+    p_new = _zip(tmp_path / "new.pt", new_blob)
+    assert promote.architecture(inspect_checkpoint(p_old)) == promote.architecture(inspect_checkpoint(p_new))

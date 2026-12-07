@@ -271,14 +271,25 @@ def test_a_narrower_value_net_loads_widened(reg, encoder, requests, tmp_path, wh
         load_model(other, wide_encoder, grow_mon=True)
 
 
-def test_parse_mon_at_reads_the_flag() -> None:
-    """`--grow-mon-inputs`' column: an integer, or None for ``end`` and for no flag."""
+def test_parse_mon_at_reads_the_flag(encoder) -> None:
+    """`--grow-mon-inputs`' column: an integer, `AUTO`, `END`, or None when unset."""
+    from pokeuraou.value import END, check_widened_mon_layout, mon_insertions
+
     assert parse_mon_at(None) is None
-    assert parse_mon_at("end") is None
+    assert parse_mon_at("end") == END
     assert parse_mon_at("7") == 7
     assert parse_mon_at("auto") == AUTO
     with pytest.raises(ValueError, match="an integer column, `end` or `auto`"):
         parse_mon_at("middle")
+    # S2: explicit `end` is verified against manifest column names rather than silently overridden.
+    with pytest.raises(ValueError, match="--grow-mon-inputs end"):
+        mon_insertions(["a", "b"], ["a", "x", "b"], 1, END)
+    assert mon_insertions(["a", "b"], ["a", "b", "x"], 1, END) == [(2, 1)]
+    # S1: a state-only net whose widened columns displace MOVE_ID_FEATURES is refused.
+    state_net = build(encoder, ValueConfig(state_inputs=True, bind_inputs=False))
+    bad_cols = list(encoder.mon_names)[: encoder.state_widths["mon"]] + ["after_move_id"]
+    with pytest.raises(ValueError, match="move ids"):
+        check_widened_mon_layout(state_net, bad_cols)
 
 
 # --------------------------------------------------------------------------------------
