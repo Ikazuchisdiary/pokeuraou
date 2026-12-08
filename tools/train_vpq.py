@@ -23,6 +23,13 @@ the two seats' search values (``searchValue`` and, where recorded, ``foeSearchVa
 side 0's units), on the rows of full searches only (`--search-value-full-only`, the default, when
 the dataset records M-SM's ``fullSearch``): KataGo's playout cap, where a fast search's value is
 too shallow to teach and its row keeps the outcome alone. Not with `--target-file`.
+`--no-search-value-sym` takes ``searchValue`` (side 0's) alone as ``v_s``.
+
+Endgame options, on the rows with at most `--endgame-max-alive` unfainted Pokemon, both sides
+together (`value.alive_counts`; default 4): `--endgame-search-weight w'` is those rows' ``w``
+(full-search rows only, as above), and `--endgame-loss-weight g` weighs their value cross entropy
+``g`` against 1 (a batch's value loss is its weighted mean, `value.endgame_row_weights`; the
+auxiliary and policy losses and the held-out scores are not weighted).
 
 Both are split by game, with the same `--holdout` and `--split-seed` (0.15 and 0 by default):
 no game gives rows to both sides of a split. `--split-method hash` (the default,
@@ -250,6 +257,44 @@ class PolicyData:
         return split_views_by_game(self.meta["game"], holdout, seed, method=method)
 
 
+def blend_dataset(
+    dataset: Any,  # noqa: ANN401
+    weight: float,
+    full_only: bool,
+    *,
+    sym_search: bool = True,
+    alive: np.ndarray | None = None,
+    endgame_max_alive: int = 4,
+    endgame_search_weight: float | None = None,
+    endgame_loss_weight: float = 1.0,
+) -> tuple[Any, str]:
+    """`value.blend_search_targets` on a dataset's columns, and which rows it could mix."""
+    from pokeuraou.value import blend_search_targets
+
+    if len(dataset.search_value) != len(dataset):
+        raise SystemExit("the dataset carries no search_value to mix in")
+    blended = blend_search_targets(
+        dataset.outcome,
+        dataset.search_value,
+        dataset.foe_search_value,
+        dataset.full_search,
+        alive,
+        full_only=full_only,
+        sym_search=sym_search,
+        search_weight=weight,
+        endgame_max_alive=endgame_max_alive,
+        endgame_search_weight=endgame_search_weight,
+        endgame_loss_weight=endgame_loss_weight,
+    )
+    which = "every row with a search value"
+    if full_only:
+        if len(dataset.full_search) == len(dataset):
+            which = "full-search rows"
+        else:
+            which = "every row with a search value (the dataset records no fullSearch)"
+    return blended, which
+
+
 def search_value_target(dataset: Any, weight: float, full_only: bool) -> tuple[np.ndarray, int, str]:  # noqa: ANN401
     """``(1 - w) outcome + w v_s`` on the rows the playout cap searched in full, the outcome
     elsewhere; with the count of mixed rows and which rows those were.
@@ -261,26 +306,68 @@ def search_value_target(dataset: Any, weight: float, full_only: bool) -> tuple[n
     with a finite ``v_s``."""
     if not 0.0 <= weight <= 1.0:
         raise ValueError(f"--search-value-weight {weight}: in [0, 1]")
-    outcome = dataset.outcome.astype(np.float32)
-    if len(dataset.search_value) != len(dataset):
-        raise SystemExit("the dataset carries no search_value to mix in")
-    own = dataset.search_value.astype(np.float64)
-    foe = dataset.foe_search_value
-    if len(foe) == len(dataset):
-        foe = foe.astype(np.float64)
-        v_s = np.where(np.isfinite(foe), 0.5 * (own + foe), own)
-    else:
-        v_s = own
-    rows = np.isfinite(v_s)
-    which = "every row with a search value"
-    if full_only:
-        if len(dataset.full_search) == len(dataset):
-            rows &= dataset.full_search.astype(bool)
-            which = "full-search rows"
-        else:
-            which = "every row with a search value (the dataset records no fullSearch)"
-    mixed = (1.0 - weight) * outcome.astype(np.float64) + weight * np.where(rows, v_s, 0.0)
-    return np.where(rows, mixed, outcome).astype(np.float32), int(rows.sum()), which
+    blended, which = blend_dataset(dataset, weight, full_only)
+    return blended.target, int(blended.searched.sum()), which
+
+
+def value_targets(
+    dataset: Any, outcome_or_file: np.ndarray, train: np.ndarray, args: argparse.Namespace  # noqa: ANN401
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """The value rows' targets and loss weights (``None``: unweighted), logged.
+
+    `outcome_or_file` is what the targets are when no search value is mixed in. The counts of
+    the log are over the training rows `train`."""
+    from pokeuraou.value import alive_counts, endgame_row_weights
+
+    mixing = args.search_value_weight > 0.0 or args.endgame_search_weight is not None
+    endgame_on = args.endgame_search_weight is not None or args.endgame_loss_weight != 1.0
+    alive = alive_counts(dataset) if endgame_on else None
+    fitted, weight, endgame = outcome_or_file, None, None
+    if alive is not None:
+        endgame = alive <= args.endgame_max_alive
+        weight = endgame_row_weights(alive, args.endgame_max_alive, args.endgame_loss_weight)
+        n_end = int(endgame[train].sum())
+        log(
+            f"endgame (alive <= {args.endgame_max_alive}): {n_end} of {len(train)} train rows "
+            f"({n_end / max(1, len(train)):.1%}); value loss weight {args.endgame_loss_weight}"
+        )
+    if not mixing:
+        return fitted, weight
+    blended, which = blend_dataset(
+        dataset,
+        args.search_value_weight,
+        args.search_value_full_only,
+        sym_search=args.search_value_sym,
+        alive=alive,
+        endgame_max_alive=args.endgame_max_alive,
+        endgame_search_weight=args.endgame_search_weight,
+        endgame_loss_weight=args.endgame_loss_weight,
+    )
+    fitted = blended.target
+    log(
+        f"value target: outcome mixed with the search value (w {args.search_value_weight}) "
+        f"on {int(blended.searched.sum())} of {len(dataset)} rows ({which}); the rest the outcome"
+    )
+    searched = int(blended.searched[train].sum())
+    moved = np.abs(fitted[train] - dataset.outcome[train])
+    log(
+        f"search value: {searched} train rows mixed, {int(blended.both_seats[train].sum())} of them "
+        f"the two seats' mean (sym {'on' if args.search_value_sym else 'off'}); "
+        f"mean |target - outcome| {float(moved.mean()) if len(train) else 0.0:.4f} over train rows"
+    )
+    if args.endgame_search_weight is not None:
+        rows = train[endgame[train]]
+        plain, _which = blend_dataset(
+            dataset, args.search_value_weight, args.search_value_full_only,
+            sym_search=args.search_value_sym,
+        )
+        diff = np.abs(fitted[rows] - plain.target[rows])
+        log(
+            f"endgame search weight {args.endgame_search_weight}: {int(blended.searched[rows].sum())} "
+            f"of {len(rows)} endgame train rows mixed; mean |target - target at w "
+            f"{args.search_value_weight}| {float(diff.mean()) if len(rows) else 0.0:.4f} over them"
+        )
+    return fitted, blended.weight
 
 
 def dense_target(strategy: Any, regret: Any, valid: Any, lam: float, beta: float) -> Any:  # noqa: ANN401
@@ -579,6 +666,32 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         help="mix only on full-search rows (the dataset's fullSearch); fast searches keep the "
         "outcome. --no-search-value-full-only: every row with a search value",
     )
+    ap.add_argument(
+        "--search-value-sym",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="v_s is the mean of the two seats' search values (searchValue where the foe's is "
+        "missing). --no-search-value-sym: side 0's searchValue alone",
+    )
+    ap.add_argument(
+        "--endgame-max-alive",
+        type=int,
+        default=4,
+        help="a row is endgame when at most this many Pokemon of both sides are unfainted",
+    )
+    ap.add_argument(
+        "--endgame-search-weight",
+        type=float,
+        default=None,
+        help="the endgame rows' w in place of --search-value-weight (unset: the same w)",
+    )
+    ap.add_argument(
+        "--endgame-loss-weight",
+        type=float,
+        default=1.0,
+        help="the endgame rows' weight in the value cross entropy (others 1; the batch's "
+        "weighted mean)",
+    )
     ap.add_argument("--holdout", type=float, default=0.15)
     ap.add_argument("--split-seed", type=int, default=0)
     ap.add_argument(
@@ -651,6 +764,19 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         ap.error("--search-value-weight and --target-file both set the value's target: one of them")
     if args.search_value_weight > 0.0 and args.data is None:
         ap.error("--search-value-weight mixes the value's rows: it needs --data")
+    if args.endgame_search_weight is not None:
+        if not 0.0 <= args.endgame_search_weight <= 1.0:
+            ap.error(f"--endgame-search-weight {args.endgame_search_weight}: in [0, 1]")
+        if args.target_file is not None:
+            ap.error("--endgame-search-weight and --target-file both set the value's target: one of them")
+        if args.data is None:
+            ap.error("--endgame-search-weight mixes the value's rows: it needs --data")
+    if not (math.isfinite(args.endgame_loss_weight) and args.endgame_loss_weight > 0.0):
+        ap.error(f"--endgame-loss-weight {args.endgame_loss_weight}: above 0")
+    if args.endgame_loss_weight != 1.0 and args.data is None:
+        ap.error("--endgame-loss-weight weighs the value's rows: it needs --data")
+    if args.endgame_max_alive < 0:
+        ap.error(f"--endgame-max-alive {args.endgame_max_alive}: at least 0")
     if args.average != "none" and args.keep != "last":
         ap.error("an average is of the weights the schedule ends on: --average needs --keep last")
     if not 0.0 <= args.ema_decay < 1.0:
@@ -825,7 +951,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     # ---- the value's rows, split by game
     dataset = None
     v_train = v_val = np.zeros(0, np.int64)
-    fitted = aux = None
+    fitted = aux = row_weight = None
     heads: dict[str, np.ndarray] = {}
     head_weights = dict(parse_aux_targets(args.aux_targets)) if args.aux_targets else {}
     if args.data is not None and not args.freeze_trunk:
@@ -839,14 +965,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         fitted = (np.load(args.target_file) if args.target_file else dataset.outcome).astype(np.float32)
         if len(fitted) != len(dataset):
             raise SystemExit(f"--target-file has {len(fitted)} rows, the dataset {len(dataset)}")
-        if args.search_value_weight > 0.0:
-            fitted, mixed, which = search_value_target(
-                dataset, args.search_value_weight, args.search_value_full_only
-            )
-            log(
-                f"value target: outcome mixed with the search value (w {args.search_value_weight}) "
-                f"on {mixed} of {len(dataset)} rows ({which}); the rest the outcome"
-            )
+        fitted, row_weight = value_targets(dataset, fitted, v_train, args)
         if args.aux_weight > 0:
             aux = final_material_targets(dataset)
         if head_weights:
@@ -900,9 +1019,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     def value_loss(index: np.ndarray) -> Any:  # noqa: ANN401
         batch = dataset.tensors(index, device)
         f = torch.from_numpy(fitted[index]).to(device)
+        w = None if row_weight is None else torch.from_numpy(row_weight[index]).to(device)
         a = None if aux is None else torch.from_numpy(aux[index]).to(device)
         h = {name: torch.from_numpy(heads[name][index]).to(device) for name in head_weights}
-        return _batch_loss(net.trunk, batch, f, None, a, h, args.aux_weight, head_weights)
+        return _batch_loss(net.trunk, batch, f, w, a, h, args.aux_weight, head_weights)
 
     def eager_epoch(v_order: np.ndarray) -> tuple[float, int]:
         total = torch.zeros((), dtype=torch.float64, device=device)
@@ -939,6 +1059,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
                 params,
                 state,
                 every,
+                row_weight,
             )
         else:
             log(f"eager steps: {why}")
@@ -1046,6 +1167,7 @@ def _graph_runner(  # noqa: PLR0913
     params: list,
     state: dict[str, Any],
     every: int,
+    row_weight: np.ndarray | None = None,
 ) -> Any:  # noqa: ANN401
     """The value batches as `value_graph`'s captured step (gather threads, one copy, one replay),
     the policy step and the optimiser after each replay, outside the graph.
@@ -1062,6 +1184,8 @@ def _graph_runner(  # noqa: PLR0913
     from pokeuraou.value import _batch_loss  # noqa: PLC2701
 
     extras = {"fitted": fitted}
+    if row_weight is not None:
+        extras["weight"] = row_weight
     if aux is not None:
         extras["aux"] = aux
     for name in head_weights:
@@ -1072,7 +1196,7 @@ def _graph_runner(  # noqa: PLR0913
             net.trunk,
             batch,
             rows["fitted"],
-            None,
+            rows.get("weight"),
             rows.get("aux"),
             {name: rows["head:" + name] for name in head_weights},
             args.aux_weight,

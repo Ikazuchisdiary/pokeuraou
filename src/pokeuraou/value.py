@@ -1559,6 +1559,119 @@ def td_target(dataset: Dataset, lam: float, *, from_game: int | None = None) -> 
     return np.where(dataset.game >= from_game, mixed, outcome).astype(np.float32)
 
 
+def alive_counts(dataset: Dataset, *, chunk: int = 500_000) -> np.ndarray:
+    """(rows,) int8: the unfainted Pokemon of each row, both sides together (0..8 in doubles
+    with four brought a side).
+
+    A side's ``alive_fraction`` is its unfainted Pokemon over the Pokemon it holds, and the
+    mask counts those it holds, so their product is the count; the same as counting present
+    slots whose ``fainted`` column is 0, without inflating the per-Pokemon block.
+    """
+    from .encode import side_feature_names
+
+    column = side_feature_names().index("alive_fraction")
+    out = np.empty(len(dataset), np.int8)
+    for start in range(0, len(dataset), chunk):
+        rows = slice(start, min(start + chunk, len(dataset)))
+        held = (np.asarray(dataset.encoded.mask[rows]) > 0).sum(axis=-1)  # (n, 2)
+        fraction = np.asarray(dataset.encoded.side[rows])[..., column]
+        out[rows] = np.rint(fraction * held).sum(axis=-1)
+    return out
+
+
+def endgame_row_weights(
+    alive: np.ndarray, endgame_max_alive: int, endgame_loss_weight: float
+) -> np.ndarray | None:
+    """Per-row value loss weights: `endgame_loss_weight` where ``alive <= endgame_max_alive``,
+    1 elsewhere; ``None`` for a weight of 1, so the unweighted loss is computed as it was.
+
+    Only the ratio matters: `_batch_loss` divides each batch's weighted sum by that batch's
+    summed weight, so the value loss stays a mean (the same scale as unweighted, against the
+    auxiliary and policy losses and the learning rate) and no normalisation is needed here.
+    """
+    if not (np.isfinite(endgame_loss_weight) and endgame_loss_weight > 0):
+        raise ValueError(f"endgame_loss_weight must be above 0, got {endgame_loss_weight}")
+    if endgame_loss_weight == 1.0:
+        return None
+    return np.where(alive <= endgame_max_alive, endgame_loss_weight, 1.0).astype(np.float32)
+
+
+@dataclass(frozen=True)
+class BlendedTargets:
+    """What `blend_search_targets` made of each row."""
+
+    #: (rows,) float32: the soft value target.
+    target: np.ndarray
+    #: (rows,) float32 value loss weights, or ``None`` when every row weighs the same.
+    weight: np.ndarray | None
+    #: Rows whose target is ``(1 - w) outcome + w v_s`` (w may be 0); the rest keep the outcome.
+    searched: np.ndarray
+    #: Of `searched`, the rows whose ``v_s`` is the mean of the two seats' values.
+    both_seats: np.ndarray
+    #: Rows with ``alive <= endgame_max_alive``; all False when `alive` was not given.
+    endgame: np.ndarray
+
+
+def blend_search_targets(
+    outcome: np.ndarray,
+    search_value: np.ndarray,
+    foe_search_value: np.ndarray,
+    full_search: np.ndarray,
+    alive: np.ndarray | None,
+    *,
+    full_only: bool,
+    sym_search: bool,
+    search_weight: float = 0.0,
+    endgame_max_alive: int = 4,
+    endgame_search_weight: float | None = None,
+    endgame_loss_weight: float = 1.0,
+) -> BlendedTargets:
+    """``(1 - w) outcome + w v_s`` per row, with its own ``w`` and loss weight in the endgame.
+
+    ``search_value`` and ``foe_search_value`` are both side 0's win probability, as
+    ``outcome`` is (`Dataset.foe_search_value`: the record writes side 1's answer already in
+    side 0's units), so neither is flipped. With `sym_search`, ``v_s`` is their mean, and
+    ``search_value`` alone where the foe's is NaN, outside [0, 1] or not stored
+    (zero-length); without it ``v_s`` is ``search_value``.
+
+    ``w`` is `search_weight`, or `endgame_search_weight` (when given) on the rows with
+    ``alive <= endgame_max_alive``. With `full_only`, only full searches' rows mix, in the
+    endgame too; a zero-length `full_search` (a pool that records none) restricts nothing.
+    """
+    n = len(outcome)
+    for name, w in (("search_weight", search_weight), ("endgame_search_weight", endgame_search_weight)):
+        if w is not None and not 0.0 <= w <= 1.0:
+            raise ValueError(f"{name} must be in [0, 1], got {w}")
+    if len(search_value) != n:
+        raise ValueError("the dataset carries no search_value to mix in")
+    if alive is None and (endgame_search_weight is not None or endgame_loss_weight != 1.0):
+        raise ValueError("an endgame option needs `alive` (alive_counts)")
+    outcome = np.asarray(outcome, np.float32)
+    own = np.asarray(search_value, np.float64)
+    v_s = own
+    both = np.zeros(n, bool)
+    if sym_search and len(foe_search_value) == n:
+        foe = np.asarray(foe_search_value, np.float64)
+        # The solver's rounding leaves values like -2e-13; NaN fails both comparisons.
+        both = (foe >= -1e-6) & (foe <= 1.0 + 1e-6)
+        v_s = np.where(both, 0.5 * (own + foe), own)
+    searched = np.isfinite(v_s)
+    if full_only and len(full_search) == n:
+        searched &= np.asarray(full_search, bool)
+    endgame = np.zeros(n, bool) if alive is None else np.asarray(alive) <= endgame_max_alive
+    w = search_weight
+    if endgame_search_weight is not None:
+        w = np.where(endgame, endgame_search_weight, search_weight)
+    mixed = (1.0 - w) * outcome.astype(np.float64) + w * np.where(searched, v_s, 0.0)
+    return BlendedTargets(
+        target=np.where(searched, mixed, outcome).astype(np.float32),
+        weight=None if alive is None else endgame_row_weights(alive, endgame_max_alive, endgame_loss_weight),
+        searched=searched,
+        both_seats=both & searched,
+        endgame=endgame,
+    )
+
+
 #: Outputs of the auxiliary regression head (`ValueConfig.aux_weight`): the difference in
 #: alive fraction and in team HP fraction, side 0 minus side 1.
 AUX_DIM = 2
