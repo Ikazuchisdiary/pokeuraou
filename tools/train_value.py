@@ -130,7 +130,7 @@ def learning_curve(
     most games partially present and each remaining decision would still be a near
     duplicate of one that was kept, so the curve would flatten for the wrong reason.
     """
-    train_idx, val_idx = split_for(dataset, args.holdout, config)
+    train_idx, val_idx = split_for(dataset, args.holdout, config, method=args.split_method)
     train_games = np.unique(dataset.game[train_idx])
     rng = np.random.default_rng(args.seed)
     shuffled = train_games.copy()
@@ -312,6 +312,14 @@ def main() -> None:
         "marking fixed. That is a change only for a run that passes --seed, which "
         "before this default would have moved the split with it; no invocation of "
         "this tool in the record passes one. It is written into the model either way.",
+    )
+    ap.add_argument(
+        "--split-method",
+        choices=("hash", "permutation"),
+        default="hash",
+        help="hash: each game id is held out on its own, so appending games to a pool moves "
+        "no earlier game; permutation: the split of earlier models (a model whose record "
+        "has no split_method used it)",
     )
     ap.add_argument("--min-turn-rows", type=int, default=200)
     ap.add_argument(
@@ -662,11 +670,11 @@ def main() -> None:
         net = build(encoder, config).to(device)
     parameters = sum(p.numel() for p in net.parameters())
 
-    train_idx, val_idx = split_for(dataset, args.holdout, config)
+    train_idx, val_idx = split_for(dataset, args.holdout, config, method=args.split_method)
     print(
         f"{len(dataset):,} decisions from {len(np.unique(dataset.game)):,} games "
         f"-> {len(train_idx):,} train / {len(val_idx):,} validation, split by game "
-        f"at split-seed {args.split_seed} (fit seed {args.seed})"
+        f"({args.split_method}) at split-seed {args.split_seed} (fit seed {args.seed})"
     )
     dropped_moves = [m for m in args.drop_train_moves.split(",") if m]
     if dropped_moves:
@@ -792,9 +800,13 @@ def main() -> None:
         log=log,
         target=target,
         **extra,
-        # Only when moves were dropped: otherwise `train` resolves the same split itself,
-        # as every run before IKA-318 did.
-        **({"train_index": train_idx, "val_index": val_idx} if dropped_moves else {}),
+        # Only when moves were dropped or the split is not `train`'s own default: otherwise
+        # `train` resolves the same split itself, as every run before IKA-318 did.
+        **(
+            {"train_index": train_idx, "val_index": val_idx}
+            if dropped_moves or args.split_method != "hash"
+            else {}
+        ),
         **({"swap_slots": swap} if swap is not None else {}),
         cuda_graph=not args.no_cuda_graph,
     )
@@ -901,6 +913,7 @@ def main() -> None:
                 # gives one number for both cannot say whether a rival's better AUC came
                 # from a better fit or from easier games.
                 "split_seed": args.split_seed,
+                "split_method": args.split_method,
                 "swap_slots": bool(args.swap_slots),
                 "holdout": args.holdout,
                 "encoding_revision": ENCODING_REVISION,

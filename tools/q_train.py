@@ -114,12 +114,13 @@ class Views:
     def __len__(self) -> int:
         return len(self.cells)
 
-    def split(self, holdout: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
-        games = np.unique(self.meta["game"])
-        rng = np.random.default_rng(seed)
-        held = set(rng.choice(games, size=max(1, int(len(games) * holdout)), replace=False).tolist())
-        is_held = np.array([g in held for g in self.meta["game"]])
-        return np.flatnonzero(~is_held), np.flatnonzero(is_held)
+    def split(
+        self, holdout: float, seed: int, *, method: str = "hash"
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Whole games held out, by the shards' ``game`` (`value.split_views_by_game`)."""
+        from pokeuraou.value import split_views_by_game
+
+        return split_views_by_game(self.meta["game"], holdout, seed, method=method)
 
 
 def collate(
@@ -275,6 +276,11 @@ def equilibrium_report(views: Views, index: np.ndarray, predicted: list[np.ndarr
 #: in them: where things are written, how long this call may run, and the report's size.
 NOT_THE_RUN = ("out", "checkpoint", "stop_after", "max_hours", "eval_limit")
 
+#: What a checkpoint written without the split flags amounts to, in `run_fingerprint`'s terms.
+BEFORE_SPLIT_FLAGS = {
+    "split_method": "permutation", "holdout_pool": "None", "holdout_pool_mode": "any",
+}
+
 
 def run_fingerprint(args: argparse.Namespace) -> dict[str, str]:
     """What a checkpoint must agree on with the call that resumes it."""
@@ -295,11 +301,13 @@ def load_checkpoint(path: Path, args: argparse.Namespace) -> dict[str, Any]:
 
     state = torch.load(path, map_location="cpu", weights_only=False)
     mine = run_fingerprint(args)
-    if state["run"] != mine:
-        differ = sorted(k for k in set(mine) | set(state["run"]) if mine.get(k) != state["run"].get(k))
+    # A checkpoint from before these flags held out by the permutation rule.
+    theirs = {**BEFORE_SPLIT_FLAGS, **state["run"]}
+    if theirs != mine:
+        differ = sorted(k for k in set(mine) | set(theirs) if mine.get(k) != theirs.get(k))
         raise SystemExit(
             f"{path} is another run's checkpoint: {', '.join(differ)} differ "
-            f"({ {k: state['run'].get(k) for k in differ} } there, { {k: mine.get(k) for k in differ} } here)"
+            f"({ {k: theirs.get(k) for k in differ} } there, { {k: mine.get(k) for k in differ} } here)"
         )
     return state
 
@@ -320,6 +328,27 @@ def main(argv: list[str] | None = None) -> None:  # noqa: PLR0915, C901
         default=None,
         help="the seed of the held-out split (default: --seed). Two seeds of one model "
         "compare on one held-out set only when this is the same",
+    )
+    ap.add_argument(
+        "--split-method",
+        choices=("hash", "permutation"),
+        default="hash",
+        help="hash: each game id is held out on its own, so appended games move none; "
+        "permutation: the split of earlier runs",
+    )
+    ap.add_argument(
+        "--holdout-pool",
+        type=Path,
+        default=None,
+        help="a pool file (or its name under data/pool/): hold out the games its teams "
+        "played and train on none of them, in place of --holdout / --split-seed",
+    )
+    ap.add_argument(
+        "--holdout-pool-mode",
+        choices=("any", "both"),
+        default="any",
+        help="hold out games where either side, or both sides, is a pool team; training "
+        "excludes every game with either",
     )
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--limit", type=int, default=None, help="views to load at most")
@@ -378,17 +407,36 @@ def main(argv: list[str] | None = None) -> None:  # noqa: PLR0915, C901
     torch.manual_seed(args.seed)
     started = time.perf_counter()
     views = Views(args.shards, args.limit, features=args.properties, dedupe=not args.keep_duplicates)
-    train_ix, held_ix = views.split(
-        args.holdout, args.seed if args.split_seed is None else args.split_seed
-    )
+    reg = load_regulation(args.regulation)
+    encoder = Encoder(reg)
+    held_report = None
+    if args.holdout_pool is None:
+        train_ix, held_ix = views.split(
+            args.holdout,
+            args.seed if args.split_seed is None else args.split_seed,
+            method=args.split_method,
+        )
+    else:
+        from pokeuraou.value import load_holdout_pool, team_pool_split
+
+        teams, info = load_holdout_pool(args.holdout_pool)
+        split = team_pool_split(
+            views.meta["game"], views.encoded["species"], teams, encoder,
+            mode=args.holdout_pool_mode,
+        )
+        print(f"holdout pool {info['id']}: {info['teams']} teams; {split.describe('views')}", flush=True)
+        if not len(split.train) or not len(split.val):
+            raise SystemExit(
+                f"--holdout-pool leaves {len(split.train)} training and {len(split.val)} held-out views"
+            )
+        train_ix, held_ix = split.train, split.val
+        held_report = {"pool": info, "views": split.counts()}
     print(
         f"{len(views)} views ({len(train_ix)} train, {len(held_ix)} held out, "
         f"{views.duplicates} duplicates dropped, {2 * len(train_ix)} with mirrors), "
         f"loaded in {time.perf_counter() - started:.1f}s",
         flush=True,
     )
-    reg = load_regulation(args.regulation)
-    encoder = Encoder(reg)
     if args.bind_inputs and not args.state_inputs:
         raise SystemExit("--bind-inputs needs --state-inputs: the bind columns follow the state ones")
     config = QConfig(
@@ -518,6 +566,8 @@ def main(argv: list[str] | None = None) -> None:  # noqa: PLR0915, C901
         "calls": calls,
         "manifest": q_manifest(net, encoder, config, args.regulation),
     }
+    if held_report is not None:
+        blob["holdout"] = held_report
     torch.save(blob, args.out)
     print(f"saved {args.out} after {time.perf_counter() - started:.1f}s")
 

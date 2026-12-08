@@ -27,6 +27,7 @@ job is the early game, and a single average hides whether it was done.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from collections.abc import Sequence
@@ -47,6 +48,8 @@ from .encode import (
     Vocabulary,
     settle,
 )
+from .pool import find_pool
+from .regulation import to_id
 from .slotswap import SwapSlots, swap_batch
 
 
@@ -948,6 +951,312 @@ def _grown_inputs(net: ValueNet, encoder: Encoder, config: ValueConfig) -> Value
 
 
 # ---------------------------------------------------------------------------
+# Held-out games
+# ---------------------------------------------------------------------------
+
+#: ``"hash"``: each game id is assigned on its own (`stable_hash_holdout`), so games added
+#: later never move an earlier one. ``"permutation"``: the rules in use before it, kept to
+#: reproduce an older run's split (they depend on every game id present).
+SPLIT_METHODS = ("hash", "permutation")
+#: `team_pool_split`: hold a game out when either side matches the pool, or only when both do.
+TEAM_MODES = ("any", "both")
+
+
+def _check_method(method: str) -> None:
+    if method not in SPLIT_METHODS:
+        raise ValueError(f"split method {method!r}; expected one of {SPLIT_METHODS}")
+
+
+def _splitmix64(x: np.ndarray) -> np.ndarray:
+    """SplitMix64's step on a uint64 array (the arithmetic wraps)."""
+    x = x + np.uint64(0x9E3779B97F4A7C15)
+    x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return x ^ (x >> np.uint64(31))
+
+
+def stable_hash_holdout(unique_games: np.ndarray, holdout: float, seed: int) -> np.ndarray:
+    """Which of the distinct `unique_games` are held out: a bool per id, True = validation.
+
+    Each id's number ``u`` in [0, 1) is a SplitMix64 hash of ``(seed, id)`` and the game is
+    held out when ``u < holdout``, so a game's side of the split does not depend on which
+    other games there are: a pool grown by new ids keeps every old game where it was. The
+    held-out share is `holdout` on average, not exactly.
+
+    The one exception is a pool too small for the hash to fill both sides (two games or
+    more and ``0 < holdout < 1``): with nothing held out the lowest-hash game is, with
+    everything held out the highest-hash game trains.
+    """
+    if not 0.0 <= holdout <= 1.0:
+        raise ValueError(f"holdout {holdout} outside [0, 1]")
+    games = np.asarray(unique_games).astype(np.int64).astype(np.uint64).reshape(-1)
+    key = _splitmix64(np.array([int(seed) % 2**64], dtype=np.uint64))
+    hashed = _splitmix64(games ^ key)
+    held = (hashed >> np.uint64(11)).astype(np.float64) * 2.0**-53 < holdout
+    if len(games) >= 2 and 0.0 < holdout < 1.0:
+        if not held.any():
+            held[np.argmin(hashed)] = True
+        elif held.all():
+            held[np.argmax(hashed)] = False
+    return held
+
+
+def holdout_game_mask(game_ids: np.ndarray, holdout: float, seed: int) -> np.ndarray:
+    """`stable_hash_holdout` per row: True where the row's game is held out."""
+    games, inverse = np.unique(np.asarray(game_ids), return_inverse=True)
+    return stable_hash_holdout(games, holdout, seed)[inverse.reshape(-1)]
+
+
+def split_views_by_game(
+    game_ids: np.ndarray, holdout: float, seed: int, *, method: str = "hash"
+) -> tuple[np.ndarray, np.ndarray]:
+    """(train, held) indices of the policy's or Q's views, whole games held out.
+
+    ``"hash"`` holds out the ids `Dataset.split_by_game` does for the same `holdout` and
+    `seed`. ``"permutation"`` is the views' old rule (``rng.choice`` of the ids), which
+    never matched the value rows' old rule.
+    """
+    _check_method(method)
+    game_ids = np.asarray(game_ids)
+    if method == "hash":
+        held = holdout_game_mask(game_ids, holdout, seed)
+    else:
+        games = np.unique(game_ids)
+        rng = np.random.default_rng(seed)
+        chosen = rng.choice(games, size=max(1, int(len(games) * holdout)), replace=False)
+        held = np.isin(game_ids, chosen)
+    return np.flatnonzero(~held), np.flatnonzero(held)
+
+
+# -- team-disjoint holdout --------------------------------------------------
+#
+# An encoded row holds the Pokemon brought into the game (`picked_team_size` of each side,
+# 4 of 6), not the six of the team sheet. So a side is matched to a held-out six by
+# "everything it brought is among those six". That catches every game the held-out team
+# played; it also holds out a game of another team that brought only species the two share.
+
+_SPECIES_BITS = 12
+
+
+def load_holdout_pool(name: str | Path) -> tuple[list[list[dict[str, Any]]], dict[str, Any]]:
+    """The teams of a pool file (a path, or a name under ``data/pool/``) and what it was.
+
+    Only the members' species (and the ability and moves, for Transform) are read, so a
+    pool of a regulation this one extends works as it is.
+    """
+    path = find_pool(name)
+    raw = path.read_bytes()
+    data = json.loads(raw.decode("utf-8"))
+    teams = [list(entry["team"]) for entry in data["teams"]]
+    if not teams:
+        raise ValueError(f"{path} holds no teams")
+    info = {
+        "id": str(data.get("id", path.stem)),
+        "path": str(path),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "teams": len(teams),
+    }
+    return teams, info
+
+
+def sheet_species_table(encoder: Encoder) -> np.ndarray:
+    """Species index -> the index of the species on the team sheet.
+
+    A mega or another forme that only exists in battle (not `team_legal`) reads as what it
+    changed from; formes a team can register (Rotom's, regional ones) stay themselves.
+    """
+    vocab = encoder.vocab.species
+    table = np.arange(encoder.vocab.sizes["species"], dtype=np.int64)
+    for species_id, index in vocab.items():
+        entry = encoder.reg.species.get(species_id)
+        if entry is not None and not entry.team_legal and entry.changes_from:
+            table[index] = vocab.get(to_id(entry.changes_from), index)
+    return table
+
+
+def _pool_cores(
+    pool_teams: Sequence[Sequence[Any]], encoder: Encoder
+) -> list[tuple[np.ndarray, int]]:
+    """Each distinct team as (bool per species index, how many of it can Transform)."""
+    table = sheet_species_table(encoder)
+    cores: dict[tuple[tuple[int, ...], int], None] = {}
+    unknown: set[str] = set()
+    for team in pool_teams:
+        indices: set[int] = set()
+        transformers = 0
+        for member in team:
+            if isinstance(member, str):
+                member = {"species": member}
+            species_id = to_id(str(member["species"]))
+            index = encoder.vocab.species.get(species_id)
+            if index is None:
+                unknown.add(species_id)
+                continue
+            indices.add(int(table[index]))
+            moves = [to_id(str(m)) for m in member.get("moves") or ()]
+            if to_id(str(member.get("ability") or "")) == "imposter" or "transform" in moves:
+                transformers += 1
+        cores[(tuple(sorted(indices)), transformers)] = None
+    if unknown:
+        raise ValueError(
+            f"the holdout pool names species {encoder.vocab.format_id} does not have: "
+            f"{sorted(unknown)}"
+        )
+    out = []
+    for indices, transformers in cores:
+        allowed = np.zeros(len(table), dtype=bool)
+        allowed[list(indices)] = True
+        allowed[0] = True  # an empty slot
+        out.append((allowed, transformers))
+    return out
+
+
+def team_pool_hits(
+    species: np.ndarray, pool_teams: Sequence[Sequence[Any]], encoder: Encoder
+) -> np.ndarray:
+    """(rows, 2) bool: is that side of that row a team of `pool_teams`.
+
+    `species` is an encoded ``species`` array, (rows, 2, brought). A side matches a team
+    when every species it brought is one of the team's. A team that can Transform
+    (Imposter) also matches with that many species outside it, each one the opposing side
+    brought: a transformed Pokemon is encoded as its target.
+    """
+    cores = _pool_cores(pool_teams, encoder)
+    table = sheet_species_table(encoder)
+    rows, _sides, brought = species.shape
+    if brought * _SPECIES_BITS > 63 or len(table) > 1 << _SPECIES_BITS:
+        raise ValueError(f"{brought} species of {len(table)} do not pack into one key")
+    shifts = np.arange(brought, dtype=np.int64) * _SPECIES_BITS
+    keys = np.empty((rows, 2), dtype=np.int64)
+    for start in range(0, rows, 1_000_000):
+        part = np.sort(table[np.asarray(species[start : start + 1_000_000])], axis=-1)
+        keys[start : start + len(part)] = (part << shifts).sum(axis=-1)
+    # A few thousand distinct teams-as-brought stand for millions of rows.
+    unique, inverse = np.unique(keys.reshape(-1), return_inverse=True)
+    inverse = inverse.reshape(rows, 2)
+    brought_sets = (unique[:, None] >> shifts) & ((1 << _SPECIES_BITS) - 1)
+    present = (brought_sets != 0).any(axis=1)
+
+    plain = np.zeros(len(unique), dtype=bool)
+    for allowed, transformers in cores:
+        if not transformers:
+            plain |= allowed[brought_sets].all(axis=1)
+    hits = (plain & present)[inverse]
+
+    if any(transformers for _allowed, transformers in cores):
+        pairs = inverse * len(unique) + inverse[:, ::-1]  # (own, opposing), per side
+        codes, where = np.unique(pairs.reshape(-1), return_inverse=True)
+        own = brought_sets[codes // len(unique)]
+        foe = brought_sets[codes % len(unique)]
+        from_foe = (own[:, :, None] == foe[:, None, :]).any(axis=2)
+        found = np.zeros(len(codes), dtype=bool)
+        for allowed, transformers in cores:
+            if not transformers:
+                continue
+            outside = ~allowed[own]
+            found |= (outside.sum(axis=1) <= transformers) & ~(outside & ~from_foe).any(axis=1)
+        found &= present[codes // len(unique)]
+        hits |= found[where.reshape(rows, 2)]
+    return hits
+
+
+@dataclass(frozen=True)
+class TeamSplit:
+    """A team-disjoint split: row indices, and how many games went where."""
+
+    train: np.ndarray
+    val: np.ndarray
+    mode: str
+    games: int
+    train_games: int
+    val_games: int
+    rows: int
+
+    @property
+    def dropped_games(self) -> int:
+        """Under ``both``: games with one side in the pool, on neither side of the split."""
+        return self.games - self.train_games - self.val_games
+
+    @property
+    def dropped_rows(self) -> int:
+        return self.rows - len(self.train) - len(self.val)
+
+    def counts(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "games": self.games,
+            "rows": self.rows,
+            "heldGames": self.val_games,
+            "heldRows": len(self.val),
+            "trainGames": self.train_games,
+            "trainRows": len(self.train),
+            "droppedGames": self.dropped_games,
+            "droppedRows": self.dropped_rows,
+        }
+
+    def describe(self, unit: str = "rows") -> str:
+        return (
+            f"team-disjoint ({self.mode}): held out {self.val_games} of {self.games} games, "
+            f"{len(self.val)} of {self.rows} {unit}; train {self.train_games} games, "
+            f"{len(self.train)} {unit}; dropped {self.dropped_games} games, "
+            f"{self.dropped_rows} {unit}"
+        )
+
+
+def team_pool_split(
+    game_ids: np.ndarray,
+    species: np.ndarray,
+    pool_teams: Sequence[Sequence[Any]],
+    encoder: Encoder,
+    *,
+    mode: str = "any",
+) -> TeamSplit:
+    """Holds out the games the teams of `pool_teams` played (`team_pool_hits`).
+
+    A side of a game matches when any of its rows does. ``mode="any"`` validates on the
+    games where either side matches, ``"both"`` where both do. In both modes training gets
+    only the games where neither side matches, so no held-out team is trained on; under
+    ``"both"`` the one-sided games are left out of both sides.
+    """
+    if mode not in TEAM_MODES:
+        raise ValueError(f"team holdout mode {mode!r}; expected one of {TEAM_MODES}")
+    game_ids = np.asarray(game_ids)
+    if len(species) != len(game_ids):
+        raise ValueError(f"{len(species)} rows of species for {len(game_ids)} game ids")
+    hits = team_pool_hits(species, pool_teams, encoder)
+    games, inverse = np.unique(game_ids, return_inverse=True)
+    inverse = inverse.reshape(-1)
+    side_hit = np.zeros((len(games), 2), dtype=bool)
+    for side in (0, 1):
+        side_hit[inverse[hits[:, side]], side] = True
+    touched = side_hit.any(axis=1)
+    held = touched if mode == "any" else side_hit.all(axis=1)
+    return TeamSplit(
+        train=np.flatnonzero(~touched[inverse]),
+        val=np.flatnonzero(held[inverse]),
+        mode=mode,
+        games=len(games),
+        train_games=int((~touched).sum()),
+        val_games=int(held.sum()),
+        rows=len(game_ids),
+    )
+
+
+def split_by_team_pool(
+    dataset: Dataset,
+    pool_teams: Sequence[Sequence[Any]],
+    encoder: Encoder,
+    *,
+    mode: str = "any",
+) -> tuple[np.ndarray, np.ndarray]:
+    """`team_pool_split` of a dataset: (train, validation) row indices."""
+    split = team_pool_split(
+        dataset.game, dataset.encoded.species, pool_teams, encoder, mode=mode
+    )
+    return split.train, split.val
+
+
+# ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
 
@@ -999,13 +1308,23 @@ class Dataset:
     def __len__(self) -> int:
         return int(self.outcome.shape[0])
 
-    def split_by_game(self, holdout: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    def split_by_game(
+        self, holdout: float, seed: int, *, method: str = "hash"
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Indices for train and validation, disjoint at the level of whole games.
 
         Decisions from one game all carry that game's single outcome, so a split over
         decisions would put 13 copies of the same label on both sides and the validation
         number would measure memorisation instead of generalisation.
+
+        ``method="hash"`` (`stable_hash_holdout`) keeps each game's side of the split when
+        later games are appended, so two pools are compared on the same old held-out games.
+        ``"permutation"`` is the split of every run before it.
         """
+        _check_method(method)
+        if method == "hash":
+            held = holdout_game_mask(self.game, holdout, seed)
+            return np.flatnonzero(~held), np.flatnonzero(held)
         games = np.unique(self.game)
         rng = np.random.default_rng(seed)
         rng.shuffle(games)
@@ -1044,7 +1363,7 @@ class Dataset:
 
 
 def split_for(
-    dataset: Dataset, holdout: float, config: ValueConfig
+    dataset: Dataset, holdout: float, config: ValueConfig, *, method: str = "hash"
 ) -> tuple[np.ndarray, np.ndarray]:
     """The held-out games a configuration asks for, resolved in exactly one place.
 
@@ -1059,7 +1378,7 @@ def split_for(
     default still describes its own run.
     """
     seed = config.seed if config.split_seed is None else config.split_seed
-    return dataset.split_by_game(holdout, seed)
+    return dataset.split_by_game(holdout, seed, method=method)
 
 
 def concat_datasets(parts: Sequence[Dataset]) -> Dataset:
@@ -2305,6 +2624,17 @@ __all__ = [
     "train",
     "widen_mon_state",
     "widen_net",
+    "SPLIT_METHODS",
+    "TEAM_MODES",
+    "TeamSplit",
+    "holdout_game_mask",
+    "load_holdout_pool",
+    "sheet_species_table",
+    "split_by_team_pool",
+    "split_views_by_game",
+    "stable_hash_holdout",
+    "team_pool_hits",
+    "team_pool_split",
 ]
 
 

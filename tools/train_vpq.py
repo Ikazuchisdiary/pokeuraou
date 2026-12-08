@@ -24,9 +24,13 @@ side 0's units), on the rows of full searches only (`--search-value-full-only`, 
 the dataset records M-SM's ``fullSearch``): KataGo's playout cap, where a fast search's value is
 too shallow to teach and its row keeps the outcome alone. Not with `--target-file`.
 
-Both are split by game, with the same `--holdout` and `--split-seed` (0.15 and 0 by default,
-Milestone 0's split of the shards), each in its own games: no game gives rows to both sides of a
-split. A step takes one value batch and, every `--policy-every` steps, one policy batch weighted
+Both are split by game, with the same `--holdout` and `--split-seed` (0.15 and 0 by default):
+no game gives rows to both sides of a split. `--split-method hash` (the default,
+`value.stable_hash_holdout`) holds out the same game ids in both and keeps them as games are
+appended; `permutation` is the older split. `--holdout-pool` replaces the game split with a
+team-disjoint one (`value.team_pool_split`): validation is the games the pool's teams played,
+training the games they did not. A step takes one value batch and, every `--policy-every` steps,
+one policy batch weighted
 `--policy-weight`; without `--data` an epoch is a pass over the policy batches. `--freeze-trunk`
 trains the policy branch alone (the trunk and its value head as they came: a quick probe).
 
@@ -236,13 +240,14 @@ class PolicyData:
     def __len__(self) -> int:
         return len(self.acts0)
 
-    def split(self, holdout: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
-        """`q_train.Views.split`'s rule on ``game_id``: whole games held out."""
-        games = np.unique(self.meta["game"])
-        rng = np.random.default_rng(seed)
-        held = rng.choice(games, size=max(1, int(len(games) * holdout)), replace=False)
-        is_held = np.isin(self.meta["game"], held)
-        return np.flatnonzero(~is_held), np.flatnonzero(is_held)
+    def split(
+        self, holdout: float, seed: int, *, method: str = "hash"
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """`q_train.Views.split`'s rule on ``game_id``: whole games held out
+        (`value.split_views_by_game`)."""
+        from pokeuraou.value import split_views_by_game
+
+        return split_views_by_game(self.meta["game"], holdout, seed, method=method)
 
 
 def search_value_target(dataset: Any, weight: float, full_only: bool) -> tuple[np.ndarray, int, str]:  # noqa: ANN401
@@ -576,6 +581,27 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     )
     ap.add_argument("--holdout", type=float, default=0.15)
     ap.add_argument("--split-seed", type=int, default=0)
+    ap.add_argument(
+        "--split-method",
+        choices=("hash", "permutation"),
+        default="hash",
+        help="hash: each game id is held out on its own, so appended games move none; "
+        "permutation: the split of earlier runs",
+    )
+    ap.add_argument(
+        "--holdout-pool",
+        type=Path,
+        default=None,
+        help="a pool file (or its name under data/pool/): validate on the games its teams "
+        "played and train on none of them, in place of --holdout / --split-seed",
+    )
+    ap.add_argument(
+        "--holdout-pool-mode",
+        choices=("any", "both"),
+        default="any",
+        help="validate on games where either side, or both sides, is a pool team; training "
+        "excludes every game with either",
+    )
     ap.add_argument("--limit", type=int, default=None, help="views read from the shards at most")
     ap.add_argument("--targets-cache", type=Path, default=None, help="the LP targets, kept between runs")
     ap.add_argument("--device", default="cuda")
@@ -671,8 +697,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         aux_target_arrays,
         final_material_targets,
         load_dataset,
+        load_holdout_pool,
         parse_aux_targets,
         parse_mon_at,
+        team_pool_split,
     )
 
     torch.manual_seed(args.seed)
@@ -766,10 +794,32 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     else:
         views = Views(args.shards, args.limit, features=args.properties)
         targets = solve_targets(views, reg, args.targets_cache)
-    p_train, p_val = views.split(args.holdout, args.split_seed)
+    pool_teams, held_report = None, None
+    if args.holdout_pool is not None:
+        pool_teams, info = load_holdout_pool(args.holdout_pool)
+        held_report = {"pool": info}
+        log(f"holdout pool {info['id']}: {info['teams']} teams, sha256 {info['sha256'][:12]}")
+
+    def team_split(game: np.ndarray, species: np.ndarray, name: str, unit: str) -> tuple:
+        split = team_pool_split(game, species, pool_teams, encoder, mode=args.holdout_pool_mode)
+        log(f"{name}: {split.describe(unit)}")
+        if not len(split.train) or not len(split.val):
+            raise SystemExit(
+                f"--holdout-pool leaves the {name} with {len(split.train)} training and "
+                f"{len(split.val)} held-out {unit}"
+            )
+        held_report[name] = split.counts()
+        return split.train, split.val
+
+    if pool_teams is None:
+        p_train, p_val = views.split(args.holdout, args.split_seed, method=args.split_method)
+        how = f"split by game, {args.split_method}, holdout {args.holdout}, seed {args.split_seed}"
+    else:
+        p_train, p_val = team_split(views.meta["game"], views.encoded["species"], "policy", "views")
+        how = "split by team"
     log(
-        f"policy: {len(views)} views, train {len(p_train)} held {len(p_val)} (split by game, "
-        f"holdout {args.holdout}, seed {args.split_seed}); duplicates dropped {views.duplicates}"
+        f"policy: {len(views)} views, train {len(p_train)} held {len(p_val)} ({how}); "
+        f"duplicates dropped {views.duplicates}"
     )
 
     # ---- the value's rows, split by game
@@ -780,7 +830,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     head_weights = dict(parse_aux_targets(args.aux_targets)) if args.aux_targets else {}
     if args.data is not None and not args.freeze_trunk:
         dataset = load_dataset(args.data)
-        v_train, v_val = dataset.split_by_game(args.holdout, args.split_seed)
+        if pool_teams is None:
+            v_train, v_val = dataset.split_by_game(
+                args.holdout, args.split_seed, method=args.split_method
+            )
+        else:
+            v_train, v_val = team_split(dataset.game, dataset.encoded.species, "value", "rows")
         fitted = (np.load(args.target_file) if args.target_file else dataset.outcome).astype(np.float32)
         if len(fitted) != len(dataset):
             raise SystemExit(f"--target-file has {len(fitted)} rows, the dataset {len(dataset)}")
@@ -970,6 +1025,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     }
     if averaged is not None:
         meta["averaged"] = averaged
+    if held_report is not None:
+        meta["holdout"] = held_report
     vpq.save_vpq(args.out, net, encoder, meta=meta)
     log(f"wrote {args.out}")
     return {"history": history, "averaged": averaged, "out": str(args.out)}

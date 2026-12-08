@@ -44,7 +44,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from pokeuraou.atomicfile import replace_atomic  # noqa: E402
 from pokeuraou.encode import ENCODING_REVISION, Encoder  # noqa: E402
 from pokeuraou.regulation import load_regulation  # noqa: E402
-from pokeuraou.value import load_dataset, load_model, predict  # noqa: E402
+from pokeuraou.value import (  # noqa: E402
+    load_dataset,
+    load_holdout_pool,
+    load_model,
+    predict,
+    team_pool_split,
+)
 
 
 def sha256(path: Path) -> str:
@@ -107,6 +113,19 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--split-seed", type=int, default=0, help="held-out games for the report")
     ap.add_argument("--holdout", type=float, default=0.15)
+    ap.add_argument(
+        "--split-method", choices=("hash", "permutation"), default="hash",
+        help="as tools/train_value.py --split-method",
+    )
+    ap.add_argument(
+        "--holdout-pool", type=Path, default=None,
+        help="report on the games this pool's teams played (a pool file or its name under "
+        "data/pool/), in place of --holdout / --split-seed",
+    )
+    ap.add_argument(
+        "--holdout-pool-mode", choices=("any", "both"), default="any",
+        help="games where either side, or both sides, is a pool team",
+    )
     ap.add_argument("--no-cache", action="store_true", help="as tools/train_value.py --no-cache")
     args = ap.parse_args(argv)
     if any(not 0.0 <= a <= 1.0 for a in args.blend):
@@ -161,12 +180,28 @@ def main(argv: list[str] | None = None) -> None:
             (alpha * pure.astype(np.float64) + (1 - alpha) * outcome).astype(np.float32), 0.0, 1.0
         )
 
-    _, val_idx = dataset.split_by_game(args.holdout, args.split_seed)
+    team_report = None
+    if args.holdout_pool is None:
+        _, val_idx = dataset.split_by_game(args.holdout, args.split_seed, method=args.split_method)
+        marked = f"split-method {args.split_method}, split-seed {args.split_seed}"
+    else:
+        teams, info = load_holdout_pool(args.holdout_pool)
+        split = team_pool_split(
+            dataset.game, dataset.encoded.species, teams, encoder, mode=args.holdout_pool_mode
+        )
+        print(f"holdout pool {info['id']}: {info['teams']} teams; {split.describe()}", flush=True)
+        if not len(split.val):
+            raise SystemExit("--holdout-pool matches no game to report on")
+        val_idx = split.val
+        team_report = {"pool": info, "rows": split.counts()}
+        marked = f"holdout pool {info['id']}, {args.holdout_pool_mode}"
     y = outcome[val_idx]
     held = logits[:, val_idx]
     report = {
         "split_seed": args.split_seed,
         "holdout": args.holdout,
+        "split_method": args.split_method if team_report is None else "team-pool",
+        **({} if team_report is None else {"team_holdout": team_report}),
         "spread": spread(held),
         "model_logloss": [logloss(sigmoid(held[k]), y) for k in range(len(held))],
         # the mean of the first K models' logits, K = 1 .. N
@@ -195,7 +230,7 @@ def main(argv: list[str] | None = None) -> None:
     np.savez(tmp, **targets, mean_logit=mean_logit, meta_json=np.asarray(json.dumps(out_meta)))
     replace_atomic(tmp, args.out)
 
-    print(f"held-out games (split-seed {args.split_seed}, {len(val_idx):,} rows):")
+    print(f"held-out games ({marked}, {len(val_idx):,} rows):")
     sp = report["spread"]
     print(f"  between models: logit std {sp['logit_std_mean']:.4f}, prob std {sp['prob_std_mean']:.4f}")
     for pair in sp["pairwise"]:

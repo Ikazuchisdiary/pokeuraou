@@ -50,6 +50,7 @@ M-C 本番モデルの管理、自己対戦から学習・Q モデル更新・SP
 - **特徴量拡張ウォームスタート（`--grow-mon-inputs auto|AT|end`）:** `train_value.py` / `train_vpq.py` はマニフェストの列名差分（`diff_mon_columns`）から追加列の位置を自動判定し、`mon_mlp.0` を複数区間にわたりゼロ初期化で拡張できる（`MOVE_ID_FEATURES` 配置検証および `ValueNet.active_feature` 公開プロパティの自動補正付き）。
 - 1 世代 40 万局を一度に符号化すると密配列が 14 GB を超えるため、`--parts 16` で分割処理する。
 - 世代結合は shard からストリーミングコピーするためメモリ約 3 GB で済む（`data/selfplay-mcN-encoded.npz` → `data/selfplay-mc01234567w-encoded.npz`）。
+- **ホールドアウト分割（世代間ネスト・チーム分離、`src/pokeuraou/value.py`）:** `Dataset.split_by_game` と Policy / Q ビュー分割は既定で安定ハッシュ（`--split-method hash`、SplitMix64）を共有する。旧世代データの末尾へ新世代を追記する限り旧ゲームの学習／検証割当は変化せず、Value と Policy の検証ゲーム集合も一致する（旧実行の再現時は `--split-method permutation` を指定）。`train_vpq.py` / `q_train.py` / `make_distill_targets.py` では `--holdout-pool <pool>`（`--holdout-pool-mode any|both`）によるチーム分離ホールドアウトも使える。符号化行は選出 4 体のみ保持するため、4 体が対象 6 体の部分集合かで判定し（メガ・バトル専用フォルム・かわりものメタモンを正規化）、該当構築を含む対局を学習から除外する。
 
 ### 現行の学習レシピ（ゼロから 30 エポック × 2 シード）
 前の世代のデータに新世代を結合し、ウォームスタートなしで 2 シード（`--seed 10` / `--seed 11`）学習する（IKA-432・IKA-438・IKA-451）。

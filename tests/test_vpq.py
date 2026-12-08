@@ -275,7 +275,9 @@ def test_train_vpq_runs_end_to_end_and_its_policy_loss_falls(reg, encoder, tmp_p
             "--batch",
             "8",
             "--policy-batch",
-            "4",
+            # Every training view in the one batch an epoch takes, so that the epochs'
+            # losses are of the same views however many the split holds out.
+            "8",
             "--lr",
             "3e-3",
             "--holdout",
