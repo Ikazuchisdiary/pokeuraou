@@ -41,6 +41,9 @@ alternates by pair.
 game whose two clocks differ is rare in practice), so both seats play with it off, as
 `tools/play_human.py` does by default.
 
+**Closed team sheet** (``Match.cts``, ``time_match --cts``) is `ctsmatch`'s: the same
+game and pairs, with each seat reading the other side through its own belief.
+
 **Records.** One line per game (`game_line`): the conditions by side, the outcome, and
 per move decision the clock row `HumanGame` writes (seconds against the budget, width,
 cells of the depth-1 node, and what the deepening did: steps, depth, cells, the oracle's
@@ -455,7 +458,7 @@ class TimedGame(humanplay.HumanGame):
         vp_ctx = vpq.using(vp_model) if vp_model is not None else contextlib.nullcontext()
         try:
             with vp_ctx:
-                got = humanplay.HumanGame._agent_move(self, pos, spreads, shown)
+                got = self._seat_move(pos, spreads, shown)
         finally:
             self.agent, self.me, self.you = saved
         if self.read_notes is not None and got is not None and self.last_read is not None:
@@ -478,6 +481,11 @@ class TimedGame(humanplay.HumanGame):
             self._aivat_reads[side] = None if got is None else self._aivat_read(got)
             luck.charge(time.perf_counter() - began)
         return got
+
+    def _seat_move(self, pos: Any, spreads: Any, shown: Any) -> Any:  # noqa: ANN401
+        """The read itself, with `self.me` the seat reading: the agent's of a person's game
+        (`ctsmatch.CtsGame` reads under a closed sheet instead)."""
+        return humanplay.HumanGame._agent_move(self, pos, spreads, shown)
 
     def _aivat_read(self, got: Any) -> dict[str, Any]:  # noqa: ANN401
         """One seat's read as `luck.saw_mixtures` takes it: its menu and mixture, the move
@@ -662,6 +670,9 @@ class Match:
     aivat_name: str | None = None
     #: Each line's ``aivat`` also carries the per-decision rows (``stages``, ``actions``).
     aivat_detail: bool = False
+    #: Closed team sheet (``--cts``, `ctsmatch.CtsSettings`): each seat sees only the other's
+    #: six species and reads it through its own belief. None: the open sheet.
+    cts: Any = None  # noqa: ANN401
 
     def leaf_of(self, condition: Condition) -> tuple[Any, str]:
         """The leaf a condition reads and its name."""
@@ -740,6 +751,12 @@ def play_pair(match: Match, pair: int, teams: tuple[Any, Any],  # noqa: ANN401
         raise ValueError("a probe reads a start's first move: it needs a start")
     if match.aivat and match.aivat_evaluate is None:
         raise ValueError("AIVAT scores the chance term with a reference leaf: aivat_evaluate")
+    if match.cts is not None:
+        if start is not None or probe:
+            raise ValueError("a closed-sheet game begins at team preview: no start or probe")
+        from . import ctsmatch
+
+        return ctsmatch.play_pair(match, pair, teams, games)
     reg = match.reg
     started = time.perf_counter()
     # The selection of each condition (IKA-392): one solve per reading, however many sides

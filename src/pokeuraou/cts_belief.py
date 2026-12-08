@@ -1076,6 +1076,61 @@ class CtsWorld:
     foe_roster: Roster
 
 
+def _branch_dims(
+    active: Sequence[str],
+    beliefs: dict[str, SpeciesCtsBelief],
+    max_worlds: int,
+    certainty_threshold: float,
+    min_candidate_prob: float,
+) -> list[tuple[str, list[CtsCandidateSet]]]:
+    """The uncertain active species a world choice branches over, each with its live sets."""
+    out: list[tuple[str, list[CtsCandidateSet]]] = []
+    for sid in active:
+        b = beliefs.get(sid)
+        if b is None or b.override_active or len(b.candidates) < 2:
+            continue
+        if b.candidates[0].prob < certainty_threshold:
+            live = [
+                c for i, c in enumerate(b.candidates[: max(2, max_worlds)])
+                if i < 2 or c.prob >= min_candidate_prob
+            ]
+            out.append((sid, live))
+    return out
+
+
+def _joint_combos(
+    branch_dims: Sequence[tuple[str, list[CtsCandidateSet]]], max_worlds: int
+) -> list[tuple[float, dict[str, CtsCandidateSet]]]:
+    """The heaviest ``max_worlds`` joint choices over ``branch_dims``, weights summing to 1."""
+    combos: list[tuple[float, dict[str, CtsCandidateSet]]] = []
+    for prod in itertools.product(*(cands for _, cands in branch_dims)):
+        w = 1.0
+        mapping: dict[str, CtsCandidateSet] = {}
+        for (sid, _), cand in zip(branch_dims, prod, strict=True):
+            w *= cand.prob
+            mapping[sid] = cand
+        combos.append((w, mapping))
+    combos.sort(key=lambda x: -x[0])
+    combos = combos[:max_worlds]
+    w_sum = sum(w for w, _ in combos) or 1.0
+    return [(w / w_sum, mapping) for w, mapping in combos]
+
+
+def set_combos(
+    active: Sequence[str],
+    beliefs: dict[str, SpeciesCtsBelief],
+    *,
+    max_worlds: int = 4,
+    certainty_threshold: float = 0.85,
+    min_candidate_prob: float = 0.05,
+) -> list[tuple[float, dict[str, CtsCandidateSet]]]:
+    """`build_cts_worlds`'s choice of worlds without a position: up to ``max_worlds`` (weight,
+    species -> set) over the uncertain ``active`` species, heaviest first; the species not
+    named take their likeliest set. Nothing uncertain is one empty choice of weight 1."""
+    dims = _branch_dims(active, beliefs, max_worlds, certainty_threshold, min_candidate_prob)
+    return _joint_combos(dims, max_worlds) if dims else [(1.0, {})]
+
+
 def build_cts_worlds(
     reg: Regulation,
     pos: Position,
@@ -1105,18 +1160,9 @@ def build_cts_worlds(
         if mon is not None and not mon.fainted
     ]
 
-    # Pick branching dimensions (uncertain active opponent Pokemon)
-    branch_dims: list[tuple[str, list[CtsCandidateSet]]] = []
-    for sid in active_foe_species:
-        b = beliefs.get(sid)
-        if b is None or b.override_active or len(b.candidates) < 2:
-            continue
-        if b.candidates[0].prob < certainty_threshold:
-            live = [
-                c for i, c in enumerate(b.candidates[: max(2, max_worlds)])
-                if i < 2 or c.prob >= min_candidate_prob
-            ]
-            branch_dims.append((sid, live))
+    branch_dims = _branch_dims(
+        active_foe_species, beliefs, max_worlds, certainty_threshold, min_candidate_prob
+    )
 
     if not branch_dims:
         # Single best posterior world (still incorporates narrowed tournament beliefs & overrides!)
@@ -1140,18 +1186,7 @@ def build_cts_worlds(
             )
         ]
 
-    # Cartesian product over uncertain active species, keep top `max_worlds` by joint weight
-    combos: list[tuple[float, dict[str, CtsCandidateSet]]] = []
-    for prod in itertools.product(*(cands for _, cands in branch_dims)):
-        w = 1.0
-        mapping: dict[str, CtsCandidateSet] = {}
-        for (sid, _), cand in zip(branch_dims, prod, strict=True):
-            w *= cand.prob
-            mapping[sid] = cand
-        combos.append((w, mapping))
-    combos.sort(key=lambda x: -x[0])
-    combos = combos[:max_worlds]
-    w_sum = sum(w for w, _ in combos) or 1.0
+    combos = _joint_combos(branch_dims, max_worlds)
 
     # Identify differentiating features (item / distinguishing moves) to make world labels super readable!
     worlds: list[CtsWorld] = []
@@ -1197,7 +1232,7 @@ def build_cts_worlds(
         worlds.append(
             CtsWorld(
                 label=" / ".join(tags),
-                weight=raw_w / w_sum,
+                weight=raw_w,
                 diff_tags=tags,
                 position=w_pos,
                 foe_roster=_world_roster(base_foe_roster, new_sets),
@@ -1805,5 +1840,6 @@ __all__ = [
     "extract_turn_observations",
     "get_field_prior",
     "load_field_prior",
+    "set_combos",
     "solve_world_game",
 ]

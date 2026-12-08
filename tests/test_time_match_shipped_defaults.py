@@ -56,7 +56,9 @@ def _args(tm, root: Path, format_id: str, *arms: str, extra: tuple[str, ...] = (
 
 def test_an_md_pool_reads_md_models_not_mc(tm, root: Path) -> None:  # noqa: ANN001
     values, q_path = tm.files(_args(tm, root, MD))
-    assert [v.name for v in values] == ["value-md2.pt", "value-md2-s1.pt"]
+    expected = [Path(p).name for p in shipped.for_regulation(MD)["value"]]
+    assert [v.name for v in values] == expected
+    assert [v.name for v in values] != [Path(p).name for p in shipped.for_regulation(MC)["value"]]
     assert q_path == root / shipped.for_regulation(MD)["q"]
 
 
@@ -85,7 +87,8 @@ def test_an_unlisted_regulation_stops_rather_than_taking_mc(tm, root: Path) -> N
 def test_a_vp_reading_condition_defaults_to_the_regulations_vpq(tm, root: Path) -> None:  # noqa: ANN001
     args = _args(tm, root, MD, f"cand:{VP_ARM}", "base:seconds=4,clock=wall")
     tm.default_vpq(args)
-    assert [Path(p).name for p in args.vpq_model] == ["vpq-md2.pt", "vpq-md2-s1.pt"]
+    expected_vpq = [Path(p).name for p in shipped.for_regulation(MD)["vpq"]]
+    assert [Path(p).name for p in args.vpq_model] == expected_vpq
     # A run with no condition reading a VPQ gets none (its served arms stay as they were).
     plain = _args(tm, root, MD)
     tm.default_vpq(plain)

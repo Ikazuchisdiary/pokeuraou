@@ -54,6 +54,7 @@
 - **CTS 信念推定と単一 Bayesian M-SM ルート（`cts_belief.py`, `cts_likelihood.py`, `rust/src/ctslike.rs`）:**
   - `FieldPrior`（平滑化＋大会データ由来）と決定的ルール、さらに Rust エンジン単一基準の素早さ順・ダメージ尤度（`ctsLikelihood` RPC）で相手持ち物・努力値配分の事後分布を更新する。
   - CTS の 1 手番読みは `theirsByWorld` により単一の Rust Bayesian M-SM ルートで解く（世界別候補手ユニオン＋未公開持ち物・`choicelock` 秘匿）。`tools/analyze.py --search sm --sm-prior vp` も同経路を使用する。
+  - **CTS 対戦評価（`tools/time_match.py --cts` / `src/pokeuraou/ctsmatch.py`）:** 両席が相手 6 体の種族プレビューのみから独立した `CtsBelief` を保持し、毎ターンの公開観測（技・持ち物・特性・メガシンカ・素早さ順・ダメージ）で事後分布を更新しながら K-シート選出（`--cts-sheets`・`--cts-selection sm|d1`）と Bayesian M-SM で対局する（`--aivat`・`sprt_replay.py` 対応）。
 
 ---
 

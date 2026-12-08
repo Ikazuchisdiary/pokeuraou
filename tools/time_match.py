@@ -54,6 +54,15 @@ as one page in Japanese),
 ``summary.json`` at the end (the Elo with its interval, and per condition the seconds against the budget, the
 width, the cells and the deepening's steps and depth).
 
+**Closed team sheet** (``--cts``, `pokeuraou.ctsmatch`). Each seat sees only the other
+side's six species and reads it through its own belief over a tournament field
+(``--cts-prior``; by default the pool's regulation's own under ``data/standings``). The
+selection is the K-sheet solve (``--cts-sheets``, ``--cts-selection``), every move a Bayesian
+M-SM root over (set world x hidden bench), so every condition reads
+``search=sm,sm_prior=vp,sm_root=vp,oracle=none`` (added where left out; anything else is
+refused). ``--aivat`` works as in the open game. ``settings.json`` records the prior's sha256,
+each game line its seats' belief diagnostics (``cts``), ``summary.json`` their means.
+
 **AIVAT** (Phase 2-B, `pokeuraou.luck`). ``--aivat`` plays every game inside the ledger: each
 move decision's chance term (the turn's exact weights, reopened once and scored by a reference
 leaf on a client of its own) and action term (both seats' mixtures, Q from their own root
@@ -81,7 +90,7 @@ from pokeuraou import openmp  # noqa: E402
 
 openmp.quiet_wait()  # before anything loads torch (IKA-360); the processes it starts inherit it
 
-from pokeuraou import analysis, humanplay, qrank, shipped, timematch  # noqa: E402
+from pokeuraou import analysis, ctsmatch, humanplay, qrank, shipped, timematch  # noqa: E402
 from pokeuraou.agent_config import (  # noqa: E402
     Q_FILL,
     SHIPPED_DEFAULT,
@@ -226,6 +235,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "and write both seats' reads (the answer's most played move, its "
                     "probability, the value, the stage), in place of a result. "
                     "`tools/targeted_positions.py select` reads them. Default: off")
+    ap.add_argument("--cts", action="store_true",
+                    help="closed team sheet: each seat sees only the other's six species and "
+                    "reads it through its own belief (pokeuraou.ctsmatch). Default: open sheet")
+    ap.add_argument("--cts-prior", type=Path, default=None,
+                    help="with --cts: the tournament field the beliefs are read from (a Limitless "
+                    "cache directory or a Reportworm-shaped file). Default: the pool's "
+                    "regulation's own under data/standings; refused when there is none")
+    ap.add_argument("--cts-sheets", type=int, default=None,
+                    help=f"with --cts: opposing sheets of the selection solve, and the most set "
+                    f"worlds of a decision before the hidden bench (default {ctsmatch.DEFAULT_SHEETS})")
+    ap.add_argument("--cts-particles", type=int, default=None,
+                    help=f"with --cts: candidate sets kept per opposing species "
+                    f"(default {ctsmatch.DEFAULT_PARTICLES})")
+    ap.add_argument("--cts-selection", choices=ctsmatch.SELECTION_STAGES, default=None,
+                    help="with --cts: the K-sheet selection's stage: sm (an M-SM rectangle on the "
+                    "VPQ, the ranked screen's; default) or d1 (the leaf alone)")
     # A worker's own.
     ap.add_argument("--worker", type=int, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--address", default=None, help=argparse.SUPPRESS)
@@ -235,6 +260,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--other-arm", default="value", help=argparse.SUPPRESS)
     ap.add_argument("--other-vpq-arm", default="vpq", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    if args.cts:
+        if args.starts is not None or args.probe:
+            ap.error("--cts begins at team preview: no --starts / --probe")
+        if args.selection_pool:
+            ap.error("--cts solves its selection in the port: no --selection-pool")
+        try:
+            args.arm = [ctsmatch.arm_spec(spec) for spec in args.arm]
+        except ValueError as problem:
+            ap.error(str(problem))
+        if args.cts_sheets is None:
+            args.cts_sheets = ctsmatch.DEFAULT_SHEETS
+        if args.cts_particles is None:
+            args.cts_particles = ctsmatch.DEFAULT_PARTICLES
+        if args.cts_selection is None:
+            args.cts_selection = "sm"
+        if args.cts_sheets < 1 or args.cts_particles < 1:
+            ap.error("--cts-sheets and --cts-particles are 1 or more")
+    elif any(v is not None for v in (args.cts_prior, args.cts_sheets, args.cts_particles,
+                                     args.cts_selection)):
+        ap.error("--cts-prior / --cts-sheets / --cts-particles / --cts-selection are --cts's")
     args.parallel = resolve_parallel(args.parallel, args.arm)
     if args.sprt_aivat:
         from pokeuraou import sprt
@@ -256,6 +301,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.aivat and args.probe:
         ap.error("--probe plays no turn: nothing for --aivat to correct")
     return args
+
+
+def cts_settings(args: argparse.Namespace) -> tuple[ctsmatch.CtsSettings, dict]:
+    """The run's CTS settings (the prior loaded) and what ``settings.json`` says of them."""
+    from pokeuraou.pool import find_pool
+    from pokeuraou.regulation import load_regulation
+
+    try:
+        prior, about = ctsmatch.load_prior(load_regulation(pool_regulation(args.pool)), args.cts_prior,
+                                           pool_file=find_pool(args.pool))
+    except (FileNotFoundError, ValueError) as problem:
+        raise SystemExit(f"--cts: {problem}") from problem
+    return (
+        ctsmatch.CtsSettings(prior=prior, sheets=args.cts_sheets, particles=args.cts_particles,
+                             selection=args.cts_selection),
+        {"cts": True, "ctsPrior": about, "ctsSheets": args.cts_sheets,
+         "ctsParticles": args.cts_particles, "ctsSelection": args.cts_selection},
+    )
 
 
 def aivat_leaf(args: argparse.Namespace, values: list[Path]) -> tuple[list[Path], str]:
@@ -596,6 +659,8 @@ def settings(args: argparse.Namespace, tested, other, values, q_path) -> dict:  
         "limits": {"rssGb": args.max_rss_gb, "freeGb": args.min_free_gb, "gpuGb": args.max_gpu_gb},
         # IKA-363: where the forward passes ran, and whether the server merged them.
         "served": bool(args.served or args.inference),
+        # Closed team sheet: only when set, so an open run keeps its settings.
+        **(cts_settings(args)[1] if getattr(args, "cts", False) else {}),
         # IKA-384: only when set, so a run without them keeps its settings.
         **({"adjudicate": [int(args.adjudicate[0]), args.adjudicate[1]]}
            if args.adjudicate is not None else {}),
@@ -710,7 +775,13 @@ def worker(args: argparse.Namespace) -> None:
         adjudication=None if args.adjudicate is None
         else (int(args.adjudicate[0]), float(args.adjudicate[1])),
         transcript=bool(args.transcript or args.save_match_dir),
+        cts=cts_settings(args)[0] if args.cts else None,
     )
+    cts_note = ""
+    if args.cts:
+        cts_note = (f"  closed team sheet: prior {match.cts.prior.event_file} "
+                    f"({len(match.cts.prior.standings.teams)} teams), {args.cts_sheets} sheets, "
+                    f"{args.cts_particles} sets a species, selection {args.cts_selection}\n")
     # The echo: what this process plays, as it resolved it (read this, not the command).
     print(
         f"worker {args.worker}: cpus {args.cpus or 'all'} "
@@ -718,6 +789,7 @@ def worker(args: argparse.Namespace) -> None:
         f"  tested {tested.describe()}\n  other  {other.describe()}\n"
         f"{other_note}"
         f"{aivat_note}"
+        f"{cts_note}"
         f"  leaf {match.leaf_name} ({', '.join(str(v) for v in values)}) on {device}, "
         + (f"menus {Q_FILL} ({', '.join(q.describe())})" if q is not None
            else "menus by the VPQ arm (sm_root=vp; no Q)")
@@ -1026,6 +1098,7 @@ def summary(out: Path, tested, other, monitor: Monitor, outcome: dict,  # noqa: 
     ordered = timematch.prefix(scores, left, min([ln["pair"] for ln in lines], default=0))
     return {
         **({"aivat": aivat_summary(lines, bounds, alpha=alpha, beta=beta)} if aivat else {}),
+        **({"cts": ctsmatch.summarise(lines)} if any("cts" in ln for ln in lines) else {}),
         "tested": tested.name,
         "other": other.name,
         "games": len(lines),

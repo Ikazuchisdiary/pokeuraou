@@ -2401,6 +2401,7 @@ def play(
     priors: tuple[BenchPrior | None, BenchPrior | None] | None = None,
     start: GameStart | None = None,
     probe: bool = False,
+    picks: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], HumanGame]:
     """Plays one game. ``teams`` are side 0's and side 1's sheets. Returns the game's
     record line, its clock line, and the game object (for a caller that wants the board).
@@ -2413,6 +2414,8 @@ def play(
     ``start`` (IKA-423) begins the game at a recorded position (`GameStart`): no selection is
     solved or asked, the picks are the start's, and the belief about a bench is the uniform one
     (``priors`` None). ``probe`` stops after the first move decision (`HumanGame.probe`).
+    ``picks`` are both sides' ordered fours where the caller has chosen them (a closed-sheet
+    match, `ctsmatch`): no selection is solved or asked.
     """
     reg = agent.reg
     if agent_side not in (0, 1):
@@ -2442,7 +2445,7 @@ def play(
     deep_report: list[Any] = []
     sheets_sent = False
     selecting_person: _Asked | None = None
-    if start is None and entry is None and agent.evaluate is not None:
+    if start is None and picks is None and entry is None and agent.evaluate is not None:
         from . import selection_deep
 
         reader = None
@@ -2475,7 +2478,8 @@ def play(
             listener("selected", {})  # type: ignore[misc]
     selection_seconds = time.perf_counter() - started
     mine = (
-        start.picks[agent_side] if start is not None else agent_pick(
+        start.picks[agent_side] if start is not None
+        else picks[agent_side] if picks is not None else agent_pick(
             entry, agent_side, six[agent_side], size,
             np.random.default_rng([seed, game_index, 1, agent_side]),
         )
@@ -2485,6 +2489,8 @@ def play(
         out.write(f"\n自分のチーム（サイド {you}）:\n")
     if start is not None:
         yours = start.picks[you]
+    elif picks is not None:
+        yours = picks[you]
     elif selecting_person is not None:
         yours = selecting_person.result()
     else:
@@ -2494,6 +2500,7 @@ def play(
             listener("select", {"size": size, "team": len(six[you])})
         yours = person.select(six[you], size, render_sheet(reg, six[you], loc))
     inputs = [selection_line(yours)]
+    given = picks is not None
     picks = (mine, yours) if agent_side == 0 else (yours, mine)
     if entry is not None and priors is None:
         priors = tuple(
@@ -2509,7 +2516,8 @@ def play(
     game.inputs = inputs
     record = game.play()
     record.selection_source = (
-        "start" if start is not None else "solved" if entry is not None else "uniform"
+        "start" if start is not None else "solved" if entry is not None
+        else "given" if given else "uniform"
     )
     if entry is not None:
         record.selection_value = float(entry.value)

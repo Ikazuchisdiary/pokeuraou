@@ -821,17 +821,27 @@ class FieldPrior:
 
     @classmethod
     def load(cls, reg: Regulation, root: Path | None = None, *,
-             data_dir: Path | None = None) -> FieldPrior:
+             data_dir: Path | None = None, field_path: Path | None = None) -> FieldPrior:
         """The field of ``reg``'s own regulation (`FIELD_SOURCES`, or a compact
         ``<format_id>-field.json.gz``) with the spreads of its pools (`spread_pool_names`).
 
         A regulation with no field file raises `FileNotFoundError` (the caller reports "no
-        tournament data"); it never reads another regulation's field."""
+        tournament data"); it never reads another regulation's field. ``field_path`` names
+        the field instead: a Limitless cache directory, or a Reportworm-shaped file."""
         root = Path(data_dir or root or _default_data_dir())
         format_id = reg.meta.format_id
         standings_root = root / "standings"
         compact = standings_root / f"{format_id}-field.json.gz"
-        if compact.exists():
+        if field_path is not None:
+            field_path = Path(field_path)
+            if field_path.is_dir():
+                standings = load_limitless_standings(
+                    field_path, reg, tournament_ids=_pool_tournament_ids(root, format_id)
+                )
+            else:
+                standings = load_standings(field_path, reg)
+            event_file = field_path.name
+        elif compact.exists():
             standings, event_file = load_standings(compact, reg), compact.name
         else:
             source = FIELD_SOURCES.get(format_id)
