@@ -198,10 +198,11 @@ def test_the_chance_term_averages_to_zero_over_the_engines_weights(pool, monkeyp
     """Over every turn the fixture games drew (their exact weights, pauses included, the
     branches scored by the reference leaf): the stage's correction has mean zero to
     rounding. The control -- the pause weight left in the expectation's denominator -- does
-    not, on the turns that hold a pause."""
+    not, on the turns that hold a pause. The fixture's games are the deepening's (named: M-SM
+    is the default), whose drawn turns hold the pause the control needs."""
     from .test_luck import _over_outcomes, _pause_in_denominator
 
-    a, b = _cond("a", 0.3), _cond("b", 0.2, width_only=True)
+    a, b = _cond("a", 0.3, search="deepen"), _cond("b", 0.2, width_only=True, search="deepen")
     paused_turns = 0
     broken = 0.0
     with monkeypatch.context() as patch:

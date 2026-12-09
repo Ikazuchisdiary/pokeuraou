@@ -12,8 +12,13 @@ seats read, what is outside the clock and what a pair is). A condition is
 `deepen.MAX_LEVELS` unrecorded), ``width_only``, ``width`` (fixed, in place of the rule),
 ``selection`` and ``batch`` (the cells a deepening step refines, IKA-467). A key left out is
 the human-play default -- what ``tools/play_human.py``
-plays with no flag (IKA-343) -- and so are the leaf
-(the pool's regulation's shipped one, `shipped.for_regulation`), the menus (``q-nocover`` by
+plays with no flag (IKA-343) -- and so are the pool (``--pool``, else ``--regulation``'s
+shipped one, by default the registry's default regulation's, Reg M-D), the leaf
+(the pool's regulation's shipped one, `shipped.for_regulation`), the search (``search=sm``,
+M-SM; on it ``sm_prior=vp`` and so ``sm_root=vp`` where the condition reads a VPQ -- named, or
+the regulation's shipped one, Reg M-D's -- else ``sm_prior=q``: `default_search`, written into
+the condition so ``settings.json`` records it; ``search=deepen`` is the best-first deepening),
+the menus (``q-nocover`` by
 that regulation's shipped Q; a match stops without the Q, as a board does, IKA-338), a VPQ
 when a condition reads one and the regulation ships one, and the bench belief. **The first --arm is the
 tested condition**: the Elo is its, and ``--sprt E0 E1`` tests it (`pokeuraou.sprt`: H1
@@ -95,8 +100,10 @@ from pokeuraou.agent_config import (  # noqa: E402
     Q_FILL,
     SHIPPED_DEFAULT,
     add_model_args,
+    add_regulation_args,
     leaf_name,
     memory_watch,
+    resolve_pool,
 )
 from pokeuraou.hidden import DEFAULT_BENCH_DROP, parse_bench_drop  # noqa: E402
 from pokeuraou.selfplay import MAX_TURNS  # noqa: E402
@@ -127,7 +134,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cpu-sets", default=None,
                     help="each process's logical cores, ';' between processes (e.g. 0-7;8-15), "
                     "or none. Default: the machine split evenly when --parallel > 1, else none")
-    ap.add_argument("--pool", default="regmc-matchupweb")
+    add_regulation_args(ap)
     add_model_args(
         ap, value_help=f"the leaf. Default: {SHIPPED_DEFAULT}",
         vpq_help="Milestone 2A-1: VPQ files (`vpq.save_vpq`), served as arm 'vpq' beside the "
@@ -281,6 +288,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                                      args.cts_selection)):
         ap.error("--cts-prior / --cts-sheets / --cts-particles / --cts-selection are --cts's")
     args.parallel = resolve_parallel(args.parallel, args.arm)
+    args.pool = resolve_pool(args.pool, args.regulation)
     if args.sprt_aivat:
         from pokeuraou import sprt
 
@@ -451,6 +459,49 @@ def reads_vp(condition: timematch.Condition) -> bool:
         return True
     return (condition.selection is not None
             and selection_deep.parse_reading(condition.selection).stage == selection_deep.SM_STAGE)
+
+
+def shipped_vpq(args: argparse.Namespace) -> list[Path] | None:
+    """The pool's regulation's shipped VPQ files when it ships one and every file is here
+    (None: none; an unlisted regulation ships none -- `files` says what is wrong)."""
+    from pokeuraou.regulation import repo_root
+
+    try:
+        own = shipped_models(args).get("vpq")
+    except (KeyError, FileNotFoundError):
+        return None
+    paths = [repo_root() / p for p in own or ()]
+    return paths if paths and all(p.exists() for p in paths) else None
+
+
+def default_search(args: argparse.Namespace) -> None:
+    """Each condition's unnamed search, made explicit in its spec (in place, before
+    `default_vpq` and `conditions` read it), as a person's game resolves it
+    (`agent_config.resolve_search`): ``search=sm`` (`engine_deepen.SEARCH`), and on M-SM an
+    unnamed prior is ``vp`` when the condition reads a VPQ (``--vpq-model``, the regulation's
+    shipped one, or for the other condition ``--other-vpq-model``), else ``q``. Written into
+    the spec, the condition's ``settings.json`` names it, so a run from before this default
+    (``search`` null, the deepening) is not resumed on another search."""
+    from pokeuraou import engine_deepen
+
+    tested_vpq = getattr(args, "vpq_model", None) is not None or shipped_vpq(args) is not None
+    other_vpq = tested_vpq or getattr(args, "other_vpq_model", None) is not None
+    out: list[str] = []
+    for k, spec in enumerate(args.arm):
+        try:
+            condition = timematch.parse_condition(spec)
+        except ValueError:
+            out.append(spec)  # `conditions` says what is wrong
+            continue
+        extra: list[str] = []
+        search = condition.search
+        if search is None:
+            search = engine_deepen.SEARCH
+            extra.append(f"search={search}")
+        if search == "sm" and condition.sm_prior is None:
+            extra.append("sm_prior=" + ("vp" if (tested_vpq if k == 0 else other_vpq) else "q"))
+        out.append(spec + "".join(f",{e}" for e in extra))
+    args.arm = out
 
 
 def default_vpq(args: argparse.Namespace) -> None:
@@ -681,6 +732,7 @@ def settings(args: argparse.Namespace, tested, other, values, q_path) -> dict:  
 def worker(args: argparse.Namespace) -> None:
     import numpy as np
 
+    default_search(args)
     default_vpq(args)
 
     from pokeuraou.damage import register_mega_stones
@@ -1125,6 +1177,7 @@ def summary(out: Path, tested, other, monitor: Monitor, outcome: dict,  # noqa: 
 
 
 def driver(args: argparse.Namespace, argv: list[str]) -> int:
+    default_search(args)
     default_vpq(args)
     tested, other = conditions(args)
     values, q_path = files(args)

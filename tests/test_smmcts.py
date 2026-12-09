@@ -182,20 +182,24 @@ def test_a_read_is_run_by_its_own_kind(pool, served, monkeypatch) -> None:  # no
     assert int(ask({"kind": "deepenCounts"})["held"]) == 0
 
 
-def test_search_deepen_is_the_read_without_the_setting(pool, served) -> None:  # noqa: ANN001, F811
-    """``search="deepen"`` (and None, `engine_deepen.SEARCH`) is the deepening, to the bit."""
+def test_the_read_without_the_setting_is_msm_and_deepen_stays_the_deepening(pool, served) -> None:  # noqa: ANN001, F811
+    """None (`engine_deepen.SEARCH`) is M-SM, to the bit; ``search="deepen"`` (named, for
+    legacy comparisons) is the deepening, which reads no M-SM tree."""
+    assert engine_deepen.SEARCH == "sm"
     for pos in _positions(pool, 2, seed=29):
         ours = narrow(pool.reg, pos, 0, limit=6).actions
         theirs = narrow(pool.reg, pos, 1, limit=6).actions
         reads = []
-        for search in (None, "deepen"):
+        snaps = {}
+        for search in (None, "sm", "deepen"):
             steps: list = []
             got = humanplay.solve_move(pool.reg, pos, 0, list(ours), list(theirs), None, served,
                                        budget=ChanceConfig.matrix(), exact=True, cells=800,
                                        levels=4, progress=steps.append, search=search)
-            snap = steps[-1].root.port
-            assert "sm" not in snap and snap.get("search") is None
+            snaps[search] = snap = steps[-1].root.port
             reads.append((got.value, got.strategy.tolist(), snap["prices"], snap["cells"]))
+        assert "sm" in snaps[None] and "sm" in snaps["sm"]
+        assert "sm" not in snaps["deepen"] and snaps["deepen"].get("search") is None
         assert reads[0] == reads[1]
 
 

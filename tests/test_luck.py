@@ -196,7 +196,8 @@ def test_the_root_matrix_is_side_zeros_for_both_readers(pool, served) -> None:  
         truth, _ = engine.batched_payoff(pool.reg, pos, ours, theirs, served,
                                          budget=ChanceConfig.matrix())
         for me in (0, 1):
-            for cells, kwargs in ((0, {}), (1, {"levels": 1})):
+            # The deepening by name (M-SM is the default): its guard 1 refines nothing.
+            for cells, kwargs in ((0, {}), (1, {"levels": 1, "search": "deepen"})):
                 got = _solve(pool, pos, me, served, cells, **kwargs)
                 assert got.root_q is None, "filled before it was asked for"
                 kind = got.q_source[0]

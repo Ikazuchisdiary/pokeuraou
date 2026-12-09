@@ -115,7 +115,7 @@ class LiveCaptureSession:
         store: MatchStore,
         *,
         loc: Localiser | None = None,
-        pool_name: str = "regmc-matchupweb",
+        pool_name: str | None = None,
         on_turn_ready: Callable[[str, int], None] | None = None,
         on_match_finished: Callable[[str], None] | None = None,
         say: Callable[[str], None] = lambda _s: None,

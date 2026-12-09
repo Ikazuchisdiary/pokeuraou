@@ -23,11 +23,15 @@ from pokeuraou.agent_config import (
     AgentConfig,
     ServedLeaf,
     add_model_args,
+    add_regulation_args,
+    add_search_args,
     install_agent_menus,
     install_menus,
     leaf_name,
     oracle_width_for,
     resolve_agent_paths,
+    resolve_pool,
+    resolve_search,
 )
 from pokeuraou.deepen import ALL_ACTIONS
 
@@ -125,6 +129,83 @@ def test_the_config_reads_no_vpq_unless_asked(root: Path) -> None:
     assert with_vpq.leaf_name == leaf_name(with_vpq.value_paths)
 
 
+# ------------------------------------------------------------------ the search
+
+
+def test_resolve_search_defaults_to_msm_on_the_vpq_where_one_is_read() -> None:
+    assert resolve_search(None, None, None, has_vpq=True) == ("sm", "vp", "vp")
+    # No VPQ (Reg M-C ships none): M-SM on the regulation's Q.
+    assert resolve_search(None, None, None, has_vpq=False) == ("sm", "q", "q")
+    # Named settings win; the deepening stays selectable and reads neither prior nor root.
+    assert resolve_search(None, "q", None, has_vpq=True) == ("sm", "q", "q")
+    assert resolve_search("sm", "vp", "q", has_vpq=True) == ("sm", "vp", "q")
+    assert resolve_search("deepen", None, None, has_vpq=True) == ("deepen", None, None)
+    with pytest.raises(SystemExit, match="--sm-root"):
+        resolve_search(None, "q", "vp", has_vpq=True)
+    with pytest.raises(SystemExit, match="--sm-root"):
+        resolve_search("deepen", None, "vp", has_vpq=True)
+    with pytest.raises(SystemExit, match="--search"):
+        resolve_search("mcts", None, None, has_vpq=True)
+
+
+def test_the_config_defaults_to_the_regulations_newest_stack(root: Path) -> None:
+    md = AgentConfig.resolve(MD)
+    assert (md.search, md.sm_prior, md.sm_root, md.sm_pipe) == ("sm", "vp", "vp", None)
+    assert md.vpq == [root / p for p in _models(shipped.for_regulation(MD), "vpq")]
+    assert [p.name for p in md.value_paths] == ["value-md4.pt", "value-md4-s1.pt"]
+    assert not md.reads_q_below_root, "M-SM on the vp prior asks no Q below the root"
+    assert md.analysis_sm() == {"prior": "vp"}
+    # Reg M-C, named, ships no VPQ: M-SM on its Q, which the search then asks.
+    mc = AgentConfig.resolve(MC)
+    assert (mc.search, mc.sm_prior, mc.sm_root, mc.vpq) == ("sm", "q", "q", None)
+    assert mc.reads_q_below_root and mc.analysis_sm() == {"prior": "q"}
+    with pytest.raises(SystemExit, match="--sm-prior vp needs a VPQ arm"):
+        AgentConfig.resolve(MC, sm_prior="vp")
+    # The deepening by name, legacy comparisons: no prior, and the Q below the root.
+    deepen = AgentConfig.resolve(MD, search="deepen", sm_pipe=2)
+    assert (deepen.search, deepen.sm_prior, deepen.sm_root) == ("deepen", None, None)
+    assert deepen.reads_q_below_root and deepen.describe_search() == "search deepen"
+    # use_vpq=None reads the VPQ only when the search does.
+    assert AgentConfig.resolve(MD, use_vpq=None).vpq is not None
+    assert AgentConfig.resolve(MD, use_vpq=None, search="deepen").vpq is None
+    assert AgentConfig.resolve(MD, use_vpq=None, sm_prior="q").vpq is None
+    # use_vpq=False reads none, so the default prior is the Q's.
+    assert AgentConfig.resolve(MD, use_vpq=False).sm_prior == "q"
+
+
+def test_add_search_args_leaves_every_search_flag_to_the_config() -> None:
+    ap = argparse.ArgumentParser()
+    add_search_args(ap)
+    assert ap.parse_args([]) == argparse.Namespace(search=None, sm_prior=None, sm_root=None,
+                                                   sm_pipe=None)
+    got = ap.parse_args(["--search", "deepen", "--sm-prior", "q", "--sm-root", "q", "--sm-pipe", "2"])
+    assert (got.search, got.sm_prior, got.sm_root, got.sm_pipe) == ("deepen", "q", "q", 2)
+    rootless = argparse.ArgumentParser()
+    add_search_args(rootless, include_root=False)
+    with pytest.raises(SystemExit):
+        rootless.parse_args(["--sm-root", "vp"])
+
+
+def test_the_pool_defaults_to_the_default_regulations_shipped_pool() -> None:
+    ap = argparse.ArgumentParser()
+    add_regulation_args(ap)
+    unset = ap.parse_args([])
+    assert (unset.pool, unset.regulation) == (None, None)
+    assert resolve_pool(None) == shipped.for_regulation(MD)["pool"] == "regmd-eval"
+    assert resolve_pool(None, "regmc") == shipped.for_regulation(MC)["pool"]
+    assert resolve_pool("some-pool") == "some-pool"
+    with pytest.raises(SystemExit, match="--regulation"):
+        resolve_pool(None, "regzz")
+
+
+def test_a_named_pool_must_be_the_named_regulations(tmp_path: Path) -> None:
+    pool = tmp_path / "p.json"
+    pool.write_bytes(json.dumps({"id": "p", "regulation": MC, "teams": []}).encode())
+    assert resolve_pool(str(pool), "regmc") == str(pool)
+    with pytest.raises(SystemExit, match="not --regulation"):
+        resolve_pool(str(pool), "regmd")
+
+
 # ------------------------------------------------------------------ the small helpers
 
 
@@ -190,9 +271,15 @@ def test_install_agent_menus_installs_the_deepening_q_unless_width_only(tmp_path
             "rank_fill": "refs2"}
     said: list[str] = []
     assert install_agent_menus(AgentConfig(**base, width_only=True), served, said.append) == ("refs2", [])
-    # Deepening needs the server's Q: none here, so it stops before the first move.
-    with pytest.raises(SystemExit, match="deepening"):
-        install_agent_menus(AgentConfig(**base), served, said.append)
+    # M-SM on the vp prior asks no Q below the root: none is installed and none is needed.
+    vp = AgentConfig(**base, search="sm", sm_prior="vp")
+    assert install_agent_menus(vp, served, said.append) == ("refs2", [])
+    # The deepening and M-SM's q prior (the library default) need the server's Q: none here,
+    # so each stops before the first move.
+    for config in (AgentConfig(**base), AgentConfig(**base, search="deepen"),
+                   AgentConfig(**base, search="sm", sm_prior="q")):
+        with pytest.raises(SystemExit, match="deepening"):
+            install_agent_menus(config, served, said.append)
 
 
 # ------------------------------------------------------------------ the flags
@@ -252,6 +339,29 @@ def test_every_tool_takes_the_same_model_flags(monkeypatch, tool: str, base: lis
     assert (unset.value, unset.q_model, unset.vpq_model) == (None, None, None)
 
 
+@pytest.mark.parametrize("tool", ["play_human", "analyze", "ranked_entry"])
+def test_every_tool_leaves_its_search_to_the_config(monkeypatch, tool: str) -> None:  # noqa: ANN001
+    """Unset, the search flags are None in every tool, so `AgentConfig.resolve` gives each
+    the same default (M-SM, on the vp prior where a VPQ is read)."""
+    unset = _parsed(monkeypatch, tool, [])
+    assert (unset.search, unset.sm_prior, unset.sm_pipe) == (None, None, None)
+    assert getattr(unset, "sm_root", None) is None
+    named = _parsed(monkeypatch, tool, ["--search", "deepen", "--sm-prior", "q", "--sm-pipe", "2"])
+    assert (named.search, named.sm_prior, named.sm_pipe) == ("deepen", "q", 2)
+
+
+@pytest.mark.parametrize("tool,base", [
+    ("play_human", []),
+    ("analyze", []),
+    ("time_match", ["--arm", "a:seconds=1", "--arm", "b:seconds=1", "--out", "o", "--pairs", "1"]),
+])
+def test_every_pool_tool_takes_the_regulation(monkeypatch, tool: str, base: list[str]) -> None:  # noqa: ANN001
+    unset = _parsed(monkeypatch, tool, base)
+    assert (unset.pool, unset.regulation) == (None, None)
+    named = _parsed(monkeypatch, tool, [*base, "--regulation", "regmc"])
+    assert resolve_pool(named.pool, named.regulation) == shipped.for_regulation(MC)["pool"]
+
+
 # ------------------------------------------------------------------ no tool imports another
 
 
@@ -298,6 +408,19 @@ def test_the_import_check_fails_on_each_shape_it_names(tmp_path: Path) -> None:
     assert any("ranked_position_controls.py loads a file" in p for p in problems), problems
     assert any("analyze.py declares --vpq itself" in p for p in problems), problems
     assert any("ranked_entry.py does not register" in p for p in problems), problems
+
+
+def test_the_search_flag_check_fails_on_each_shape_it_names(tmp_path: Path) -> None:
+    drift = load_tool("agent_drift")
+    root = _tree(tmp_path)
+    assert drift.agent_tools_drift(root) == []
+    # (1) a tool stops registering the shared search flags; (2) one declares one itself.
+    _edit(root / "tools/play_human.py", b"    add_search_args(ap)\n", b"")
+    _edit(root / "tools/analyze.py", b'    ap.add_argument("--hp-share"',
+          b'    ap.add_argument("--sm-prior", default="q")\n    ap.add_argument("--hp-share"')
+    problems = drift.agent_tools_drift(root)
+    assert any("play_human.py does not register its search flags" in p for p in problems), problems
+    assert any("analyze.py declares --sm-prior itself" in p for p in problems), problems
 
 
 def _loaded_play_human(tmp_path: Path, *tools: str) -> list[str]:

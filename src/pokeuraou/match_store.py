@@ -409,7 +409,7 @@ def build_match_v2(
     own_roster: Roster | None = None,
     foe_roster: Roster | None = None,
     view: str = "live",
-    pool_name: str = "regmc-matchupweb",
+    pool_name: str | None = None,
     match_id: str | None = None,
     label: str | None = None,
     recorded_at: str | None = None,

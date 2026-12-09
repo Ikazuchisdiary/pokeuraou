@@ -11,8 +11,11 @@ reading). It is for the review and practice after a match, not for use during on
 The page's second step (``/position``, IKA-408) takes the match turn by turn -- the four you
 brought, who is out, HP (yours exactly, the opponent's as a per cent), what was seen -- and reads
 the turn with the analysis mode's reading (`tools/analyze.py`'s: the menus at width 64, the
-best-first deepening with the root's swap oracle, the depth guard of a person's game) for
-``--read-seconds`` (40, a person's move). The opponent's set is narrowed by what is seen.
+search of a person's game -- M-SM, on the VPQ's vp prior where the regulation ships one,
+`agent_config.resolve_search`; ``--search deepen`` the best-first deepening -- with the root's
+swap oracle and the depth guard of a person's game) for ``--read-seconds`` (40, a person's
+move). The opponent's set is narrowed by what is seen. ``--regulation`` (an id or an alias:
+regmc, regmd) defaults to the registry's default regulation (Reg M-D).
 
 ``--stub`` serves the screen with a cheap stand-in leaf (HP sums, no model, no reading): for
 looking at the page and for tests. ``--data-dir`` names the `data/` that has the standings, the
@@ -43,6 +46,7 @@ from pokeuraou.agent_config import (  # noqa: E402
     NO_Q_FILL,
     AgentConfig,
     add_model_args,
+    add_search_args,
     build_served_arms,
     install_agent_menus,
     oracle_width_for,
@@ -89,7 +93,8 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
     (`pokeuraou.agent_config`, as `tools/play_human.py` sets them up)."""
     config = AgentConfig.resolve(
         reg, value=args.value, q_model=args.q_model, vpq_model=getattr(args, "vpq_model", None),
-        data_root=args.data_dir_root, oracle_width=oracle_width_for("sall"))
+        data_root=args.data_dir_root, oracle_width=oracle_width_for("sall"),
+        search=args.search, sm_prior=args.sm_prior, sm_pipe=args.sm_pipe)
     q_path, vpq_models = config.q_path, config.vpq
 
     def say(text: str) -> None:
@@ -103,7 +108,8 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
     humanplay.use_threads(threads)
     settings = analysis.Settings(
         width=analysis.DEFAULT_WIDTH, oracle=config.oracle_width,
-        levels=humanplay.PLAY_MAX_LEVELS or analysis.MAX_LEVELS, rank_fill=fill)
+        levels=humanplay.PLAY_MAX_LEVELS or analysis.MAX_LEVELS, rank_fill=fill,
+        search=config.search, sm=config.analysis_sm())
     analyzer = analysis.Analyzer(reg, evaluate, name, loc=args.loc, settings=settings)
     reader = make_reader(analyzer, analysis.Limits())
     reading, seconds = humanplay.PLAY_SELECTION_READING, humanplay.PLAY_SELECTION_SECONDS
@@ -116,7 +122,8 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
                                   q_path=q_path if fill != NO_Q_FILL else None,
                                   vp_address=address if vpq_models is not None else None),
             rank_fill=fill))
-    say(f"leaf {name} / menus {fill} {q_files} / selection read {reading} for {seconds:g} s "
+    say(f"leaf {name} / menus {fill} {q_files} / {config.describe_search(root=False)} / "
+        f"selection read {reading} for {seconds:g} s "
         f"on {max(readers, 1)} process(es)")
 
     def solve(mine, opponent, report, sheets=None):  # noqa: ANN001, ANN202
@@ -157,12 +164,16 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data-dir", type=Path, default=None, help="the data/ with standings, pool and models")
-    ap.add_argument("--regulation", default=FORMAT_ID, help=f"regulation id (default {FORMAT_ID})")
+    ap.add_argument("--regulation", default=FORMAT_ID,
+                    help=f"regulation id or alias, e.g. regmc (default {FORMAT_ID}: "
+                    "configs/shipped.json's defaultRegulation)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8338)
     ap.add_argument("--open-browser", action="store_true")
     ap.add_argument("--stub", action="store_true", help="a stand-in leaf, no model, no reading")
     add_model_args(ap)
+    # The typed-in position's read has its fill's root menus: no --sm-root.
+    add_search_args(ap, include_root=False)
     ap.add_argument("--selection-workers", type=int, default=None)
     ap.add_argument("--cts-sheets", type=int, default=0,
                     help="Phase C-1: read the selection over this many weighted opposing sheets "
@@ -186,7 +197,10 @@ def main(argv: list[str] | None = None) -> None:
 
     root = args.data_dir or data_dir()
     args.data_dir_root = root
-    reg = load_regulation(args.regulation)
+    try:
+        reg = load_regulation(shipped.resolve_format_id(args.regulation))
+    except ValueError as problem:
+        raise SystemExit(f"--regulation: {problem}") from None
     register_mega_stones(reg)
     prior = FieldPrior.load(reg, root)
     learned = load_learned_ids(root, format_id=reg.meta.format_id)

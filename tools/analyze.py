@@ -15,11 +15,15 @@ opponent's mixture and the bench belief, the principal variation, the steps and 
 that reached the depth guard, as they form.
 
 How it reads (`pokeuraou.analysis`): IKA-307's allocation for a long read -- the menus at
-``--width`` (64: every legal action on most turns), then the best-first deepening of the
-side's Bayesian root (``h``) with the root's swap oracle (``--oracle``, default sall), the
-depth guard at ``--max-levels`` (default `humanplay.PLAY_MAX_LEVELS`, 16, IKA-342). The
-cells are expanded ahead on ``--threads`` cores (IKA-32 stage 2; 4 to 8 is the useful range).
-The leaf and the menus' Q are a person's game's (`pokeuraou.agent_config`).
+``--width`` (64: every legal action on most turns), then the search below the side's
+Bayesian root (``h``) with the root's swap oracle (``--oracle``, default sall), the depth
+guard at ``--max-levels`` (default `humanplay.PLAY_MAX_LEVELS`, 16, IKA-342). The search is
+a person's game's (`agent_config.resolve_search`): M-SM, with the vp prior where a VPQ is
+read (the regulation's shipped one: Reg M-D's), else the q prior; ``--search deepen`` is
+the best-first deepening. The cells are expanded ahead on ``--threads`` cores (IKA-32
+stage 2; 4 to 8 is the useful range). The leaf, the menus' Q and the pool (``--pool``, else
+``--regulation``'s shipped one, by default Reg M-D's) are a person's game's
+(`pokeuraou.agent_config`).
 
 ``--max-steps N`` stops after N steps of the deepening: the same position and settings give
 the same answer, bit for bit, at any speed and thread count. ``--out`` appends each answer.
@@ -43,16 +47,19 @@ from pokeuraou import openmp  # noqa: E402
 
 openmp.quiet_wait()  # before anything loads torch (IKA-360)
 
-from pokeuraou import analysis, engine_deepen, humanplay, liveview  # noqa: E402
+from pokeuraou import analysis, humanplay, liveview  # noqa: E402
 from pokeuraou.agent_config import (  # noqa: E402
     NO_Q_FILL,
     Q_FILL,
     SHIPPED_DEFAULT,
     AgentConfig,
     add_model_args,
+    add_regulation_args,
+    add_search_args,
     build_served_arms,
     install_agent_menus,
     oracle_width_for,
+    resolve_pool,
 )
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.deepen import MAX_LEVELS  # noqa: E402
@@ -85,8 +92,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--auto-seconds", type=float, default=10.0,
                     help="seconds per turn for background post-game / live auto-analysis (default 10.0)")
     ap.add_argument("--limit", type=int, default=500, help="games read from each record file")
-    ap.add_argument("--pool", default="regmc-matchupweb",
-                    help="the pool whose regulation the positions are in (and whose teams they name)")
+    add_regulation_args(ap, pool_help="the pool whose regulation the positions are in (and "
+                        "whose teams they name). Default: --regulation's shipped pool")
     ap.add_argument("--game", type=int, default=None, help="start on this game (of the first source)")
     ap.add_argument("--decision", type=int, default=0,
                     help="with --game: the n-th move decision of that game (0-based)")
@@ -114,21 +121,16 @@ def main(argv: list[str] | None = None) -> None:
                     "physical cores) or all (every logical core); they change no answer")
     add_model_args(
         ap, value_help=f"the leaf (one model or an ensemble). Default: {SHIPPED_DEFAULT}",
-        vpq_help="the VPQ arm for --sm-prior vp (default: the regulation's shipped vpq); "
-        "read only with --sm-prior vp")
+        vpq_help="the VPQ arm for M-SM's vp prior (default: the regulation's shipped vpq); "
+        "read only with the vp prior")
     ap.add_argument("--hp-share", action="store_true", help="no leaf: the hp-share proxy")
     ap.add_argument("--rank-fill", default=None,
                     help=f"how the menus are ranked. Default: {Q_FILL} when a Q is there, "
                     f"else {NO_Q_FILL} with a note")
     ap.add_argument("--bench-drop", default=DEFAULT_BENCH_DROP)
-    ap.add_argument("--search", choices=("deepen", "sm"), default=None,
-                    help="the search below the root (default: engine_deepen.SEARCH, deepen)")
-    ap.add_argument("--sm-prior", choices=("q", "vp"), default=None,
-                    help="M-SM's expansion prior (default: engine_deepen.SM_PRIOR, q). With "
-                    "--search sm --sm-prior vp a CTS match turn is one Bayesian M-SM root over its worlds")
-    ap.add_argument("--sm-pipe", type=int, choices=engine_deepen.SM_PIPES, default=None,
-                    help="M-SM's batches overlapped (1: one batch at a time; 2: two in flight); "
-                    "default: the port's 1. Read only with --search sm")
+    # The analysis's root menus are its fill's: no --sm-root. On M-SM with the vp prior a CTS
+    # match turn is one Bayesian M-SM root over its worlds.
+    add_search_args(ap, include_root=False)
     ap.add_argument("--inference", default=None, metavar="HOST:PORT",
                     help="the machine's inference server to send the forward passes to (IKA-363; "
                     "its arms value and q must be the leaf's and the Q's files). Default: "
@@ -165,7 +167,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.no_view and args.max_steps is None and args.max_seconds is None:
         raise SystemExit("--no-view has no Stop button: give --max-steps or --max-seconds")
 
-    pool = load_pool(args.pool)
+    pool = load_pool(resolve_pool(args.pool, args.regulation))
     reg = pool.reg
     register_mega_stones(reg)
     loc = localiser(reg, args.locale)
@@ -175,12 +177,13 @@ def main(argv: list[str] | None = None) -> None:
     if args.hp_share:
         raise SystemExit("--hp-share is stopped: the hp-share leaf returns as an arm of the Rust "
                          "inference server in IKA-460 step 4")
-    # A VPQ arm only for M-SM's vp prior, and then it is required (--vpq-model / --vpq).
+    # A VPQ arm only for M-SM's vp prior (the default where the regulation ships a VPQ), and
+    # then it is required (--vpq-model / --vpq).
     config = AgentConfig.resolve(
         reg, value=args.value, q_model=args.q_model, vpq_model=args.vpq_model,
-        require_vpq=True, use_vpq=args.sm_prior == "vp", vpq_reason="--sm-prior vp",
+        use_vpq=None, vpq_reason="--sm-prior vp",
         oracle_width=oracle_width_for(args.oracle), rank_fill=args.rank_fill,
-        search=args.search, sm_prior=args.sm_prior)
+        search=args.search, sm_prior=args.sm_prior, sm_pipe=args.sm_pipe)
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
     served = build_served_arms(reg, config, say, inference=args.inference)
     evaluate, name = served.evaluate, served.name
@@ -194,9 +197,7 @@ def main(argv: list[str] | None = None) -> None:
         discount=None if args.depth_discount is None or args.depth_discount >= 1 else args.depth_discount,
         iterative=args.iterative,
         rank_fill=fill, bench_drop=args.bench_drop, open_information=args.open,
-        interval_ms=args.interval_ms, search=config.search,
-        sm=({k: v for k, v in (("prior", config.sm_prior), ("pipe", args.sm_pipe)) if v is not None}
-            or None),
+        interval_ms=args.interval_ms, search=config.search, sm=config.analysis_sm(),
     )
     analyzer = analysis.Analyzer(reg, evaluate, name, loc=loc, settings=settings)
     sources = [analysis.Source(path.name, path, limit=args.limit) for path in args.record]
@@ -205,7 +206,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.live:
         sources.append(analysis.Source("PokéCam ライブ", live=True))
     limits = analysis.Limits(rss_gb=args.max_rss_gb, free_gb=args.min_free_gb, gpu_gb=args.max_gpu_gb)
-    say(f"analysis: leaf {name} / menus {fill} / width {settings.width} / oracle {settings.oracle_label()}"
+    say(f"analysis: leaf {name} / menus {fill} / {config.describe_search(root=False)}"
+        f" / width {settings.width} / oracle {settings.oracle_label()}"
         f" / guard {settings.levels}"
         + (f" / discount {settings.discount:g}" if settings.discount is not None else "")
         + (f" / iterative {settings.iterative:g}" if settings.iterative is not None else "")

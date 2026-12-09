@@ -155,11 +155,12 @@ def child_settings(child_oracle: ChildOracleSetting, child_cache: bool | None) -
 #: position the read has already ranked and filled, is a copy of the first, at no cell. Off by
 #: default (a read without it is the read before it, to the bit).
 CHILD_CACHE = False
-#: The search below the root: ``deepen`` (the best-first deepening, the default) or ``sm``
-#: (M-SM, Milestone 1A: simultaneous-move MCTS with per-node RM+ below the same root,
-#: `rust/src/smmcts.rs`; the root's fill, swap oracle and final LP are the deepening's).
+#: The search below the root: ``sm`` (M-SM, Milestone 1A: simultaneous-move MCTS with per-node
+#: RM+ below the same root, `rust/src/smmcts.rs`; the root's fill, swap oracle and final LP are
+#: the deepening's; the default since the M-SM + VPQ stack shipped) or ``deepen`` (the
+#: best-first deepening, the default before it; kept for explicit comparisons).
 SEARCHES = ("deepen", "sm")
-SEARCH = "deepen"
+SEARCH = "sm"
 #: M-SM's descents per batch (one leaf request and one Q request a batch).
 SM_BATCH = 16
 #: M-SM's progressive widening starts each side at this many actions (Milestone 0: the Q's
@@ -169,8 +170,9 @@ SM_K0 = 6
 #: by the leaf less the Q game's value, clamped to [0, 1] (Milestone 1C).
 SM_ANCHOR = True
 #: How M-SM ranks an expanded node's pools (Milestone 2A-1): ``q`` (the Q's pairwise matrix and
-#: its game, the default) or ``vp`` (a served VPQ arm's per-action policy logits, no matrix and no
-#: LP; `vpq.install` names the arm).
+#: its game, the library default: it needs no VPQ arm) or ``vp`` (a served VPQ arm's per-action
+#: policy logits, no matrix and no LP; `vpq.install` names the arm). The tools that build a
+#: person's agent default to ``vp`` where the regulation ships a VPQ (`agent_config.resolve_search`).
 SM_PRIORS = ("q", "vp")
 SM_PRIOR = "q"
 #: M-SM's information sets below a hidden root (Milestone 3-A, `rust/src/smnode.rs`): the nodes
@@ -507,7 +509,7 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     ``batch`` is the cells a step refines (None: `BATCH`). ``child_oracle`` is H2's eager
     child oracle (None: `CHILD_ORACLE`, off by default; False: off); ``child_cache`` H5's child
     cache (None: `CHILD_CACHE`, off by default; False: off). See `child_settings`.
-    ``search`` is the search below the root (None: `SEARCH`, ``deepen``); ``sm`` M-SM's
+    ``search`` is the search below the root (None: `SEARCH`, ``sm``); ``sm`` M-SM's
     settings (`sm_settings`; None: its defaults).
 
     Phase C-1, a CTS root: ``other_by_world`` gives the other side's menu in each completion

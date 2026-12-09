@@ -659,7 +659,7 @@ class Settings:
     open_information: bool = False
     #: Least milliseconds between two steps sent to the page.
     interval_ms: float = 100.0
-    #: The search below the root (``deepen`` or ``sm``; None: `engine_deepen.SEARCH`), and
+    #: The search below the root (``deepen`` or ``sm``; None: `engine_deepen.SEARCH`, ``sm``), and
     #: M-SM's settings (`engine_deepen.sm_settings` keys, e.g. ``{"prior": "vp"}``; None: its
     #: defaults). Phase C-2: a CTS read on M-SM with the vp prior is one Bayesian root over the
     #: worlds (`cts_belief.solve_cts_move`, `cts_bayesian_msm`).

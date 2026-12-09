@@ -29,6 +29,14 @@ def _one_cell_a_step(monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setattr(engine_deepen, "BATCH", 1)
 
 
+@pytest.fixture(autouse=True)
+def _the_deepening(monkeypatch) -> None:  # noqa: ANN001
+    """The reads here are the best-first deepening's (``search="deepen"``), kept for explicit
+    comparisons since M-SM became the default search (`engine_deepen.SEARCH`); a read of M-SM
+    names it (``search="sm"``)."""
+    monkeypatch.setattr(engine_deepen, "SEARCH", "deepen")
+
+
 @pytest.fixture
 def served(pool):  # noqa: ANN001, ANN201, F811
     from pokeuraou.inference import RemoteValue
@@ -491,11 +499,12 @@ def test_the_lines_are_walked_now_and_then_and_at_the_end(pool, served, monkeypa
 def test_the_default_batch_is_eight(pool, served, monkeypatch) -> None:  # noqa: ANN001, F811
     """IKA-467: the user's choice of 11/28. The autouse fixture sets 1 for the other tests, so
     this one undoes it, starts a read that names no ``batch`` and checks the ``batch`` the port
-    reports back in its snapshot, the one its request carried: 8."""
+    reports back in its snapshot, the one its request carried: 8. (The undo lifts the
+    deepening's pin too, so the read names it.)"""
     monkeypatch.undo()
     assert engine_deepen.BATCH == 8
     pos = _positions(pool, 1, seed=29)[0]
-    _got, snap = _last_snapshot(pool, pos, 0, served, 3000)
+    _got, snap = _last_snapshot(pool, pos, 0, served, 3000, search="deepen")
     assert snap["batch"] == 8
 
 

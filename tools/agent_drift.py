@@ -85,6 +85,13 @@ AGENT_TOOLS = ("play_human.py", "analyze.py", "ranked_entry.py", "time_match.py"
 MODEL_FLAGS = ("--value", "--q-model", "--vpq-model", "--vpq")
 #: Tools that call `add_model_args`.
 MODEL_FLAG_TOOLS = ("play_human.py", "analyze.py", "ranked_entry.py", "time_match.py")
+#: The search flags `add_search_args` registers (``--search``, ``--sm-prior``, ``--sm-root``,
+#: ``--sm-pipe``): the same names, choices and defaults (None: `agent_config.resolve_search`,
+#: M-SM on the vp prior where a VPQ is read) in every tool that takes them. A tool that declares
+#: one itself drifts. The time match names them per condition (`timematch.CONDITION_KEYS`).
+SEARCH_FLAGS = ("--search", "--sm-prior", "--sm-root", "--sm-pipe")
+#: Tools that call `add_search_args`.
+SEARCH_FLAG_TOOLS = ("play_human.py", "analyze.py", "ranked_entry.py", "ranked_position_controls.py")
 
 
 def _called(tree: ast.AST, name: str) -> bool:
@@ -113,8 +120,8 @@ def _option_calls(tree: ast.AST, options: tuple[str, ...]) -> list[tuple[str, as
 def agent_tools_drift(root: Path | None = None) -> list[str]:
     """How the tools that build a person's agent fail to share `pokeuraou.agent_config`: one that
     imports another tool (by name, or by `importlib`'s file loaders), one of `MODEL_FLAG_TOOLS`
-    that does not register its model flags with `add_model_args`, or one that declares a model
-    flag itself."""
+    that does not register its model flags with `add_model_args` (of `SEARCH_FLAG_TOOLS`, its
+    search flags with `add_search_args`), or one that declares a model or a search flag itself."""
     root = ROOT if root is None else root
     tool_names = {Path(p).stem for p in glob.glob(str(root / "tools" / "*.py"))}
     problems: list[str] = []
@@ -142,6 +149,11 @@ def agent_tools_drift(root: Path | None = None) -> list[str]:
         own = sorted({option for option, _ in _option_calls(tree, MODEL_FLAGS)})
         if own:
             problems.append(f"{name} declares {', '.join(own)} itself, not by add_model_args")
+        if name in SEARCH_FLAG_TOOLS and not _called(tree, "add_search_args"):
+            problems.append(f"{name} does not register its search flags with add_search_args")
+        own = sorted({option for option, _ in _option_calls(tree, SEARCH_FLAGS)})
+        if own:
+            problems.append(f"{name} declares {', '.join(own)} itself, not by add_search_args")
     return problems
 
 
@@ -368,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{WORKER_AGENT}, by value (IKA-458 stage 3.7)")
     # IKA-338: the fill and the Q a tool plays when they are left off, beside the arguments
     # it passes. The reference is M-C generation's worker, held to the same rule.
-    default_q = shipped.for_regulation()["q"]
+    default_q = shipped.for_regulation("gen9championsvgc2026regmc")["q"]
     print(f"  an unnamed fill of a leaf-ranked menu (M-C): {SHIPPED_RANK_FILL} by {default_q} "
           "(search.resolve_rank_fill, qrank.tail_wants_default_q)")
     unresolved: list[str] = []
@@ -403,7 +415,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  DRIFTED   agent_config (Phase E-2c): {'; '.join(shared)}")
     else:
         print(f"  ok        agent_config (Phase E-2c): {', '.join(AGENT_TOOLS)} build their agent "
-              "from pokeuraou.agent_config, its model flags included, and import no other tool")
+              "from pokeuraou.agent_config, its model and search flags included, and import no "
+              "other tool")
     for note in PLAY_ONLY_DEFAULTS:
         print(f"  own way   play_human.py: {note}")
     print()
@@ -435,7 +448,8 @@ def main(argv: list[str] | None = None) -> int:
     if shared:
         print(
             f"\n  SHARED: {'; '.join(shared)}.\n  Take the set-up from pokeuraou.agent_config and "
-            "register --value / --q-model / --vpq-model with its add_model_args."
+            "register --value / --q-model / --vpq-model with its add_model_args and --search / "
+            "--sm-prior / --sm-root / --sm-pipe with its add_search_args."
         )
     return 1 if (worker or unresolved or play_drift or sm or shared) else 0
 

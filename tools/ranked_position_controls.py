@@ -9,9 +9,10 @@ What it asks: a person typed a recorded position into the screen's form -- their
 opponent's HP as a per cent, only what was seen -- how far is the screen's read from the read of the
 recorded position itself?
 
-For each position of a recorded M-C game (a pool match: both sheets, the recorded position with the
-true sets), the analysis mode's read (`analysis.Analyzer.run`, ``--max-steps`` fixed so the answer is
-reproducible) is made from side 0 for:
+For each position of a recorded game (a pool match of ``--regulation``'s, by default the registry's
+default regulation, Reg M-D; ``--regulation regmc`` for IKA-408's M-C records: both sheets, the
+recorded position with the true sets), the analysis mode's read (`analysis.Analyzer.run`,
+``--max-steps`` fixed so the answer is reproducible) is made from side 0 for:
 
 ======  =====================================================================================
 ref     the record's own position (true sets, exact HP, every state a battle carries)
@@ -60,6 +61,7 @@ from pokeuraou import rankedposition as rp  # noqa: E402
 from pokeuraou.actions import MoveAction, SwitchAction, side_actions  # noqa: E402
 from pokeuraou.agent_config import (  # noqa: E402
     AgentConfig,
+    add_search_args,
     build_served_arms,
     install_menus,
     oracle_width_for,
@@ -74,7 +76,7 @@ from pokeuraou.rankedboard import make_game  # noqa: E402
 from pokeuraou.rankedentry import FieldPrior, OpponentSet  # noqa: E402
 from pokeuraou.regulation import to_id  # noqa: E402
 
-FORMAT_ID = "gen9championsvgc2026regmc"
+FORMAT_ID = shipped.default_regulation()
 VARIANTS = ("null", "a_low", "a_mid", "a_high", "b", "c", "x", "n_pp", "n_mem", "n_all", "n_unseen", "x_true",
             "n_swap", "n_best")
 
@@ -322,24 +324,32 @@ def best(a: dict) -> tuple:
 
 
 def default_pool_file(args) -> Path:  # noqa: ANN001
-    """The default regulation's shipped pool under ``--data``."""
-    return args.data / "pool" / f"{shipped.for_regulation()['pool']}.json"
+    """``--regulation``'s shipped pool under ``--data`` (None: the default regulation's)."""
+    try:
+        own = shipped.for_regulation(getattr(args, "regulation", None))
+    except shipped.UnknownRegulation as problem:
+        raise SystemExit(f"--regulation: {problem}") from None
+    return args.data / "pool" / f"{own['pool']}.json"
 
 
 def load_analyzer(args):  # noqa: ANN001, ANN201
     reg = load_pool(default_pool_file(args)).reg
     register_mega_stones(reg)
-    # The shipped leaf and Q under --data; no VPQ arm (the read does not ask one).
-    config = AgentConfig.resolve(reg, data_root=args.data, use_vpq=False,
-                                 oracle_width=oracle_width_for("sall"))
+    # The shipped leaf, Q and VPQ under --data, and the screen's search (`tools/ranked_entry.py`:
+    # M-SM, on the vp prior where the regulation ships a VPQ; --search deepen the deepening).
+    config = AgentConfig.resolve(reg, data_root=args.data, use_vpq=None,
+                                 oracle_width=oracle_width_for("sall"), search=args.search,
+                                 sm_prior=args.sm_prior, sm_pipe=args.sm_pipe)
     say = lambda t: print(t, file=sys.stderr)  # noqa: E731
     # IKA-460: the leaf is the Rust inference server's (it needs a CUDA card).
     served = build_served_arms(reg, config, say)
     evaluate = served.evaluate
     fill, _files = install_menus(None, config.q_path, served.encoder, served.address, say)
     settings = analysis.Settings(width=analysis.DEFAULT_WIDTH, oracle=config.oracle_width,
-                                 levels=humanplay.PLAY_MAX_LEVELS or analysis.MAX_LEVELS, rank_fill=fill)
-    return reg, analysis.Analyzer(reg, evaluate, "value-mc7x2", settings=settings)
+                                 levels=humanplay.PLAY_MAX_LEVELS or analysis.MAX_LEVELS, rank_fill=fill,
+                                 search=config.search, sm=config.analysis_sm())
+    say(f"leaf {config.leaf_name} / menus {fill} / {config.describe_search(root=False)}")
+    return reg, analysis.Analyzer(reg, evaluate, config.leaf_name, settings=settings)
 
 
 def choose_positions(reg, records: list[Path], count: int, seed: int, pool) -> list[tuple]:  # noqa: ANN001
@@ -612,6 +622,9 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--data", type=Path, default=ROOT / "data")
+    r.add_argument("--regulation", default=None,
+                   help=f"the records' regulation (an id or an alias, e.g. regmc; default {FORMAT_ID})")
+    add_search_args(r, include_root=False)  # the screen's search unless named
     r.add_argument("--records", type=Path, required=True, help="a directory of games-worker*.jsonl")
     r.add_argument("--positions", type=int, default=140)
     r.add_argument("--seed", type=int, default=0)
@@ -623,6 +636,8 @@ def main() -> None:
     r.add_argument("--out", type=Path, required=True)
     i = sub.add_parser("inputs")
     i.add_argument("--data", type=Path, default=ROOT / "data")
+    i.add_argument("--regulation", default=None,
+                   help=f"the records' regulation (an id or an alias, e.g. regmc; default {FORMAT_ID})")
     i.add_argument("--records", type=Path, required=True)
     i.add_argument("--files", type=int, default=6)
     i.add_argument("--games", type=int, default=6)

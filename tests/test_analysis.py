@@ -64,8 +64,9 @@ def pool(tmp_path_factory):  # noqa: ANN001, ANN201
 
 
 def _agent(pool) -> Agent:  # noqa: ANN001
+    # The deepening by name: these hold its steps and its stops (M-SM is the default search).
     return Agent(reg=pool.reg, evaluate=None, name="hp-share", seconds=0.4, cores=1,
-                 clock="count", rank_by_leaf=False, rank_fill="refs2")
+                 clock="count", rank_by_leaf=False, rank_fill="refs2", search="deepen")
 
 
 @pytest.fixture(scope="module")
@@ -82,8 +83,9 @@ def record(pool, tmp_path_factory):  # noqa: ANN001, ANN201
 
 
 def _settings(**kwargs) -> analysis.Settings:  # noqa: ANN003
+    # The deepening by name: these hold its steps and its stops (M-SM is the default search).
     got = {"width": 8, "oracle": 12, "levels": 8, "rank_by_leaf": False, "rank_fill": "refs2",
-           "interval_ms": 0.0}
+           "interval_ms": 0.0, "search": "deepen"}
     got.update(kwargs)
     return analysis.Settings(**got)
 

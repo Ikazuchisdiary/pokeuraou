@@ -107,3 +107,44 @@ def test_the_other_condition_with_its_own_vpq_does_not_pull_the_default(tm, root
                  extra=("--other-vpq-model", str(other)))
     tm.default_vpq(args)
     assert args.vpq_model is None
+
+
+def test_an_unnamed_search_is_msm_on_the_regulations_vpq(tm, root: Path) -> None:  # noqa: ANN001
+    """The time match plays a person's default agent: M-SM, on the vp prior (and the vp root
+    menus, so no Q) where the regulation ships a VPQ, written into each condition."""
+    from pokeuraou import timematch
+
+    md = _args(tm, root, MD)
+    tm.default_search(md)
+    assert md.arm == ["long:seconds=1,search=sm,sm_prior=vp", "short:seconds=0.5,search=sm,sm_prior=vp"]
+    tested, other = tm.conditions(md)
+    assert (tested.search, tested.sm_prior) == ("sm", "vp") and not tested.uses_q
+    assert not tm.needs_q(md)
+    tm.default_vpq(md)
+    assert [Path(p).name for p in md.vpq_model] == ["vpq-md4.pt", "vpq-md4-s1.pt"]
+    assert tm.files(md)[1] is None, "no condition asks the Q"
+    # Reg M-C ships no VPQ: M-SM on its Q, which the match then serves.
+    mc = _args(tm, root, MC)
+    tm.default_search(mc)
+    assert mc.arm == ["long:seconds=1,search=sm,sm_prior=q", "short:seconds=0.5,search=sm,sm_prior=q"]
+    assert tm.needs_q(mc) and tm.files(mc)[1] == root / shipped.for_regulation(MC)["q"]
+    # Named settings stay: the deepening for legacy comparisons, and a named prior.
+    named = _args(tm, root, MD, "old:seconds=1,search=deepen", "q:seconds=1,sm_prior=q")
+    tm.default_search(named)
+    assert named.arm == ["old:seconds=1,search=deepen", "q:seconds=1,sm_prior=q,search=sm"]
+    assert timematch.parse_condition(named.arm[1]).uses_q
+
+
+def test_the_other_condition_reads_its_own_vpq_by_default(tm, root: Path, tmp_path: Path) -> None:  # noqa: ANN001
+    """Reg M-C with --other-vpq-model: only the other condition has a VPQ to read."""
+    other = tmp_path / "other-vp.pt"
+    other.write_bytes(b"")
+    args = _args(tm, root, MC, extra=("--other-vpq-model", str(other)))
+    tm.default_search(args)
+    assert args.arm == ["long:seconds=1,search=sm,sm_prior=q", "short:seconds=0.5,search=sm,sm_prior=vp"]
+
+
+def test_the_pool_defaults_to_the_default_regulations(tm, root: Path) -> None:  # noqa: ANN001
+    argv = ["--arm", "a:seconds=1", "--arm", "b:seconds=1", "--pairs", "1", "--out", str(root / "o")]
+    assert tm.parse_args(argv).pool == shipped.for_regulation(MD)["pool"]
+    assert tm.parse_args([*argv, "--regulation", "regmc"]).pool == shipped.for_regulation(MC)["pool"]

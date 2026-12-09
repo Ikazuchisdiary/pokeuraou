@@ -27,7 +27,8 @@ MD = "gen9championsvgc2026regmd"
 def test_the_registry_loads_and_names_the_shipped_models() -> None:
     data = shipped.load_shipped()
     assert data == json.loads(shipped.SHIPPED_PATH.read_bytes())
-    assert data["schema"] == 2 and shipped.default_regulation() == MC
+    # Reg M-D is the default since its md4 + VPQ stack shipped; M-C stays selectable by name.
+    assert data["schema"] == 2 and shipped.default_regulation() == MD
     assert sorted(data["regulations"]) == [MC, MD]
     for entry in data["regulations"].values():
         assert set(shipped.ENTRY_KEYS) <= set(entry)
@@ -81,10 +82,10 @@ def test_for_regulation_reads_each_regulation_entry() -> None:
     assert mc["value"] == ["data/models/value-mc7.pt", "data/models/value-mc7-s1.pt"]
     assert mc["q"] == "data/models/q-mc6.pt" and mc["pool"] == "regmc-matchupweb"
     assert "vpq" not in mc and "inherits" not in mc
-    assert shipped.for_regulation() == mc == shipped.for_regulation("regmc")
+    assert mc == shipped.for_regulation("regmc") != shipped.for_regulation()
 
     md = shipped.for_regulation(MD)
-    assert md == shipped.for_regulation("M-D")
+    assert md == shipped.for_regulation("M-D") == shipped.for_regulation()
     assert md["regulation"] == MD
     assert md["value"] == ["data/models/value-md4.pt", "data/models/value-md4-s1.pt"]
     assert md["vpq"] == ["data/models/vpq-md4.pt", "data/models/vpq-md4-s1.pt"]
@@ -247,7 +248,11 @@ def promote():  # noqa: ANN201
 def world(tmp_path: Path) -> dict[str, Path]:
     """A registry, a models directory, two candidate seeds, a Q, and a passed gate match."""
     registry = tmp_path / "shipped.json"
-    shipped.save_shipped(shipped.load_shipped(), registry)
+    # An M-C world: its candidates are M-C's, so a promotion without --regulation targets M-C
+    # (the shipped registry's own default is Reg M-D).
+    data = shipped.load_shipped()
+    data["defaultRegulation"] = MC
+    shipped.save_shipped(data, registry)
     models = tmp_path / "models"
     models.mkdir()
     cand = tmp_path / "cand"
@@ -661,7 +666,8 @@ def test_ckptinfo_rejects_corrupt_zip_cyclic_dict_and_mixed_keys(tmp_path: Path)
 
 def test_promote_targets_the_default_regulation_without_a_flag(promote) -> None:  # noqa: ANN001
     reg = shipped.load_shipped()
-    assert promote.target_format(reg, None) == MC
+    assert promote.target_format(reg, None) == MD
     assert promote.target_format(reg, "md") == MD
+    assert promote.target_format(reg, "mc") == MC
     with pytest.raises(promote.Refused):
         promote.target_format(reg, "gen9unknown")

@@ -25,7 +25,8 @@ from pokeuraou.chance import ChanceConfig
 
 from .test_rust_node import _node, _with_parting_shot
 
-#: The child's own clocks: how long this answer took, which is the one thing that differs.
+#: The child's own clocks and cache counters: how long this answer took (and per-thread
+#: `bindCache` hits/misses, IKA-429), which depend on thread count rather than the answer bytes.
 #: `bindUs` (IKA-429) is the part of `encodeUs` the bind columns took, so it is a clock too.
 CLOCKS = ("resolveUs", "encodeUs", "bindUs", "foldUs", "parseUs", "headerUs")
 
@@ -46,8 +47,8 @@ def processes():
     many.close()
 
 
-def _ask(node: engine_client.RustNode, request: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
-    """One line out; the header back with the clocks taken off, and the body if any."""
+def _ask(node: engine_client.RustNode, request: dict[str, Any]) -> tuple[dict[str, Any], bytes, list[int]]:
+    """One line out; the header back with the clocks/cache counters taken off, the body, and raw bindCache."""
     process = node._process
     process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
     process.stdin.flush()
@@ -57,17 +58,16 @@ def _ask(node: engine_client.RustNode, request: dict[str, Any]) -> tuple[dict[st
         body = process.stdout.read(int(header["bytes"]))
     for key in CLOCKS:
         header.pop(key, None)
+    # IKA-429: `bindCache` is the reading thread's encoder hits/misses. Both `many` (stage 2)
+    # and a single node encoded on the pool (`encode::encode_on`) run leaf encoding on pool
+    # threads' own encoders, so the cache counter depends on thread count while the encoded
+    # arrays behind the header (compared as bytes) stay identical.
+    raw_bind_cache = list(header.pop("bindCache", [0, 0]))
     for nested in header.get("nodes", []):
         for key in CLOCKS:
             nested.pop(key, None)
-        # IKA-429: a node's `bindCache` is its encoder's hits and misses so far, and a pool
-        # thread has its own encoder (stage 2), so which count a node reports depends on
-        # which nodes that thread had already met. It is a counter of the cache, not part
-        # of the answer: the arrays behind the header (compared as bytes) are. The headers
-        # of a single node, which is encoded on the reading thread, keep it and are
-        # compared with it.
         nested.pop("bindCache", None)
-    return header, body
+    return header, body, raw_bind_cache
 
 
 def _node_request(pos: Any, row: list, col: list, **extra: Any) -> dict[str, Any]:
@@ -122,17 +122,17 @@ def test_the_answers_are_the_same_bytes_at_one_and_at_four_threads(processes) ->
     folded = 0
     looked_up = 0
     for request in requests:
-        alone, alone_body = _ask(one, request)
-        spread, spread_body = _ask(many, request)
+        alone, alone_body, alone_bind = _ask(one, request)
+        spread, spread_body, _ = _ask(many, request)
         assert "err" not in alone, alone
         assert spread == alone, f"{request.get('kind', 'fill')}: the headers differ"
         assert spread_body == alone_body, f"{request.get('kind', 'fill')}: the arrays differ"
         folded += len(alone.get("folded", []))
-        looked_up += sum(alone.get("bindCache", [0, 0]))
+        looked_up += sum(alone_bind)
     assert folded, "no cell paused: the pool's resuming was never compared"
-    # Positive control for the `bindCache` counters that stay in the comparison above: a
-    # single node's bind cache was asked, so equal counters are not two zeros.
-    assert looked_up > 0, "the bind cache was never asked: its counters were not compared"
+    # Positive control: the 1-thread run exercised its bind cache while encoding leaves, so
+    # the byte-identical encoded arrays above really exercised the bind path.
+    assert looked_up > 0, "the bind cache was never asked on the 1-thread run"
 
     counted = many.parallel()
     assert counted["threads"] == 4

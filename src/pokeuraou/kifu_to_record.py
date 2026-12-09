@@ -171,11 +171,25 @@ def load_team_any(path: Path, reg: Regulation) -> Roster:
 # ----------------------------------------------------------------------------- CTS set completion
 
 
+def shipped_pool_name(reg: Regulation) -> str:
+    """The pool whose sets complete a CTS sheet of ``reg``: its shipped pool
+    (`shipped.for_regulation`), or M-C's pasted pool for a regulation the registry does not list
+    (the completer then notes that it could not read it)."""
+    from . import shipped
+
+    try:
+        return str(shipped.for_regulation(reg.meta.format_id)["pool"])
+    except shipped.UnknownRegulation:
+        return "regmc-matchupweb"
+
+
 class PriorCompleter:
     """Fills unknown CTS set fields from the pool and Smogon chaos usage prior."""
 
-    def __init__(self, reg: Regulation, *, pool_name: str = "regmc-matchupweb") -> None:
+    def __init__(self, reg: Regulation, *, pool_name: str | None = None) -> None:
         self.reg = reg
+        if pool_name is None:
+            pool_name = shipped_pool_name(reg)
         self.pool_name = pool_name
         #: Human-readable lines saying which completion sources loaded and which did not.
         self.source_notes: list[str] = []
@@ -641,7 +655,7 @@ def kifu_to_record(
     own_roster: Roster | None = None,
     foe_roster: Roster | None = None,
     view: str = "live",
-    pool_name: str = "regmc-matchupweb",
+    pool_name: str | None = None,
     label: str | None = None,
 ) -> dict[str, Any]:
     """Convert a `pokecam-kifu` dict into a `pokeuraou` `GameRecord` JSON dict.
@@ -1115,7 +1129,7 @@ def pokecam_live_to_record(
     payload: dict[str, Any],
     reg: Regulation,
     *,
-    pool_name: str = "regmc-matchupweb",
+    pool_name: str | None = None,
 ) -> dict[str, Any]:
     """Convert a live snapshot pushed by `pokemon_cam` (`POST /api/live`) into a GameRecord."""
     if payload.get("kind") == "pokecam-kifu":

@@ -1188,7 +1188,8 @@ class Agent:
     child_oracle: Any = None
     #: H5: the deepening's child cache (None: `engine_deepen.CHILD_CACHE`, off).
     child_cache: bool | None = None
-    #: The search below the root (``deepen`` or ``sm``; None: `engine_deepen.SEARCH`).
+    #: The search below the root (``deepen`` or ``sm``; None: `engine_deepen.SEARCH`, ``sm``).
+    #: The tools name it (`agent_config.resolve_search`).
     search: str | None = None
     #: M-SM's descents per batch and first width (None: `engine_deepen.SM_BATCH`, `SM_K0`).
     sm_batch: int | None = None
@@ -1196,7 +1197,8 @@ class Agent:
     #: M-SM's anchoring of the Q's first-play values to the leaf (None: `engine_deepen.SM_ANCHOR`).
     sm_anchor: bool | None = None
     #: M-SM's expansion prior, ``q`` or ``vp`` (None: `engine_deepen.SM_PRIOR`, ``q``; Milestone
-    #: 2A-1). ``vp`` needs a served VPQ arm installed (`served_leaf`'s ``vpq_path``).
+    #: 2A-1). ``vp`` needs a served VPQ arm installed (`served_leaf`'s ``vpq_path``). The tools
+    #: name ``vp`` where the regulation ships a VPQ (`agent_config.resolve_search`).
     sm_prior: str | None = None
     #: The vp prior's softmax temperature over the policy logits (None: the port's 1; Milestone
     #: 2A-2). Read only with ``sm_prior="vp"``.
@@ -1207,9 +1209,9 @@ class Agent:
     #: M-SM's batches overlapped, 1 or 2 (None: the port's 1, one batch at a time;
     #: `engine_deepen.SM_PIPES`).
     sm_pipe: int | None = None
-    #: How the root menus are ranked (None: `engine_deepen.SM_ROOT`, ``q``): ``vp`` ranks them by
-    #: the vp prior's VPQ arm (`rootmenus.vp_menus`), so the move asks no Q. Only with
-    #: ``search="sm"`` and ``sm_prior="vp"``.
+    #: How the root menus are ranked (None: `engine_deepen.sm_root`'s default, ``vp`` on M-SM's
+    #: vp prior, else ``q``): ``vp`` ranks them by the vp prior's VPQ arm (`rootmenus.vp_menus`),
+    #: so the move asks no Q. Only with ``search="sm"`` and ``sm_prior="vp"``.
     sm_root: str | None = None
 
     def __post_init__(self) -> None:
@@ -2588,6 +2590,8 @@ def play(
         **({"smVpTemp": agent.sm_vp_temp} if agent.sm_vp_temp is not None else {}),
         **({"smInfoSet": agent.sm_info_set} if agent.sm_info_set is not None else {}),
         **({"smPipe": agent.sm_pipe} if agent.sm_pipe is not None else {}),
+        # The root menus' ranking (``vp``: the VPQ's, not the record's rank fill), when named.
+        **({"smRoot": agent.sm_root} if agent.sm_root is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

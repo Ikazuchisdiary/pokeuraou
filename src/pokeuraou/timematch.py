@@ -120,7 +120,7 @@ class Condition:
     #: `engine_deepen.CHILD_CACHE` (off).
     child_cache: bool | None = None
     #: The search below the root (``search=sm``: M-SM, Milestone 1A; ``search=deepen``), or
-    #: None: `engine_deepen.SEARCH` (the deepening).
+    #: None: `engine_deepen.SEARCH` (M-SM). `tools/time_match.py` names it (`default_search`).
     search: str | None = None
     #: M-SM's descents per batch (``sm_batch=B``) and first width (``sm_k0=K``), or None:
     #: `engine_deepen.SM_BATCH`, `engine_deepen.SM_K0`.
@@ -130,7 +130,8 @@ class Condition:
     #: `engine_deepen.SM_ANCHOR` (on).
     sm_anchor: bool | None = None
     #: M-SM's expansion prior (``sm_prior=q|vp``, Milestone 2A-1), or None:
-    #: `engine_deepen.SM_PRIOR` (q). ``vp`` reads the served VPQ arm (`time_match --vpq-model`).
+    #: `engine_deepen.SM_PRIOR` (q). ``vp`` reads the served VPQ arm (`time_match --vpq-model`);
+    #: `tools/time_match.py` names ``vp`` where the condition reads a VPQ (`default_search`).
     sm_prior: str | None = None
     #: The vp prior's softmax temperature (``vp_temp=T``, T > 0; Milestone 2A-2), or None: the
     #: port's 1.
@@ -140,8 +141,9 @@ class Condition:
     sm_info_set: bool | None = None
     #: M-SM's batches overlapped (``sm_pipe=1|2``), or None: the port's 1 (one batch at a time).
     sm_pipe: int | None = None
-    #: How M-SM's root menus are ranked (``sm_root=q|vp``), or None: `engine_deepen.SM_ROOT`
-    #: (q, the Q's ``q-nocover``). ``vp`` ranks them by the vp prior's VPQ arm, so a condition of
+    #: How M-SM's root menus are ranked (``sm_root=q|vp``), or None: `engine_deepen.sm_root`'s
+    #: default (vp on M-SM's vp prior, else q, the Q's ``q-nocover``). ``vp`` ranks them by the
+    #: vp prior's VPQ arm, so a condition of
     #: ``search=sm,sm_prior=vp,sm_root=vp`` asks no Q (needs both).
     sm_root: str | None = None
 

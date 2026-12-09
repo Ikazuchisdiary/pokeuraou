@@ -8,9 +8,11 @@
 The game, the view and the clock are `pokeuraou.humanplay`'s (its docstring says what the
 person is shown and how the agent spends its seconds). This file loads the pieces:
 
-* the teams: two of the M-C pool's (``--human-team`` / ``--agent-team``, by index or id;
-  both drawn from the seed when neither is given) or a roster file each
-  (``--human-team-file`` / ``--agent-team-file``, `teams.load_roster`'s shape);
+* the teams: two of the pool's (``--pool``; left off, ``--regulation``'s shipped pool, by
+  default the registry's default regulation's, Reg M-D: `agent_config.resolve_pool`;
+  ``--human-team`` / ``--agent-team``, by index or id; both drawn from the seed when neither
+  is given) or a roster file each (``--human-team-file`` / ``--agent-team-file``,
+  `teams.load_roster`'s shape);
 * the leaf: the pool's regulation's shipped ensemble (`shipped.for_regulation`) when it is
   there, ``--value`` to name another, ``--hp-share`` for none -- said at the start either way;
 * the menus: ``q-nocover`` when a Q is there (``--q-model``, default the regulation's shipped
@@ -20,9 +22,12 @@ person is shown and how the agent spends its seconds). This file loads the piece
 * the cores: ``--cores`` prices the budget rule and spreads a move over that many threads
   (`humanplay.use_threads`: the port's cell threads, IKA-32); ``--threads`` sets the
   threads alone;
-* the deepening: the port's (IKA-464), its children's menus by the Q on the inference
-  server, so a game that deepens needs the Q (`install_deepening_q`; ``--width-only`` plays
-  without deepening).
+* the search below the root (`agent_config.resolve_search`, ``--search`` and the M-SM
+  flags): M-SM, with the vp prior and the vp root menus where a VPQ is read (the
+  regulation's shipped one: Reg M-D's), so the move asks no Q; else M-SM's q prior.
+  ``--search deepen`` is the port's best-first deepening (IKA-464). The deepening and the q
+  prior read the Q on the inference server (`install_deepening_q`; ``--width-only`` plays
+  without either).
 
 The person: ``terminal`` (you), ``first`` / ``random`` (stand-ins, for smoke runs),
 ``script:<file>`` (one answer per line: the selection as party numbers, then each choice
@@ -69,11 +74,14 @@ from pokeuraou.agent_config import (  # noqa: E402
     SHIPPED_DEFAULT,
     AgentConfig,
     add_model_args,
+    add_regulation_args,
+    add_search_args,
     build_served_arms,
     install_deepening_q,
     install_menus,
     memory_watch,
     oracle_width_for,
+    resolve_pool,
 )
 from pokeuraou.damage import register_mega_stones  # noqa: E402
 from pokeuraou.deepen import MAX_LEVELS  # noqa: E402
@@ -164,7 +172,7 @@ def save_human_match(payload: dict, reg: object, loc: object, target: Path, inde
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pool", default="regmc-matchupweb")
+    add_regulation_args(ap)
     ap.add_argument("--human-team", default=None, help="the person's pool team, by index or id")
     ap.add_argument("--agent-team", default=None, help="the agent's pool team, by index or id")
     ap.add_argument("--human-team-file", type=Path, default=None, help="a roster file instead")
@@ -225,6 +233,7 @@ def main(argv: list[str] | None = None) -> None:
         "a `stage=sm` --selection-reading (its cells read by M-SM). With --inference "
         "that server must hold it as arm 'vpq'. Default: regulation's shipped VPQ "
         "when present, else none")
+    add_search_args(ap)
     ap.add_argument("--hp-share", action="store_true", help="no leaf: the hp-share proxy")
     ap.add_argument("--rank-fill", default=None,
                     help=f"how the agent's menus are ranked. Default: {Q_FILL} when a Q is there, "
@@ -283,7 +292,7 @@ def main(argv: list[str] | None = None) -> None:
         args.view = True
     parse_bench_drop(args.bench_drop)
 
-    pool = load_pool(args.pool)
+    pool = load_pool(resolve_pool(args.pool, args.regulation))
     reg = pool.reg
     register_mega_stones(reg)
     loc = localiser(reg, args.locale)
@@ -296,7 +305,8 @@ def main(argv: list[str] | None = None) -> None:
     config = AgentConfig.resolve(
         reg, value=args.value, q_model=args.q_model, vpq_model=args.vpq_model,
         width_only=args.width_only, oracle_width=oracle_width_for(args.oracle),
-        rank_fill=args.rank_fill)
+        rank_fill=args.rank_fill, search=args.search, sm_prior=args.sm_prior,
+        sm_root=args.sm_root, sm_pipe=args.sm_pipe)
     args.vpq_model = config.vpq  # the shipped VPQ, when left off and there
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
     served = build_served_arms(reg, config, say, inference=args.inference)
@@ -335,11 +345,14 @@ def main(argv: list[str] | None = None) -> None:
         oracle=config.oracle_width, halt=halt,
         ponder=args.ponder == "on", ponder_seconds=args.ponder_seconds,
         selection_reading=selection_reading, selection_seconds=selection_seconds,
+        search=config.search, sm_prior=config.sm_prior, sm_root=config.sm_root,
+        sm_pipe=config.sm_pipe,
     )
-    if not args.width_only:
+    if config.reads_q_below_root:
         install_deepening_q(q_path, encoder, address, say)
     say(f"agent: leaf {name} / menus {fill}" + (f" ({', '.join(q_files)})" if q_files else "")
         + f" / {args.seconds:g} s a move on {cores} core(s), {args.clock} clock, {threads} thread(s)"
+        + f" / {config.describe_search()}"
         + f" / oracle {args.oracle} / guard {args.max_levels or MAX_LEVELS}"
         + (f" / depth discount {agent.discount:g}" if agent.discount is not None else "")
         + (" / width only" if args.width_only else "")

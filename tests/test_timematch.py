@@ -78,7 +78,9 @@ def _match(pool, tested: Condition, other: Condition, *, seed: int = 3, turns: i
     )
 
 
-_TIMES = ("seconds", "ratio", "menuSeconds", "selectionSeconds")
+#: The wall-clock fields of a game line: the move's, and M-SM's own stage timings (M-SM is the
+#: default search, `engine_deepen.SEARCH`).
+_TIMES = ("seconds", "ratio", "menuSeconds", "selectionSeconds", "elapsedMs", "ms")
 
 
 def _timeless(value):  # noqa: ANN001, ANN202
@@ -275,8 +277,9 @@ def test_a_decided_game_is_stopped_where_the_turns_reads_agree(pool) -> None:  #
     """`Match.adjudication`: a game whose turn's two reads are away from 1/2 by the
     threshold ends there, scored 0/1 by the side of 1/2 the reads' mean is on; without it
     the same pair is played on (control: nothing is stopped, and the reads up to the stop
-    are the same)."""
-    a, b = _cond("a", 0.3), _cond("b", 0.2)
+    are the same). The fixture's games are the deepening's (named: M-SM is the default), whose
+    reads leave 1/2 before the turn cap."""
+    a, b = _cond("a", 0.3, search="deepen"), _cond("b", 0.2, search="deepen")
     teams = (pool.teams[0], pool.teams[1])
     plain = timematch.play_pair(_match(pool, a, b, turns=4), 1, teams)
     assert all("adjudicated" not in ln for ln in plain)

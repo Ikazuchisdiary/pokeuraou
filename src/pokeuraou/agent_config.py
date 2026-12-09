@@ -8,9 +8,14 @@ inference server and rank their menus the same way. Before Phase E-2c that set-u
 
 * `resolve_agent_paths`: the leaf, the Q and the VPQ files -- the named ones, else the
   regulation's shipped ones (`shipped.for_regulation`, never another regulation's).
-* `AgentConfig`: those files with the settings the tools share.
+* `resolve_search`: the search below the root -- M-SM (`engine_deepen.SEARCH`) unless named,
+  with the vp prior (and so the vp root menus) where a VPQ is read, else the q prior.
+* `AgentConfig`: those files and that search with the settings the tools share.
 * `add_model_args`: the model flags (``--value``, ``--q-model``, ``--vpq-model`` / ``--vpq``),
-  registered the same way in every tool.
+  registered the same way in every tool; `add_search_args` the search flags (``--search``,
+  ``--sm-prior``, ``--sm-root``, ``--sm-pipe``); `add_regulation_args` / `resolve_pool` the
+  pool and the regulation (``--pool``, ``--regulation``; unnamed, the registry's default
+  regulation's shipped pool).
 * `build_served_arms`: the inference server's value / Q / VPQ arms and the leaf on them.
 * `install_menus` / `install_deepening_q` / `install_agent_menus`: the menus' fill and Q.
 * `oracle_width_for`, `leaf_name`, `memory_watch`: small helpers every one of them reads.
@@ -29,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import analysis, humanplay, qrank, regulation, shipped
+from . import analysis, engine_deepen, humanplay, qrank, regulation, shipped
 from .search import DEFAULT_RANK_FILL, SHIPPED_RANK_FILL, parse_rank_fill
 
 #: The leaf, the Q and the VPQ a tool reads when no flag names them: the regulation's in
@@ -100,6 +105,32 @@ def resolve_agent_paths(
     return values, q_path, vpqs
 
 
+def resolve_search(
+    search: str | None, sm_prior: str | None, sm_root: str | None, *, has_vpq: bool,
+) -> tuple[str, str | None, str | None]:
+    """(search, M-SM prior, M-SM root menus) a tool's agent reads, each named or its default.
+
+    The search defaults to `engine_deepen.SEARCH` (``sm``). On M-SM the prior defaults to
+    ``vp`` when a VPQ arm is read (``has_vpq``: named, or the regulation's shipped one) and to
+    ``q`` (the regulation's Q) otherwise -- Reg M-D ships a VPQ, Reg M-C does not -- and the
+    root menus follow `engine_deepen.sm_root` (``vp`` with the vp prior: no Q asked). The
+    deepening (``search="deepen"``, named) reads neither: its prior and root are None unless
+    named. An impossible pair stops the tool (`SystemExit`)."""
+    chosen = engine_deepen.SEARCH if search is None else search
+    if chosen not in engine_deepen.SEARCHES:
+        raise SystemExit(f"--search is one of {engine_deepen.SEARCHES}, not {chosen!r}")
+    prior = sm_prior
+    if prior is None and chosen == "sm":
+        prior = "vp" if has_vpq else "q"
+    if prior is not None and prior not in engine_deepen.SM_PRIORS:
+        raise SystemExit(f"--sm-prior is one of {engine_deepen.SM_PRIORS}, not {prior!r}")
+    try:
+        root = engine_deepen.sm_root(chosen, prior, sm_root)
+    except ValueError as problem:
+        raise SystemExit(f"--sm-root: {problem}") from None
+    return chosen, prior, (root if chosen == "sm" or sm_root is not None else None)
+
+
 @dataclass(frozen=True)
 class AgentConfig:
     """The files and the settings an agent of a person's tool is built from."""
@@ -114,11 +145,14 @@ class AgentConfig:
     oracle_width: int | None = None
     #: The menus' fill as named (None: `Q_FILL` when a Q is there, else `NO_Q_FILL`).
     rank_fill: str | None = None
-    #: The search below the root (None: `engine_deepen.SEARCH`, "deepen").
+    #: The search below the root (None: `engine_deepen.SEARCH`, "sm"). `resolve` names it.
     search: str | None = None
-    #: M-SM's expansion prior and root menus (None: `engine_deepen`'s defaults).
+    #: M-SM's expansion prior and root menus (None: `engine_deepen`'s defaults). `resolve`
+    #: names them on M-SM (`resolve_search`: vp where a VPQ is read, else q).
     sm_prior: str | None = None
     sm_root: str | None = None
+    #: M-SM's batches overlapped (None: the port's 1).
+    sm_pipe: int | None = None
     #: The data directory the shipped paths were placed under (None: the repository's).
     data_root: Path | None = None
 
@@ -127,16 +161,28 @@ class AgentConfig:
         cls, reg: Any, *,  # noqa: ANN401 - a Regulation or a format id
         value: Sequence[Path | str] | None = None, q_model: Path | str | None = None,
         vpq_model: Sequence[Path | str] | None = None, data_root: Path | None = None,
-        require_vpq: bool = False, use_vpq: bool = True, vpq_reason: str | None = None,
+        require_vpq: bool = False, use_vpq: bool | None = True, vpq_reason: str | None = None,
+        search: str | None = None, sm_prior: str | None = None, sm_root: str | None = None,
         **settings: Any,  # noqa: ANN401
     ) -> AgentConfig:
-        """`resolve_agent_paths` for ``reg``, with ``settings`` (the other fields).
-        ``use_vpq=False`` reads no VPQ, named or shipped."""
+        """`resolve_agent_paths` for ``reg`` and `resolve_search` on what it found, with
+        ``settings`` (the other fields). ``use_vpq=False`` reads no VPQ, named or shipped;
+        ``use_vpq=None`` reads it only when the search reads it (M-SM's vp prior). A vp prior
+        (named, or the default where a VPQ is there) with no VPQ stops the tool."""
         values, q_path, vpqs = resolve_agent_paths(
             reg, value=value, q_model=q_model, vpq_model=vpq_model, data_root=data_root,
-            require_vpq=require_vpq and use_vpq, vpq_reason=vpq_reason)
+            require_vpq=require_vpq and use_vpq is not False, vpq_reason=vpq_reason)
+        if use_vpq is False:
+            vpqs = []
+        search, sm_prior, sm_root = resolve_search(search, sm_prior, sm_root, has_vpq=bool(vpqs))
+        if search == "sm" and sm_prior == "vp" and not vpqs:
+            raise SystemExit(f"{vpq_reason or '--sm-prior vp'} needs a VPQ arm: --vpq-model "
+                             "names its files")
+        if use_vpq is None and sm_prior != "vp":
+            vpqs = []
         return cls(regulation=_format_id(reg), value_paths=tuple(values), q_path=q_path,
-                   vpq_paths=tuple(vpqs) if use_vpq else (), data_root=data_root, **settings)
+                   vpq_paths=tuple(vpqs), data_root=data_root, search=search,
+                   sm_prior=sm_prior, sm_root=sm_root, **settings)
 
     @property
     def vpq(self) -> list[Path] | None:
@@ -146,6 +192,32 @@ class AgentConfig:
     @property
     def leaf_name(self) -> str:
         return leaf_name(list(self.value_paths))
+
+    @property
+    def reads_q_below_root(self) -> bool:
+        """Whether the search below the root asks the Q on the inference server: the
+        deepening's children's menus, or M-SM's q prior. M-SM with the vp prior asks none,
+        and neither does a width-only game."""
+        if self.width_only:
+            return False
+        search = engine_deepen.SEARCH if self.search is None else self.search
+        prior = engine_deepen.SM_PRIOR if self.sm_prior is None else self.sm_prior
+        return not (search == "sm" and prior == "vp")
+
+    def describe_search(self, *, root: bool = True) -> str:
+        """One phrase for the tools' start-up line: the search and, on M-SM, its prior, root
+        menus (``root=False``: a reading whose root menus are its fill's) and pipe."""
+        search = engine_deepen.SEARCH if self.search is None else self.search
+        if search != "sm":
+            return f"search {search}"
+        menus = (f", root menus {engine_deepen.sm_root(search, self.sm_prior, self.sm_root)}"
+                 if root else "")
+        return f"search sm (prior {self.sm_prior or engine_deepen.SM_PRIOR}{menus}, pipe {self.sm_pipe or 1})"
+
+    def analysis_sm(self) -> dict[str, Any] | None:
+        """M-SM's settings as `analysis.Settings.sm` takes them (None: the defaults)."""
+        out = {k: v for k, v in (("prior", self.sm_prior), ("pipe", self.sm_pipe)) if v is not None}
+        return out or None
 
 
 def add_model_args(
@@ -165,6 +237,65 @@ def add_model_args(
                             default=None,
                             help=vpq_help or "VPQ file(s) (`vpq.save_vpq`), served as arm 'vpq'. "
                             "Default: the regulation's shipped VPQ when present")
+
+
+#: The search flags `add_search_args` registers: a tool that declares one itself drifts.
+SEARCH_FLAGS = ("--search", "--sm-prior", "--sm-root", "--sm-pipe")
+
+
+def add_search_args(parser: argparse.ArgumentParser, *, include_root: bool = True) -> None:
+    """The search flags, one way in every tool: ``--search``, ``--sm-prior``, ``--sm-root``
+    (unless ``include_root=False``: a reading whose root menus are its fill's) and
+    ``--sm-pipe``. Each defaults to None: `AgentConfig.resolve` resolves it (`resolve_search`)."""
+    parser.add_argument("--search", choices=engine_deepen.SEARCHES, default=None,
+                        help=f"the search below the root. Default: {engine_deepen.SEARCH} "
+                        "(M-SM); deepen is the best-first deepening, kept for comparisons")
+    parser.add_argument("--sm-prior", choices=engine_deepen.SM_PRIORS, default=None,
+                        help="M-SM's expansion prior. Default: vp when a VPQ is read (named, or "
+                        "the regulation's shipped one), else q (the regulation's Q)")
+    if include_root:
+        parser.add_argument("--sm-root", choices=engine_deepen.SM_ROOTS, default=None,
+                            help="how M-SM's root menus are ranked. Default: vp with the vp prior "
+                            "(no Q asked), else q")
+    parser.add_argument("--sm-pipe", type=int, choices=engine_deepen.SM_PIPES, default=None,
+                        help="M-SM's batches overlapped (1: one batch at a time; 2: two in "
+                        "flight). Default: the port's 1. Read only with --search sm")
+
+
+def add_regulation_args(parser: argparse.ArgumentParser, *, pool_help: str | None = None) -> None:
+    """``--pool`` and ``--regulation`` (an id or an alias such as ``regmc``), both None by
+    default: `resolve_pool` gives the pool."""
+    parser.add_argument("--pool", default=None,
+                        help=pool_help or "the pool (an id under data/pool, or a file). Default: "
+                        "--regulation's shipped pool (configs/shipped.json)")
+    parser.add_argument("--regulation", default=None,
+                        help="the regulation whose shipped pool is played when --pool is left "
+                        f"off (an id or an alias: regmc, regmd). Default: "
+                        f"{shipped.default_regulation()} (configs/shipped.json's defaultRegulation)")
+
+
+def resolve_pool(pool: str | None, regulation_name: str | None = None) -> str:
+    """The pool a tool plays: ``pool`` when named (its regulation must be ``regulation_name``'s
+    when both are named), else the shipped pool of ``regulation_name`` (None: the registry's
+    default regulation, `shipped.for_regulation`)."""
+    if pool is None:
+        try:
+            return str(shipped.for_regulation(regulation_name)["pool"])
+        except shipped.UnknownRegulation as problem:
+            raise SystemExit(f"--regulation: {problem}") from None
+    if regulation_name is not None:
+        import json
+
+        from .pool import find_pool
+
+        try:
+            wanted = shipped.resolve_format_id(regulation_name)
+        except ValueError as problem:
+            raise SystemExit(f"--regulation: {problem}") from None
+        own = str(json.loads(find_pool(pool).read_bytes().decode("utf-8"))["regulation"])
+        if own != wanted:
+            raise SystemExit(f"--pool {pool} is a {own} pool, not --regulation {wanted}'s")
+    return pool
 
 
 @dataclass(frozen=True)
@@ -234,8 +365,8 @@ def install_menus(
 def install_deepening_q(
     q_path: Path | None, encoder: Any, address: str | None, say: Say,  # noqa: ANN401
 ) -> None:
-    """The Q the deepening ranks its children's menus by (IKA-464: the port's deepening, the
-    only one, reads the Q on the inference server, `engine_deepen._q_server`). The menus' Q when
+    """The Q the deepening ranks its children's menus by, and M-SM's q prior expands by
+    (IKA-464: the port reads the Q on the inference server, `engine_deepen._q_server`). The menus' Q when
     `install_menus` installed the server's; else the server's Q arm at ``q_path``, installed
     for the children alone (a ``refs2`` root reads no Q, so its menus do not change). Stops
     where there is none: a move would stop at its first deepening."""
@@ -244,20 +375,21 @@ def install_deepening_q(
         return
     if address is None or encoder is None or q_path is None or not Path(q_path).exists():
         raise SystemExit(
-            f"the deepening ranks its children's menus by the Q on the inference server, and "
-            f"there is none at {q_path} (--q-model names one; --width-only plays without "
-            "deepening)"
+            f"the deepening (and M-SM's q prior) reads the Q on the inference server, and "
+            f"there is none at {q_path} (--q-model names one; --sm-prior vp with a VPQ asks "
+            "none; --width-only plays without deepening)"
         )
     qrank.install(humanplay.served_q(address, q_path, encoder))
     say(f"note: the deepening's children are ranked by the Q {Path(q_path).name}")
 
 
 def install_agent_menus(config: AgentConfig, served: ServedLeaf, say: Say) -> tuple[str, list[str]]:
-    """`install_menus` for the config's fill and Q on ``served``, then, unless the config
-    plays width only, `install_deepening_q`."""
+    """`install_menus` for the config's fill and Q on ``served``, then, when the search below
+    the root asks the Q (`AgentConfig.reads_q_below_root`: not width only, not M-SM's vp
+    prior), `install_deepening_q`."""
     fill, q_files = install_menus(config.rank_fill, config.q_path, served.encoder,
                                   served.address, say)
-    if not config.width_only:
+    if config.reads_q_below_root:
         install_deepening_q(config.q_path, served.encoder, served.address, say)
     return fill, q_files
 

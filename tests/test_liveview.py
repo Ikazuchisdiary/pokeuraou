@@ -66,14 +66,15 @@ def pool(tmp_path_factory):  # noqa: ANN001, ANN201
     return loaded
 
 
-def _agent(pool) -> Agent:  # noqa: ANN001
+def _agent(pool, **kwargs) -> Agent:  # noqa: ANN001, ANN003
     return Agent(reg=pool.reg, evaluate=None, name="hp-share", seconds=0.4, cores=1,
-                 clock="count", rank_by_leaf=False, rank_fill="refs2")
+                 clock="count", rank_by_leaf=False, rank_fill="refs2", **kwargs)
 
 
-def _play(pool, person, *, seed: int, listener=None, turns: int = 3, interval_ms: float = 0.0):  # noqa: ANN001, ANN202
+def _play(pool, person, *, seed: int, listener=None, turns: int = 3, interval_ms: float = 0.0,  # noqa: ANN001, ANN202
+          **agent):  # noqa: ANN003
     return humanplay.play(
-        _agent(pool), person, (pool.teams[0], pool.teams[1]), agent_side=1, seed=seed,
+        _agent(pool, **agent), person, (pool.teams[0], pool.teams[1]), agent_side=1, seed=seed,
         max_turns=turns, listener=listener, interval_ms=interval_ms,
     )
 
@@ -130,7 +131,8 @@ def test_a_listener_changes_no_game_and_each_move_ends_on_its_answer(pool) -> No
 
 def test_the_principal_variation_marks_the_pairs_read_deeper(pool) -> None:  # noqa: ANN001
     heard = Heard()
-    _play(pool, PolicyPerson("random", 7), seed=7, listener=heard)
+    # The deepening by name (M-SM is the default): its tree marks the pairs it read deeper.
+    _play(pool, PolicyPerson("random", 7), seed=7, listener=heard, search="deepen")
     done = [s for s in heard.of("step") if s.kind == "done"]
     deep = [pair for s in done for pair in s.pv if pair.read == "deep"]
     assert deep, "no deepened pair in the principal variation"
