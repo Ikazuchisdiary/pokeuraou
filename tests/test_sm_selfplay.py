@@ -210,6 +210,87 @@ def test_a_config_without_sm_is_the_one_before_it(pool, served, tmp_path) -> Non
     assert parsed.parse_args(rustworker.sm_argv(on)) == on
 
 
+def _alive(decision: dict) -> int:
+    return sum(not mon["fainted"] for side in decision["position"]["sides"] for mon in side["pokemon"])
+
+
+def test_the_endgame_flags_parse_validate_and_are_handed_on_only_when_set() -> None:
+    parser = argparse.ArgumentParser()
+    rustworker.add_sm_flags(parser)
+    unset = parser.parse_args(["--sm"])
+    assert (unset.sm_endgame_p_full, unset.sm_endgame_max_alive) == (None, 4)
+    assert not [a for a in rustworker.sm_argv(unset) if "endgame" in a]
+    # The count alone changes nothing: without a probability there is no endgame rule.
+    alone = parser.parse_args(["--sm", "--sm-endgame-max-alive", "6"])
+    assert rustworker.sm_argv(alone) == rustworker.sm_argv(unset)
+    on = parser.parse_args(["--sm", "--sm-endgame-p-full", "1.0", "--sm-endgame-max-alive", "3"])
+    assert (on.sm_endgame_p_full, on.sm_endgame_max_alive) == (1.0, 3)
+    assert parser.parse_args(rustworker.sm_argv(on)) == on
+    zero = parser.parse_args(["--sm", "--sm-endgame-p-full", "0"])
+    assert "--sm-endgame-p-full" in rustworker.sm_argv(zero), "0 is set, not unset"
+    for bad in (["--sm-endgame-p-full", "1.5"], ["--sm-endgame-p-full", "-0.1"],
+                ["--sm-endgame-p-full", "nan"], ["--sm-endgame-max-alive", "0"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--sm", *bad])
+
+
+def test_generation_hands_the_endgame_flags_to_its_workers_and_stays_in_step(tmp_path) -> None:  # noqa: ANN001
+    from tests._harness import load_tool
+
+    generate_queue = load_tool("generate_queue")
+    parser = argparse.ArgumentParser()
+    rustworker.add_sm_flags(parser)
+
+    def command(*flags: str) -> list[str]:
+        args = parser.parse_args(["--sm", *flags])
+        vars(args).update(seed=1, limit=4, pool="p", hide_bench=True, value=None, q_model=None,
+                          vp_model="v.pt")
+        return generate_queue.config_command(args, "h:1", tmp_path, [])
+
+    assert not [a for a in command() if "endgame" in a]
+    argv = command("--sm-endgame-p-full", "0.75")
+    assert argv[argv.index("--sm-endgame-p-full") + 1] == "0.75"
+    assert argv[argv.index("--sm-endgame-max-alive") + 1] == "4"
+    assert load_tool("agent_drift").worker_drift() == []
+
+
+def test_the_endgame_keys_are_in_the_config_and_records_only_when_set(pool, served, tmp_path) -> None:  # noqa: ANN001
+    keys = {"endgamePFull", "endgameMaxAlive"}
+    _path, plain = _config(pool, served, tmp_path / "plain")
+    _path, unset = _config(pool, served, tmp_path / "unset", sm_endgame_p_full=None,
+                           sm_endgame_max_alive=4)
+    _path, on = _config(pool, served, tmp_path / "on", sm_endgame_p_full=1.0, sm_endgame_max_alive=6)
+    for built in (plain, unset):
+        assert not keys & set(built["node"]["sm"])
+        assert not keys & set(dict(built["record"])["sm"])
+    assert dict(unset["record"])["sm"] == dict(plain["record"])["sm"]
+    assert list(unset["node"]["sm"]) == list(plain["node"]["sm"])
+    for held in (on["node"]["sm"], dict(on["record"])["sm"]):
+        assert (held["endgamePFull"], held["endgameMaxAlive"]) == (1.0, 6)
+    assert {k: v for k, v in on["node"]["sm"].items() if k not in keys | {"vpServer"}} == {
+        k: v for k, v in plain["node"]["sm"].items() if k != "vpServer"}
+    for bad in ({"sm_endgame_p_full": 1.5}, {"sm_endgame_p_full": 1.0, "sm_endgame_max_alive": 0}):
+        with pytest.raises(SystemExit, match="--sm-endgame"):
+            _config(pool, served, tmp_path / "bad", **bad)
+
+
+def test_an_endgame_turn_takes_the_endgame_p_full(pool, served, tmp_path) -> None:  # noqa: ANN001
+    """``pFull`` 0 and ``endgamePFull`` 1: the full searches are exactly the turns at or under
+    ``endgameMaxAlive`` alive (but the turns with nothing to choose)."""
+    config, _built = _config(pool, served, tmp_path, sm_p_full=0.0, sm_endgame_p_full=1.0,
+                             sm_endgame_max_alive=6)
+    _play(config, served, tmp_path / "g.jsonl")
+    fulls = fasts = 0
+    for row, decision in _moves(_rows(tmp_path / "g.jsonl")):
+        assert row["sm"]["endgamePFull"] == 1.0 and row["sm"]["endgameMaxAlive"] == 6
+        trivial = len(decision["ownActions"]) == 1 and len(decision["foeActions"]) == 1
+        assert decision["fullSearch"] == (_alive(decision) <= 6 and not trivial), _alive(decision)
+        assert ("policyTarget" in decision) == decision["fullSearch"]
+        fulls += decision["fullSearch"]
+        fasts += not decision["fullSearch"]
+    assert fulls > 0 and fasts > 0, (fulls, fasts)
+
+
 def test_sm_records_read_through_encode_dataset(pool, served, tmp_path) -> None:  # noqa: ANN001
     pytest.importorskip("torch", reason="the dataset needs the optional learn group")
     from tests._harness import load_tool

@@ -47,6 +47,8 @@ SM_P_FULL = 0.25
 SM_BATCH = 64
 SM_VP_TEMP = 0.5
 SM_IS_ALIGN = 4
+#: The most Pokemon alive over both sides for a turn to take `--sm-endgame-p-full`.
+SM_ENDGAME_MAX_ALIVE = 4
 #: The VPQ arm the servers load `--vp-model` as.
 SM_VP_ARM = "vpq"
 
@@ -54,6 +56,26 @@ SM_VP_ARM = "vpq"
 def sm_on(args: Any) -> bool:  # noqa: ANN401 - tools/selfplay.py's namespace
     """Whether the flags ask for M-SM self-play (``--sm``)."""
     return bool(getattr(args, "sm", False))
+
+
+def _endgame_p_full(text: str) -> float:
+    """`--sm-endgame-p-full`'s value: a probability."""
+    import argparse
+
+    value = float(text)
+    if not 0.0 <= value <= 1.0:
+        raise argparse.ArgumentTypeError(f"{value} is not in [0, 1]")
+    return value
+
+
+def _endgame_max_alive(text: str) -> int:
+    """`--sm-endgame-max-alive`'s value: a positive count."""
+    import argparse
+
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value} is not 1 or more")
+    return value
 
 
 def add_sm_flags(ap: Any) -> None:  # noqa: ANN401 - an argparse.ArgumentParser
@@ -74,6 +96,13 @@ def add_sm_flags(ap: Any) -> None:  # noqa: ANN401 - an argparse.ArgumentParser
                     help=f"simulations of a fast search (default {SM_FAST_SIMS})")
     ap.add_argument("--sm-p-full", type=float, default=SM_P_FULL,
                     help=f"a turn's chance of a full search (default {SM_P_FULL})")
+    ap.add_argument("--sm-endgame-p-full", type=_endgame_p_full, default=None,
+                    help="an endgame turn's chance of a full search instead of --sm-p-full: a turn "
+                    "with --sm-endgame-max-alive or fewer unfainted Pokemon over both sides "
+                    "(default: unset, every turn takes --sm-p-full)")
+    ap.add_argument("--sm-endgame-max-alive", type=_endgame_max_alive, default=SM_ENDGAME_MAX_ALIVE,
+                    help="the most Pokemon alive over both sides for --sm-endgame-p-full "
+                    f"(default {SM_ENDGAME_MAX_ALIVE})")
     ap.add_argument("--sm-batch", type=int, default=SM_BATCH,
                     help=f"M-SM's descents per batch (default {SM_BATCH})")
     ap.add_argument("--sm-vp-temp", type=float, default=SM_VP_TEMP,
@@ -90,12 +119,17 @@ def sm_argv(args: Any) -> list[str]:  # noqa: ANN401
     """`add_sm_flags`' flags as a command line (empty without ``--sm``)."""
     if not sm_on(args):
         return []
+    endgame = getattr(args, "sm_endgame_p_full", None)
     return [
         "--sm", "--sm-full-sims", str(args.sm_full_sims), "--sm-fast-sims", str(args.sm_fast_sims),
         "--sm-p-full", str(args.sm_p_full), "--sm-batch", str(args.sm_batch),
         "--sm-vp-temp", str(args.sm_vp_temp), "--sm-is", str(args.sm_is),
         "--sm-is-align", str(args.sm_is_align),
         "--sm-record-policy" if args.sm_record_policy else "--no-sm-record-policy",
+        # Only when set: without it the command line is the one before the flag.
+        *([] if endgame is None else
+          ["--sm-endgame-p-full", str(endgame),
+           "--sm-endgame-max-alive", str(args.sm_endgame_max_alive)]),
     ]
 
 
@@ -121,6 +155,16 @@ def sm_node_settings(args: Any, vp: Any) -> dict[str, Any]:  # noqa: ANN401
     }
     out.update(sm_settings(batch=int(args.sm_batch), prior="vp", vp_temp=float(args.sm_vp_temp),
                            info_set=args.sm_is == "on", isAlign=int(args.sm_is_align)))
+    endgame = getattr(args, "sm_endgame_p_full", None)
+    if endgame is not None:
+        # Only when set, so a config (and its records' `sm`) without it is the one before it.
+        max_alive = int(getattr(args, "sm_endgame_max_alive", SM_ENDGAME_MAX_ALIVE))
+        if not 0.0 <= float(endgame) <= 1.0:
+            raise SystemExit(f"--sm-endgame-p-full {endgame} is not in [0, 1]")
+        if max_alive < 1:
+            raise SystemExit(f"--sm-endgame-max-alive {max_alive} is not 1 or more")
+        out["endgamePFull"] = float(endgame)
+        out["endgameMaxAlive"] = max_alive
     out["vpServer"] = {"model": vp.model, "bytes": int(vp.buffer_bytes)}
     out["vpProperties"] = bool(vp.properties)
     return out

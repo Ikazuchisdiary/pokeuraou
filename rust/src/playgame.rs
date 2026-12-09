@@ -140,6 +140,7 @@ impl KeyedRng {
 /// ```text
 /// "sm": { "enabled": true, "fullSims": 512, "fastSims": 64, "pFull": 0.25, "recordPolicy": true,
 ///         "key": { "seed": S, "game": G },        // the streams' key (a board's `keyed` wins)
+///         "endgamePFull": 1.0, "endgameMaxAlive": 4,  // optional (below)
 ///         ...smStart's `sm` keys: "prior": "vp", "vpServer", "vpProperties", "vpTemp", "batch",
 ///            "infoSet", "isAlign", "anchorQ", ... }
 /// ```
@@ -149,10 +150,18 @@ impl KeyedRng {
 /// Where neither side has a bench left unseen (both completions the node itself) one read of
 /// side 0 answers both sides (`shared`). A turn where each side has one action is not searched:
 /// the depth-1 node answers it, and it is a fast turn.
+///
+/// With `endgamePFull` a turn with `endgameMaxAlive` (default 4) or fewer unfainted Pokemon over
+/// both sides (`alive_total`) is full with that probability instead of `pFull`, by the same draw
+/// of the same stream. Absent or null, the cap is `pFull`'s at every turn.
 pub(crate) struct SmPlay {
     full_sims: u64,
     fast_sims: u64,
     p_full: f64,
+    /// `pFull` of an endgame turn (None: every turn is `p_full`'s), and the most Pokemon alive
+    /// over both sides that make a turn one.
+    endgame_p_full: Option<f64>,
+    endgame_max_alive: usize,
     record_policy: bool,
     key: KeyedRng,
     /// The vp prior's server and whether its arrays carry the port's features (None: the Q's).
@@ -177,10 +186,13 @@ impl SmPlay {
                 Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("sm's {key} is a positive count")),
             }
         };
-        let p_full = match sm.get("pFull").filter(|v| !v.is_null()) {
-            None => 0.25,
-            Some(v) => v.as_f64().filter(|p| (0.0..=1.0).contains(p)).ok_or("sm's pFull is in [0, 1]")?,
+        let chance = |key: &str| -> Result<Option<f64>, String> {
+            match sm.get(key).filter(|v| !v.is_null()) {
+                None => Ok(None),
+                Some(v) => v.as_f64().filter(|p| (0.0..=1.0).contains(p)).map(Some).ok_or_else(|| format!("sm's {key} is in [0, 1]")),
+            }
         };
+        let p_full = chance("pFull")?.unwrap_or(0.25);
         let key = match (keyed, sm.get("key").filter(|k| !k.is_null())) {
             (Some(k), _) => k,
             (None, Some(k)) => KeyedRng {
@@ -199,7 +211,7 @@ impl SmPlay {
         };
         let mut settings = sm.clone();
         if let Some(map) = settings.as_object_mut() {
-            for k in ["enabled", "fullSims", "fastSims", "pFull", "recordPolicy", "key"] {
+            for k in ["enabled", "fullSims", "fastSims", "pFull", "endgamePFull", "endgameMaxAlive", "recordPolicy", "key"] {
                 map.remove(k);
             }
         }
@@ -207,6 +219,8 @@ impl SmPlay {
             full_sims: count("fullSims", 512)?,
             fast_sims: count("fastSims", 64)?,
             p_full,
+            endgame_p_full: chance("endgamePFull")?,
+            endgame_max_alive: count("endgameMaxAlive", 4)? as usize,
             record_policy: sm.get("recordPolicy").and_then(Value::as_bool).unwrap_or(true),
             key,
             vp,
@@ -214,10 +228,24 @@ impl SmPlay {
         }))
     }
 
-    /// Whether turn `turn` is a full search.
-    fn full(&self, turn: u64) -> bool {
-        self.key.pcap_draw(turn) < self.p_full
+    /// The chance that a turn with `alive` Pokemon alive over both sides is a full search.
+    fn p_full_at(&self, alive: usize) -> f64 {
+        match self.endgame_p_full {
+            Some(p) if alive <= self.endgame_max_alive => p,
+            _ => self.p_full,
+        }
     }
+
+    /// Whether turn `turn`, with `alive` Pokemon alive over both sides, is a full search.
+    fn full(&self, turn: u64, alive: usize) -> bool {
+        self.key.pcap_draw(turn) < self.p_full_at(alive)
+    }
+}
+
+/// The unfainted Pokemon of both sides, active and benched (each side holds the ones brought:
+/// 4 in doubles, so 8 at the start).
+fn alive_total(pos: &Position) -> usize {
+    pos.sides.iter().map(|side| side.pokemon.iter().filter(|mon| !mon.fainted).count()).sum()
 }
 
 /// What an M-SM decision adds to its step (`Decided::sm`).
@@ -1170,7 +1198,7 @@ fn decide_sm(
             sm: Some(SmDone { full: false, target: None, stats: json!({ "full": false, "trivial": true }) }),
         });
     }
-    let full = play.full(turn);
+    let full = play.full(turn, alive_total(pos));
     let sims = if full { play.full_sims } else { play.fast_sims };
     let readers: &[usize] = if node.same { &[0] } else { &[0, 1] };
     let mut roots = Vec::with_capacity(readers.len());
@@ -1307,16 +1335,84 @@ mod tests {
         for turn in 0..40 {
             assert!(!others.contains(&keyed.pcap_draw(turn)), "the playout cap reused a stream");
         }
-        let fulls: Vec<bool> = (0..2000).map(|t| sm.full(t)).collect();
+        let fulls: Vec<bool> = (0..2000).map(|t| sm.full(t, 8)).collect();
         let share = fulls.iter().filter(|f| **f).count() as f64 / fulls.len() as f64;
         assert!((share - 0.25).abs() < 0.0436, "{share}");
-        assert_eq!(fulls, (0..2000).map(|t| play(keyed).full(t)).collect::<Vec<_>>());
+        assert_eq!(fulls, (0..2000).map(|t| play(keyed).full(t, 8)).collect::<Vec<_>>());
         let other = play(KeyedRng { seed: 4581, game: 8 });
-        assert_ne!(fulls, (0..2000).map(|t| other.full(t)).collect::<Vec<_>>());
+        assert_ne!(fulls, (0..2000).map(|t| other.full(t, 8)).collect::<Vec<_>>());
         // pFull 0 and 1 are never and always.
         let never = SmPlay::of(&json!({ "sm": { "pFull": 0.0, "key": { "seed": 1, "game": 2 } } }), None).unwrap().unwrap();
         let always = SmPlay::of(&json!({ "sm": { "pFull": 1.0, "key": { "seed": 1, "game": 2 } } }), None).unwrap().unwrap();
-        assert!((0..200).all(|t| !never.full(t) && always.full(t)));
+        assert!((0..200).all(|t| !never.full(t, 8) && always.full(t, 8)));
+    }
+
+    /// A position whose sides brought four, the first `fainted[s]` of side `s` fainted.
+    fn board(fainted: [usize; 2]) -> Position {
+        let side = |id: &str, down: usize| {
+            let mons: Vec<Value> = (0..4)
+                .map(|k| json!({ "species": "pikachu", "slot": k, "hp": if k < down { 0 } else { 100 }, "maxhp": 100,
+                                 "fainted": k < down, "activeIndex": if k < 2 { json!(k) } else { Value::Null } }))
+                .collect();
+            json!({ "id": id, "pokemon": mons, "active": [0, 1] })
+        };
+        Position::from_json(&json!({ "turn": 3, "sides": [side("p1", fainted[0]), side("p2", fainted[1])] }))
+    }
+
+    /// The unfainted Pokemon of both sides, benched ones included.
+    #[test]
+    fn alive_total_counts_the_unfainted_of_both_sides() {
+        for (fainted, alive) in [([0, 0], 8), ([1, 0], 7), ([2, 2], 4), ([1, 3], 4), ([3, 3], 2), ([4, 3], 1)] {
+            assert_eq!(alive_total(&board(fainted)), alive, "{fainted:?}");
+        }
+    }
+
+    /// Without `endgamePFull` (absent or null, whatever `endgameMaxAlive`) every turn is capped
+    /// at `pFull` by the draw it had; with it, only the turns at or under `endgameMaxAlive`
+    /// (default 4) move. Neither key reaches `smStart`'s settings.
+    #[test]
+    fn the_endgame_p_full_replaces_p_full_only_in_an_endgame() {
+        let key = json!({ "seed": 4581, "game": 7 });
+        let play = |mut sm: Value| {
+            sm["key"] = key.clone();
+            SmPlay::of(&json!({ "sm": sm }), None).unwrap().unwrap()
+        };
+        let keyed = KeyedRng { seed: 4581, game: 7 };
+        let drawn = |p: f64| (0..300).map(|t| keyed.pcap_draw(t) < p).collect::<Vec<_>>();
+        let fulls = |sm: &SmPlay, alive: usize| (0..300).map(|t| sm.full(t, alive)).collect::<Vec<_>>();
+        // Fields omitted, or null: as before them.
+        for plain in [
+            play(json!({ "pFull": 0.25 })),
+            play(json!({ "pFull": 0.25, "endgamePFull": null, "endgameMaxAlive": null })),
+            play(json!({ "pFull": 0.25, "endgameMaxAlive": 8 })),
+        ] {
+            assert_eq!(plain.endgame_p_full, None);
+            assert_eq!(plain.settings, json!({}));
+            for alive in 1..=8 {
+                assert_eq!(plain.p_full_at(alive), 0.25);
+                assert_eq!(fulls(&plain, alive), drawn(0.25), "{alive} alive");
+            }
+        }
+        let boosted = play(json!({ "pFull": 0.25, "endgamePFull": 1.0 }));
+        assert_eq!((boosted.endgame_p_full, boosted.endgame_max_alive), (Some(1.0), 4));
+        assert_eq!(boosted.settings, json!({}));
+        for alive in 1..=4 {
+            assert!(fulls(&boosted, alive).iter().all(|f| *f), "{alive} alive");
+        }
+        for alive in 5..=8 {
+            assert_eq!(fulls(&boosted, alive), drawn(0.25), "{alive} alive");
+        }
+        assert_ne!(drawn(0.25), drawn(1.0));
+        let two = play(json!({ "pFull": 0.25, "endgamePFull": 0.75, "endgameMaxAlive": 2 }));
+        assert_eq!((two.p_full_at(2), two.p_full_at(3)), (0.75, 0.25));
+        assert_eq!(two.settings, json!({}));
+        let refused = |mut sm: Value| {
+            sm["key"] = key.clone();
+            SmPlay::of(&json!({ "sm": sm }), None).is_err()
+        };
+        assert!(refused(json!({ "endgamePFull": 1.5 })));
+        assert!(refused(json!({ "endgamePFull": -0.1 })));
+        assert!(refused(json!({ "endgamePFull": 1.0, "endgameMaxAlive": 0 })));
     }
 
     /// Milestone 2B-1: `sm` is read only where it is given and enabled; its playout cap's keys

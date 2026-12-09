@@ -283,8 +283,8 @@ def test_the_import_check_fails_on_each_shape_it_names(tmp_path: Path) -> None:
     root = _tree(tmp_path)
     assert drift.agent_tools_drift(root) == []
     # (1) a tool imports play_human by name, and one loads it from its file.
-    _edit(root / "tools/time_match.py", b"from pokeuraou import analysis, humanplay",
-          b"import play_human  # noqa\nfrom pokeuraou import analysis, humanplay")
+    _edit(root / "tools/time_match.py", b"from pokeuraou import analysis, ",
+          b"import play_human  # noqa\nfrom pokeuraou import analysis, ")
     _edit(root / "tools/ranked_position_controls.py", b"def load_analyzer(args):",
           b"def _ph():\n    return importlib.util.spec_from_file_location('x', 'play_human.py')\n\n\n"
           b"def load_analyzer(args):")

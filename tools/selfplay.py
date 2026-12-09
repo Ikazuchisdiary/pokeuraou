@@ -161,7 +161,10 @@ def connect_vp(args: argparse.Namespace, reg: Regulation) -> Any:  # noqa: ANN40
     vp = vpq.RemoteVP(args.inference, args.vp_arm, Encoder(reg))
     print(f"  VPQ: the {args.vp_arm} arm on {args.inference} = {vp.describe()} "
           f"(M-SM self-play, full {args.sm_full_sims} / fast {args.sm_fast_sims} simulations, "
-          f"p_full {args.sm_p_full})", file=sys.stderr)
+          f"p_full {args.sm_p_full}"
+          + ("" if args.sm_endgame_p_full is None else
+             f", {args.sm_endgame_p_full} with {args.sm_endgame_max_alive} or fewer alive")
+          + ")", file=sys.stderr)
     return vp
 
 

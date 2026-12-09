@@ -1681,6 +1681,12 @@ class HumanGame:
         stops = getattr(person, "ponder", None) if agent.ponder else None
         self.ponder_stops: list[int | None] | None = None if stops is None else list(stops)
 
+    # -- whose leaf
+    def _leaf_agent(self, side: int) -> Agent:  # noqa: ARG002
+        """The agent whose leaf decides side ``side``'s replacement or mid-turn switch. A
+        person's game has one (`timematch.TimedGame` has one a seat)."""
+        return self.agent
+
     # -- output
     def say(self, text: str) -> None:
         if self.out is not None:
@@ -2147,10 +2153,10 @@ class HumanGame:
         leads: list[frozenset[str] | None],
     ) -> tuple[list[float], list[float], float]:
         """Side ``side``'s answer at a replacement phase: its Bayesian game over the other
-        side's bench completions, each cell valued by the agent's leaf after both
-        replacements. Returns its mixture over ``options[side]``, its model of the other
-        side's (averaged over completions) and the value in side 0's units. What the agent
-        plays at a replacement (`_replacement`), and what an agent in the person's seat
+        side's bench completions, each cell valued by that side's agent's leaf
+        (`_leaf_agent`) after both replacements. Returns its mixture over ``options[side]``,
+        its model of the other side's (averaged over completions) and the value in side 0's
+        units. What the agent plays at a replacement (`_replacement`), and what an agent in the person's seat
         plays there (`timematch`, IKA-333).
 
         IKA-463: the node is the port's `replacementNode` (`replacenode.solve`, the request
@@ -2182,7 +2188,7 @@ class HumanGame:
                 items = []
             if items:
                 weights = [item.weight for item in items]
-                leaf = self.agent.leaf
+                leaf = self._leaf_agent(side).leaf
                 try:
                     answers = replacenode.solve(
                         reg, options, {other: items}, (leaf, leaf), sides=(side,)

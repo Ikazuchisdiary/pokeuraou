@@ -20,7 +20,8 @@ deepening's guard, the swap oracle -- so a match can say what ten times the time
 - *replacements*: both seats solve their Bayesian game over the other side's bench
   (`HumanGame._replacement_mixture`, what the agent plays there), outside the clock;
 - *mid-turn switches*: both seats choose as the agent does (`selfplay._do_self_switch_node`
-  over the other side's bench), outside the clock;
+  over the other side's bench), outside the clock. Both are scored by the choosing seat's
+  own leaf;
 - *selection*: the one solve of the two sheets (`humanplay.solve_entry`), each side drawing
   its ordered four from its own side's pure equilibrium, outside the clock. Both
   conditions get the same selection, whatever their seconds -- unless a condition names a
@@ -403,6 +404,9 @@ class TimedGame(humanplay.HumanGame):
         self.seats = seats
         self.conditions = conditions
         self.vpqs = vpqs
+        #: Each side's own seat's leaf, by side: a mid-turn switch is scored with its
+        #: chooser's (`HumanGame` holds the one agent's twice).
+        self.leaves = (seats[0].evaluate, seats[1].evaluate)
         #: The person's seat's move this turn, read beside the agent's.
         self._answer: Any = None
         self._owed: Any = None
@@ -454,10 +458,8 @@ class TimedGame(humanplay.HumanGame):
         spread_threads(self.reg, condition.threads)
         start = len(self.clock)
         decision = len(self.record.decisions)
-        vp_model = self.vpqs[side]
-        vp_ctx = vpq.using(vp_model) if vp_model is not None else contextlib.nullcontext()
         try:
-            with vp_ctx:
+            with self._vpq_of_seat(side):
                 got = self._seat_move(pos, spreads, shown)
         finally:
             self.agent, self.me, self.you = saved
@@ -481,6 +483,14 @@ class TimedGame(humanplay.HumanGame):
             self._aivat_reads[side] = None if got is None else self._aivat_read(got)
             luck.charge(time.perf_counter() - began)
         return got
+
+    def _leaf_agent(self, side: int) -> humanplay.Agent:
+        return self.seats[side]
+
+    def _vpq_of_seat(self, side: int) -> Any:  # noqa: ANN401
+        """Side ``side``'s VPQ arm bound for a block, or the process's where it has none."""
+        model = self.vpqs[side]
+        return vpq.using(model) if model is not None else contextlib.nullcontext()
 
     def _seat_move(self, pos: Any, spreads: Any, shown: Any) -> Any:  # noqa: ANN401
         """The read itself, with `self.me` the seat reading: the agent's of a person's game
@@ -573,6 +583,10 @@ class TimedGame(humanplay.HumanGame):
                 "paused": True, "matched": True,
             }
 
+    def _replacement_mixture(self, pos, options, side, shown, leads):  # noqa: ANN001, ANN202
+        with self._vpq_of_seat(side):
+            return super()._replacement_mixture(pos, options, side, shown, leads)
+
     def _replacement(self, pos, owed, seen, shown, leads, recorded_shown):  # noqa: ANN001, ANN202
         self._owed = owed
         self._context = (shown, leads)
@@ -604,7 +618,8 @@ class TimedGame(humanplay.HumanGame):
         return choice
 
     def _self_switch(self, pause, hidden):  # noqa: ANN001, ANN202
-        """Either side's mid-turn switch, as the agent chooses its own."""
+        """Either side's mid-turn switch, as the agent chooses its own: on the chooser's
+        seat's leaf (`self.leaves`), objective and VPQ."""
         from . import engine
 
         probe = engine.alternatives_encoded(self.reg, pause, want=[])
@@ -612,9 +627,11 @@ class TimedGame(humanplay.HumanGame):
         if chooser is None or not probe.options:
             return None
         started = time.perf_counter()
-        got = _do_self_switch_node(
-            self.reg, pause, self.record, self.leaves, self.agent.objective, hidden=hidden
-        )
+        with self._vpq_of_seat(chooser):
+            got = _do_self_switch_node(
+                self.reg, pause, self.record, self.leaves, self.seats[chooser].objective,
+                hidden=hidden,
+            )
         self.clock.append({
             "decision": len(self.record.decisions) - 1, "turn": pause.position.turn,
             "kind": "selfswitch", "seconds": round(time.perf_counter() - started, 4),
@@ -653,8 +670,8 @@ class Match:
     #: Extra fields written into every game line (the pool, the Q).
     stamp: dict[str, Any] = field(default_factory=dict)
     #: IKA-398: the other condition's own leaf, in place of ``evaluate`` (None: both
-    #: conditions read ``evaluate``, as every run before it). Each condition's moves and its
-    #: selection solve read its leaf only.
+    #: conditions read ``evaluate``, as every run before it). Each condition's moves,
+    #: replacements, mid-turn switches and selection solve read its leaf only.
     other_evaluate: Any = None  # noqa: ANN401
     other_leaf_name: str | None = None
     #: Per-condition VPQ models for VPQ-vs-VPQ matches (`--other-vpq-model`); when None,
