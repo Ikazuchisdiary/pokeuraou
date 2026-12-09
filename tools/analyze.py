@@ -43,7 +43,7 @@ from pokeuraou import openmp  # noqa: E402
 
 openmp.quiet_wait()  # before anything loads torch (IKA-360)
 
-from pokeuraou import analysis, humanplay, liveview  # noqa: E402
+from pokeuraou import analysis, engine_deepen, humanplay, liveview  # noqa: E402
 from pokeuraou.agent_config import (  # noqa: E402
     NO_Q_FILL,
     Q_FILL,
@@ -126,6 +126,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--sm-prior", choices=("q", "vp"), default=None,
                     help="M-SM's expansion prior (default: engine_deepen.SM_PRIOR, q). With "
                     "--search sm --sm-prior vp a CTS match turn is one Bayesian M-SM root over its worlds")
+    ap.add_argument("--sm-pipe", type=int, choices=engine_deepen.SM_PIPES, default=None,
+                    help="M-SM's batches overlapped (1: one batch at a time; 2: two in flight); "
+                    "default: the port's 1. Read only with --search sm")
     ap.add_argument("--inference", default=None, metavar="HOST:PORT",
                     help="the machine's inference server to send the forward passes to (IKA-363; "
                     "its arms value and q must be the leaf's and the Q's files). Default: "
@@ -192,7 +195,8 @@ def main(argv: list[str] | None = None) -> None:
         iterative=args.iterative,
         rank_fill=fill, bench_drop=args.bench_drop, open_information=args.open,
         interval_ms=args.interval_ms, search=config.search,
-        sm={"prior": config.sm_prior} if config.sm_prior is not None else None,
+        sm=({k: v for k, v in (("prior", config.sm_prior), ("pipe", args.sm_pipe)) if v is not None}
+            or None),
     )
     analyzer = analysis.Analyzer(reg, evaluate, name, loc=loc, settings=settings)
     sources = [analysis.Source(path.name, path, limit=args.limit) for path in args.record]

@@ -91,21 +91,55 @@ impl Read {
         let world_menus = self.root.world_menus.clone().expect("a CTS root");
         let (m, n) = (rows.len(), cols.len());
         let best = if side == 0 { 1.0 } else { 0.0 };
+        // Each world's own list of the other side: its own actions (its move slots), one per
+        // union column of its menu.
+        let world_theirs: Vec<Vec<SideAct>> = world_cols
+            .iter()
+            .enumerate()
+            .map(|(k, mine)| {
+                let mut own: HashMap<usize, SideAct> = HashMap::new();
+                for a in &world_menus[k] {
+                    if let Some(j) = cols.iter().position(|c| world_key(c) == world_key(a)) {
+                        own.entry(j).or_insert_with(|| a.clone());
+                    }
+                }
+                mine.iter().map(|&j| own.get(&j).cloned().unwrap_or_else(|| cols[j].clone())).collect()
+            })
+            .collect();
+        let lists = |k: usize| -> (&[SideAct], &[SideAct]) {
+            if side == 0 { (rows, world_theirs[k].as_slice()) } else { (world_theirs[k].as_slice(), rows) }
+        };
+        // With a world a thread or more, the worlds' reference fills (their cells resolved and
+        // their leaves encoded) run on the pool's threads, a world each, each on its position
+        // written out; the nodes are then served one world after another, in order, each the
+        // request it always was. Fewer worlds: one at a time, each fill's cells on the pool.
+        let k_worlds = world_cols.len();
+        let mut prefilled: Vec<Option<crate::beliefplan::Prefilled>> = match crate::par::Pool::global()
+            .filter(|p| k_worlds >= 2 && k_worlds >= p.threads())
+        {
+            None => (0..k_worlds).map(|_| None).collect(),
+            Some(pool) => {
+                let written: Vec<Value> = (0..k_worlds)
+                    .map(|k| {
+                        let (ours0, theirs1) = lists(k);
+                        child_request(&self.child_base, reg, &self.root.comps[k], ours0, theirs1, false)
+                    })
+                    .collect();
+                pool.map_with(k_worlds, || ThreadEncoder::of(reg), |own, k| {
+                    crate::beliefplan::reference_fill(reg, own.get(), &written[k])
+                })
+                .into_iter()
+                .map(Some)
+                .collect()
+            }
+        };
         let mut out = Vec::with_capacity(world_cols.len());
         for (k, mine) in world_cols.iter().enumerate() {
-            // The world's own actions (its move slots), one per union column of its menu.
-            let mut own: HashMap<usize, SideAct> = HashMap::new();
-            for a in &world_menus[k] {
-                if let Some(j) = cols.iter().position(|c| world_key(c) == world_key(a)) {
-                    own.entry(j).or_insert_with(|| a.clone());
-                }
-            }
-            let theirs: Vec<SideAct> = mine.iter().map(|&j| own.get(&j).cloned().unwrap_or_else(|| cols[j].clone())).collect();
-            let (ours0, theirs1) = if side == 0 { (rows, theirs.as_slice()) } else { (theirs.as_slice(), rows) };
+            let (ours0, theirs1) = lists(k);
             let pos = self.root.comps[k].clone();
             let request = child_request(&self.child_base, reg, &pos, ours0, theirs1, true);
             let held = crate::held::held_id(&request["position"]);
-            let got = self.absorb(filled(reg, encoder, &request));
+            let got = self.absorb(filled_with(reg, encoder, &request, prefilled[k].take()));
             if let Some(id) = held {
                 crate::held::drop_kept(&[id]);
             }

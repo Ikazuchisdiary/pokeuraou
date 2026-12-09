@@ -53,8 +53,8 @@ def test_the_shipped_models_are_the_pre_schema_2_ones() -> None:
         "value": ["data/models/value-mc7.pt", "data/models/value-mc7-s1.pt"],
         "q": "data/models/q-mc6.pt", "pool": "regmc-matchupweb", "expandedPool": "pool120"}
     assert data["regulations"][MD] == {
-        "value": ["data/models/value-md2.pt", "data/models/value-md2-s1.pt"],
-        "vpq": ["data/models/vpq-md2.pt", "data/models/vpq-md2-s1.pt"],
+        "value": ["data/models/value-md4.pt", "data/models/value-md4-s1.pt"],
+        "vpq": ["data/models/vpq-md4.pt", "data/models/vpq-md4-s1.pt"],
         "q": "data/models/q-mc6.pt", "pool": "regmd-eval", "expandedPool": "regmd-limitless",
         "inherits": {"q": MC}}
 
@@ -86,8 +86,8 @@ def test_for_regulation_reads_each_regulation_entry() -> None:
     md = shipped.for_regulation(MD)
     assert md == shipped.for_regulation("M-D")
     assert md["regulation"] == MD
-    assert md["value"] == ["data/models/value-md2.pt", "data/models/value-md2-s1.pt"]
-    assert md["vpq"] == ["data/models/vpq-md2.pt", "data/models/vpq-md2-s1.pt"]
+    assert md["value"] == ["data/models/value-md4.pt", "data/models/value-md4-s1.pt"]
+    assert md["vpq"] == ["data/models/vpq-md4.pt", "data/models/vpq-md4-s1.pt"]
     assert md["pool"] == "regmd-eval"
     assert md["expandedPool"] == "regmd-limitless"
     assert md["inherits"] == {"q": MC}

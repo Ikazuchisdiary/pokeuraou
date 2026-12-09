@@ -153,7 +153,10 @@ impl Root {
 /// The swap oracle's state (`deepen._BeliefOracle`).
 pub(super) struct Oracle {
     pub(super) candidates: [Vec<SideAct>; 2],
-    pub(super) known: HashMap<(String, String), Vec<f64>>,
+    /// Each choice text's id (interned on first sight): `known` is keyed by two of them, so a
+    /// lookup hashes two integers instead of building and hashing two texts.
+    pub(super) ids: HashMap<String, u32>,
+    pub(super) known: HashMap<(u32, u32), Vec<f64>>,
     pub(super) dropped: [HashSet<String>; 2],
     pub(super) left: HashSet<String>,
     pub(super) cap: usize,
@@ -162,6 +165,24 @@ pub(super) struct Oracle {
     pub(super) probed: u64,
     pub(super) widened: u64,
     pub(super) swapped: u64,
+}
+
+impl Oracle {
+    /// The id of `a`'s choice text, interned if new.
+    pub(super) fn intern(&mut self, a: &SideAct) -> u32 {
+        let next = self.ids.len() as u32;
+        *self.ids.entry(choice(a)).or_insert(next)
+    }
+
+    /// The id of `a`'s choice text, None if it was never interned (so nothing of it is known).
+    pub(super) fn id(&self, a: &SideAct) -> Option<u32> {
+        self.ids.get(&choice(a)).copied()
+    }
+
+    /// Whether the pair of ids is known (a pair with a never-interned side is not).
+    pub(super) fn known_ids(&self, a: Option<u32>, b: Option<u32>) -> bool {
+        matches!((a, b), (Some(a), Some(b)) if self.known.contains_key(&(a, b)))
+    }
 }
 
 /// Where the best cell is.

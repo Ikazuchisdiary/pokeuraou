@@ -406,6 +406,7 @@ impl Read {
             "qPrior": clock.expand,
             "qWait": p.q_wait,
             "backup": clock.backup,
+            "backupTypes": clock.backup_types,
             "solve": p.solve,
             "oracle": p.oracle,
             "resolve": p.resolve,
@@ -533,6 +534,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         (true, true) => Hidden::of_cts(&read.root.comps, read.root.side),
     };
     let mut tree = Tree::new(params, state, 0, f64::NAN, exp, read.root.w.clone(), read.root.side == 1);
+    tree.pool = crate::par::Pool::global();
     if let Some(avail) = &read.root.avail {
         // Phase C-1: each world's type plays only its own menu's columns.
         tree.mask_root_columns(avail.clone());

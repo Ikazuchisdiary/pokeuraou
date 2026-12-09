@@ -449,6 +449,7 @@ fn make_read(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value, with_sm
             let cap = 4 * (candidates[0].len() + candidates[1].len()) + 4;
             Some(Oracle {
                 candidates,
+                ids: HashMap::new(),
                 known: HashMap::new(),
                 dropped: [HashSet::new(), HashSet::new()],
                 left: HashSet::new(),

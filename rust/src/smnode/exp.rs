@@ -80,13 +80,7 @@ impl<M> Exp<M> {
 
     /// Type k's uniform strategy over the columns it plays.
     pub(super) fn col_uniform(&self, k: usize, w1: usize) -> Vec<f64> {
-        match &self.col_avail {
-            None => vec![1.0 / w1 as f64; w1],
-            Some(a) => {
-                let on = (0..w1).filter(|&b| a[k].get(b).copied().unwrap_or(false)).count().max(1);
-                (0..w1).map(|b| if a[k].get(b).copied().unwrap_or(false) { 1.0 / on as f64 } else { 0.0 }).collect()
-            }
-        }
+        col_uniform_of(&self.col_avail, k, w1)
     }
 
     #[inline]
@@ -268,6 +262,121 @@ impl<M> Exp<M> {
         }
     }
 
+    /// `rm_plus` with its types' work spread over `crew`'s members (a node of several types): each
+    /// iteration, every type's row sums `M_k y_k` (each member its own types), added up by member
+    /// 0 in type order exactly as `rm_plus` adds them; the rows' regrets and strategy on member 0;
+    /// then every type's column update and average (each member its own types). Every number is
+    /// made by the same operations in the same order as `rm_plus`, so the bytes are its bytes
+    /// at any member count.
+    pub(super) fn rm_plus_crew(&mut self, iters: usize, power: f64, crew: &crate::par::Crew) {
+        use std::sync::{Mutex, RwLock};
+        let (w0, w1, kn) = (self.width[0], self.width[1], self.kn());
+        let members = crew.members().min(kn).max(1);
+        let Exp { vals, w, x, r0, s0, r1, s1, y, t, col_avail, .. } = self;
+        let (vals, w, col_avail) = (&*vals, &*w, &*col_avail);
+        // Member m's types (m, m + members, ...) with their state, its row sums and a column.
+        struct Mine<'a> {
+            ks: Vec<usize>,
+            y: Vec<&'a mut Vec<f64>>,
+            r1: Vec<&'a mut Vec<f64>>,
+            s1: Vec<&'a mut Vec<f64>>,
+            sums: Vec<f64>,
+            u_col: Vec<f64>,
+        }
+        let mut mine: Vec<Mine> = (0..members)
+            .map(|_| Mine { ks: Vec::new(), y: Vec::new(), r1: Vec::new(), s1: Vec::new(), sums: Vec::new(), u_col: vec![0.0; w1] })
+            .collect();
+        for (k, ((yk, rk), sk)) in y.iter_mut().zip(r1.iter_mut()).zip(s1.iter_mut()).enumerate() {
+            let m = &mut mine[k % members];
+            m.ks.push(k);
+            m.y.push(yk);
+            m.r1.push(rk);
+            m.s1.push(sk);
+        }
+        for m in mine.iter_mut() {
+            m.sums = vec![0.0; m.ks.len() * w0];
+        }
+        let mine: Vec<Mutex<Mine>> = mine.into_iter().map(Mutex::new).collect();
+        let x = RwLock::new(x);
+        let mut u_row = vec![0.0; w0];
+        let rows = |member: usize| {
+            let Some(cell) = mine.get(member) else { return };
+            let mut guard = cell.lock().unwrap();
+            let Mine { ks, y, sums, .. } = &mut *guard;
+            for (idx, &k) in ks.iter().enumerate() {
+                row_sums(&vals[k * w0 * w1..(k + 1) * w0 * w1], &y[idx][..w1], w1, &mut sums[idx * w0..(idx + 1) * w0]);
+            }
+        };
+        for _ in 0..iters {
+            *t += 1.0;
+            let tt = if power == 1.0 { *t } else if power == 2.0 { *t * *t } else { t.powf(power) };
+            crew.phase(&rows);
+            u_row.iter_mut().for_each(|u| *u = 0.0);
+            let guards: Vec<_> = mine.iter().map(|c| c.lock().unwrap()).collect();
+            for k in 0..kn {
+                let (wk, sums) = (w[k], &guards[k % members].sums[(k / members) * w0..(k / members + 1) * w0]);
+                for (u, s) in u_row.iter_mut().zip(sums) {
+                    *u += wk * s;
+                }
+            }
+            drop(guards);
+            {
+                let mut xg = x.write().unwrap();
+                let xs: &mut Vec<f64> = &mut xg;
+                let v: f64 = u_row.iter().zip(xs.iter()).map(|(u, x)| u * x).sum();
+                for (r, u) in r0.iter_mut().zip(u_row.iter()) {
+                    *r = (*r + u - v).max(0.0);
+                }
+                if !normalise_into(r0, xs) {
+                    *xs = vec![1.0 / w0 as f64; w0];
+                }
+            }
+            let cols = |member: usize| {
+                let Some(cell) = mine.get(member) else { return };
+                let xg = x.read().unwrap();
+                let xs: &Vec<f64> = &xg;
+                let mut guard = cell.lock().unwrap();
+                let Mine { ks, y, r1, s1, u_col, .. } = &mut *guard;
+                for (idx, &k) in ks.iter().enumerate() {
+                    u_col.iter_mut().for_each(|u| *u = 0.0);
+                    let block = &vals[k * w0 * w1..(k + 1) * w0 * w1];
+                    for (xa, row) in xs.iter().zip(block.chunks_exact(w1)) {
+                        if *xa == 0.0 {
+                            continue;
+                        }
+                        for (u, c) in u_col.iter_mut().zip(row) {
+                            *u += xa * c;
+                        }
+                    }
+                    let yk: &mut Vec<f64> = y[idx];
+                    let rk: &mut Vec<f64> = r1[idx];
+                    let vk: f64 = u_col.iter().zip(yk.iter()).map(|(u, y)| u * y).sum();
+                    for (r, u) in rk.iter_mut().zip(u_col.iter()) {
+                        *r = (*r + vk - u).max(0.0);
+                    }
+                    if let Some(avail) = col_avail {
+                        for (r, on) in rk.iter_mut().zip(&avail[k]) {
+                            if !on {
+                                *r = 0.0;
+                            }
+                        }
+                    }
+                    if !normalise_into(rk, yk) {
+                        *yk = col_uniform_of(col_avail, k, w1);
+                    }
+                    for (s, yv) in s1[idx].iter_mut().zip(yk.iter()) {
+                        *s += tt * yv;
+                    }
+                }
+            };
+            crew.phase(&cols);
+            let xg = x.read().unwrap();
+            for (s, xv) in s0.iter_mut().zip(xg.iter()) {
+                *s += tt * xv;
+            }
+        }
+    }
+
     /// Grow the widths to `want` (each at most `n`), the new cells at their first-play values
     /// (a member's unmapped actions' refused; `own`: the reading side, information sets).
     pub(super) fn widen_to(&mut self, want: [usize; 2], leaf: f64) {
@@ -321,6 +430,50 @@ impl<M> Exp<M> {
                 self.y[k] = vec![1.0 / want[1] as f64; want[1]];
             }
         }
+    }
+}
+
+/// Type k's uniform strategy over the columns it plays (`Exp::col_uniform`).
+fn col_uniform_of(col_avail: &Option<Vec<Vec<bool>>>, k: usize, w1: usize) -> Vec<f64> {
+    match col_avail {
+        None => vec![1.0 / w1 as f64; w1],
+        Some(a) => {
+            let on = (0..w1).filter(|&b| a[k].get(b).copied().unwrap_or(false)).count().max(1);
+            (0..w1).map(|b| if a[k].get(b).copied().unwrap_or(false) { 1.0 / on as f64 } else { 0.0 }).collect()
+        }
+    }
+}
+
+/// `out[a]` = row a of `block` (rows of `w1`) dotted with `y`, as `Exp::rm_plus` sums each row:
+/// four rows at once, each row's own sum in column order, the rows past the last four one at a
+/// time.
+fn row_sums(block: &[f64], y: &[f64], w1: usize, out: &mut [f64]) {
+    let mut quads = block.chunks_exact(4 * w1);
+    let mut a = 0;
+    for quad in &mut quads {
+        let (r0, rest) = quad.split_at(w1);
+        let (r1, rest) = rest.split_at(w1);
+        let (r2, r3) = rest.split_at(w1);
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for ((((yb, c0), c1), c2), c3) in y.iter().zip(r0).zip(r1).zip(r2).zip(r3) {
+            s0 += c0 * yb;
+            s1 += c1 * yb;
+            s2 += c2 * yb;
+            s3 += c3 * yb;
+        }
+        out[a] = s0;
+        out[a + 1] = s1;
+        out[a + 2] = s2;
+        out[a + 3] = s3;
+        a += 4;
+    }
+    for row in quads.remainder().chunks_exact(w1) {
+        let mut r = 0.0;
+        for (c, yb) in row.iter().zip(y) {
+            r += c * yb;
+        }
+        out[a] = r;
+        a += 1;
     }
 }
 

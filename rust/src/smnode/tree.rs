@@ -94,6 +94,43 @@ pub struct Tree<S, M> {
     group: Vec<(u32, u32)>,
     /// The last batch's leaves (`Params::leaf_split`: the guess of a batch's whole).
     leaf_hint: usize,
+    /// The pool a node of several types runs its RM+ on (`Exp::rm_plus_crew`), None: one thread.
+    pub pool: Option<&'static crate::par::Pool>,
+    /// A node's RM+ runs on the pool from this many cells (`CREW_MIN_CELLS`) and types
+    /// (`CREW_MIN_TYPES`).
+    pub crew_min_cells: usize,
+    pub crew_min_types: usize,
+}
+
+/// A node's RM+ runs on the pool's threads (`Exp::rm_plus_crew`) from this many cells (types
+/// times widths) and `CREW_MIN_TYPES` types; smaller ones on one thread.
+/// Below 8 types (e.g. OTS bench completions with K <= 6), spinning up the crew adds overhead
+/// without beating single-threaded RM+ at 8 threads.
+pub const CREW_MIN_CELLS: usize = 8192;
+pub const CREW_MIN_TYPES: usize = 8;
+
+/// The tree, handed to a team's member 0 (`Tree::land`), which is the asking thread itself
+/// (`par::Pool::team`): it never reaches another thread.
+struct AskerOnly<T>(*mut T);
+
+// SAFETY: see the type's documentation; only member 0 dereferences it.
+unsafe impl<T> Sync for AskerOnly<T> {}
+
+impl<T> AskerOnly<T> {
+    /// The pointer. Closures call this rather than naming `.0` (which would capture the field
+    /// alone, not `Sync`).
+    fn get(&self) -> *mut T {
+        self.0
+    }
+}
+
+/// Lets a crew's other members go when member 0 is done, or unwinds.
+pub(super) struct StopCrew<'a>(pub(super) &'a crate::par::Crew);
+
+impl Drop for StopCrew<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 pub const ROOT: u32 = 0;
@@ -145,6 +182,9 @@ impl<S, M> Tree<S, M> {
             plan: Vec::new(),
             group: Vec::new(),
             leaf_hint: 0,
+            pool: None,
+            crew_min_cells: CREW_MIN_CELLS,
+            crew_min_types: CREW_MIN_TYPES,
         };
         tree.nodes.push(Node {
             state,
@@ -1215,8 +1255,31 @@ impl<S, M> Tree<S, M> {
     /// (evaluated leaves, expanded, or made cells since `made_before`).
     pub(super) fn land(&mut self, paths: &[Path], leaves: bool, had_exp: bool, made_before: u64) -> bool {
         let clock = std::time::Instant::now();
-        for path in paths {
-            self.backup(path);
+        match self.crew_pool(paths) {
+            None => {
+                for path in paths {
+                    self.backup(path, None);
+                }
+            }
+            Some(pool) => {
+                // The root's RM+ on the pool's threads (`Exp::rm_plus_crew`), the paths backed up
+                // in order on this one, the other members waiting between the root's phases.
+                let crew = crate::par::Crew::new(pool.threads());
+                let tree = AskerOnly(self as *mut Self);
+                pool.team(&|member| {
+                    if member == 0 {
+                        let _stop = StopCrew(&crew);
+                        // SAFETY: member 0 is this thread (`AskerOnly`), and `self` is not used
+                        // otherwise until the team is done.
+                        let tree = unsafe { &mut *tree.get() };
+                        for path in paths {
+                            tree.backup(path, Some(&crew));
+                        }
+                    } else {
+                        crew.serve(member);
+                    }
+                });
+            }
         }
         self.clock.backup += clock.elapsed().as_secs_f64() * 1e6;
         self.counts.batches += 1;
@@ -1261,7 +1324,19 @@ impl<S, M> Tree<S, M> {
         self.chances[(chance - 1) as usize].kids.iter().map(|(w, kid, _)| w * self.kid_value(*kid)).sum()
     }
 
-    fn backup(&mut self, path: &Path) {
+    /// The pool a batch's backups run the root's RM+ on: a root of several types and
+    /// `CREW_MIN_CELLS` cells or more that the paths pass through, with a pool of two threads or
+    /// more, outside a map.
+    fn crew_pool(&self, paths: &[Path]) -> Option<&'static crate::par::Pool> {
+        let pool = self.pool.filter(|p| p.threads() > 1 && !crate::par::in_map())?;
+        let e = self.nodes[ROOT as usize].exp.as_ref()?;
+        let big = e.kn() >= self.crew_min_types.max(2)
+            && e.own_map.is_none()
+            && e.kn() * e.width[0] * e.width[1] >= self.crew_min_cells;
+        (big && paths.iter().any(|p| !p.steps.is_empty())).then_some(pool)
+    }
+
+    fn backup(&mut self, path: &Path, crew: Option<&crate::par::Crew>) {
         let mut sample = self.end_value(path);
         let iters = self.params.rm_iters;
         let power = self.params.avg_power;
@@ -1314,7 +1389,22 @@ impl<S, M> Tree<S, M> {
                     self.refresh_value(m);
                 }
             } else {
-                e.rm_plus(iters, power);
+                if e.kn() >= 2 {
+                    let clock = std::time::Instant::now();
+                    match crew {
+                        Some(crew)
+                            if e.kn() >= self.crew_min_types.max(2)
+                                && e.kn() * e.width[0] * e.width[1] >= self.crew_min_cells =>
+                        {
+                            e.rm_plus_crew(iters, power, crew);
+                            self.counts.crew_rm += 1;
+                        }
+                        _ => e.rm_plus(iters, power),
+                    }
+                    self.clock.backup_types += clock.elapsed().as_secs_f64() * 1e6;
+                } else {
+                    e.rm_plus(iters, power);
+                }
                 if e.widens {
                     let big_n = node.visits as f64;
                     let grow = self.params.k0 + (self.params.widen_c * big_n.powf(self.params.widen_alpha)).floor() as usize;

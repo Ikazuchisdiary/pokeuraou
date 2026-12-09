@@ -234,6 +234,175 @@ pub struct Encoded {
     pub unknown_volatiles: HashMap<String, usize>,
 }
 
+/// An `Encoded`'s arrays (or a block of their rows) to write into (`Encoder::encode_into`).
+pub struct EncodedMut<'a> {
+    pub species: &'a mut [i32],
+    pub ability: &'a mut [i32],
+    pub item: &'a mut [i32],
+    pub moves: &'a mut [i32],
+    pub mon: &'a mut [f32],
+    pub mask: &'a mut [f32],
+    pub side: &'a mut [f32],
+    pub field: &'a mut [f32],
+}
+
+impl Encoded {
+    /// `n` positions' arrays, zeroed.
+    pub fn zeroed(n: usize, widths: &Widths) -> Encoded {
+        let m = widths.mons_per_side;
+        Encoded {
+            species: vec![0; n * 2 * m],
+            ability: vec![0; n * 2 * m],
+            item: vec![0; n * 2 * m],
+            moves: vec![0; n * 2 * m * 4],
+            mon: vec![0.0; n * 2 * m * widths.mon],
+            mask: vec![0.0; n * 2 * m],
+            side: vec![0.0; n * 2 * widths.side],
+            field: vec![0.0; n * widths.field],
+            unknown_volatiles: HashMap::new(),
+        }
+    }
+
+    /// The whole arrays to write into.
+    pub fn rows_mut(&mut self, widths: &Widths) -> EncodedMut<'_> {
+        let n = self.field.len() / widths.field.max(1);
+        self.blocks_mut(widths, &[n]).pop().expect("one block")
+    }
+
+    /// The arrays cut into consecutive blocks of `sizes[b]` positions each (their sum is the
+    /// positions held).
+    pub fn blocks_mut(&mut self, widths: &Widths, sizes: &[usize]) -> Vec<EncodedMut<'_>> {
+        let m = widths.mons_per_side;
+        fn cut<'a, T>(mut rest: &'a mut [T], sizes: &[usize], per: usize) -> Vec<&'a mut [T]> {
+            let mut out = Vec::with_capacity(sizes.len());
+            for &n in sizes {
+                let (head, tail) = std::mem::take(&mut rest).split_at_mut(n * per);
+                out.push(head);
+                rest = tail;
+            }
+            out
+        }
+        let mut species = cut(&mut self.species, sizes, 2 * m).into_iter();
+        let mut ability = cut(&mut self.ability, sizes, 2 * m).into_iter();
+        let mut item = cut(&mut self.item, sizes, 2 * m).into_iter();
+        let mut moves = cut(&mut self.moves, sizes, 2 * m * 4).into_iter();
+        let mut mon = cut(&mut self.mon, sizes, 2 * m * widths.mon).into_iter();
+        let mut mask = cut(&mut self.mask, sizes, 2 * m).into_iter();
+        let mut side = cut(&mut self.side, sizes, 2 * widths.side).into_iter();
+        let mut field = cut(&mut self.field, sizes, widths.field).into_iter();
+        (0..sizes.len())
+            .map(|_| EncodedMut {
+                species: species.next().expect("a block"),
+                ability: ability.next().expect("a block"),
+                item: item.next().expect("a block"),
+                moves: moves.next().expect("a block"),
+                mon: mon.next().expect("a block"),
+                mask: mask.next().expect("a block"),
+                side: side.next().expect("a block"),
+                field: field.next().expect("a block"),
+            })
+            .collect()
+    }
+}
+
+/// Positions borrowed by a pool's items for one map (`encode_on`): each item reads its own
+/// positions only to make a copy of them (`Position::detached`), never cloning or dropping a part
+/// of the borrowed ones, and the asking thread does not touch them while the map runs (it is
+/// inside it). So no reference count is touched by two threads (`par::Handoff`'s rule).
+struct LentPositions<'p, 'q>(&'p [&'q Position]);
+
+// SAFETY: see the type's documentation.
+unsafe impl Sync for LentPositions<'_, '_> {}
+
+impl<'p, 'q> LentPositions<'p, 'q> {
+    fn get(&self) -> &'p [&'q Position] {
+        self.0
+    }
+}
+
+/// Positions per block of `encode_on` at least, and blocks per thread at most.
+const ENCODE_BLOCK_MIN: usize = 16;
+const ENCODE_BLOCKS_PER_THREAD: usize = 4;
+
+/// `encoder.encode_positions_with(positions, rules)`, the positions cut into blocks encoded on
+/// `pool`'s threads (each its own `ThreadEncoder`) straight into one set of arrays, when there is a
+/// pool and `min` positions or more. The same bytes: a row depends on its position alone (the rows
+/// one call shares are copies, IKA-472), and the unknown volatiles are counted per row.
+pub fn encode_on(pool: Option<&crate::par::Pool>, encoder: &Encoder, positions: &[&Position], rules: EncodeRules, min: usize) -> Encoded {
+    let n = positions.len();
+    let Some(pool) = pool.filter(|p| p.threads() > 1 && n >= min.max(2)) else {
+        return encoder.encode_positions_with(positions, rules);
+    };
+    let widths = &encoder.widths;
+    let blocks = (pool.threads() * ENCODE_BLOCKS_PER_THREAD).min(n.div_ceil(ENCODE_BLOCK_MIN)).max(1);
+    let size = n.div_ceil(blocks);
+    let sizes: Vec<usize> = (0..n).step_by(size).map(|start| (start + size).min(n) - start).collect();
+    let mut out = Encoded::zeroed(n, widths);
+    let parts: Vec<std::sync::Mutex<Option<EncodedMut<'_>>>> =
+        out.blocks_mut(widths, &sizes).into_iter().map(|b| std::sync::Mutex::new(Some(b))).collect();
+    let starts: Vec<usize> = sizes.iter().scan(0, |at, s| { let start = *at; *at += s; Some(start) }).collect();
+    let reg = encoder.reg;
+    let lent = LentPositions(positions);
+    let unknown: Vec<HashMap<String, usize>> = pool.map_with(
+        sizes.len(),
+        || ThreadEncoder::of(reg),
+        |own, b| {
+            let block = parts[b].lock().unwrap().take().expect("a block taken once");
+            let copies: Vec<Position> = lent.get()[starts[b]..starts[b] + sizes[b]].iter().map(|p| p.detached()).collect();
+            let refs: Vec<&Position> = copies.iter().collect();
+            let mut unknown = HashMap::new();
+            own.get().encode_into(&refs, rules, block, &mut unknown);
+            unknown
+        },
+    );
+    drop(parts);
+    for counts in unknown {
+        for (name, count) in counts {
+            *out.unknown_volatiles.entry(name).or_insert(0) += count;
+        }
+    }
+    out
+}
+
+thread_local! {
+    /// A pool thread's encoder between maps (IKA-467), without its regulation, beside the
+    /// regulation it was built for (its address and format): its vocabulary and its caches stay.
+    static OWN_ENCODER: std::cell::RefCell<Option<((usize, String), EncoderParts)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A pool thread's encoder for one map: built on the parts the thread kept, if they are this
+/// regulation's, and given back to the thread when the map lets it go.
+pub struct ThreadEncoder<'a> {
+    key: (usize, String),
+    encoder: Option<Encoder<'a>>,
+}
+
+impl<'a> ThreadEncoder<'a> {
+    pub fn of(reg: &'a Reg) -> ThreadEncoder<'a> {
+        let key = (reg as *const Reg as usize, reg.format_id.clone());
+        let kept = OWN_ENCODER.with(|own| own.borrow_mut().take()).filter(|(of, _)| *of == key);
+        let encoder = match kept {
+            Some((_, parts)) => Encoder::from_parts(reg, parts),
+            None => Encoder::new(reg),
+        };
+        ThreadEncoder { key, encoder: Some(encoder) }
+    }
+
+    pub fn get(&self) -> &Encoder<'a> {
+        self.encoder.as_ref().expect("an encoder until dropped")
+    }
+}
+
+impl Drop for ThreadEncoder<'_> {
+    fn drop(&mut self) {
+        if let Some(encoder) = self.encoder.take() {
+            let parts = encoder.into_parts();
+            let key = std::mem::take(&mut self.key);
+            OWN_ENCODER.with(|own| *own.borrow_mut() = Some((key, parts)));
+        }
+    }
+}
+
 /// `EncodingRules` in `encode.py`, the half of it the port applies: which `can_mega` rule.
 ///
 /// Per request and not per process, because one worker plays both arms of a match through
@@ -506,21 +675,21 @@ impl<'a> Encoder<'a> {
     }
 
     pub fn encode_positions_with(&self, positions: &[&Position], rules: EncodeRules) -> Encoded {
-        let n = positions.len();
+        let mut out = timed!(0, Encoded::zeroed(positions.len(), &self.widths));
+        let mut unknown = HashMap::new();
+        self.encode_into(positions, rules, out.rows_mut(&self.widths), &mut unknown);
+        out.unknown_volatiles = unknown;
+        out
+    }
+
+    /// `encode_positions_with` into `out`, zeroed rows of `positions.len()` positions (an
+    /// `Encoded`'s whole arrays, or one block of them: `Encoded::blocks_mut`), counting unknown
+    /// volatiles into `unknown`. A row depends on its position alone, so a block encoded apart
+    /// holds the bytes the whole call writes there.
+    pub fn encode_into(&self, positions: &[&Position], rules: EncodeRules, out: EncodedMut<'_>, unknown: &mut HashMap<String, usize>) {
         let m = self.widths.mons_per_side;
         #[cfg(feature = "encode-count")]
         crate::encstats::count_call(positions, m);
-        let mut out = timed!(0, Encoded {
-            species: vec![0; n * 2 * m],
-            ability: vec![0; n * 2 * m],
-            item: vec![0; n * 2 * m],
-            moves: vec![0; n * 2 * m * 4],
-            mon: vec![0.0; n * 2 * m * self.widths.mon],
-            mask: vec![0.0; n * 2 * m],
-            side: vec![0.0; n * 2 * self.widths.side],
-            field: vec![0.0; n * self.widths.field],
-            unknown_volatiles: HashMap::new(),
-        });
 
         // Rows written in this call (`pokemon_hash`), by flat row: under the Pokemon's address
         // and its side's `mega_used` (the positions are borrowed for the whole call, so an
@@ -591,7 +760,7 @@ impl<'a> Encoder<'a> {
                         one_mon,
                         one_side,
                         rules,
-                        &mut out.unknown_volatiles,
+                        unknown,
                     ));
                     if !counted && !rules.mega_from_slots {
                         by_address.insert(key, flat);
@@ -622,7 +791,6 @@ impl<'a> Encoder<'a> {
         self.bind_us.set(self.bind_us.get() + bind_started.elapsed().as_secs_f64() * 1e6);
         #[cfg(feature = "encode-count")]
         crate::encstats::add(4, bind_started.elapsed().as_nanos() as u64);
-        out
     }
 
     fn encode_field(&self, out: &mut [f32], position: &Position) {

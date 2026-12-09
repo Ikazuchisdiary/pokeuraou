@@ -1009,7 +1009,8 @@ class CtsGame(timematch.TimedGame):
                 replace=agent.replace, knockouts=agent.knockouts, iterative=agent.iterative,
                 decided=agent.decided, search="sm",
                 sm={"batch": agent.sm_batch, "k0": agent.sm_k0, "anchor": agent.sm_anchor,
-                    "prior": "vp", "vp_temp": agent.sm_vp_temp, "info_set": agent.sm_info_set},
+                    "prior": "vp", "vp_temp": agent.sm_vp_temp, "info_set": agent.sm_info_set,
+                    "pipe": agent.sm_pipe},
                 other_by_world=theirs if len(chosen) > 1 else None,
             )
 

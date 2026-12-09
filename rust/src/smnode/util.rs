@@ -6,6 +6,8 @@ pub struct Counts {
     pub sims: u64,
     pub batches: u64,
     pub leaf_evals: u64,
+    /// RM+ updates of a node of several types run on a crew (`Exp::rm_plus_crew`).
+    pub crew_rm: u64,
     pub expansions: u64,
     pub cells_made: u64,
     pub refused_cells: u64,
@@ -95,4 +97,6 @@ pub struct Clock {
     pub expand: f64,
     /// Backups and RM+.
     pub backup: f64,
+    /// The part of `backup` that was RM+ at nodes of several types (the root).
+    pub backup_types: f64,
 }

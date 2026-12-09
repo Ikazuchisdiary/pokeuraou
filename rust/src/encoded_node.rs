@@ -274,6 +274,9 @@ pub fn fill(
 /// Cells per thread in one of the pool's chunks (IKA-32).
 const CELLS_PER_THREAD: usize = 32;
 
+/// Leaves a fill encodes on the pool's threads from (`encode::encode_on`); fewer on one.
+const ENCODE_PAR_MIN: usize = 64;
+
 /// `fill`, with its cells resolved on `pool` when there is one (IKA-32).
 fn fill_on<'r>(
     reg: &'r Reg,
@@ -387,7 +390,7 @@ fn fill_on<'r>(
     let borrowed: Vec<&Position> = collector.leaves.iter().collect();
     #[cfg(feature = "encode-dump")]
     crate::encbench::dump(&collector.leaves, request.encoding);
-    let encoded = encoder.encode_positions_with(&borrowed, request.encoding);
+    let encoded = crate::encode::encode_on(pool, encoder, &borrowed, request.encoding, ENCODE_PAR_MIN);
     let encode_us = encode_started.elapsed().as_secs_f64() * 1e6;
 
     // A node can want both: the learned leaf, and a parameter-free objective beside it as
@@ -556,4 +559,85 @@ pub fn write_body<W: Write + ?Sized>(
         out.write_all(tail)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn reg() -> Reg {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../configs/regulations/gen9championsvgc2026regmc.json");
+        Reg::load(path).expect("the committed M-C regulation dump")
+    }
+
+    /// A recorded leaf (`encode-dump`, IKA-472) and its first `width` legal actions a side, as a
+    /// fill's request JSON (the position written out).
+    pub(crate) fn request_json(reg: &Reg, width: usize) -> Value {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/ika472-leaf.json");
+        let text = std::fs::read_to_string(path).expect("the recorded leaf");
+        let position: Value = serde_json::from_str(&text).expect("the recorded leaf's JSON");
+        let pos = Position::from_json(&position);
+        let lists: Vec<Value> = (0..2)
+            .map(|side| {
+                let pool = crate::legal::legal_pool(reg, &pos, side);
+                Value::Array(
+                    pool.iter().take(width).map(|a| Value::Array(a.iter().map(crate::qmenus::act_json).collect())).collect(),
+                )
+            })
+            .collect();
+        json!({
+            "position": position,
+            "ours": lists[0],
+            "theirs": lists[1],
+            "budget": { "damageRolls": 2 },
+            "objectives": [],
+            "encode": true,
+        })
+    }
+
+    /// A fill's answer with its clocks and cumulative counters taken out.
+    pub(crate) fn steady(header: &Value) -> Value {
+        let mut h = header.clone();
+        for key in ["resolveUs", "encodeUs", "bindUs", "bindCache", "foldUs"] {
+            h.as_object_mut().expect("an object").remove(key);
+        }
+        h
+    }
+
+    pub(crate) fn same_arrays(a: &Encoded, b: &Encoded) {
+        assert_eq!(a.species, b.species);
+        assert_eq!(a.ability, b.ability);
+        assert_eq!(a.item, b.item);
+        assert_eq!(a.moves, b.moves);
+        assert_eq!(a.mask.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.mask.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(a.side.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.side.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(a.field.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.field.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(a.mon.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.mon.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(a.unknown_volatiles, b.unknown_volatiles);
+    }
+
+    /// A fill's cells resolved and its leaves encoded on a pool (`fill_on`) answer the bytes of
+    /// the fill on one thread, at any thread count: the header, the arrays and the spans.
+    #[test]
+    fn a_fill_on_the_pool_is_the_fill_on_one_thread() {
+        let reg = reg();
+        let encoder = Encoder::new(&reg);
+        let value = request_json(&reg, 8);
+        let mut request = crate::node::parse_request(&value).expect("a request");
+        request.position_json = value["position"].clone();
+        let (header, encoded, values, spans) = fill_on(&reg, &encoder, &request, None);
+        let leaves = header["leaves"].as_u64().unwrap() as usize;
+        assert!(leaves >= 4 * ENCODE_PAR_MIN, "too few leaves to encode on the pool: {leaves}");
+        let before = crate::par::OFF_MAIN_ITEMS.load(std::sync::atomic::Ordering::Relaxed);
+        for threads in [2, 4, 8] {
+            let pool = crate::par::Pool::leaked(threads);
+            let (h, e, v, s) = fill_on(&reg, &Encoder::new(&reg), &request, Some(pool));
+            assert_eq!(steady(&h), steady(&header), "threads {threads}");
+            same_arrays(&e, &encoded);
+            assert_eq!(v, values);
+            assert_eq!(s, spans);
+        }
+        // The positive control: items ran off this thread.
+        assert!(crate::par::OFF_MAIN_ITEMS.load(std::sync::atomic::Ordering::Relaxed) > before);
+    }
 }

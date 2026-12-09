@@ -107,3 +107,104 @@ fn revision_one_copies_no_row() {
     assert_eq!(together.mon[..alone.mon.len()], alone.mon[..]);
     assert_eq!(together.mon[alone.mon.len()..], alone.mon[..]);
 }
+
+/// Leaves of one fill, as `encode_on` meets them: clones sharing their Pokemon, Pokemon at other
+/// HP, and some with a volatile the encoder does not know.
+fn many_leaves(n: usize) -> Vec<Position> {
+    let base = leaf();
+    (0..n)
+        .map(|k| {
+            let mut pos = if k % 7 == 3 { with_unknown() } else { base.clone() };
+            if k % 3 != 0 {
+                let side = k % 2;
+                let slot = (k / 2) % pos.sides[side].pokemon.len();
+                let mon = Rc::make_mut(&mut pos.sides[side].pokemon[slot]);
+                mon.hp = mon.hp.saturating_sub((k % 50) as i64 + 1).max(1);
+            }
+            pos
+        })
+        .collect()
+}
+
+/// `encode_on`: blocks encoded on a pool's threads, each by its own encoder, straight into one
+/// set of arrays, are the bytes one call on one thread writes, at any thread count.
+#[test]
+fn blocks_on_the_pool_are_the_bytes_of_one_call() {
+    let reg = reg();
+    let encoder = Encoder::new(&reg);
+    let leaves = many_leaves(301);
+    let refs: Vec<&Position> = leaves.iter().collect();
+    let rules = EncodeRules::default();
+    let whole = encoder.encode_positions_with(&refs, rules);
+    assert_eq!(whole.unknown_volatiles.get("ika472unknown"), Some(&43));
+    let before = crate::par::PARALLEL_MAPS.load(std::sync::atomic::Ordering::Relaxed);
+    for threads in [1, 2, 4, 8] {
+        let pool = crate::par::Pool::leaked(threads);
+        for n in [1, 2, 15, 64, 301] {
+            let part = encode_on(Some(pool), &encoder, &refs[..n], rules, 2);
+            let want = encoder.encode_positions_with(&refs[..n], rules);
+            assert_same(&part, &want);
+        }
+    }
+    // The positive control: the pool's road was taken.
+    assert!(crate::par::PARALLEL_MAPS.load(std::sync::atomic::Ordering::Relaxed) > before);
+    // Below `min`, one call on this thread.
+    assert_same(&encode_on(Some(crate::par::Pool::leaked(4)), &encoder, &refs, rules, 1000), &whole);
+    // And the check is a check: blocks laid down out of place are told apart.
+    let mut swapped = encoder.encode_positions_with(&refs, rules);
+    let per = 2 * encoder.widths.mons_per_side * encoder.widths.mon;
+    let (head, tail) = swapped.mon.split_at_mut(per);
+    head.swap_with_slice(&mut tail[per..2 * per]);
+    assert_ne!(swapped.mon, whole.mon);
+}
+
+/// Timing, not a check (`cargo test --release leaf_encode_timing -- --ignored --nocapture`): a
+/// batch's leaves encoded on one thread and in one block a thread (`sm::env::encode_leaves`).
+#[test]
+#[ignore]
+fn leaf_encode_timing() {
+    let reg = reg();
+    let encoder = Encoder::new(&reg);
+    // Every Pokemon of every leaf at its own HP, so no row is copied (a real batch's leaves
+    // are positions after different turns).
+    let leaves: Vec<Position> = (0..64)
+        .map(|k| {
+            let mut pos = leaf().detached();
+            for side in 0..2 {
+                for slot in 0..pos.sides[side].pokemon.len() {
+                    let mon = Rc::make_mut(&mut pos.sides[side].pokemon[slot]);
+                    mon.hp = (mon.hp - (k * 3 + slot + side) as i64).max(1);
+                }
+            }
+            pos
+        })
+        .collect();
+    let refs: Vec<&Position> = leaves.iter().collect();
+    let rules = EncodeRules::default();
+    for threads in [4, 8] {
+        let pool = crate::par::Pool::leaked(threads);
+        for n in [4, 6, 8, 12, 16, 24, 32, 48] {
+            let reps = 400;
+            let started = std::time::Instant::now();
+            for _ in 0..reps {
+                std::hint::black_box(encoder.encode_positions_with(&refs[..n], rules));
+            }
+            let serial = started.elapsed().as_secs_f64() / reps as f64 * 1e6;
+            let parts = pool.threads().min(n);
+            let size = n.div_ceil(parts);
+            let cuts: Vec<(usize, usize)> = (0..n).step_by(size).map(|s| (s, (s + size).min(n))).collect();
+            let lent = LentPositions(&refs[..n]);
+            let started = std::time::Instant::now();
+            for _ in 0..reps {
+                std::hint::black_box(pool.map_with(cuts.len(), || ThreadEncoder::of(&reg), |own, c| {
+                    let (a, b) = cuts[c];
+                    let copies: Vec<Position> = lent.get()[a..b].iter().map(|p| p.detached()).collect();
+                    let r: Vec<&Position> = copies.iter().collect();
+                    own.get().encode_positions_with(&r, rules)
+                }));
+            }
+            let par = started.elapsed().as_secs_f64() / reps as f64 * 1e6;
+            println!("t{threads} n{n:3}: serial {serial:7.1} us, pool {par:7.1} us, x{:.2}", serial / par);
+        }
+    }
+}

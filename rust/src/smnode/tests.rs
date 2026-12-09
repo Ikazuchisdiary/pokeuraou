@@ -1774,3 +1774,197 @@ fn leaves_in_flight_read_the_golden_trees() {
         }
     }
 }
+
+/// A root of `kn` types over `m` x `n` with random first-play values and weights, `avail`'s
+/// columns per type where given (a CTS root).
+fn typed_root(seed: u64, kn: usize, m: usize, n: usize, masked: bool) -> Tree<usize, ()> {
+    let mut rng = Rng::new(seed);
+    let first: Vec<f32> = (0..kn * m * n).map(|_| rng.unit() as f32).collect();
+    let exp = Expansion { menu: (), n: [m, n], prior: [uniform(m), uniform(n)], first_dims: [m, n], first, value: None };
+    let raw: Vec<f64> = (0..kn).map(|_| 0.1 + rng.unit()).collect();
+    let total: f64 = raw.iter().sum();
+    let w: Vec<f64> = raw.iter().map(|v| v / total).collect();
+    let mut tree = Tree::new(Params::default(), 0usize, 0, 0.5, exp, w, seed % 2 == 1);
+    if masked {
+        let avail: Vec<Vec<bool>> = (0..kn).map(|k| (0..n).map(|b| (b + k) % 3 != 0 || b == k % n).collect()).collect();
+        tree.mask_root_columns(avail);
+    }
+    tree
+}
+
+/// `rm_plus_crew` on a pool of `threads`: the root's RM+ with its types spread over a crew.
+fn crew_rm(e: &mut super::exp::Exp<()>, iters: usize, power: f64, threads: usize) {
+    let pool = crate::par::Pool::leaked(threads);
+    let crew = crate::par::Crew::new(pool.threads());
+    let cell = std::sync::Mutex::new(e);
+    pool.team(&|member| {
+        if member == 0 {
+            let _stop = super::tree::StopCrew(&crew);
+            cell.lock().unwrap().rm_plus_crew(iters, power, &crew);
+        } else {
+            crew.serve(member);
+        }
+    });
+}
+
+fn rm_state(e: &super::exp::Exp<()>) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for v in [&e.x, &e.r0, &e.s0] {
+        out.extend(v.iter().map(|f| f.to_bits()));
+    }
+    for k in 0..e.kn() {
+        for v in [&e.y[k], &e.r1[k], &e.s1[k]] {
+            out.extend(v.iter().map(|f| f.to_bits()));
+        }
+    }
+    out.push(e.t.to_bits());
+    out
+}
+
+/// A root of several types: RM+ with its types' work on a crew (`rm_plus_crew`) is `rm_plus`
+/// to the bit at one, four and eight threads, round after round of changed values, CTS column
+/// masks included, and at fewer types than threads.
+#[test]
+fn rm_plus_on_a_crew_is_rm_plus_to_the_bit() {
+    for (seed, kn, m, n, masked) in [(1, 24, 17, 13, true), (2, 6, 9, 11, false), (3, 3, 21, 20, true), (4, 12, 5, 4, false)] {
+        for threads in [1, 4, 8] {
+            let mut a = typed_root(seed, kn, m, n, masked);
+            let mut b = typed_root(seed, kn, m, n, masked);
+            let mut rng = Rng::new(seed + 100);
+            for round in 0..6 {
+                let fresh: Vec<f64> = (0..kn * m * n).map(|_| rng.unit()).collect();
+                let (ea, eb) = (a.nodes[0].exp.as_mut().unwrap(), b.nodes[0].exp.as_mut().unwrap());
+                ea.vals.copy_from_slice(&fresh);
+                eb.vals.copy_from_slice(&fresh);
+                let iters = 1 + round % 3;
+                let power = [1.0, 2.0, 1.5][round % 3];
+                ea.rm_plus(iters, power);
+                crew_rm(eb, iters, power, threads);
+                assert_eq!(rm_state(ea), rm_state(eb), "seed {seed} threads {threads} round {round}");
+            }
+        }
+    }
+    // The check is a check: the row sums added up in another order are other bits.
+    let mut a = typed_root(1, 24, 17, 13, false);
+    let e = a.nodes[0].exp.as_mut().unwrap();
+    let (w0, w1) = (e.width[0], e.width[1]);
+    let y: Vec<Vec<f64>> = e.y.clone();
+    let row = |k: usize, i: usize| -> f64 { (0..w1).map(|b| e.vals[(k * w0 + i) * w1 + b] * y[k][b]).sum::<f64>() };
+    let forward: Vec<f64> = (0..w0).map(|i| (0..24).fold(0.0, |u, k| u + e.w[k] * row(k, i))).collect();
+    let backward: Vec<f64> = (0..w0).map(|i| (0..24).rev().fold(0.0, |u, k| u + e.w[k] * row(k, i))).collect();
+    assert_ne!(forward.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), backward.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+}
+
+/// A Bayesian root of `kn` types (its cells finished games, a third of them a small game below)
+/// read with the root's RM+ on a pool of `threads` (None: one thread).
+fn typed_run(kn: usize, m: usize, n: usize, sims: usize, threads: Option<usize>) -> Tree<usize, ()> {
+    let mut rng = Rng::new(7);
+    let below = GNode {
+        m: 3,
+        n: 3,
+        cells: (0..9).map(|_| vec![(1.0, None, rng.unit())]).collect(),
+        by_type: Vec::new(),
+        leaf: 0.4,
+        prior: [uniform(3), uniform(3)],
+        first: None,
+    };
+    let by_type: Vec<Vec<Vec<(f64, Option<usize>, f64)>>> = (0..kn)
+        .map(|_| {
+            (0..m * n)
+                .map(|c| if c % 3 == 0 { vec![(0.5, Some(1), 0.0), (0.5, None, rng.unit())] } else { vec![(1.0, None, rng.unit())] })
+                .collect()
+        })
+        .collect();
+    let root = GNode {
+        m,
+        n,
+        cells: by_type[0].clone(),
+        by_type,
+        leaf: 0.5,
+        prior: [uniform(m), uniform(n)],
+        first: Some((0..m * n).map(|_| rng.unit() as f32).collect()),
+    };
+    let game = Game { nodes: vec![root, below] };
+    let params = Params { k0: m.max(n), ..Params::default() };
+    let w: Vec<f64> = (0..kn).map(|k| (k + 1) as f64).collect();
+    let total: f64 = w.iter().sum();
+    let w: Vec<f64> = w.iter().map(|v| v / total).collect();
+    let g = &game.nodes[0];
+    let mut exp = expansion(g);
+    exp.value = None;
+    exp.first = exp.first.repeat(kn);
+    let mut tree = Tree::new(params.clone(), 0usize, 0, g.leaf, exp, w, false);
+    tree.table.insert(0, vec![0]);
+    tree.pool = threads.map(crate::par::Pool::leaked);
+    tree.crew_min_cells = 0;
+    let mut env = GEnv { game: &game, leaves: 0 };
+    for _ in 0..sims.div_ceil(params.batch.max(1)) {
+        tree.batch(&mut env).unwrap();
+    }
+    tree
+}
+
+/// A tree whose root's RM+ ran on a crew (four and eight threads) reads the tree it reads on one
+/// thread, to the bit: the root's strategies and value, every node's values, the counts.
+#[test]
+fn a_tree_with_its_root_on_a_crew_reads_the_same_tree() {
+    let plain = typed_run(10, 12, 9, 1200, None);
+    let digest = |t: &Tree<usize, ()>| -> (Vec<u64>, Vec<u64>, u64, usize, u64) {
+        let root = t.root();
+        let mut strat: Vec<u64> = root.avg_x().iter().map(|v| v.to_bits()).collect();
+        for k in 0..root.kn() {
+            strat.extend(root.avg_y(k).iter().map(|v| v.to_bits()));
+        }
+        strat.push(root.avg_value().to_bits());
+        let vals: Vec<u64> = t.nodes.iter().filter_map(|n| n.exp.as_ref()).flat_map(|e| e.vals.iter().map(|v| v.to_bits())).collect();
+        (strat, vals, t.counts.sims, t.nodes.len(), t.counts.leaf_evals)
+    };
+    assert!(plain.clock.backup_types > 0.0, "the root's RM+ was not timed");
+    assert_eq!(plain.counts.crew_rm, 0);
+    for threads in [4, 8] {
+        let pooled = typed_run(10, 12, 9, 1200, Some(threads));
+        assert_eq!(digest(&pooled), digest(&plain), "threads {threads}");
+        // The positive control: the root's RM+ ran on the crew.
+        assert!(pooled.counts.crew_rm > 0, "threads {threads}: no RM+ on the crew");
+    }
+}
+
+/// Timing, not a check (`cargo test --release crew_timing -- --ignored --nocapture`): a batch's
+/// sixteen root RM+ updates (two iterations each) on one thread and on a crew, by size.
+#[test]
+#[ignore]
+fn crew_timing() {
+    for threads in [4, 8] {
+        let pool = crate::par::Pool::leaked(threads);
+        for (kn, w) in [(2, 16), (3, 16), (3, 24), (6, 12), (6, 16), (6, 24), (6, 32), (12, 24), (12, 48), (24, 26), (24, 48)] {
+            let mut a = typed_root(5, kn, w, w, false);
+            let mut b = typed_root(5, kn, w, w, false);
+            let reps = 200;
+            let started = std::time::Instant::now();
+            for _ in 0..reps {
+                for _ in 0..16 {
+                    a.nodes[0].exp.as_mut().unwrap().rm_plus(2, 2.0);
+                }
+            }
+            let serial = started.elapsed().as_secs_f64() / (reps * 16) as f64 * 1e6;
+            let e = std::sync::Mutex::new(b.nodes[0].exp.as_mut().unwrap());
+            let started = std::time::Instant::now();
+            for _ in 0..reps {
+                let crew = crate::par::Crew::new(pool.threads());
+                pool.team(&|member| {
+                    if member == 0 {
+                        let _stop = super::tree::StopCrew(&crew);
+                        let mut e = e.lock().unwrap();
+                        for _ in 0..16 {
+                            e.rm_plus_crew(2, 2.0, &crew);
+                        }
+                    } else {
+                        crew.serve(member);
+                    }
+                });
+            }
+            let crewed = started.elapsed().as_secs_f64() / (reps * 16) as f64 * 1e6;
+            println!("t{threads} K{kn} w{w} cells {:6}: serial {serial:7.2} us, crew {crewed:7.2} us, x{:.2}", kn * w * w, serial / crewed);
+        }
+    }
+}

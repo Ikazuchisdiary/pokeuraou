@@ -26,8 +26,17 @@ impl Read {
             .collect()
     }
 
-    fn known(&self, a: &SideAct, b: &SideAct) -> bool {
-        self.oracle.as_ref().is_some_and(|o| o.known.contains_key(&(choice(a), choice(b))))
+    /// Each action's interned id (`Oracle::id`); all None without an oracle.
+    fn ids_of(&self, list: &[SideAct]) -> Vec<Option<u32>> {
+        match &self.oracle {
+            Some(o) => list.iter().map(|a| o.id(a)).collect(),
+            None => vec![None; list.len()],
+        }
+    }
+
+    /// Whether the cell of the two ids is known.
+    fn known(&self, a: Option<u32>, b: Option<u32>) -> bool {
+        self.oracle.as_ref().is_some_and(|o| o.known_ids(a, b))
     }
 
     /// Fill `rows` x `cols` in every completion and remember each cell (`_BeliefOracle._ask`).
@@ -38,9 +47,11 @@ impl Read {
         let prices = self.root_fill(reg, encoder, rows, cols)?;
         let k = prices.len();
         let oracle = self.oracle.as_mut().expect("an oracle");
-        for (r, a) in rows.iter().enumerate() {
-            for (c, b) in cols.iter().enumerate() {
-                oracle.known.insert((choice(a), choice(b)), prices.iter().map(|p| p[r * cols.len() + c]).collect());
+        let row_ids: Vec<u32> = rows.iter().map(|a| oracle.intern(a)).collect();
+        let col_ids: Vec<u32> = cols.iter().map(|b| oracle.intern(b)).collect();
+        for (r, &a) in row_ids.iter().enumerate() {
+            for (c, &b) in col_ids.iter().enumerate() {
+                oracle.known.insert((a, b), prices.iter().map(|p| p[r * cols.len() + c]).collect());
             }
         }
         let cells = (rows.len() * cols.len() * k) as u64;
@@ -55,22 +66,27 @@ impl Read {
         let union: BTreeSet<usize> = self.support_cols().into_iter().flatten().collect();
         let support = self.support_rows();
         let (out_rows, out_cols) = (self.outside(0), self.outside(1));
-        let rows: Vec<SideAct> = out_rows
+        // Every action's id once, the cells' checks below on pairs of integers.
+        let (own_ids, other_ids) = (self.ids_of(&self.root.own), self.ids_of(&self.root.other));
+        let (out_row_ids, out_col_ids) = (self.ids_of(&out_rows), self.ids_of(&out_cols));
+        let (rows, row_ids): (Vec<SideAct>, Vec<Option<u32>>) = out_rows
             .into_iter()
-            .filter(|a| union.iter().any(|&j| !self.known(a, &self.root.other[j])))
-            .collect();
+            .zip(out_row_ids)
+            .filter(|(_, a)| union.iter().any(|&j| !self.known(*a, other_ids[j])))
+            .unzip();
         let cols_needed: Vec<SideAct> = union
             .iter()
-            .filter(|&&j| rows.iter().any(|a| !self.known(a, &self.root.other[j])))
+            .filter(|&&j| row_ids.iter().any(|a| !self.known(*a, other_ids[j])))
             .map(|&j| self.root.other[j].clone())
             .collect();
-        let outside_cols: Vec<SideAct> = out_cols
+        let (outside_cols, col_ids): (Vec<SideAct>, Vec<Option<u32>>) = out_cols
             .into_iter()
-            .filter(|b| support.iter().any(|&i| !self.known(&self.root.own[i], b)))
-            .collect();
+            .zip(out_col_ids)
+            .filter(|(_, b)| support.iter().any(|&i| !self.known(own_ids[i], *b)))
+            .unzip();
         let rows_needed: Vec<SideAct> = support
             .iter()
-            .filter(|&&i| outside_cols.iter().any(|b| !self.known(&self.root.own[i], b)))
+            .filter(|&&i| col_ids.iter().any(|b| !self.known(own_ids[i], *b)))
             .map(|&i| self.root.own[i].clone())
             .collect();
         if (rows.is_empty() || cols_needed.is_empty()) && (outside_cols.is_empty() || rows_needed.is_empty()) {
@@ -99,23 +115,27 @@ impl Read {
             })
             .collect();
         let oracle = self.oracle.as_ref().expect("an oracle");
+        let (own_ids, other_ids) = (self.ids_of(&root.own), self.ids_of(&root.other));
+        // A cell probe has filled (a missing one is a bug, as indexing the map always was).
+        let line = |a: Option<u32>, b: Option<u32>| -> &Vec<f64> {
+            &oracle.known[&(a.expect("a probed row"), b.expect("a probed column"))]
+        };
         let mut best: Option<(f64, usize, SideAct)> = None;
         for role in 0..2 {
             for action in self.outside(role) {
-                let key = choice(&action);
+                let key = oracle.id(&action);
                 let gain = if role == 0 {
                     let mut got = 0.0;
                     for k in 0..root.prices.len() {
                         for &j in &cols[k] {
-                            got += root.w[k] * root.eq.ys[k][j] * oracle.known[&(key.clone(), choice(&root.other[j]))][k];
+                            got += root.w[k] * root.eq.ys[k][j] * line(key, other_ids[j])[k];
                         }
                     }
                     got - value
                 } else {
                     let mut gain = 0.0;
                     for k in 0..root.prices.len() {
-                        let cost: f64 =
-                            support.iter().map(|&i| root.eq.x[i] * oracle.known[&(choice(&root.own[i]), key.clone())][k]).sum();
+                        let cost: f64 = support.iter().map(|&i| root.eq.x[i] * line(own_ids[i], key)[k]).sum();
                         gain += root.w[k] * (earned[k] - cost).max(0.0);
                     }
                     gain
@@ -128,15 +148,32 @@ impl Read {
         let Some((_, role, action)) = best else { return Ok(false) };
         let key = choice(&action);
         let others: Vec<SideAct> = if role == 0 { self.root.other.clone() } else { self.root.own.clone() };
-        let pair = |o: &SideAct| if role == 0 { (key.clone(), choice(o)) } else { (choice(o), key.clone()) };
-        let missing: Vec<SideAct> = others.iter().filter(|o| !self.known_pair(&pair(o))).cloned().collect();
+        let pair = |a: Option<u32>, o: Option<u32>| if role == 0 { (a, o) } else { (o, a) };
+        let (action_id, other_ids) = (self.ids_of(std::slice::from_ref(&action))[0], self.ids_of(&others));
+        let missing: Vec<SideAct> = others
+            .iter()
+            .zip(&other_ids)
+            .filter(|(_, o)| {
+                let (a, b) = pair(action_id, **o);
+                !self.known(a, b)
+            })
+            .map(|(o, _)| o.clone())
+            .collect();
         if role == 0 {
             self.ask(reg, encoder, std::slice::from_ref(&action), &missing)?;
         } else {
             self.ask(reg, encoder, &missing, std::slice::from_ref(&action))?;
         }
+        // Every pair is known now (`ask` interned what it filled).
+        let (action_id, other_ids) = (self.ids_of(std::slice::from_ref(&action))[0], self.ids_of(&others));
         let oracle = self.oracle.as_ref().expect("an oracle");
-        let lines: Vec<&Vec<f64>> = others.iter().map(|o| &oracle.known[&pair(o)]).collect();
+        let lines: Vec<&Vec<f64>> = other_ids
+            .iter()
+            .map(|o| {
+                let (a, b) = pair(action_id, *o);
+                &oracle.known[&(a.expect("an asked row"), b.expect("an asked column"))]
+            })
+            .collect();
         let before = (self.root.prices.clone(), self.root.eq.clone());
         for (k, p) in self.root.prices.iter_mut().enumerate() {
             if role == 0 {
@@ -239,10 +276,6 @@ impl Read {
         self.grown += (rows.len() + cols.len()) as u64;
         self.grown_cells += self.spent - spent;
         Ok(rows.len() + cols.len())
-    }
-
-    fn known_pair(&self, pair: &(String, String)) -> bool {
-        self.oracle.as_ref().is_some_and(|o| o.known.contains_key(pair))
     }
 
     /// `_BeliefOracle._swap_out`: a weightless action of the role, with no refined or refused

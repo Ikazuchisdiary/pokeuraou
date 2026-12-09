@@ -16,7 +16,7 @@
 //! part that needs care -- a resolved turn holds `Rc`s and is not `Send` -- is ours to
 //! reason about either way. See `Handoff`.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 static THREADS: OnceLock<usize> = OnceLock::new();
@@ -232,6 +232,127 @@ impl Pool {
         gathered.into_iter().map(|(_, Handoff(value))| value).collect()
     }
 }
+
+impl Pool {
+    /// `body(member)` on every thread of the pool at once: the asker is member 0, each worker a
+    /// member of its own (1 to `threads() - 1`). A member may wait for the others (`Crew`): every
+    /// member's body runs while the others' do, since no thread takes a second member before the
+    /// first returns. A body must not panic -- the others would wait for it -- so a member that
+    /// waits on the others does it in a `Crew`, whose member 0 lets them go when it unwinds.
+    pub fn team(&self, body: &(dyn Fn(usize) + Sync)) {
+        let next = AtomicUsize::new(1);
+        let task = || {
+            let member = if ON_WORKER.with(|w| w.get()) { next.fetch_add(1, Ordering::Relaxed) } else { 0 };
+            let was = IN_MAP.with(|m| m.replace(true));
+            body(member);
+            IN_MAP.with(|m| m.set(was));
+        };
+        self.run(&task);
+    }
+}
+
+/// Whether this thread is inside an item of a map or a team's body (where `Pool::global` is
+/// None and no map or team starts).
+pub fn in_map() -> bool {
+    IN_MAP.with(|m| m.get())
+}
+
+/// A team's members running phases together (`Pool::team`): member 0 starts each phase
+/// (`phase`), runs its own share and waits until every other member has run theirs; the other
+/// members wait for the next phase spinning (`serve`) until member 0 lets them go (`stop`).
+/// Short phases one after another, microseconds each, cost no sleep and wake between them.
+pub struct Crew {
+    members: usize,
+    /// Phases started; `STOP` once member 0 lets the others go.
+    generation: AtomicU64,
+    /// Members other than 0 done with the current phase.
+    done: AtomicUsize,
+    /// The current phase's body, written by member 0 before the phase starts and read by the
+    /// others after they see it start.
+    job: std::cell::UnsafeCell<Option<CrewJob>>,
+}
+
+// SAFETY: `job` is written by member 0 only while no other member reads it -- before a phase's
+// generation is published (Release) and after every other member has counted itself done
+// (Acquire) -- and read by the others only between those two points.
+unsafe impl Sync for Crew {}
+
+const STOP: u64 = u64::MAX;
+
+/// Spins a while, then yields: a member waits on the others for microseconds in a phase, and
+/// between phases for as long as member 0's own work takes.
+#[inline]
+fn backoff(spins: &mut u32) {
+    if *spins < 4096 {
+        *spins += 1;
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
+
+impl Crew {
+    pub fn new(members: usize) -> Crew {
+        Crew { members: members.max(1), generation: AtomicU64::new(0), done: AtomicUsize::new(0), job: std::cell::UnsafeCell::new(None) }
+    }
+
+    pub fn members(&self) -> usize {
+        self.members
+    }
+
+    /// Member 0: `body(member)` on every member, this one's share included; returns when all
+    /// are done. `body` must not panic on a member other than 0.
+    pub fn phase(&self, body: &(dyn Fn(usize) + Sync)) {
+        // SAFETY (lifetime): the pointer is cleared below after every other member counted
+        // itself done, i.e. returned from `body`.
+        let erased: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(body) };
+        // SAFETY: no other member reads `job` now (see the type).
+        unsafe { *self.job.get() = Some(CrewJob(erased)) };
+        self.done.store(0, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
+        body(0);
+        let mut spins = 0;
+        while self.done.load(Ordering::Acquire) < self.members - 1 {
+            backoff(&mut spins);
+        }
+        // SAFETY: every other member is done with the phase.
+        unsafe { *self.job.get() = None };
+    }
+
+    /// Member 0: lets the other members go (`serve` returns).
+    pub fn stop(&self) {
+        self.generation.store(STOP, Ordering::Release);
+    }
+
+    /// A member other than 0: runs each phase as member 0 starts it, until `stop`.
+    pub fn serve(&self, member: usize) {
+        let mut seen = 0u64;
+        loop {
+            let mut spins = 0;
+            let started = loop {
+                let g = self.generation.load(Ordering::Acquire);
+                if g != seen {
+                    break g;
+                }
+                backoff(&mut spins);
+            };
+            if started == STOP {
+                return;
+            }
+            seen = started;
+            // SAFETY: member 0 wrote it before publishing this phase and does not touch it
+            // until this member counts itself done.
+            let job = unsafe { (*self.job.get()).expect("a phase carries its body") };
+            // SAFETY: member 0 keeps the body alive until every member is done.
+            (unsafe { &*job.0 })(member);
+            self.done.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// A crew's phase body, type-erased (`Crew::phase`).
+#[derive(Clone, Copy)]
+struct CrewJob(*const (dyn Fn(usize) + Sync));
 
 /// The counters, for the `parallel` request and the report at exit.
 pub fn report() -> serde_json::Value {

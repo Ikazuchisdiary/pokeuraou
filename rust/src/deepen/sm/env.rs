@@ -61,8 +61,13 @@ pub(super) fn position_key(pos: &Position) -> u64 {
     pos.structural_hash()
 }
 
-/// Leaves a batch encodes on one thread below this many (a pool's map costs more than it saves).
-const LEAF_PAR_MIN: usize = 32;
+/// Leaves a batch encodes on one thread below this many (a pool's map costs more than it saves:
+/// a map wakes the pool's threads in 10 to 25 us, a leaf encodes in 1.5 to 5 us).
+const LEAF_PAR_MIN: usize = 16;
+
+/// Expansions a batch ranks on one thread below this many (a ranking is microseconds; at 3.5 a
+/// map the pool's threads gained nothing at 8 threads and lost half at 16).
+const RANK_PAR_MIN: usize = 8;
 
 /// The tree's positions lent to the pool's threads for one map (`par::Pool::map_with`).
 ///
@@ -216,7 +221,7 @@ impl Real<'_, '_> {
         self.vp_values = outs.iter().map(|o| o.as_ref().map(|o| o.v)).collect();
         crate::qmenus::MENUS.fetch_add(states.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let clock = Instant::now();
-        let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool {
+        let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool.filter(|_| preps.len() >= RANK_PAR_MIN) {
             None => (0..preps.len()).map(|i| outs[i].as_ref().map(|o| crate::qmenus::vp_finish_with(&preps[i], o, width, given(i)))).collect(),
             Some(pool) => pool.map_with(
                 preps.len(),
@@ -386,7 +391,7 @@ impl Real<'_, '_> {
         let matrices = crate::qmenus::rank_ask(self.q_server, &preps, Q_CHUNK, &mut stats)?;
         crate::qmenus::MENUS.fetch_add(states.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let clock = Instant::now();
-        let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool {
+        let ranked: Vec<Option<crate::qmenus::Ranked>> = match pool.filter(|_| preps.len() >= RANK_PAR_MIN) {
             None => (0..preps.len())
                 .map(|i| matrices[i].as_ref().map(|q| crate::qmenus::rank_finish_with(&preps[i], q, width, EPS, given(i))))
                 .collect(),

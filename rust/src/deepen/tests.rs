@@ -363,3 +363,67 @@ fn root_pair_for_uses_each_worlds_own_action_slots() {
     assert!(matches!(&s0[1][0], Act::Switch { party: 2, .. }));
     assert!(matches!(&s1[1][0], Act::Switch { party: 3, .. }));
 }
+
+/// The swap oracle's cells keyed by interned ids (`Oracle::intern`) answer what the cells keyed
+/// by the two choice texts answered: the same pairs known, the same lines, over asks that
+/// repeat and overwrite cells and actions never asked.
+#[test]
+fn the_oracle_keys_its_cells_by_ids_as_it_keyed_them_by_texts() {
+    let reg = crate::encoded_node::tests::reg();
+    let value = crate::encoded_node::tests::request_json(&reg, 40);
+    let pos = Position::from_json(&value["position"]);
+    let lists = [crate::legal::legal_pool(&reg, &pos, 0), crate::legal::legal_pool(&reg, &pos, 1)];
+    assert!(lists[0].len() >= 4 && lists[1].len() >= 4, "{} {}", lists[0].len(), lists[1].len());
+    let mut oracle = Oracle {
+        candidates: [Vec::new(), Vec::new()],
+        ids: HashMap::new(),
+        known: HashMap::new(),
+        dropped: [HashSet::new(), HashSet::new()],
+        left: HashSet::new(),
+        cap: 0,
+        stalled: false,
+        probes: 0,
+        probed: 0,
+        widened: 0,
+        swapped: 0,
+    };
+    let mut by_text: HashMap<(String, String), Vec<f64>> = HashMap::new();
+    let mut rng = 12345u64;
+    let mut next = |n: usize| {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 33) as usize % n
+    };
+    for ask in 0..40 {
+        let rows: Vec<&SideAct> = (0..1 + next(4)).map(|_| &lists[0][next(lists[0].len() - 1)]).collect();
+        let cols: Vec<&SideAct> = (0..1 + next(5)).map(|_| &lists[1][next(lists[1].len() - 1)]).collect();
+        let row_ids: Vec<u32> = rows.iter().map(|a| oracle.intern(a)).collect();
+        let col_ids: Vec<u32> = cols.iter().map(|b| oracle.intern(b)).collect();
+        for (r, a) in rows.iter().enumerate() {
+            for (c, b) in cols.iter().enumerate() {
+                let line = vec![ask as f64, (r * 7 + c) as f64];
+                by_text.insert((choice(a), choice(b)), line.clone());
+                oracle.known.insert((row_ids[r], col_ids[c]), line);
+            }
+        }
+    }
+    let mut seen = 0;
+    for a in &lists[0] {
+        for b in &lists[1] {
+            let (ia, ib) = (oracle.id(a), oracle.id(b));
+            let want = by_text.get(&(choice(a), choice(b)));
+            assert_eq!(oracle.known_ids(ia, ib), want.is_some());
+            if let Some(line) = want {
+                assert_eq!(&oracle.known[&(ia.unwrap(), ib.unwrap())], line);
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, by_text.len());
+    // Each side's last action was never asked: no id, nothing known.
+    for list in &lists {
+        let last = &list[list.len() - 1];
+        if list.iter().filter(|a| choice(a) == choice(last)).count() == 1 {
+            assert!(oracle.id(last).is_none());
+        }
+    }
+}

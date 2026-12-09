@@ -318,10 +318,64 @@ fn source_rows(encoded: &Encoded, m: usize, f: usize, side: usize, slots: &[usiz
 
 /// `beliefNode`: see the module's text.
 pub fn belief_node(reg: &Reg, encoder: &Encoder, value: &Value) -> Value {
-    match node(reg, encoder, value) {
+    belief_node_with(reg, encoder, value, None)
+}
+
+/// A node's reference fill (`Plan::fill` of its position over every cell), resolved and encoded
+/// ahead of the node: the header, the spans' bytes and the arrays.
+pub type Prefilled = Result<(Value, Vec<u8>, Encoded), Value>;
+
+/// `belief_node`, its reference fill given (`reference_fill` of the same request, on any thread
+/// and with any encoder of this regulation: a fill's leaves, spans and arrays read the position and
+/// the two lists alone) instead of filled here.
+pub fn belief_node_with(reg: &Reg, encoder: &Encoder, value: &Value, reference: Option<Prefilled>) -> Value {
+    match node(reg, encoder, value, reference) {
         Ok(answer) => answer,
         Err(failed) => failed,
     }
+}
+
+/// `value`'s reference fill as `belief_node` makes it (`Plan::fill` of "position", every cell),
+/// with `encoder`; `value["position"]` written out (a cell thread holds no positions by number).
+pub fn reference_fill(reg: &Reg, encoder: &Encoder, value: &Value) -> Prefilled {
+    let request = fill_json(value, "position", None);
+    let parsed = parse_fill(reg, &request)?;
+    let (header, encoded, _leaf_values, spans) = crate::encoded_node::fill(reg, encoder, &parsed);
+    Ok((header, spans, encoded))
+}
+
+/// The request `Plan::fill` makes of `position_key`'s position over `cells` (all when None).
+fn fill_json(v: &Value, position_key: &str, cells: Option<&[(usize, usize)]>) -> Value {
+    let mut request = json!({
+        "position": v[position_key],
+        "ours": v["ours"],
+        "theirs": v["theirs"],
+        "budget": v["budget"],
+        "objectives": [],
+        "encode": true,
+    });
+    if let Some(e) = v.get("encoding").filter(|e| !e.is_null()) {
+        request["encoding"] = e.clone();
+    }
+    if let Some(cells) = cells {
+        request["cells"] = json!(cells.iter().map(|(i, j)| json!([i, j])).collect::<Vec<_>>());
+    }
+    request
+}
+
+/// A fill's request parsed and checked against the regulation.
+fn parse_fill(reg: &Reg, request: &Value) -> Result<crate::node::Request, Value> {
+    let error = |e: String| json!({ "fault": e });
+    #[cfg(feature = "dump-fills")]
+    crate::resolvebench::dump_fill(request);
+    let parsed = crate::node::parse_request(request).map_err(error)?;
+    if &*parsed.position.format != reg.format_id.as_str() {
+        return Err(error(format!(
+            "position is {} but the regulation is {}",
+            parsed.position.format, reg.format_id
+        )));
+    }
+    Ok(parsed)
 }
 
 struct Plan<'a, 'b> {
@@ -379,32 +433,17 @@ impl Plan<'_, '_> {
     fn fill(&mut self, position_key: &str, cells: Option<&[(usize, usize)]>, ticket: u64, purpose: &str)
         -> Result<(Value, Vec<u8>, Encoded), Value>
     {
-        let error = |e: String| json!({ "fault": e });
-        let v = self.value;
-        let mut request = json!({
-            "position": v[position_key],
-            "ours": v["ours"],
-            "theirs": v["theirs"],
-            "budget": v["budget"],
-            "objectives": [],
-            "encode": true,
-        });
-        if let Some(e) = v.get("encoding").filter(|e| !e.is_null()) {
-            request["encoding"] = e.clone();
-        }
-        if let Some(cells) = cells {
-            request["cells"] = json!(cells.iter().map(|(i, j)| json!([i, j])).collect::<Vec<_>>());
-        }
-        #[cfg(feature = "dump-fills")]
-        crate::resolvebench::dump_fill(&request);
-        let parsed = crate::node::parse_request(&request).map_err(error)?;
-        if &*parsed.position.format != self.reg.format_id.as_str() {
-            return Err(error(format!(
-                "position is {} but the regulation is {}",
-                parsed.position.format, self.reg.format_id
-            )));
-        }
+        let request = fill_json(self.value, position_key, cells);
+        let parsed = parse_fill(self.reg, &request)?;
         let (header, encoded, _leaf_values, spans) = crate::encoded_node::fill(self.reg, self.encoder, &parsed);
+        self.took(header, spans, encoded, cells, ticket, purpose)
+    }
+
+    /// A fill's account kept (`fills`, the notes), the fill handed back.
+    fn took(&mut self, header: Value, spans: Vec<u8>, encoded: Encoded, cells: Option<&[(usize, usize)]>, ticket: u64, purpose: &str)
+        -> Result<(Value, Vec<u8>, Encoded), Value>
+    {
+        let v = self.value;
         let cell_count = match cells {
             Some(c) => c.len(),
             None => v["rows"].as_u64().unwrap_or(0) as usize * v["cols"].as_u64().unwrap_or(0) as usize,
@@ -429,7 +468,7 @@ impl Plan<'_, '_> {
     }
 }
 
-fn node(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
+fn node(reg: &Reg, encoder: &Encoder, value: &Value, reference: Option<Prefilled>) -> Result<Value, Value> {
     let error = |e: String| json!({ "fault": e });
     let m = value["rows"].as_u64().ok_or_else(|| error("beliefNode without rows".into()))? as usize;
     let n = value["cols"].as_u64().ok_or_else(|| error("beliefNode without cols".into()))? as usize;
@@ -456,7 +495,13 @@ fn node(reg: &Reg, encoder: &Encoder, value: &Value) -> Result<Value, Value> {
     let mut plan = Plan { reg, encoder, value, rules, fills: Vec::new(), notes: BTreeSet::new(), next_ticket: 1 };
 
     // The reference fill, kept under ticket 0 (which clears whatever the last node held).
-    let (header, ref_bytes, ref_encoded) = plan.fill("position", None, 0, "matrix")?;
+    let (header, ref_bytes, ref_encoded) = match reference {
+        None => plan.fill("position", None, 0, "matrix")?,
+        Some(given) => {
+            let (header, spans, encoded) = given?;
+            plan.took(header, spans, encoded, None, 0, "matrix")?
+        }
+    };
     let echo = header["encoding"]["megaFromSlots"].clone();
     let refused_of = |h: &Value| h["refused"].as_array().is_some_and(|r| !r.is_empty());
     if refused_of(&header) {
@@ -852,5 +897,32 @@ mod tests {
         assert!(differs_outside(&root, &bench, 1, &[2]).is_none(), "a hidden slot may differ");
         assert!(differs_outside(&root, &bench, 1, &[]).is_some());
         assert!(differs_outside(&root, &item, 0, &[]).is_none(), "side 0 agrees");
+    }
+
+    /// CTS worlds' reference fills made ahead on a pool's threads (`reference_fill`, each on a
+    /// thread's own encoder and the position written out, as `root_fill_worlds` makes them) are
+    /// the fill `belief_node` makes itself (`Plan::fill` on this thread's encoder).
+    #[test]
+    fn a_reference_fill_made_ahead_on_a_pool_is_the_nodes_own() {
+        use crate::encoded_node::tests::{reg, request_json, same_arrays, steady};
+        let reg = reg();
+        let encoder = Encoder::new(&reg);
+        let value = request_json(&reg, 6);
+        let mut plan = Plan { reg: &reg, encoder: &encoder, value: &value, rules: EncodeRules::default(), fills: Vec::new(), notes: BTreeSet::new(), next_ticket: 1 };
+        let (header, spans, encoded) = plan.fill("position", None, 0, "matrix").expect("a fill");
+        assert!(header["leaves"].as_u64().unwrap() > 0);
+        let pool = crate::par::Pool::leaked(4);
+        let ahead = pool.map_with(6, || crate::encode::ThreadEncoder::of(&reg), |own, _| reference_fill(&reg, own.get(), &value));
+        for got in ahead {
+            let (h, s, e) = got.expect("a fill");
+            let mut other = Plan { reg: &reg, encoder: &encoder, value: &value, rules: EncodeRules::default(), fills: Vec::new(), notes: BTreeSet::new(), next_ticket: 1 };
+            let (h, s, e) = other.took(h, s, e, None, 0, "matrix").expect("taken");
+            assert_eq!(steady(&h), steady(&header));
+            assert_eq!(s, spans);
+            same_arrays(&e, &encoded);
+            assert_eq!(other.notes, plan.notes);
+            let strip = |f: &Vec<Value>| -> Vec<Value> { f.iter().map(steady).collect() };
+            assert_eq!(strip(&other.fills), strip(&plan.fills));
+        }
     }
 }

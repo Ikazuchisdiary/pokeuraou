@@ -604,44 +604,7 @@ impl RectLeaves {
     }
 }
 
-thread_local! {
-    /// A cell thread's encoder between steps (IKA-467), without its regulation, beside the
-    /// regulation it was built for (its address and format): its vocabulary and its caches stay.
-    static OWN_ENCODER: RefCell<Option<((usize, String), crate::encode::EncoderParts)>> = const { RefCell::new(None) };
-}
-
-/// A cell thread's encoder for one map: built on the parts the thread kept, if they are this
-/// regulation's, and given back to the thread when the map lets it go.
-pub(super) struct ThreadEncoder<'a> {
-    key: (usize, String),
-    encoder: Option<crate::encode::Encoder<'a>>,
-}
-
-impl<'a> ThreadEncoder<'a> {
-    pub(super) fn of(reg: &'a Reg) -> ThreadEncoder<'a> {
-        let key = (reg as *const Reg as usize, reg.format_id.clone());
-        let kept = OWN_ENCODER.with(|own| own.borrow_mut().take()).filter(|(of, _)| *of == key);
-        let encoder = match kept {
-            Some((_, parts)) => crate::encode::Encoder::from_parts(reg, parts),
-            None => crate::encode::Encoder::new(reg),
-        };
-        ThreadEncoder { key, encoder: Some(encoder) }
-    }
-
-    pub(super) fn get(&self) -> &crate::encode::Encoder<'a> {
-        self.encoder.as_ref().expect("an encoder until dropped")
-    }
-}
-
-impl Drop for ThreadEncoder<'_> {
-    fn drop(&mut self) {
-        if let Some(encoder) = self.encoder.take() {
-            let parts = encoder.into_parts();
-            let key = std::mem::take(&mut self.key);
-            OWN_ENCODER.with(|own| *own.borrow_mut() = Some((key, parts)));
-        }
-    }
-}
+pub(super) use crate::encode::ThreadEncoder;
 
 /// `request` (a `beliefNode`'s) with the two lists (side 0's, side 1's) and their features.
 pub(super) fn fill_request(reg: &Reg, mut request: Value, ours: &[SideAct], theirs: &[SideAct]) -> Value {
@@ -657,7 +620,17 @@ pub(super) fn fill_request(reg: &Reg, mut request: Value, ours: &[SideAct], thei
 
 /// `beliefNode` on `request`, read as a `Filled`.
 pub(super) fn filled(reg: &Reg, encoder: &crate::encode::Encoder, request: &Value) -> Filled {
-    let answer = crate::beliefplan::belief_node(reg, encoder, request);
+    filled_with(reg, encoder, request, None)
+}
+
+/// `filled`, the node's reference fill given (`beliefplan::belief_node_with`).
+pub(super) fn filled_with(
+    reg: &Reg,
+    encoder: &crate::encode::Encoder,
+    request: &Value,
+    reference: Option<crate::beliefplan::Prefilled>,
+) -> Filled {
+    let answer = crate::beliefplan::belief_node_with(reg, encoder, request, reference);
     if let Some(bad) = failed(&answer) {
         return Filled { notes: Vec::new(), wait_us: 0.0, served: 0, got: Err(bad) };
     }
