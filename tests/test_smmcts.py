@@ -216,9 +216,11 @@ def test_a_condition_names_its_search() -> None:
     with pytest.raises(ValueError, match="sm_batch"):
         timematch.parse_condition("c:seconds=1,sm_batch=0")
     assert engine_deepen.sm_settings() == {"batch": engine_deepen.SM_BATCH, "k0": engine_deepen.SM_K0,
-                                           "anchorQ": engine_deepen.SM_ANCHOR}
-    assert engine_deepen.sm_settings(batch=None, k0=8, seed=3) == {"batch": engine_deepen.SM_BATCH, "k0": 8,
-                                                                   "anchorQ": True, "seed": 3}
+                                           "anchorQ": engine_deepen.SM_ANCHOR,
+                                           "pipe": engine_deepen.SM_PIPE}
+    assert engine_deepen.sm_settings(batch=None, k0=8, seed=3) == {
+        "batch": engine_deepen.SM_BATCH, "k0": 8, "anchorQ": True,
+        "pipe": engine_deepen.SM_PIPE, "seed": 3}
     assert engine_deepen.sm_settings(anchor=False)["anchorQ"] is False
     off = timematch.parse_condition("d:seconds=1,search=sm,sm_anchor=off")
     assert off.sm_anchor is False and "M-SM anchor off" in off.describe()
@@ -718,7 +720,7 @@ def test_a_condition_names_its_pipe() -> None:
     for bad in ("0", "3", "x", "1.5", "-1"):
         with pytest.raises(ValueError, match="sm_pipe"):
             timematch.parse_condition(f"d:seconds=1,sm_pipe={bad}")
-    assert "pipe" not in engine_deepen.sm_settings()
+    assert engine_deepen.sm_settings()["pipe"] == engine_deepen.SM_PIPE
     assert "pipe" not in engine_deepen.sm_settings(pipe=1)
     assert engine_deepen.sm_settings(pipe=2)["pipe"] == 2
     for bad in (0, 3):
@@ -759,10 +761,11 @@ def test_a_pipelined_read_is_one_tree_a_seed_and_lands_everything(pool, vp_serve
                     def read(**more):  # noqa: ANN003, ANN202
                         return _sm_read(pool, pos, me, vp_served, 1200, exact=spreads is None,  # noqa: B023
                                         spreads=spreads, sm={"batch": 16, "prior": prior, **more})  # noqa: B023
-                    got1, one = read()
-                    _g, one_named = read(pipe=1)
-                    assert _same(one, one_named) == {} and "pipe" not in one_named["sm"]
-                    got2, two = read(pipe=2)
+                    got1, one = read(pipe=1)
+                    assert "pipe" not in one["sm"]
+                    got2, two = read()
+                    _g, two_named = read(pipe=2)
+                    assert _same(two, two_named) == {}, _same(two, two_named)
                     _h, again = read(pipe=2)
                     assert _same(two, again) == {}, _same(two, again)
                     assert got2.strategy.tolist() == _h.strategy.tolist() and got2.value == _h.value

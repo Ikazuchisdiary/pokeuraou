@@ -182,9 +182,12 @@ SM_PRIOR = "q"
 #: tree either way.
 SM_INFO_SET = False
 #: M-SM's batches overlapped (`rust/src/deepen/sm/pipe.rs`): 1, one batch at a time (the port's
-#: default), or 2, a batch's leaves and expansions with the server while the next batch is
-#: selected and its turns resolved.
+#: own fallback), or 2, a batch's leaves and expansions with the server while the next batch is
+#: selected and its turns resolved (the default: 2026-12-10 4 s wall SPRT(-10, 0) H1 at pair
+#: 386, AIVAT +0.5 Elo [-7.8, +8.9], +28% median steps/move in 7-worker eval, +21% leaf/s on
+#: dedicated GPU t8).
 SM_PIPES = (1, 2)
+SM_PIPE = 2
 #: Phase C-2: an M-SM read on the wall clock caps its tree at its budget's seconds times
 #: `SM_NODES_PER_SECOND` nodes, within [`SM_MIN_NODES`, `SM_MAX_NODES`] (`sm_max_nodes`); a read
 #: on counted work keeps the port's conservative default (`SM_MIN_NODES`, 400k, ~4.3 GB) so
@@ -255,11 +258,11 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
         out["vpTemp"] = float(vp_temp)
     if SM_INFO_SET if info_set is None else info_set:
         out["infoSet"] = True
-    if pipe is not None:
-        if pipe not in SM_PIPES:
-            raise ValueError(f"M-SM's pipe is one of {SM_PIPES}, not {pipe!r}")
-        if pipe != 1:
-            out["pipe"] = int(pipe)
+    chosen_pipe = SM_PIPE if pipe is None else pipe
+    if chosen_pipe not in SM_PIPES:
+        raise ValueError(f"M-SM's pipe is one of {SM_PIPES}, not {chosen_pipe!r}")
+    if chosen_pipe != 1:
+        out["pipe"] = int(chosen_pipe)
     out.update({k: v for k, v in more.items() if v is not None})
     return out
 
@@ -804,7 +807,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
            "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_MAX_NODES", "SM_MIN_NODES",
-           "SM_NODES_PER_SECOND", "SM_PIPES", "SM_ROOT", "SM_ROOTS", "Answer",
+           "SM_NODES_PER_SECOND", "SM_PIPE", "SM_PIPES", "SM_ROOT", "SM_ROOTS", "Answer",
            "ChildOracle", "ChildOracleSetting", "budget_limit", "child_oracle_label", "child_settings",
            "deepen_move", "resolve_budget", "sm_max_nodes", "sm_root", "sm_settings", "union_menus",
            "world_key"]

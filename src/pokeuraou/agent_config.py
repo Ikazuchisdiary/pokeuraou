@@ -151,7 +151,7 @@ class AgentConfig:
     #: names them on M-SM (`resolve_search`: vp where a VPQ is read, else q).
     sm_prior: str | None = None
     sm_root: str | None = None
-    #: M-SM's batches overlapped (None: the port's 1).
+    #: M-SM's batches overlapped (None: `engine_deepen.SM_PIPE`, 2).
     sm_pipe: int | None = None
     #: The data directory the shipped paths were placed under (None: the repository's).
     data_root: Path | None = None
@@ -212,7 +212,8 @@ class AgentConfig:
             return f"search {search}"
         menus = (f", root menus {engine_deepen.sm_root(search, self.sm_prior, self.sm_root)}"
                  if root else "")
-        return f"search sm (prior {self.sm_prior or engine_deepen.SM_PRIOR}{menus}, pipe {self.sm_pipe or 1})"
+        return (f"search sm (prior {self.sm_prior or engine_deepen.SM_PRIOR}{menus}, "
+                f"pipe {self.sm_pipe or engine_deepen.SM_PIPE})")
 
     def analysis_sm(self) -> dict[str, Any] | None:
         """M-SM's settings as `analysis.Settings.sm` takes them (None: the defaults)."""
@@ -258,8 +259,8 @@ def add_search_args(parser: argparse.ArgumentParser, *, include_root: bool = Tru
                             help="how M-SM's root menus are ranked. Default: vp with the vp prior "
                             "(no Q asked), else q")
     parser.add_argument("--sm-pipe", type=int, choices=engine_deepen.SM_PIPES, default=None,
-                        help="M-SM's batches overlapped (1: one batch at a time; 2: two in "
-                        "flight). Default: the port's 1. Read only with --search sm")
+                        help=f"M-SM's batches overlapped (1: one batch at a time; 2: two in "
+                        f"flight). Default: {engine_deepen.SM_PIPE}. Read only with --search sm")
 
 
 def add_regulation_args(parser: argparse.ArgumentParser, *, pool_help: str | None = None) -> None:
