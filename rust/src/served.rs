@@ -18,7 +18,7 @@
 
 use crate::encode::Encoded;
 use crate::shm::Shared;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -88,9 +88,9 @@ thread_local! {
     /// M-SM's pipelining (`begin_pipe`): a second connection to the leaf's server, for the one
     /// request left in flight while the first carries the others.
     static PIPE_CLIENT: RefCell<Vec<Client>> = const { RefCell::new(Vec::new()) };
-    /// The blocks (by name) whose upper half holds a pipelined request in flight: the other
-    /// requests on them are laid in the lower half (`send`'s limit).
-    static PIPE_HELD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The blocks (by name) whose top holds a pipelined request in flight, and where it starts:
+    /// the other requests on them are laid below it (`send`'s limit).
+    static PIPE_HELD: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// IKA-473: the process's requests to the inference servers, counted for the worker's report.
@@ -197,29 +197,63 @@ pub fn with_q_client<T>(
     with_client_of(&Q_CLIENT, server, call)
 }
 
-/// One request line to the server and its reply, `ok` or the server's refusal.
-pub fn ask(client: &mut Client, request: &Value, stats: &mut Stats) -> Result<Value, Failed> {
-    send_line(client, request, stats)?;
-    read_reply(client, request, stats)
+/// A request line is written straight as text (`push_json_str`, `push_layout`): the bytes
+/// `serde_json` writes for the same object (its keys sorted, as its `Map` sorts them), without
+/// building the object (`tests::request_lines_are_serde_json_s`).
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
-/// A request line sent and its reply left with the server (`read_reply` reads it): the caller
-/// works while the server answers. Nothing else may use the connection before the reply is read.
-pub fn send_line(client: &mut Client, request: &Value, stats: &mut Stats) -> Result<(), Failed> {
+/// One array's entry of a request's `layout`: `{"dtype","name","nbytes","offset","shape"}`.
+pub(crate) fn push_layout(out: &mut String, name: &str, dtype: &str, nbytes: usize, offset: usize, shape: &[usize]) {
+    use std::fmt::Write as _;
+    out.push_str("{\"dtype\":");
+    push_json_str(out, dtype);
+    out.push_str(",\"name\":");
+    push_json_str(out, name);
+    let _ = write!(out, ",\"nbytes\":{nbytes},\"offset\":{offset},\"shape\":[");
+    for (k, n) in shape.iter().enumerate() {
+        if k > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{n}");
+    }
+    out.push_str("]}");
+}
+
+/// A request line (newline included) sent and its reply left with the server (`read_reply`
+/// reads it): the caller works while the server answers. Nothing else may use the connection
+/// before the reply is read.
+pub fn send_line(client: &mut Client, line: &str, stats: &mut Stats) -> Result<(), Failed> {
     let broken = |e: std::io::Error| Failed::Broken(e.to_string());
-    let mut line = request.to_string();
-    line.push('\n');
     client.writer.write_all(line.as_bytes()).map_err(broken)?;
     client.writer.flush().map_err(broken)?;
     stats.requests += 1;
     Ok(())
 }
 
-/// The reply to the request `send_line` sent (`request`, for the counts), `ok` or the server's
-/// refusal. `stats.wait_ns` counts only the time blocked here.
-pub fn read_reply(client: &mut Client, request: &Value, stats: &mut Stats) -> Result<Value, Failed> {
+/// The reply to the request `send_line` sent (of `items` items, for the counts), `ok` or the
+/// server's refusal. `stats.wait_ns` counts only the time blocked here.
+pub fn read_reply(client: &mut Client, items: usize, stats: &mut Stats) -> Result<Value, Failed> {
     #[cfg(not(feature = "served-report"))]
-    let _ = request;
+    let _ = items;
     let broken = |e: std::io::Error| Failed::Broken(e.to_string());
     let waited = Instant::now();
     let mut reply = String::new();
@@ -229,7 +263,6 @@ pub fn read_reply(client: &mut Client, request: &Value, stats: &mut Stats) -> Re
     stats.wait_ns += waited.elapsed().as_nanos() as u64;
     #[cfg(feature = "served-report")]
     {
-        let items = request.get("items").and_then(Value::as_array).map_or(1, Vec::len);
         counts::add(&counts::Q[0], 1);
         counts::add(&counts::Q[1], items as u64);
         counts::add(&counts::Q[2], waited.elapsed().as_nanos() as u64);
@@ -302,7 +335,7 @@ pub fn begin(
         return Ok(batch);
     }
     // With a pipelined request in flight on the block (`begin_pipe`), the requests are cut to
-    // fit its lower half.
+    // fit below it (`pipe_base` leaves room for `server.batch` rows: the same cuts).
     let floor = pipe_floor(server);
     let chunk = match floor {
         None => server.batch,
@@ -336,15 +369,20 @@ pub fn finish(server: &Server, mut batch: Batch, stats: &mut Stats) -> Result<Ve
     Ok(batch.values)
 }
 
-/// Where a pipelined request's arrays start in `server`'s block: its upper half.
-fn pipe_base(server: &Server) -> usize {
-    (server.capacity / 2) & !63
+/// Where a pipelined request of `n` rows starts in `server`'s block: at its top, with room
+/// below it for a request of `server.batch` rows, so the other requests are cut where they are
+/// cut with nothing in flight (`begin`'s chunk; the server answers a request by its rows). None:
+/// it does not fit there.
+fn pipe_base(server: &Server, widths: &crate::encode::Widths, n: usize) -> Option<usize> {
+    let base = server.capacity.checked_sub(request_bytes(widths, n))? & !63;
+    let below = 64 * (fields(widths).len() + 1) + server.batch * row_bytes(widths);
+    (base >= below).then_some(base)
 }
 
 /// The upper bound of the other requests' arrays in `server`'s block while a pipelined request
 /// is in flight on it (None: none is).
 fn pipe_floor(server: &Server) -> Option<usize> {
-    PIPE_HELD.with(|held| held.borrow().iter().any(|s| *s == server.shm)).then(|| pipe_base(server))
+    PIPE_HELD.with(|held| held.borrow().iter().find(|(s, _)| *s == server.shm).map(|(_, base)| *base))
 }
 
 /// A row's bytes: its arrays' and its answer's.
@@ -369,10 +407,11 @@ pub struct PipeBatch {
 }
 
 /// M-SM's pipelining: the rows of `blocks` sent as one request on a second connection to the
-/// server, laid in the upper half of its block, and left with the server (`finish_pipe` reads
-/// the answer). Meanwhile the first connection carries the caller's other requests, laid in the
-/// lower half. One pipelined request per block at a time. None: the rows do not fit one request
-/// or the upper half (the caller asks on the first connection instead).
+/// server, laid at the top of its block (`pipe_base`), and left with the server (`finish_pipe`
+/// reads the answer). Meanwhile the first connection carries the caller's other requests, laid
+/// below it and cut as they are with nothing in flight. One pipelined request per block at a
+/// time. None: the rows do not fit one request or the top of the block (the caller asks on the
+/// first connection instead).
 pub fn begin_pipe(
     server: &Server,
     widths: &crate::encode::Widths,
@@ -384,14 +423,14 @@ pub fn begin_pipe(
     if total == 0 {
         return Ok(Some(PipeBatch { values: Vec::new(), result_offset: None }));
     }
-    let base = pipe_base(server);
-    if total > server.batch || base + request_bytes(widths, total) > server.capacity || pipe_floor(server).is_some() {
+    if total > server.batch || pipe_floor(server).is_some() {
         return Ok(None);
     }
+    let Some(base) = pipe_base(server, widths, total) else { return Ok(None) };
     let result_offset = with_client_of(&PIPE_CLIENT, server, |client| {
         send(client, server, widths, blocks, rows, 0, total, stats, base, client.capacity)
     })?;
-    PIPE_HELD.with(|held| held.borrow_mut().push(server.shm.clone()));
+    PIPE_HELD.with(|held| held.borrow_mut().push((server.shm.clone(), base)));
     Ok(Some(PipeBatch { values: vec![0.0f64; total], result_offset: Some(result_offset) }))
 }
 
@@ -404,7 +443,7 @@ pub fn finish_pipe(server: &Server, mut batch: PipeBatch, stats: &mut Stats) -> 
 }
 
 /// A pipelined batch left unread (its reader stopped on a fault): its connection closed, so no
-/// later request reads its answer, and the block's upper half released.
+/// later request reads its answer, and the top of the block released.
 pub fn abandon_pipe(server: &Server) {
     PIPE_CLIENT.with(|cell| {
         cell.borrow_mut().retain(|c| !(c.address == server.address && c.shm == server.shm && c.capacity == server.capacity))
@@ -415,7 +454,7 @@ pub fn abandon_pipe(server: &Server) {
 fn release_pipe(server: &Server) {
     PIPE_HELD.with(|held| {
         let mut held = held.borrow_mut();
-        if let Some(at) = held.iter().position(|s| *s == server.shm) {
+        if let Some(at) = held.iter().position(|(s, _)| *s == server.shm) {
             held.remove(at);
         }
     });
@@ -441,17 +480,12 @@ fn send(
     let broken = |e: std::io::Error| Failed::Broken(e.to_string());
     let n = stop - start;
     let copied = Instant::now();
-    let mut layout = Vec::with_capacity(fields.len());
+    let mut offsets = [0usize; 8];
     let mut offset = base;
-    for (k, (name, dtype, shape)) in fields.iter().enumerate() {
+    for (k, place) in offsets.iter_mut().enumerate() {
         offset = align(offset);
-        let nbytes = n * per_row[k];
-        let mut shape_all = vec![n];
-        shape_all.extend_from_slice(shape);
-        layout.push(json!({
-            "name": name, "offset": offset, "shape": shape_all, "dtype": dtype, "nbytes": nbytes,
-        }));
-        offset += nbytes;
+        *place = offset;
+        offset += n * per_row[k];
     }
     let result_offset = align(offset);
     let needed = result_offset + n * 8;
@@ -467,8 +501,8 @@ fn send(
         });
     }
     // The rows [start, stop) of every block, field by field.
-    for (k, item) in layout.iter().enumerate() {
-        let mut at = item["offset"].as_u64().unwrap() as usize;
+    for (k, &place) in offsets.iter().enumerate() {
+        let mut at = place;
         let mut first = 0usize;
         for (block, &count) in blocks.iter().zip(rows) {
             let (lo, hi) = (start.max(first), stop.min(first + count));
@@ -482,19 +516,7 @@ fn send(
         }
     }
     stats.copy_ns += copied.elapsed().as_nanos() as u64;
-    let mut request = json!({
-        "op": "score",
-        "model": server.model,
-        "shm": server.shm,
-        "rows": n,
-        "layout": layout,
-        "result_offset": result_offset,
-    });
-    if server.merge {
-        request["merge"] = json!(true);
-    }
-    let mut line = request.to_string();
-    line.push('\n');
+    let line = score_line(server, &fields, &per_row, &offsets, n, result_offset);
     client.writer.write_all(line.as_bytes()).map_err(broken)?;
     client.writer.flush().map_err(broken)?;
     stats.requests += 1;
@@ -506,6 +528,41 @@ fn send(
         counts::add(&counts::LEAF_ROWS[counts::bucket(n)], 1);
     }
     Ok(result_offset)
+}
+
+/// A leaf request's line (newline included): `{"layout","merge"?,"model","op","result_offset",
+/// "rows","shm"}`, as `serde_json` writes the object (`push_json_str`).
+fn score_line(
+    server: &Server,
+    fields: &[(&'static str, &'static str, Vec<usize>); 8],
+    per_row: &[usize],
+    offsets: &[usize; 8],
+    n: usize,
+    result_offset: usize,
+) -> String {
+    use std::fmt::Write as _;
+    let mut line = String::with_capacity(1024);
+    line.push_str("{\"layout\":[");
+    let mut shape_all: Vec<usize> = Vec::with_capacity(5);
+    for (k, (name, dtype, shape)) in fields.iter().enumerate() {
+        if k > 0 {
+            line.push(',');
+        }
+        shape_all.clear();
+        shape_all.push(n);
+        shape_all.extend_from_slice(shape);
+        push_layout(&mut line, name, dtype, n * per_row[k], offsets[k], &shape_all);
+    }
+    line.push(']');
+    if server.merge {
+        line.push_str(",\"merge\":true");
+    }
+    line.push_str(",\"model\":");
+    push_json_str(&mut line, &server.model);
+    let _ = write!(line, ",\"op\":\"score\",\"result_offset\":{result_offset},\"rows\":{n},\"shm\":");
+    push_json_str(&mut line, &server.shm);
+    line.push_str("}\n");
+    line
 }
 
 /// A request's answer: the reply line, then its values out of the block.
@@ -540,4 +597,59 @@ fn receive(client: &mut Client, out: &mut [f64], result_offset: usize, stats: &m
         *slot = f64::from_le_bytes(bytes.try_into().unwrap());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The leaf request as it was built before it was written as text: `serde_json`'s object.
+    fn score_value(server: &Server, widths: &crate::encode::Widths, n: usize, base: usize) -> String {
+        let fields = fields(widths);
+        let per_row: Vec<usize> = fields.iter().map(|(_, _, shape)| shape.iter().product::<usize>() * 4).collect();
+        let mut layout = Vec::new();
+        let mut offset = base;
+        for (k, (name, dtype, shape)) in fields.iter().enumerate() {
+            offset = align(offset);
+            let nbytes = n * per_row[k];
+            let mut shape_all = vec![n];
+            shape_all.extend_from_slice(shape);
+            layout.push(json!({ "name": name, "offset": offset, "shape": shape_all, "dtype": dtype, "nbytes": nbytes }));
+            offset += nbytes;
+        }
+        let result_offset = align(offset);
+        let mut request = json!({
+            "op": "score", "model": server.model, "shm": server.shm, "rows": n, "layout": layout, "result_offset": result_offset,
+        });
+        if server.merge {
+            request["merge"] = json!(true);
+        }
+        let mut line = request.to_string();
+        line.push('\n');
+        line
+    }
+
+    /// The request lines written as text are `serde_json`'s, to the byte: names that need
+    /// escaping, both `merge`s, a block's bottom and a pipelined request's place.
+    #[test]
+    fn request_lines_are_serde_json_s() {
+        let widths = crate::encode::Widths { mon: 97, side: 13, field: 21, mons_per_side: 6 };
+        for (model, shm, merge) in [("value", "psm_ab12", false), ("va\"l\\ue\n\u{1}\t", "ブロック", true)] {
+            let server = Server { address: "127.0.0.1:1".into(), model: model.into(), shm: shm.into(), capacity: 1 << 26, batch: 8192, merge };
+            let fields = fields(&widths);
+            let per_row: Vec<usize> = fields.iter().map(|(_, _, shape)| shape.iter().product::<usize>() * 4).collect();
+            for (n, base) in [(1usize, 0usize), (37, 0), (4096, pipe_base(&server, &widths, 4096).unwrap_or(1 << 25))] {
+                let mut offsets = [0usize; 8];
+                let mut offset = base;
+                for (k, place) in offsets.iter_mut().enumerate() {
+                    offset = align(offset);
+                    *place = offset;
+                    offset += n * per_row[k];
+                }
+                let got = score_line(&server, &fields, &per_row, &offsets, n, align(offset));
+                assert_eq!(got, score_value(&server, &widths, n, base), "model {model:?} rows {n}");
+            }
+        }
+    }
 }

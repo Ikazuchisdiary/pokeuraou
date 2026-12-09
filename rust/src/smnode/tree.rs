@@ -92,6 +92,8 @@ pub struct Tree<S, M> {
     /// cell took, by set (the later types play the same in a set the first met).
     plan: Vec<(u32, u32, u32)>,
     group: Vec<(u32, u32)>,
+    /// The last batch's leaves (`Params::leaf_split`: the guess of a batch's whole).
+    leaf_hint: usize,
 }
 
 pub const ROOT: u32 = 0;
@@ -100,6 +102,25 @@ pub(super) const NONE: u32 = u32::MAX;
 pub(super) const PENDING: u32 = u32::MAX;
 /// A cell a descent asked to resolve: (node, cell index, depth, k, a, b).
 pub(super) type Ask = (u32, usize, usize, usize, usize, usize);
+
+/// A cell whose turn is pending (`Env::finish`): its node, index, depth, (k, a, b) and token.
+pub(super) type Pend<P> = (u32, usize, usize, (usize, usize, usize), P);
+
+/// A batch's leaves on their way (`Tree::leaves_out`, `Tree::leaves_in`).
+#[derive(Default)]
+struct Leaves {
+    /// The leaves of the batch's queue asked so far.
+    asked: usize,
+    /// Their values answered so far, in the queue's order.
+    values: Vec<f64>,
+    /// A request is in flight (`Env::leaves_send` returned None).
+    flying: bool,
+    requests: u64,
+    /// Installed already (all answered at once).
+    taken: bool,
+    /// Requests whose leaves were read and dropped, and those leaves (`Tree::batch`'s fallback).
+    dropped: (u64, usize),
+}
 
 impl<S, M> Tree<S, M> {
     /// A tree whose root is `state`, expanded with `exp` over types weighted `w` (`flip`:
@@ -123,6 +144,7 @@ impl<S, M> Tree<S, M> {
             set_table: HashMap::new(),
             plan: Vec::new(),
             group: Vec::new(),
+            leaf_hint: 0,
         };
         tree.nodes.push(Node {
             state,
@@ -885,19 +907,114 @@ impl<S, M> Tree<S, M> {
         if self.params.overlap && !self.is_on && !exp_q.is_empty() {
             self.expand_start(env, &exp_q)?;
         }
-        self.resolve(env, &asks, &mut leaf_q)?;
-        if !leaf_q.is_empty() {
-            let clock = std::time::Instant::now();
-            let states: Vec<&S> = leaf_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
-            let values = env.leaves(&states)?;
-            self.take_leaves(&leaf_q, values)?;
-            self.clock.leaves += clock.elapsed().as_secs_f64() * 1e6;
+        if !self.params.leaf_overlap || self.is_on {
+            self.resolve(env, &asks, &mut leaf_q)?;
+            if !leaf_q.is_empty() {
+                let clock = std::time::Instant::now();
+                let states: Vec<&S> = leaf_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
+                let values = env.leaves(&states)?;
+                self.take_leaves(&leaf_q, values)?;
+                self.clock.leaves += clock.elapsed().as_secs_f64() * 1e6;
+            }
+            let had_exp = !exp_q.is_empty();
+            if had_exp {
+                self.expand_all(env, exp_q)?;
+            }
+            return Ok(self.land(&paths, !leaf_q.is_empty(), had_exp, made_before));
         }
+        // The leaves go to the server as soon as they are known and are read last: those of the
+        // ready cells before the post-faint replacements are scored (`leaf_split`), the others
+        // once the cells are made; the expansions are read while the card scores them.
+        let pend = self.resolve_turns(env, &asks, &mut leaf_q)?;
+        let mut leaves = Leaves::default();
+        if self.params.leaf_split && !pend.is_empty() && !leaf_q.is_empty() {
+            // Sent early only where the server would answer them as in the whole batch (the
+            // last batch's count its guess).
+            let states: Vec<&S> = leaf_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
+            if env.leaves_alike(&states, leaf_q.len().max(self.leaf_hint)) {
+                self.leaves_out(env, &leaf_q, &mut leaves, false)?;
+            }
+        }
+        self.resolve_pending(env, pend, &mut leaf_q)?;
+        let (early, n) = (leaves.asked, leaf_q.len());
+        if early > 0 && early < n {
+            let states: Vec<&S> = leaf_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
+            if !(env.leaves_alike(&states[..early], n) && env.leaves_alike(&states[early..], n)) {
+                // A part not answered as in the whole: its answer dropped, the whole asked in one.
+                if leaves.flying {
+                    env.leaves_receive()?;
+                }
+                leaves = Leaves { dropped: (leaves.requests, early), ..Leaves::default() };
+                self.counts.leaf_resends += 1;
+            }
+        }
+        self.leaf_hint = n;
+        self.leaves_out(env, &leaf_q, &mut leaves, true)?;
         let had_exp = !exp_q.is_empty();
         if had_exp {
             self.expand_all(env, exp_q)?;
         }
+        self.leaves_in(env, &leaf_q, leaves)?;
         Ok(self.land(&paths, !leaf_q.is_empty(), had_exp, made_before))
+    }
+
+    /// The leaves of `leaf_q` not asked yet (`leaves.asked` on) asked (`Env::leaves_send`), a
+    /// request in flight read first. The `last` request of a batch whose leaves are all
+    /// answered at once installs them now, where one batch at a time does.
+    fn leaves_out<E: Env<State = S, Menu = M>>(&mut self, env: &mut E, leaf_q: &[u32], leaves: &mut Leaves, last: bool) -> Result<(), Fault> {
+        if leaves.asked == leaf_q.len() {
+            return Ok(());
+        }
+        let clock = std::time::Instant::now();
+        if leaves.flying {
+            // One request in flight on the second connection at a time.
+            leaves.values.extend(env.leaves_receive()?);
+            leaves.flying = false;
+        }
+        let states: Vec<&S> = leaf_q[leaves.asked..].iter().map(|&id| &self.nodes[id as usize].state).collect();
+        match env.leaves_send(&states)? {
+            Some(values) => leaves.values.extend(values),
+            None => leaves.flying = true,
+        }
+        leaves.asked = leaf_q.len();
+        leaves.requests += 1;
+        if last && !leaves.flying {
+            // All answered at once: installed where one batch at a time installs them.
+            self.take_leaves_of(env, leaf_q, leaves)?;
+        }
+        self.clock.leaves += clock.elapsed().as_secs_f64() * 1e6;
+        Ok(())
+    }
+
+    /// The batch's leaves read (the request in flight) and installed.
+    fn leaves_in<E: Env<State = S, Menu = M>>(&mut self, env: &mut E, leaf_q: &[u32], mut leaves: Leaves) -> Result<(), Fault> {
+        if leaf_q.is_empty() || leaves.taken {
+            return Ok(());
+        }
+        let clock = std::time::Instant::now();
+        if leaves.flying {
+            leaves.values.extend(env.leaves_receive()?);
+            leaves.flying = false;
+        }
+        self.take_leaves_of(env, leaf_q, &mut leaves)?;
+        self.clock.leaves += clock.elapsed().as_secs_f64() * 1e6;
+        Ok(())
+    }
+
+    /// The batch's leaves installed from `leaves`, counted as the one request they stand for
+    /// (`Env::leaves_joined` told of the others).
+    fn take_leaves_of<E: Env<State = S, Menu = M>>(&mut self, env: &mut E, leaf_q: &[u32], leaves: &mut Leaves) -> Result<(), Fault> {
+        self.take_leaves(leaf_q, std::mem::take(&mut leaves.values))?;
+        leaves.taken = true;
+        let (dropped, dropped_leaves) = leaves.dropped;
+        if leaves.requests > 1 {
+            self.counts.leaf_splits += 1;
+        }
+        let extra = leaves.requests - 1 + dropped;
+        if extra > 0 || dropped_leaves > 0 {
+            env.leaves_joined(extra, dropped_leaves);
+        }
+        Ok(())
     }
 
     /// A batch's descents: `params.batch` productive ones, `attempts` times as many at most.
@@ -936,7 +1053,18 @@ impl<S, M> Tree<S, M> {
     /// The batch's cells resolved (`Env::turns`, then its pending turns `Env::finish`ed together)
     /// and made, their new children's leaves queued in `leaf_q`.
     pub(super) fn resolve<E: Env<State = S, Menu = M>>(&mut self, env: &mut E, asks: &[Ask], leaf_q: &mut Vec<u32>) -> Result<(), Fault> {
-        let mut pend: Vec<(u32, usize, usize, (usize, usize, usize), E::Pending)> = Vec::new();
+        let pend = self.resolve_turns(env, asks, leaf_q)?;
+        self.resolve_pending(env, pend, leaf_q)
+    }
+
+    /// `resolve`'s first half: the cells' turns, the ready ones made; the pending ones returned.
+    pub(super) fn resolve_turns<E: Env<State = S, Menu = M>>(
+        &mut self,
+        env: &mut E,
+        asks: &[Ask],
+        leaf_q: &mut Vec<u32>,
+    ) -> Result<Vec<Pend<E::Pending>>, Fault> {
+        let mut pend: Vec<Pend<E::Pending>> = Vec::new();
         if !asks.is_empty() {
             let clock = std::time::Instant::now();
             let got = {
@@ -967,6 +1095,16 @@ impl<S, M> Tree<S, M> {
             }
             self.clock.turns += clock.elapsed().as_secs_f64() * 1e6;
         }
+        Ok(pend)
+    }
+
+    /// `resolve`'s second half: the pending turns finished together (`Env::finish`) and made.
+    pub(super) fn resolve_pending<E: Env<State = S, Menu = M>>(
+        &mut self,
+        env: &mut E,
+        pend: Vec<Pend<E::Pending>>,
+        leaf_q: &mut Vec<u32>,
+    ) -> Result<(), Fault> {
         if !pend.is_empty() {
             let clock = std::time::Instant::now();
             type Place = (u32, usize, usize, (usize, usize, usize));

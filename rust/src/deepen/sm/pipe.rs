@@ -1,10 +1,10 @@
 //! Pipelining (`"pipe": 2`): `smRun`'s batches two at a time (`smnode::Tree::pipe_step`).
 //!
 //! A batch's leaves go out on the leaf server's second connection (`served::begin_pipe`, the
-//! upper half of its block) and its vp expansions on the vp server's connection as before
+//! top of its block) and its vp expansions on the vp server's connection as before
 //! (`Env::expand_early`); while they are answered the next batch is selected and its turns
-//! resolved, their mid-turn and post-faint replacements asked on the first connection (the lower
-//! half of the block). Each request is read before the next of its kind is sent, so each
+//! resolved, their mid-turn and post-faint replacements asked on the first connection (below
+//! them in the block). Each request is read before the next of its kind is sent, so each
 //! connection carries one request at a time.
 //!
 //! The batch in flight lands before a run stops (the budget, the slice, the steps, a decided

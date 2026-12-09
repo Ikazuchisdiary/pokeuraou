@@ -150,6 +150,16 @@ pub struct Params {
     /// Start a batch's expansions before its turns (`Env::expand_early`): the expander's request
     /// is on the card while the turns are resolved. The same tree to the bit either way.
     pub overlap: bool,
+    /// One batch at a time (`Tree::batch`) without information sets: the batch's leaves sent on
+    /// the second connection (`Env::leaves_send`) once its cells are made and read after its
+    /// expansions, so the card scores them while the expansions are read and installed. The
+    /// same requests, so the same tree to the bit.
+    pub leaf_overlap: bool,
+    /// With `leaf_overlap`: where the batch has post-faint replacements to score (`Env::finish`),
+    /// the leaves its ready cells made are sent before them, and the others after. Only where
+    /// `Env::leaves_alike` holds for both parts against the whole; else the early answer is
+    /// dropped and the whole asked in one. The same tree to the bit either way.
+    pub leaf_split: bool,
 }
 
 impl Default for Params {
@@ -177,6 +187,8 @@ impl Default for Params {
             info_set: false,
             is_align: 4,
             overlap: true,
+            leaf_overlap: true,
+            leaf_split: false,
         }
     }
 }
@@ -311,4 +323,12 @@ pub trait Env {
     fn leaves_receive(&mut self) -> Result<Vec<f64>, Fault> {
         Err(serde_json::json!({ "fault": "no leaves are in flight" }))
     }
+    /// `Params::leaf_split`: whether `leaves` of `part` answers each of them as one request of
+    /// `whole` leaves would (they among them). True: an answer depends on its state alone.
+    fn leaves_alike(&self, _part: &[&Self::State], _whole: usize) -> bool {
+        true
+    }
+    /// `Params::leaf_split`: a batch's leaves were asked in `extra` requests more than one,
+    /// `dropped` of them asked again (the batch counts as one request of its leaves).
+    fn leaves_joined(&mut self, _extra: u64, _dropped: usize) {}
 }

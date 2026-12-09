@@ -161,7 +161,7 @@ impl Real<'_, '_> {
         let (reg, rules, properties) = (self.reg, self.read.rules, vp.properties);
         let pool = self.pool.filter(|_| states.len() > 1);
         let preps: Vec<Result<crate::qmenus::RankPrep, String>> = match pool {
-            None => states.iter().map(|s| crate::qmenus::rank_prep(reg, self.encoder, rules, s, properties)).collect(),
+            None => crate::qmenus::rank_preps(reg, self.encoder, rules, states, properties),
             Some(pool) => {
                 let lent = Lent(states);
                 pool.map_with(
@@ -366,7 +366,7 @@ impl Real<'_, '_> {
         let (reg, rules, properties, width) = (self.reg, self.read.rules, self.read.properties, self.q_width);
         let pool = self.pool.filter(|_| states.len() > 1);
         let preps: Vec<Result<crate::qmenus::RankPrep, String>> = match pool {
-            None => states.iter().map(|s| crate::qmenus::rank_prep(reg, self.encoder, rules, s, properties)).collect(),
+            None => crate::qmenus::rank_preps(reg, self.encoder, rules, states, properties),
             Some(pool) => {
                 let lent = Lent(states);
                 pool.map_with(
@@ -587,6 +587,26 @@ impl Env for Real<'_, '_> {
         let values = crate::served::finish_pipe(self.leaf_server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
         self.leaves_counted(&stats, 0);
         Ok(values)
+    }
+
+    /// The server runs a request on the graph captured for its row count's bucket
+    /// (`infer_gpu::bucket_of`), and a row's answer is the same on the same graph: a part
+    /// answers as the whole where both fall in one bucket and the whole is one request (a leaf
+    /// a row; a replacement node's leaf is scored in requests of its own, so never).
+    fn leaves_alike(&self, part: &[&Position], whole: usize) -> bool {
+        use crate::infer_gpu::{bucket_of, MAX_ROWS};
+        !part.is_empty()
+            && part.len() <= whole
+            && whole <= MAX_ROWS.min(self.leaf_server.batch)
+            && bucket_of(part.len()) == bucket_of(whole)
+            && !part.iter().any(|s| self.replace_node(s))
+    }
+
+    fn leaves_joined(&mut self, extra: u64, dropped: usize) {
+        // Each part was one request (`leaves_alike`): the read counts the batch's one.
+        self.read.leaf_requests = self.read.leaf_requests.saturating_sub(extra);
+        self.read.fills = self.read.fills.saturating_sub(extra);
+        self.read.spent = self.read.spent.saturating_sub(dropped as u64);
     }
 
     fn expand_early(&mut self, states: &[&Position]) -> Result<bool, smnode::Fault> {

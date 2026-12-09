@@ -20,6 +20,10 @@ pub struct Counts {
     pub still: u64,
     pub leaf_requests: u64,
     pub expand_requests: u64,
+    /// `Params::leaf_split`: batches whose leaves were asked in two requests, and those whose
+    /// early request was dropped for one of the whole (`leaf_requests` counts one a batch).
+    pub leaf_splits: u64,
+    pub leaf_resends: u64,
     /// Expansions anchored (`Params::anchor`), their shifts' sum and absolute sum, the
     /// first-play values they moved, and those the clamp held short of the shift (a value
     /// already at 0 or 1 included).

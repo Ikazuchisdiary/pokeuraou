@@ -60,17 +60,31 @@ fn pool_arrays(
     properties: bool,
 ) -> Result<Arrays, String> {
     let enc = encoder.encode_positions_with(&[pos], rules);
+    pool_arrays_at(reg, encoder, &enc, 0, pos, pools, properties)
+}
+
+/// `pool_arrays` of position `b` of a batch already encoded (`enc`): its rows of each array.
+fn pool_arrays_at(
+    reg: &Reg,
+    encoder: &Encoder,
+    enc: &crate::encode::Encoded,
+    b: usize,
+    pos: &Position,
+    pools: &[Vec<SideAct>; 2],
+    properties: bool,
+) -> Result<Arrays, String> {
     let w = &encoder.widths;
     let m = w.mons_per_side;
+    let row = |len: usize| b * len..(b + 1) * len;
     let mut named: Vec<(&'static str, &'static str, Vec<usize>, Vec<u8>)> = vec![
-        ("species", "<i8", vec![1, 2, m], i64_bytes(&enc.species)),
-        ("ability", "<i8", vec![1, 2, m], i64_bytes(&enc.ability)),
-        ("item", "<i8", vec![1, 2, m], i64_bytes(&enc.item)),
-        ("moves", "<i8", vec![1, 2, m, 4], i64_bytes(&enc.moves)),
-        ("mon", "<f4", vec![1, 2, m, w.mon], f32_bytes(&enc.mon)),
-        ("mask", "<f4", vec![1, 2, m], f32_bytes(&enc.mask)),
-        ("side", "<f4", vec![1, 2, w.side], f32_bytes(&enc.side)),
-        ("field", "<f4", vec![1, w.field], f32_bytes(&enc.field)),
+        ("species", "<i8", vec![1, 2, m], i64_bytes(&enc.species[row(2 * m)])),
+        ("ability", "<i8", vec![1, 2, m], i64_bytes(&enc.ability[row(2 * m)])),
+        ("item", "<i8", vec![1, 2, m], i64_bytes(&enc.item[row(2 * m)])),
+        ("moves", "<i8", vec![1, 2, m, 4], i64_bytes(&enc.moves[row(2 * m * 4)])),
+        ("mon", "<f4", vec![1, 2, m, w.mon], f32_bytes(&enc.mon[row(2 * m * w.mon)])),
+        ("mask", "<f4", vec![1, 2, m], f32_bytes(&enc.mask[row(2 * m)])),
+        ("side", "<f4", vec![1, 2, w.side], f32_bytes(&enc.side[row(2 * w.side)])),
+        ("field", "<f4", vec![1, w.field], f32_bytes(&enc.field[row(w.field)])),
     ];
     for (side, name) in ["acts0", "acts1"].into_iter().enumerate() {
         let acts = legal::encode_actions(&encoder.vocab, pos, side, &pools[side])?;
@@ -112,7 +126,8 @@ enum Op {
 fn ask_chunk<A: std::borrow::Borrow<Arrays>>(server: &Server, chunk: &[A], stats: &mut Stats, op: Op) -> Result<Vec<Vec<f64>>, Failed> {
     served::with_q_client(server, |client| {
         let laid = lay_chunk(client, server, chunk, stats, op)?;
-        served::ask(client, &laid.request, stats)?;
+        served::send_line(client, &laid.line, stats)?;
+        served::read_reply(client, laid.listed, stats)?;
         read_answers(client, &laid)
     })
 }
@@ -120,7 +135,10 @@ fn ask_chunk<A: std::borrow::Borrow<Arrays>>(server: &Server, chunk: &[A], stats
 /// A chunk's arrays laid into the Q connection's block and its request line: where each item's
 /// answer goes and how long it is.
 pub(crate) struct Laid {
-    request: Value,
+    /// The request line, newline included (`request_line`).
+    line: String,
+    /// The items the request lists (one for `q`), for the served counts.
+    listed: usize,
     items: Vec<(usize, usize)>,
 }
 
@@ -136,6 +154,100 @@ fn read_answers(client: &mut served::Client, laid: &Laid) -> Result<Vec<Vec<f64>
     Ok(out)
 }
 
+/// Where one item's arrays and answer lie in the block (`lay_chunk`).
+struct Placed {
+    /// Each array's offset, in `Arrays::named`'s order.
+    places: Vec<usize>,
+    result_offset: usize,
+    answer: usize,
+}
+
+/// The items of a chunk laid end to end from the block's start: each item's places, or the
+/// `tooBig` failure when they do not fit `capacity`.
+fn place_chunk<A: std::borrow::Borrow<Arrays>>(chunk: &[A], capacity: usize, op: Op) -> Result<Vec<Placed>, Failed> {
+    let mut placed = Vec::with_capacity(chunk.len());
+    let mut at = 0usize;
+    for arrays in chunk {
+        let arrays: &Arrays = arrays.borrow();
+        let mut offset = 0usize;
+        let mut places = Vec::with_capacity(arrays.named.len());
+        for (_, _, _, bytes) in &arrays.named {
+            offset = align(offset);
+            places.push(offset + at);
+            offset += bytes.len();
+        }
+        let (n0, n1) = arrays.shape;
+        let answer = match op {
+            Op::Vp => 1 + n0 + n1,
+            Op::Batch | Op::Matrices => n0 * n1,
+        };
+        let result_offset = align(at + offset);
+        at = align(result_offset + answer * 8);
+        if at > capacity {
+            // `RemoteQ._lay`'s own RuntimeError, raised by the caller as it is.
+            return Err(Failed::Broken(format!("\u{0}tooBig Q requests up to ({n0}, {n1}) do not fit {capacity} bytes")));
+        }
+        placed.push(Placed { places, result_offset, answer });
+    }
+    Ok(placed)
+}
+
+/// The request line of a chunk placed as `placed` says (newline included), written as
+/// `serde_json` writes the object (`served::push_json_str`, keys sorted): each item
+/// `{"layout","result_offset","shape"}`, the request `{"items","model","op","shm"}`; one position
+/// of `Op::Matrices` is `q`, its item's keys in the request itself.
+fn request_line<A: std::borrow::Borrow<Arrays>>(server: &Server, chunk: &[A], placed: &[Placed], op: Op) -> String {
+    use std::fmt::Write as _;
+    let layout = |out: &mut String, arrays: &Arrays, p: &Placed| {
+        out.push_str("\"layout\":[");
+        for (k, ((name, dtype, shape, bytes), place)) in arrays.named.iter().zip(&p.places).enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            served::push_layout(out, name, dtype, bytes.len(), *place, shape);
+        }
+        out.push(']');
+    };
+    let tail = |out: &mut String, arrays: &Arrays, p: &Placed| {
+        let _ = write!(out, "\"result_offset\":{},\"shape\":[{},{}]", p.result_offset, arrays.shape.0, arrays.shape.1);
+    };
+    let mut line = String::with_capacity(160 + 1100 * chunk.len());
+    let op_name = match op {
+        Op::Batch => "q_batch",
+        Op::Vp => "vp_batch",
+        Op::Matrices if chunk.len() == 1 => "q",
+        Op::Matrices => "q_many",
+    };
+    line.push('{');
+    if op_name == "q" {
+        // `RemoteQ.matrices` (IKA-457 stage 2.3): one position as `q`, several as `q_many`, each
+        // answered as its own pass.
+        let (arrays, p) = (chunk[0].borrow(), &placed[0]);
+        layout(&mut line, arrays, p);
+        line.push_str(",\"model\":");
+        served::push_json_str(&mut line, &server.model);
+        line.push_str(",\"op\":\"q\",");
+        tail(&mut line, arrays, p);
+    } else {
+        // One forward pass for the children (`RemoteQ.batched`), or each its own (`q_many`).
+        line.push_str("\"items\":[");
+        for (k, (arrays, p)) in chunk.iter().zip(placed).enumerate() {
+            line.push_str(if k > 0 { ",{" } else { "{" });
+            layout(&mut line, arrays.borrow(), p);
+            line.push(',');
+            tail(&mut line, arrays.borrow(), p);
+            line.push('}');
+        }
+        line.push_str("],\"model\":");
+        served::push_json_str(&mut line, &server.model);
+        let _ = write!(line, ",\"op\":\"{op_name}\"");
+    }
+    line.push_str(",\"shm\":");
+    served::push_json_str(&mut line, &server.shm);
+    line.push_str("}\n");
+    line
+}
+
 /// `chunk`'s arrays laid into the block from its start and the request that asks for them.
 fn lay_chunk<A: std::borrow::Borrow<Arrays>>(
     client: &mut served::Client,
@@ -146,60 +258,16 @@ fn lay_chunk<A: std::borrow::Borrow<Arrays>>(
 ) -> Result<Laid, Failed> {
     let broken = |e: std::io::Error| Failed::Broken(e.to_string());
     let copied = std::time::Instant::now();
-    {
-        let mut items = Vec::with_capacity(chunk.len());
-        let mut at = 0usize;
-        for arrays in chunk {
-            let arrays: &Arrays = arrays.borrow();
-            let mut layout = Vec::with_capacity(arrays.named.len());
-            let mut offset = 0usize;
-            let mut places = Vec::with_capacity(arrays.named.len());
-            for (name, dtype, shape, bytes) in &arrays.named {
-                offset = align(offset);
-                layout.push(json!({
-                    "name": name, "offset": offset + at, "shape": shape, "dtype": dtype, "nbytes": bytes.len(),
-                }));
-                places.push(offset + at);
-                offset += bytes.len();
-            }
-            let (n0, n1) = arrays.shape;
-            let answer = match op {
-                Op::Vp => 1 + n0 + n1,
-                Op::Batch | Op::Matrices => n0 * n1,
-            };
-            let result_offset = align(at + offset);
-            at = align(result_offset + answer * 8);
-            if at > server.capacity {
-                // `RemoteQ._lay`'s own RuntimeError, raised by the caller as it is.
-                return Err(Failed::Broken(format!(
-                    "\u{0}tooBig Q requests up to ({n0}, {n1}) do not fit {} bytes",
-                    server.capacity
-                )));
-            }
-            for ((_, _, _, bytes), place) in arrays.named.iter().zip(&places) {
-                client.block.write_at(*place, bytes).map_err(broken)?;
-            }
-            items.push((json!({ "layout": layout, "shape": [n0, n1], "result_offset": result_offset }), result_offset, answer));
+    let placed = place_chunk(chunk, server.capacity, op)?;
+    for (arrays, p) in chunk.iter().zip(&placed) {
+        for ((_, _, _, bytes), place) in arrays.borrow().named.iter().zip(&p.places) {
+            client.block.write_at(*place, bytes).map_err(broken)?;
         }
-        stats.copy_ns += copied.elapsed().as_nanos() as u64;
-        let listed: Vec<Value> = items.iter().map(|(item, _, _)| item.clone()).collect();
-        let request = match op {
-            // One forward pass for the children (`RemoteQ.batched`).
-            Op::Batch => json!({ "op": "q_batch", "model": server.model, "shm": server.shm, "items": listed }),
-            Op::Vp => json!({ "op": "vp_batch", "model": server.model, "shm": server.shm, "items": listed }),
-            // `RemoteQ.matrices` (IKA-457 stage 2.3): one position as `q`, several as `q_many`,
-            // each answered as its own pass.
-            Op::Matrices if listed.len() == 1 => {
-                let mut one = json!({ "op": "q", "model": server.model, "shm": server.shm });
-                for (key, v) in listed[0].as_object().expect("an item is an object") {
-                    one[key] = v.clone();
-                }
-                one
-            }
-            Op::Matrices => json!({ "op": "q_many", "model": server.model, "shm": server.shm, "items": listed }),
-        };
-        Ok(Laid { request, items: items.into_iter().map(|(_, at, cells)| (at, cells)).collect() })
     }
+    stats.copy_ns += copied.elapsed().as_nanos() as u64;
+    let line = request_line(server, chunk, &placed, op);
+    let listed = if matches!(op, Op::Matrices) && chunk.len() == 1 { 1 } else { chunk.len() };
+    Ok(Laid { line, listed, items: placed.iter().map(|p| (p.result_offset, p.answer)).collect() })
 }
 
 /// Each row's mean.
@@ -362,6 +430,36 @@ pub(crate) fn rank_prep(
     Ok(RankPrep { pools, arrays })
 }
 
+/// `rank_prep` of each of `states`, their positions encoded in one call: a Pokemon row equal to
+/// one written earlier in the call is copied, not written again (IKA-472), so the arrays are
+/// each position's own `rank_prep`'s, to the bit.
+pub(crate) fn rank_preps(
+    reg: &Reg,
+    encoder: &Encoder,
+    rules: EncodeRules,
+    states: &[&Position],
+    properties: bool,
+) -> Vec<Result<RankPrep, String>> {
+    let pools: Vec<[Vec<SideAct>; 2]> = states.iter().map(|pos| [legal::legal_pool(reg, pos, 0), legal::legal_pool(reg, pos, 1)]).collect();
+    let wanted: Vec<&Position> =
+        states.iter().zip(&pools).filter(|(_, p)| !p[0].is_empty() && !p[1].is_empty()).map(|(s, _)| *s).collect();
+    let enc = if wanted.is_empty() { crate::encode::Encoded::default() } else { encoder.encode_positions_with(&wanted, rules) };
+    let mut b = 0usize;
+    states
+        .iter()
+        .zip(pools)
+        .map(|(pos, pools)| {
+            let arrays = if pools[0].is_empty() || pools[1].is_empty() {
+                None
+            } else {
+                b += 1;
+                Some(pool_arrays_at(reg, encoder, &enc, b - 1, pos, &pools, properties)?)
+            };
+            Ok(RankPrep { pools, arrays })
+        })
+        .collect()
+}
+
 /// The Q's matrix of each prep with arrays (None for the others), one `q_batch` request per
 /// `chunk` of them.
 pub(crate) fn rank_ask(server: &Server, preps: &[RankPrep], chunk: usize, stats: &mut Stats) -> Result<Vec<Option<Vec<f64>>>, Value> {
@@ -511,7 +609,7 @@ pub(crate) fn vp_send(
     let arrays: Vec<&Arrays> = last_group.iter().map(|&k| preps[k].arrays.as_ref().expect("wanted")).collect();
     let laid = served::with_q_client(server, |client| {
         let laid = lay_chunk(client, server, &arrays, stats, Op::Vp)?;
-        served::send_line(client, &laid.request, stats)?;
+        served::send_line(client, &laid.line, stats)?;
         Ok(laid)
     })
     .map_err(failed_answer)?;
@@ -528,7 +626,7 @@ pub(crate) fn vp_receive(
 ) -> Result<Vec<Option<VpOut>>, Value> {
     if let Some(laid) = pending.last.take() {
         let answers = served::with_q_client(server, |client| {
-            served::read_reply(client, &laid.request, stats)?;
+            served::read_reply(client, laid.listed, stats)?;
             read_answers(client, &laid)
         })
         .map_err(failed_answer)?;
@@ -999,4 +1097,109 @@ pub(crate) fn move_node_over(
     }
     answer["rootMenus"] = menus_answer;
     answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `lay_chunk`'s request as it was built before it was written as text: `serde_json`'s object.
+    fn request_value(server: &Server, chunk: &[&Arrays], op: Op) -> String {
+        let mut items = Vec::new();
+        let mut at = 0usize;
+        for arrays in chunk {
+            let mut layout = Vec::new();
+            let mut offset = 0usize;
+            for (name, dtype, shape, bytes) in &arrays.named {
+                offset = align(offset);
+                layout.push(json!({ "name": name, "offset": offset + at, "shape": shape, "dtype": dtype, "nbytes": bytes.len() }));
+                offset += bytes.len();
+            }
+            let (n0, n1) = arrays.shape;
+            let answer = match op {
+                Op::Vp => 1 + n0 + n1,
+                Op::Batch | Op::Matrices => n0 * n1,
+            };
+            let result_offset = align(at + offset);
+            at = align(result_offset + answer * 8);
+            items.push(json!({ "layout": layout, "shape": [n0, n1], "result_offset": result_offset }));
+        }
+        let request = match op {
+            Op::Batch => json!({ "op": "q_batch", "model": server.model, "shm": server.shm, "items": items }),
+            Op::Vp => json!({ "op": "vp_batch", "model": server.model, "shm": server.shm, "items": items }),
+            Op::Matrices if items.len() == 1 => {
+                let mut one = json!({ "op": "q", "model": server.model, "shm": server.shm });
+                for (key, v) in items[0].as_object().expect("an item is an object") {
+                    one[key] = v.clone();
+                }
+                one
+            }
+            Op::Matrices => json!({ "op": "q_many", "model": server.model, "shm": server.shm, "items": items }),
+        };
+        let mut line = request.to_string();
+        line.push('\n');
+        line
+    }
+
+    fn arrays(n0: usize, n1: usize, odd: usize) -> Arrays {
+        let named = vec![
+            ("species", "<i8", vec![1, 2, 6], vec![0u8; 96]),
+            ("mon", "<f4", vec![1, 2, 6, 97], vec![0u8; 4656 + odd]),
+            ("acts0", "<i4", vec![n0, legal::SLOTS, legal::ACTION_FIELDS], vec![0u8; 4 * n0 * legal::SLOTS * legal::ACTION_FIELDS]),
+            ("feats1", "<f4", vec![n1, FEATURES], vec![0u8; 4 * n1 * FEATURES]),
+        ];
+        Arrays { named, shape: (n0, n1) }
+    }
+
+    /// Expansion positions encoded in one call (`rank_preps`) give each position's own
+    /// `rank_prep` arrays, to the byte: the same position twice, positions sharing Pokemon, and
+    /// one whose Pokemon differ.
+    #[test]
+    fn preps_encoded_together_are_each_positions_own() {
+        use std::rc::Rc;
+        let reg = Reg::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../configs/regulations/gen9championsvgc2026regmc.json"))
+            .expect("the committed M-C regulation dump");
+        let encoder = Encoder::new(&reg);
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/ika472-leaf.json")).expect("the recorded leaf");
+        let leaf = Position::from_json(&serde_json::from_str(&text).expect("the recorded leaf's JSON"));
+        let mut hurt = leaf.clone();
+        let mon = Rc::make_mut(&mut hurt.sides[1].pokemon[0]);
+        mon.hp = (mon.hp / 2).max(1);
+        let mut boosted = leaf.clone();
+        Rc::make_mut(&mut boosted.sides[0].pokemon[1]).boosts[3] = 1;
+        let states = [&leaf, &hurt, &leaf, &boosted, &hurt];
+        for properties in [false, true] {
+            let together = rank_preps(&reg, &encoder, EncodeRules::default(), &states, properties);
+            assert_eq!(together.len(), states.len());
+            for (k, (got, pos)) in together.into_iter().zip(states).enumerate() {
+                let got = got.expect("prepared");
+                let want = rank_prep(&reg, &encoder, EncodeRules::default(), pos, properties).expect("prepared");
+                let texts = |p: &RankPrep| p.pools.iter().map(|l| l.iter().map(legal::choice).collect::<Vec<_>>()).collect::<Vec<_>>();
+                assert_eq!(texts(&got), texts(&want), "position {k}: pools");
+                let (a, b) = (got.arrays.expect("arrays"), want.arrays.expect("arrays"));
+                assert_eq!(a.shape, b.shape);
+                assert_eq!(a.named, b.named, "position {k}: arrays (properties {properties})");
+            }
+        }
+    }
+
+    /// The request lines written as text are `serde_json`'s, to the byte, for every op and a
+    /// model name that needs escaping; the places are those `lay_chunk` writes the arrays at.
+    #[test]
+    fn request_lines_are_serde_json_s() {
+        let chunk = [arrays(12, 30, 0), arrays(1, 47, 3), arrays(48, 2, 61)];
+        for model in ["vpq", "v\"p\\q\u{7}"] {
+            let server = Server { address: "127.0.0.1:1".into(), model: model.into(), shm: "psm_q".into(), capacity: 1 << 24, batch: 64, merge: false };
+            for op in [Op::Batch, Op::Vp, Op::Matrices] {
+                for n in 1..=chunk.len() {
+                    let refs: Vec<&Arrays> = chunk[..n].iter().collect();
+                    let Ok(placed) = place_chunk(&refs, server.capacity, op) else { panic!("{n} items do not fit") };
+                    assert_eq!(request_line(&server, &refs, &placed, op), request_value(&server, &refs, op), "{n} items");
+                }
+            }
+        }
+        // Too big for the block: the caller's `tooBig`.
+        let refs = [&chunk[0]];
+        assert!(matches!(place_chunk(&refs, 1000, Op::Vp), Err(Failed::Broken(e)) if e.starts_with("\u{0}tooBig")));
+    }
 }

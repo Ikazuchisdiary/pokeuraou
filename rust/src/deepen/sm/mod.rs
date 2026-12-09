@@ -220,6 +220,14 @@ fn params_of(value: &Value) -> Result<(Params, usize, f64, bool, u64), String> {
             None => d.overlap,
             Some(v) => v.as_bool().ok_or("sm's overlap is not a flag")?,
         },
+        leaf_overlap: match value.get("leafOverlap").filter(|v| !v.is_null()) {
+            None => d.leaf_overlap,
+            Some(v) => v.as_bool().ok_or("sm's leafOverlap is not a flag")?,
+        },
+        leaf_split: match value.get("leafSplit").filter(|v| !v.is_null()) {
+            None => d.leaf_split,
+            Some(v) => v.as_bool().ok_or("sm's leafSplit is not a flag")?,
+        },
     };
     if !(0.0..=1.0).contains(&params.gamma_max) || params.gamma_floor < 0.0 || params.gamma_floor > params.gamma_max {
         return Err("sm wants 0 <= gammaFloor <= gammaMax <= 1".into());
@@ -291,7 +299,8 @@ impl Read {
         let (cells, sims, ms, steps) = limits;
         let started = Instant::now();
         let mut taken = 0u64;
-        let mut no_pipe = None;
+        // A batch's leaves on the second connection (`Params::leaf_overlap`), read within it.
+        let mut leaf_flight = None;
         let why = loop {
             if self.exhausted {
                 break "exhausted";
@@ -344,9 +353,20 @@ impl Read {
                     early: None,
                     vp_values: Vec::new(),
                     vp_check: &mut sm.vp_check,
-                    pipe_leaf: &mut no_pipe,
+                    pipe_leaf: &mut leaf_flight,
                 };
-                sm.tree.batch(&mut env)?
+                sm.tree.batch(&mut env)
+            };
+            let busy = match busy {
+                Ok(busy) => busy,
+                Err(fault) => {
+                    // A batch stopped with its leaves in flight: their connection is closed, so
+                    // no later request reads their answer.
+                    if leaf_flight.take().is_some() {
+                        crate::served::abandon_pipe(&sm.leaf_server);
+                    }
+                    return Err(fault);
+                }
             };
             if busy {
                 sm.idle_run = 0;
@@ -464,6 +484,10 @@ impl Read {
         sm_out["isFalseMerges"] = json!(a.false_merges);
         sm_out["isRootCellsMultiType"] = json!(a.root_pairs);
         sm_out["isRootCellsShared"] = json!(a.root_pairs_shared);
+        if t.params.leaf_split {
+            sm_out["leafSplits"] = json!(c.leaf_splits);
+            sm_out["leafResends"] = json!(c.leaf_resends);
+        }
         if sm.pipe > 1 {
             // Only off the default, so one batch at a time answers as before, to the byte.
             sm_out["pipe"] = json!(sm.pipe);
@@ -475,6 +499,8 @@ impl Read {
 
 /// `smStart`: `deepenStart`'s root, with M-SM below it.
 pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
+    // A new search: the hits `qfeatures` kept for the last one are let go.
+    crate::qfeatures::new_search();
     let fault = |e: String| json!({ "fault": e });
     let settings = value.get("sm").cloned().unwrap_or(json!({}));
     let (params, q_width, tau, q_first, oracle_every) = params_of(&settings).map_err(fault)?;

@@ -1610,3 +1610,167 @@ fn a_pipelined_read_of_a_single_cell_root_lands_clean() {
     assert_eq!(t.counts.leaf_evals, 1);
     assert!(t.counts.pipe_waits > 0, "no descent waited on the child in flight");
 }
+
+// -----------------------------------------------------------------------------------------
+// One batch at a time with its leaves in flight (`Params::leaf_overlap`, `leaf_split`)
+// -----------------------------------------------------------------------------------------
+
+/// `GEnv` whose turns with `a + b` odd are pending (`Env::finish` answers them), whose leaves
+/// stay in flight until read, and whose leaf answers move with their request's size as a
+/// server's graphs do: `leaf + 1e-9 * bucket(rows)` (4-row buckets). `alike` says a part is
+/// answered as in its whole by the buckets; `trusting` says so of every part (no guard).
+struct Deferring<'a> {
+    inner: GEnv<'a>,
+    held: Option<Vec<f64>>,
+    trusting: bool,
+    /// Requests asked, and the extra and dropped ones the tree told of.
+    requests: u64,
+    joined: (u64, usize),
+}
+
+fn bucket4(rows: usize) -> usize {
+    (rows.max(1) - 1) / 4
+}
+
+impl Deferring<'_> {
+    fn answer(&mut self, states: &[&usize]) -> Result<Vec<f64>, Fault> {
+        self.requests += 1;
+        let shift = 1e-9 * bucket4(states.len()) as f64;
+        Ok(self.inner.leaves(states)?.into_iter().map(|v| v + shift).collect())
+    }
+}
+
+impl Env for Deferring<'_> {
+    type State = usize;
+    type Menu = ();
+    type Pending = Branches<usize>;
+    fn key(&mut self, s: &usize) -> u64 {
+        self.inner.key(s)
+    }
+    fn same(&self, a: &usize, b: &usize) -> bool {
+        a == b
+    }
+    fn leaves(&mut self, states: &[&usize]) -> Result<Vec<f64>, Fault> {
+        self.answer(states)
+    }
+    fn expand(&mut self, states: &[&usize]) -> Result<Vec<Option<Expansion<()>>>, Fault> {
+        self.inner.expand(states)
+    }
+    fn turns(&mut self, asks: &[TurnAsk<'_, usize, ()>]) -> Result<Vec<Turn<usize, Branches<usize>>>, Fault> {
+        let ready = self.inner.turns(asks)?;
+        Ok(asks
+            .iter()
+            .zip(ready)
+            .map(|(q, t)| match t {
+                Turn::Ready(b) if (q.a + q.b) % 2 == 1 => Turn::Pending(b),
+                other => match other {
+                    Turn::Ready(b) => Turn::Ready(b),
+                    Turn::Pending(()) => unreachable!(),
+                },
+            })
+            .collect())
+    }
+    fn finish(&mut self, pending: Vec<Branches<usize>>) -> Result<Vec<Branches<usize>>, Fault> {
+        Ok(pending)
+    }
+    fn leaves_send(&mut self, states: &[&usize]) -> Result<Option<Vec<f64>>, Fault> {
+        assert!(self.held.is_none(), "a second leaf request while one is in flight");
+        self.held = Some(self.answer(states)?);
+        Ok(None)
+    }
+    fn leaves_receive(&mut self) -> Result<Vec<f64>, Fault> {
+        Ok(self.held.take().expect("a leaf request in flight"))
+    }
+    fn leaves_alike(&self, part: &[&usize], whole: usize) -> bool {
+        self.trusting || bucket4(part.len()) == bucket4(whole)
+    }
+    fn leaves_joined(&mut self, extra: u64, dropped: usize) {
+        self.joined.0 += extra;
+        self.joined.1 += dropped;
+    }
+}
+
+/// A game three moves deep whose every cell leads to a node of its own (16 + 256 of them, then
+/// finished 3x3 games), so a read keeps finding new leaves for many batches.
+fn wide_game(seed: u64) -> Game {
+    let mut rng = Rng::new(seed);
+    let mut nodes = Vec::new();
+    let node = |nodes: &mut Vec<GNode>, rng: &mut Rng, m: usize, n: usize| {
+        nodes.push(GNode { m, n, cells: Vec::new(), by_type: Vec::new(), leaf: 0.3 + 0.4 * rng.unit(), prior: [uniform(m), uniform(n)], first: None });
+        nodes.len() - 1
+    };
+    let root = node(&mut nodes, &mut rng, 4, 4);
+    for _ in 0..16 {
+        let mid = node(&mut nodes, &mut rng, 4, 4);
+        nodes[root].cells.push(vec![(1.0, Some(mid), 0.0)]);
+        for _ in 0..16 {
+            let low = node(&mut nodes, &mut rng, 3, 3);
+            nodes[mid].cells.push(vec![(0.6, Some(low), 0.0), (0.4, None, rng.unit())]);
+            for _ in 0..9 {
+                let v = rng.unit();
+                nodes[low].cells.push(vec![(1.0, None, v)]);
+            }
+        }
+    }
+    Game { nodes }
+}
+
+fn run_deferring(game: &Game, params: Params, sims: usize, trusting: bool) -> (Tree<usize, ()>, Deferring<'_>) {
+    let mut env = Deferring { inner: GEnv { game, leaves: 0 }, held: None, trusting, requests: 0, joined: (0, 0) };
+    let mut tree = new_root(game, &params, vec![1.0], false);
+    for _ in 0..sims.div_ceil(params.batch.max(1)) {
+        tree.batch(&mut env).unwrap();
+    }
+    assert!(env.held.is_none(), "a leaf request left unread");
+    (tree, env)
+}
+
+/// The leaves sent early and read last (`leaf_overlap`) and those of the ready cells sent before
+/// the pending turns are finished (`leaf_split`) read the tree one request a batch reads, to the
+/// bit, where the server answers a row by its request's size: a part is sent alone only where
+/// it falls in its whole's bucket, else its answer is dropped and the whole asked again. The
+/// positive control: without the guard the split reads another tree.
+#[test]
+fn a_split_batch_reads_the_tree_of_one_request() {
+    let game = wide_game(3);
+    for (seed, batch) in [(9u64, 16usize), (4, 64), (5, 7)] {
+        let base = Params { seed, batch, ..Params::default() };
+        let (one, one_env) = run_deferring(&game, Params { leaf_overlap: false, ..base.clone() }, 4000, false);
+        let (flown, _) = run_deferring(&game, base.clone(), 4000, false);
+        let (split, env) = run_deferring(&game, Params { leaf_split: true, ..base.clone() }, 4000, false);
+        assert!(one.counts.batches > 0 && one_env.requests == one.counts.leaf_requests, "seed {seed}");
+        assert_eq!(digest(&flown), digest(&one), "seed {seed}: in flight, the same read");
+        assert_eq!(digest(&split), digest(&one), "seed {seed}: split, the same read");
+        let c = &split.counts;
+        assert!(c.leaf_splits > 0 && c.leaf_resends > 0, "seed {seed}: splits {} resends {}", c.leaf_splits, c.leaf_resends);
+        assert_eq!(c.leaf_requests, one.counts.leaf_requests, "seed {seed}: a batch counts one request");
+        assert_eq!(env.requests, c.leaf_requests + env.joined.0, "seed {seed}: the extra requests told");
+        assert!(env.joined.1 > 0, "seed {seed}: a dropped part told");
+        let (trusted, _) = run_deferring(&game, Params { leaf_split: true, ..base }, 4000, true);
+        assert_ne!(digest(&trusted), digest(&one), "seed {seed}: unguarded, the split moves the read");
+    }
+}
+
+/// One batch at a time with the leaves in flight (`Flying`'s second connection) reads the
+/// golden trees: the depth-2 game at two seeds and batch sizes and its Bayesian root flipped.
+#[test]
+fn leaves_in_flight_read_the_golden_trees() {
+    let (game, _) = depth2();
+    let runs = [
+        (Params { seed: 9, ..Params::default() }, 3000usize, vec![1.0], false),
+        (Params { seed: 4, batch: 64, ..Params::default() }, 6000, vec![1.0], false),
+        (Params::default(), 3000, vec![0.3, 0.7], true),
+    ];
+    for (i, (params, sims, w, flip)) in runs.into_iter().enumerate() {
+        for split in [false, true] {
+            let params = Params { leaf_split: split, ..params.clone() };
+            let mut env = Flying { inner: GEnv { game: &game, leaves: 0 }, held: None, sent: 0 };
+            let mut tree = new_root(&game, &params, w.clone(), flip);
+            for _ in 0..sims.div_ceil(params.batch.max(1)) {
+                tree.batch(&mut env).unwrap();
+            }
+            assert!(env.held.is_none() && env.sent > 0, "run {i}: no leaf flew");
+            assert_eq!(digest(&tree), GOLDEN[i], "run {i} split {split}");
+        }
+    }
+}
