@@ -55,6 +55,8 @@ fn split<'a, 'r>(
         vp_values: Vec::new(),
         vp_check: &mut sm.vp_check,
         pipe_leaf,
+        turning: None,
+        finishing: None,
     };
     (&mut sm.tree, env)
 }

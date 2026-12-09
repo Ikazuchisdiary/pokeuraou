@@ -354,6 +354,8 @@ impl Read {
                     vp_values: Vec::new(),
                     vp_check: &mut sm.vp_check,
                     pipe_leaf: &mut leaf_flight,
+                    turning: None,
+                    finishing: None,
                 };
                 sm.tree.batch(&mut env)
             };

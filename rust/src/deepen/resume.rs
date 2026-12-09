@@ -631,47 +631,92 @@ impl Read {
         plans: &[&ResumeLevel],
         values: &mut [Option<Vec<f64>>],
     ) -> Result<(), Value> {
-        let mut server: Option<crate::served::Server> = None;
-        loop {
-            let mut collect = ResumeCollect { needs: Vec::new(), encoder, rules: self.rules };
-            let mut waiting = false;
-            for plan in plans {
-                if matches!(resume_walk(plan, values, None, Some(&mut collect)), Walked::Waiting) {
-                    waiting = true;
-                }
-            }
-            let needs = collect.needs;
-            if needs.is_empty() {
-                if waiting {
-                    return Err(json!({ "fault": "a mid-turn replacement waits on no request" }));
-                }
-                return Ok(());
-            }
-            if server.is_none() {
-                server = Some(crate::served::Server::from_json(&self.child_base["server"]).map_err(|e| json!({ "fault": e }))?);
-            }
-            let server = server.as_ref().expect("a server");
-            let rows: Vec<usize> = needs.iter().map(|n| n.rows).collect();
-            let groups = if crate::replacenode::packing().map_err(|e| json!({ "fault": e }))? {
-                crate::replacenode::packs(&rows)
-            } else {
-                (0..rows.len()).map(|j| j..j + 1).collect()
-            };
-            let mut stats = crate::served::Stats::default();
-            for group in groups {
-                let blocks: Vec<&crate::encode::Encoded> = needs[group.clone()].iter().map(|n| &n.encoded).collect();
-                let counts: Vec<usize> = rows[group.clone()].to_vec();
-                let batch = crate::served::begin(server, &encoder.widths, &blocks, &counts, &mut stats)
-                    .map_err(crate::beliefnode::server_failed)?;
-                let got = crate::served::finish(server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
-                let mut at = 0usize;
-                for need in &needs[group] {
-                    values[need.id] = Some(got[at..at + need.rows].to_vec());
-                    at += need.rows;
-                }
-            }
-            self.wait_us += stats.wait_ns as f64 / 1e3;
-            self.leaf_requests += stats.requests;
+        while let Some(flight) = self.resume_round_begin(encoder, plans, values)? {
+            self.resume_round_end(encoder, flight, values)?;
         }
+        Ok(())
     }
+
+    /// One round of `score_resume`: the pauses whose options are settled collected and their
+    /// first request sent, its answer left with the server (`resume_round_end` reads it). None:
+    /// every pause a walk reaches has its values. Nothing else may use the first connection to
+    /// the children's server until the answer is read (`ResumeFlight::server`'s
+    /// `served::abandon` closes it otherwise).
+    pub(super) fn resume_round_begin(
+        &mut self,
+        encoder: &crate::encode::Encoder,
+        plans: &[&ResumeLevel],
+        values: &[Option<Vec<f64>>],
+    ) -> Result<Option<ResumeFlight>, Value> {
+        let mut collect = ResumeCollect { needs: Vec::new(), encoder, rules: self.rules };
+        let mut waiting = false;
+        for plan in plans {
+            if matches!(resume_walk(plan, values, None, Some(&mut collect)), Walked::Waiting) {
+                waiting = true;
+            }
+        }
+        let needs = collect.needs;
+        if needs.is_empty() {
+            if waiting {
+                return Err(json!({ "fault": "a mid-turn replacement waits on no request" }));
+            }
+            return Ok(None);
+        }
+        let server = crate::served::Server::from_json(&self.child_base["server"]).map_err(|e| json!({ "fault": e }))?;
+        let rows: Vec<usize> = needs.iter().map(|n| n.rows).collect();
+        let groups = if crate::replacenode::packing().map_err(|e| json!({ "fault": e }))? {
+            crate::replacenode::packs(&rows)
+        } else {
+            (0..rows.len()).map(|j| j..j + 1).collect()
+        };
+        let mut stats = crate::served::Stats::default();
+        let first = {
+            let group = groups[0].clone();
+            let blocks: Vec<&crate::encode::Encoded> = needs[group.clone()].iter().map(|n| &n.encoded).collect();
+            crate::served::begin(&server, &encoder.widths, &blocks, &rows[group], &mut stats).map_err(crate::beliefnode::server_failed)?
+        };
+        Ok(Some(ResumeFlight { server, needs, groups, first: Some(first), stats }))
+    }
+
+    /// The round `resume_round_begin` sent: its first answer read, its other groups asked one
+    /// after another, each pause's values put in `values`.
+    pub(super) fn resume_round_end(
+        &mut self,
+        encoder: &crate::encode::Encoder,
+        flight: ResumeFlight,
+        values: &mut [Option<Vec<f64>>],
+    ) -> Result<(), Value> {
+        let ResumeFlight { server, needs, groups, mut first, mut stats } = flight;
+        for group in groups {
+            let batch = match first.take() {
+                Some(batch) => batch,
+                None => {
+                    let blocks: Vec<&crate::encode::Encoded> = needs[group.clone()].iter().map(|n| &n.encoded).collect();
+                    let counts: Vec<usize> = needs[group.clone()].iter().map(|n| n.rows).collect();
+                    crate::served::begin(&server, &encoder.widths, &blocks, &counts, &mut stats)
+                        .map_err(crate::beliefnode::server_failed)?
+                }
+            };
+            let got = crate::served::finish(&server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
+            let mut at = 0usize;
+            for need in &needs[group] {
+                values[need.id] = Some(got[at..at + need.rows].to_vec());
+                at += need.rows;
+            }
+        }
+        self.wait_us += stats.wait_ns as f64 / 1e3;
+        self.leaf_requests += stats.requests;
+        Ok(())
+    }
+}
+
+/// A round of mid-turn pauses sent (`Read::resume_round_begin`), its first request's answer
+/// left with the server.
+pub(super) struct ResumeFlight {
+    /// The children's server the round asks (its first connection carries the request).
+    pub(super) server: crate::served::Server,
+    needs: Vec<ResumeNeed>,
+    groups: Vec<std::ops::Range<usize>>,
+    first: Option<crate::served::Batch>,
+    stats: crate::served::Stats,
 }

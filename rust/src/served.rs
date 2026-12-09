@@ -359,6 +359,14 @@ pub fn begin(
     Ok(batch)
 }
 
+/// A batch sent (`begin`) whose answer will not be read (its reader stopped on a fault): the
+/// first connection to `server` closed, so no later request reads its answer.
+pub fn abandon(server: &Server) {
+    CLIENT.with(|cell| {
+        cell.borrow_mut().retain(|c| !(c.address == server.address && c.shm == server.shm && c.capacity == server.capacity))
+    });
+}
+
 /// The batch's values, once the last request's answer is read.
 pub fn finish(server: &Server, mut batch: Batch, stats: &mut Stats) -> Result<Vec<f64>, Failed> {
     if let Some((start, stop, result_offset)) = batch.last.take() {

@@ -876,18 +876,20 @@ impl<S, M> Tree<S, M> {
         (picked, a, b)
     }
 
-    /// Cell `idx` of node `at` made of its turn's `branches` (its new children's leaves queued),
-    /// or refused (None): whether it was made.
+    /// Cell `cell` (k, a, b) of node `at` made of its turn's `branches` (its new children's
+    /// leaves queued), or refused (None): whether it was made. The cell is found by (k, a, b):
+    /// a pipelined step backs the batch in flight up before its own pending cells are made
+    /// (`pipe_step`), and a backup can widen the node, which moves its cells' indices.
     fn make_cell<E: Env<State = S, Menu = M>>(
         &mut self,
         env: &mut E,
         at: u32,
-        idx: usize,
         depth: usize,
         cell: (usize, usize, usize),
         branches: Branches<S>,
         leaf_q: &mut Vec<u32>,
     ) -> bool {
+        let idx = self.nodes[at as usize].exp.as_ref().expect("expanded").at(cell.0, cell.1, cell.2);
         let Some(branches) = branches else {
             let e = self.nodes[at as usize].exp.as_mut().expect("expanded");
             e.cells[idx].chance = 0;
@@ -1108,32 +1110,50 @@ impl<S, M> Tree<S, M> {
         if !asks.is_empty() {
             let clock = std::time::Instant::now();
             let got = {
-                let list: Vec<TurnAsk<'_, S, M>> = asks
-                    .iter()
-                    .map(|&(at, _, depth, k, a, b)| {
-                        let node = &self.nodes[at as usize];
-                        let e = node.exp.as_ref().expect("expanded");
-                        // A member's reading side: its own menu's index (`own_map`).
-                        let (a, b) = e.menu_index(self.own_side, a, b);
-                        TurnAsk { state: &node.state, menu: &e.menu, depth, k, a, b }
-                    })
-                    .collect();
+                let list = self.turn_asks(asks);
                 env.turns(&list)?
             };
-            if got.len() != asks.len() {
-                return Err(serde_json::json!({ "fault": "the turns were answered another count" }));
-            }
-            for (&(at, idx, depth, k, a, b), turn) in asks.iter().zip(got) {
-                match turn {
-                    Turn::Ready(branches) => {
-                        if !self.make_cell(env, at, idx, depth, (k, a, b), branches, leaf_q) {
-                            self.counts.still += 1;
-                        }
-                    }
-                    Turn::Pending(token) => pend.push((at, idx, depth, (k, a, b), token)),
-                }
-            }
+            pend = self.take_turns(env, asks, got, leaf_q)?;
             self.clock.turns += clock.elapsed().as_secs_f64() * 1e6;
+        }
+        Ok(pend)
+    }
+
+    /// The batch's cells as `Env::turns` reads them.
+    pub(super) fn turn_asks(&self, asks: &[Ask]) -> Vec<TurnAsk<'_, S, M>> {
+        asks.iter()
+            .map(|&(at, _, depth, k, a, b)| {
+                let node = &self.nodes[at as usize];
+                let e = node.exp.as_ref().expect("expanded");
+                // A member's reading side: its own menu's index (`own_map`).
+                let (a, b) = e.menu_index(self.own_side, a, b);
+                TurnAsk { state: &node.state, menu: &e.menu, depth, k, a, b }
+            })
+            .collect()
+    }
+
+    /// The cells' turns (`Env::turns`' answer, in its order): the ready ones made, the pending
+    /// ones returned.
+    pub(super) fn take_turns<E: Env<State = S, Menu = M>>(
+        &mut self,
+        env: &mut E,
+        asks: &[Ask],
+        got: Vec<Turn<S, E::Pending>>,
+        leaf_q: &mut Vec<u32>,
+    ) -> Result<Vec<Pend<E::Pending>>, Fault> {
+        if got.len() != asks.len() {
+            return Err(serde_json::json!({ "fault": "the turns were answered another count" }));
+        }
+        let mut pend: Vec<Pend<E::Pending>> = Vec::new();
+        for (&(at, idx, depth, k, a, b), turn) in asks.iter().zip(got) {
+            match turn {
+                Turn::Ready(branches) => {
+                    if !self.make_cell(env, at, depth, (k, a, b), branches, leaf_q) {
+                        self.counts.still += 1;
+                    }
+                }
+                Turn::Pending(token) => pend.push((at, idx, depth, (k, a, b), token)),
+            }
         }
         Ok(pend)
     }
@@ -1151,13 +1171,25 @@ impl<S, M> Tree<S, M> {
             let (places, tokens): (Vec<Place>, Vec<E::Pending>) =
                 pend.into_iter().map(|(at, idx, depth, cell, token)| ((at, idx, depth, cell), token)).unzip();
             let done = env.finish(tokens)?;
-            if done.len() != places.len() {
-                return Err(serde_json::json!({ "fault": "the pending turns were answered another count" }));
-            }
-            for ((at, idx, depth, cell), branches) in places.into_iter().zip(done) {
-                self.make_cell(env, at, idx, depth, cell, branches, leaf_q);
-            }
+            self.take_pending(env, places, done, leaf_q)?;
             self.clock.turns += clock.elapsed().as_secs_f64() * 1e6;
+        }
+        Ok(())
+    }
+
+    /// The pending cells made of their finished turns (`Env::finish`'s answer, in its order).
+    pub(super) fn take_pending<E: Env<State = S, Menu = M>>(
+        &mut self,
+        env: &mut E,
+        places: Vec<(u32, usize, usize, (usize, usize, usize))>,
+        done: Vec<Branches<S>>,
+        leaf_q: &mut Vec<u32>,
+    ) -> Result<(), Fault> {
+        if done.len() != places.len() {
+            return Err(serde_json::json!({ "fault": "the pending turns were answered another count" }));
+        }
+        for ((at, _, depth, cell), branches) in places.into_iter().zip(done) {
+            self.make_cell(env, at, depth, cell, branches, leaf_q);
         }
         Ok(())
     }
@@ -1254,6 +1286,12 @@ impl<S, M> Tree<S, M> {
     /// The batch's paths backed up in order and the batch counted: whether it did anything
     /// (evaluated leaves, expanded, or made cells since `made_before`).
     pub(super) fn land(&mut self, paths: &[Path], leaves: bool, had_exp: bool, made_before: u64) -> bool {
+        self.land_paths(paths);
+        self.land_busy(leaves, had_exp, made_before)
+    }
+
+    /// `land`'s backups: the batch's paths backed up in order and the batch counted.
+    pub(super) fn land_paths(&mut self, paths: &[Path]) {
         let clock = std::time::Instant::now();
         match self.crew_pool(paths) {
             None => {
@@ -1284,6 +1322,11 @@ impl<S, M> Tree<S, M> {
         self.clock.backup += clock.elapsed().as_secs_f64() * 1e6;
         self.counts.batches += 1;
         self.counts.sims += paths.len() as u64;
+    }
+
+    /// `land`'s verdict: whether the batch did anything (evaluated leaves, expanded, or cells
+    /// made since `made_before`, the next batch's among them under pipelining).
+    pub(super) fn land_busy(&mut self, leaves: bool, had_exp: bool, made_before: u64) -> bool {
         let busy = leaves || had_exp || self.counts.cells_made > made_before;
         if !busy {
             self.counts.idle_batches += 1;

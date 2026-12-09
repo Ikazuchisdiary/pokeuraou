@@ -1968,3 +1968,195 @@ fn crew_timing() {
         }
     }
 }
+
+// -----------------------------------------------------------------------------------------
+// The front's own requests left with the server (`Env::turns_begin`, `Env::finish_begin`)
+// -----------------------------------------------------------------------------------------
+
+/// An environment whose turns and pending turns, where the tree lets them wait (`defer`), stay
+/// with the "server" until read (`turns_end`, `finish_end`), as the real one's mid-turn and
+/// replacement requests on the first connection; the tree lands the batch in flight meanwhile.
+/// It counts the waits and those during which the tree read the landing batch's leaves, and
+/// checks that the tree asks nothing else of the first connection while one waits. With
+/// `fail_at`, the n-th wait's answer is a fault.
+struct Late<E: Env> {
+    inner: E,
+    turns: Option<Vec<Turn<E::State, E::Pending>>>,
+    done: Option<Vec<Branches<E::State>>>,
+    deferred: u64,
+    landed_meanwhile: u64,
+    receives: u64,
+    since: u64,
+    fail_at: Option<u64>,
+}
+
+impl<E: Env> Late<E> {
+    fn new(inner: E) -> Self {
+        Late { inner, turns: None, done: None, deferred: 0, landed_meanwhile: 0, receives: 0, since: 0, fail_at: None }
+    }
+    fn idle(&self) {
+        assert!(self.turns.is_none() && self.done.is_none(), "a request while one waits on the first connection");
+    }
+    fn wait(&mut self) {
+        self.deferred += 1;
+        self.since = self.receives;
+    }
+    fn answered(&mut self) -> Result<(), Fault> {
+        if self.receives > self.since {
+            self.landed_meanwhile += 1;
+        }
+        if self.fail_at == Some(self.deferred) {
+            return Err(serde_json::json!({ "fault": "the server failed" }));
+        }
+        Ok(())
+    }
+}
+
+impl<E: Env> Env for Late<E> {
+    type State = E::State;
+    type Menu = E::Menu;
+    type Pending = E::Pending;
+    fn key(&mut self, s: &E::State) -> u64 {
+        self.inner.key(s)
+    }
+    fn same(&self, a: &E::State, b: &E::State) -> bool {
+        self.inner.same(a, b)
+    }
+    fn leaves(&mut self, states: &[&E::State]) -> Result<Vec<f64>, Fault> {
+        self.idle();
+        self.inner.leaves(states)
+    }
+    fn expand(&mut self, states: &[&E::State]) -> Result<Vec<Option<Expansion<E::Menu>>>, Fault> {
+        self.inner.expand(states)
+    }
+    fn turns(&mut self, asks: &[TurnAsk<'_, E::State, E::Menu>]) -> Result<Vec<Turn<E::State, E::Pending>>, Fault> {
+        self.idle();
+        self.inner.turns(asks)
+    }
+    fn finish(&mut self, pending: Vec<E::Pending>) -> Result<Vec<Branches<E::State>>, Fault> {
+        self.idle();
+        self.inner.finish(pending)
+    }
+    fn turns_begin(
+        &mut self,
+        asks: &[TurnAsk<'_, E::State, E::Menu>],
+        defer: bool,
+    ) -> Result<Option<Vec<Turn<E::State, E::Pending>>>, Fault> {
+        self.idle();
+        let got = self.inner.turns(asks)?;
+        if !defer {
+            return Ok(Some(got));
+        }
+        self.turns = Some(got);
+        self.wait();
+        Ok(None)
+    }
+    fn turns_end(&mut self) -> Result<Vec<Turn<E::State, E::Pending>>, Fault> {
+        let got = self.turns.take().expect("turns waiting");
+        self.answered()?;
+        Ok(got)
+    }
+    fn finish_begin(&mut self, pending: Vec<E::Pending>, defer: bool) -> Result<Option<Vec<Branches<E::State>>>, Fault> {
+        self.idle();
+        let got = self.inner.finish(pending)?;
+        if !defer {
+            return Ok(Some(got));
+        }
+        self.done = Some(got);
+        self.wait();
+        Ok(None)
+    }
+    fn finish_end(&mut self) -> Result<Vec<Branches<E::State>>, Fault> {
+        let got = self.done.take().expect("pending turns waiting");
+        self.answered()?;
+        Ok(got)
+    }
+    fn leaves_send(&mut self, states: &[&E::State]) -> Result<Option<Vec<f64>>, Fault> {
+        self.idle();
+        self.inner.leaves_send(states)
+    }
+    fn leaves_receive(&mut self) -> Result<Vec<f64>, Fault> {
+        self.receives += 1;
+        self.inner.leaves_receive()
+    }
+    fn leaves_alike(&self, part: &[&E::State], whole: usize) -> bool {
+        self.inner.leaves_alike(part, whole)
+    }
+    fn leaves_joined(&mut self, extra: u64, dropped: usize) {
+        self.inner.leaves_joined(extra, dropped)
+    }
+}
+
+/// A pipelined read whose front's turns and pending turns wait on the server while the batch
+/// in flight lands (its leaves read, its expansions read, its paths backed up: `Tree::window`)
+/// reads the tree of one that waits for nothing, to the bit -- with narrow first widths
+/// (`k0` 2), so backups widen the nodes whose pending cells are made after them. The waits
+/// happened and the landing batch's leaves were read during them. The positive control: the
+/// same read with another answer for one deferred request (a fault at it) stops.
+#[test]
+fn deferred_turns_read_the_same_pipelined_tree() {
+    let game = wide_game(3);
+    for (seed, batch, k0) in [(9u64, 16usize, 2usize), (4, 64, 2), (5, 7, 1), (6, 16, 6)] {
+        let params = Params { seed, batch, k0, ..Params::default() };
+        let fresh = || Deferring { inner: GEnv { game: &game, leaves: 0 }, held: None, trusting: false, requests: 0, joined: (0, 0) };
+        let mut env = fresh();
+        let mut tree = new_root(&game, &params, vec![1.0], false);
+        pipe_until(&mut tree, &mut env, 4000);
+        let mut late = Late::new(fresh());
+        let mut waited = new_root(&game, &params, vec![1.0], false);
+        pipe_until(&mut waited, &mut late, 4000);
+        assert!(late.inner.held.is_none(), "seed {seed}: a leaf request left unread");
+        landed_clean(&waited).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert!(late.deferred > 10 && late.landed_meanwhile > 0, "seed {seed}: {} waits, {} landed meanwhile", late.deferred, late.landed_meanwhile);
+        assert_eq!(digest(&waited), digest(&tree), "seed {seed}: the waits moved the read");
+        assert_eq!(late.inner.requests, env.requests, "seed {seed}: the same leaf requests");
+        if k0 < 4 {
+            let widened = waited.nodes.iter().filter_map(|n| n.exp.as_ref()).filter(|e| e.width[0] > k0 || e.width[1] > k0).count();
+            assert!(widened > 0, "seed {seed}: no node widened");
+        }
+    }
+    // The control: a fault at a deferred answer stops the read there.
+    let params = Params { seed: 9, k0: 2, ..Params::default() };
+    let mut late = Late::new(Deferring { inner: GEnv { game: &game, leaves: 0 }, held: None, trusting: false, requests: 0, joined: (0, 0) });
+    late.fail_at = Some(3);
+    let mut tree = new_root(&game, &params, vec![1.0], false);
+    let mut flight = None;
+    let mut stopped = false;
+    for _ in 0..50 {
+        match tree.pipe_step(&mut late, flight.take()) {
+            Ok((next, _)) => flight = Some(next),
+            Err(_) => {
+                stopped = true;
+                break;
+            }
+        }
+    }
+    assert!(stopped && late.deferred == 3, "the fault at the third wait did not stop the read ({} waits)", late.deferred);
+}
+
+/// A pending cell is made where its (k, a, b) lies when it is made: a backup between its
+/// selection and its making that widens the node moves the cell's index (`make_cell`). The
+/// positive control: the index the selection noted is another cell's after the widening.
+#[test]
+fn a_pending_cell_is_made_where_it_lies_after_a_widening() {
+    let game = wide_game(3);
+    let params = Params { seed: 9, batch: 16, k0: 2, ..Params::default() };
+    let mut env = GEnv { game: &game, leaves: 0 };
+    let mut tree = new_root(&game, &params, vec![1.0], false);
+    let (mut leaf_q, mut exp_q, mut asks) = (Vec::new(), Vec::new(), Vec::new());
+    tree.select(&mut leaf_q, &mut exp_q, &mut asks).unwrap();
+    let &(at, idx, depth, k, a, b) = asks.iter().find(|q| q.0 == 0 && (q.4 > 0 || q.5 > 0)).expect("a root cell off its corner");
+    let e = tree.nodes[0].exp.as_mut().unwrap();
+    assert_eq!(e.at(k, a, b), idx);
+    assert_eq!(e.cells[idx].chance, PENDING);
+    e.widen_to([4, 4], 0.5);
+    let moved = e.at(k, a, b);
+    assert_ne!(moved, idx, "the widening did not move the cell");
+    assert_eq!(e.cells[moved].chance, PENDING, "the widening lost the pending mark");
+    let stale = e.cells[idx].chance;
+    let branches = Some(vec![(1.0, Next::Done(0.25))]);
+    tree.take_pending(&mut env, vec![(at, idx, depth, (k, a, b))], vec![branches], &mut leaf_q).unwrap();
+    let e = tree.nodes[0].exp.as_ref().unwrap();
+    assert!(e.cells[moved].chance > 0 && e.cells[moved].chance != PENDING, "the cell was not made where it lies");
+    assert_eq!(e.cells[idx].chance, stale, "the stale index's cell was written");
+}

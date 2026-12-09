@@ -139,6 +139,10 @@ pub(super) struct Real<'a, 'r> {
     pub(super) vp_check: &'a mut VpCheck,
     /// Pipelining (`sm.pipe` 2): the batch's leaves in flight on the second connection.
     pub(super) pipe_leaf: &'a mut Option<LeafFlight>,
+    /// Pipelining: the batch's mid-turn pauses (`Env::turns_begin`) or replacements
+    /// (`Env::finish_begin`) with the server, read within the same step.
+    pub(super) turning: Option<Box<Turning>>,
+    pub(super) finishing: Option<Box<Finishing>>,
 }
 
 /// Pipelining: a batch's leaves asked on the second connection (`served::begin_pipe`), their
@@ -150,11 +154,19 @@ pub(super) struct LeafFlight {
 
 impl Drop for Real<'_, '_> {
     /// A batch that stopped between `expand_early` and `expand` (a fault) reads its reply, so
-    /// the connection is clean for the next request.
+    /// the connection is clean for the next request. A mid-turn or replacement request left
+    /// with the server (`Env::turns_begin`, `Env::finish_begin`) whose answer will not be read
+    /// has its connection closed instead, so no later request reads that answer.
     fn drop(&mut self) {
         if let (Some(early), Some(vp)) = (self.early.take(), self.vp) {
             let mut stats = early.stats;
             let _ = crate::qmenus::vp_receive(&vp.server, &early.preps, early.pending, &mut stats);
+        }
+        if let Some(t) = self.turning.take() {
+            crate::served::abandon(&t.flight.server);
+        }
+        if self.finishing.take().is_some_and(|f| f.flying.is_some()) {
+            crate::served::abandon(self.leaf_server);
         }
     }
 }
@@ -710,6 +722,20 @@ impl Env for Real<'_, '_> {
     }
 
     fn turns(&mut self, asks: &[TurnAsk<'_, Position, Menu>]) -> Result<Vec<Turn<Position, Box<Held>>>, smnode::Fault> {
+        match self.turns_begin(asks, false)? {
+            Some(turns) => Ok(turns),
+            None => self.turns_end(),
+        }
+    }
+
+    /// Pipelining: `turns` with its mid-turn pauses' first request left with the server
+    /// (`turns_end` reads it) when `defer` and there is one. Without information sets only: a
+    /// replacement node's cell is read in order here.
+    fn turns_begin(
+        &mut self,
+        asks: &[TurnAsk<'_, Position, Menu>],
+        defer: bool,
+    ) -> Result<Option<Vec<Turn<Position, Box<Held>>>>, smnode::Fault> {
         let clock = Instant::now();
         let (reg, budget) = (self.reg, self.read.budget);
         let targets: Vec<Target> = asks
@@ -781,8 +807,50 @@ impl Env for Real<'_, '_> {
                 }
             });
         }
+        drop(results);
+        // What each cell's tail reads of its ask: its depth, its own position (a root cell's: its
+        // completion's, a cheap clone) and a replacement node's cell's pair.
+        let frames: Vec<Frame> = asks
+            .iter()
+            .map(|q| Frame {
+                depth: q.depth,
+                parent: match q.menu {
+                    Menu::Root => self.read.root.comps[q.k].clone(),
+                    Menu::Child { .. } | Menu::Replace { .. } => q.state.clone(),
+                },
+                pair: match q.menu {
+                    Menu::Replace { rows, cols } => Some([rows[q.a].clone(), cols[q.b].clone()]),
+                    Menu::Root | Menu::Child { .. } => None,
+                },
+            })
+            .collect();
         let mut values: Vec<Option<Vec<f64>>> = vec![None; ids];
         if ids > 0 {
+            let plans: Vec<&ResumeLevel> =
+                cuts.iter().filter_map(|c| if let Cut::Paused(_, _, plan) = c { Some(plan) } else { None }).collect();
+            if defer && self.hidden.is_none() {
+                if let Some(flight) = self.read.resume_round_begin(self.encoder, &plans, &values)? {
+                    drop(plans);
+                    self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
+                    self.turning = Some(Box::new(Turning { cuts, frames, values, flight }));
+                    return Ok(None);
+                }
+            } else {
+                self.read.score_resume(self.encoder, &plans, &mut values)?;
+            }
+        }
+        self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
+        self.phases.resume_wait += self.read.wait_us - waited;
+        self.phases.resume_requests += self.read.leaf_requests - requested;
+        self.turns_tail(cuts, frames, values).map(Some)
+    }
+
+    fn turns_end(&mut self) -> Result<Vec<Turn<Position, Box<Held>>>, smnode::Fault> {
+        let Turning { cuts, frames, mut values, flight } =
+            *self.turning.take().ok_or_else(|| json!({ "fault": "no turns are in flight" }))?;
+        let (clock, waited, requested) = (Instant::now(), self.read.wait_us, self.read.leaf_requests);
+        self.read.resume_round_end(self.encoder, flight, &mut values)?;
+        {
             let plans: Vec<&ResumeLevel> =
                 cuts.iter().filter_map(|c| if let Cut::Paused(_, _, plan) = c { Some(plan) } else { None }).collect();
             self.read.score_resume(self.encoder, &plans, &mut values)?;
@@ -790,22 +858,108 @@ impl Env for Real<'_, '_> {
         self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
         self.phases.resume_wait += self.read.wait_us - waited;
         self.phases.resume_requests += self.read.leaf_requests - requested;
-        let mut out = Vec::with_capacity(asks.len());
-        for (q, cut) in asks.iter().zip(cuts) {
-            let depth = q.depth;
-            // The cell's own position (a root cell's: its completion's), a cheap clone.
-            let parent = match q.menu {
-                Menu::Root => self.read.root.comps[q.k].clone(),
-                Menu::Child { .. } | Menu::Replace { .. } => q.state.clone(),
-            };
+        self.turns_tail(cuts, frames, values)
+    }
+
+    /// The batch's cells whose branches owe replacements (`turn_replace`'s loop, batched): each
+    /// round every owing branch's replacement node is encoded, all of them scored in one
+    /// request (`replacenode::score_jobs`), solved and read to the positions their phases end
+    /// in; a newcomer that faints on entering is replaced again in the next round (three times
+    /// at most). A refused replacement refuses its cell; a fault stops the read.
+    fn finish(&mut self, pending: Vec<Box<Held>>) -> Result<Vec<Branches<Position>>, smnode::Fault> {
+        let mut f = self.finish_open(pending);
+        self.finish_rounds(&mut f)?;
+        self.finish_close(f)
+    }
+
+    /// Pipelining: `finish` with its first round's request left with the server (`finish_end`
+    /// reads it) when `defer` and there is one (without information sets: their leaves and
+    /// expansions ask the first connection too).
+    fn finish_begin(&mut self, pending: Vec<Box<Held>>, defer: bool) -> Result<Option<Vec<Branches<Position>>>, smnode::Fault> {
+        let mut f = self.finish_open(pending);
+        if defer && self.hidden.is_none() {
+            if let Some(jobs) = self.finish_jobs(&mut f)? {
+                let mut stats = crate::served::Stats::default();
+                let refs: Vec<&crate::replacenode::EncodedJob> = jobs.iter().map(|j| &j.4.job).collect();
+                let flight = crate::replacenode::score_jobs_begin(self.leaf_server, &self.encoder.widths, &refs, &mut stats)?;
+                drop(refs);
+                f.flying = Some((jobs, flight, stats));
+                self.finishing = Some(Box::new(f));
+                return Ok(None);
+            }
+        }
+        self.finish_rounds(&mut f)?;
+        self.finish_close(f).map(Some)
+    }
+
+    fn finish_end(&mut self) -> Result<Vec<Branches<Position>>, smnode::Fault> {
+        let mut f = *self.finishing.take().ok_or_else(|| json!({ "fault": "no replacements are in flight" }))?;
+        if let Some((jobs, flight, mut stats)) = f.flying.take() {
+            let refs: Vec<&crate::replacenode::EncodedJob> = jobs.iter().map(|j| &j.4.job).collect();
+            let values = crate::replacenode::score_jobs_end(self.leaf_server, &self.encoder.widths, &refs, flight, &mut stats)?;
+            drop(refs);
+            self.replace_counted(&stats);
+            self.finish_apply(&mut f, jobs, values)?;
+        }
+        self.finish_rounds(&mut f)?;
+        self.finish_close(f)
+    }
+}
+
+/// A cell's ask as its turn's tail reads it (`Real::turns_tail`).
+pub(super) struct Frame {
+    depth: usize,
+    /// The cell's own position (a root cell's: its completion's).
+    parent: Position,
+    /// A replacement node's cell: the pair of replacements it plays.
+    pair: Option<[Vec<SlotAction>; 2]>,
+}
+
+/// Pipelining: a batch's turns whose mid-turn pauses' first request is with the server
+/// (`Env::turns_begin`).
+pub(super) struct Turning {
+    cuts: Vec<Cut>,
+    frames: Vec<Frame>,
+    values: Vec<Option<Vec<f64>>>,
+    flight: ResumeFlight,
+}
+
+/// A replacement round's job: its cell, its branch's weight and position, its depth of
+/// replacements, and the node encoded.
+type Job = (usize, f64, Position, usize, ReplaceJob);
+
+/// `Env::finish`'s work between its rounds; under pipelining (`Env::finish_begin`), the first
+/// round's request with the server.
+pub(super) struct Finishing {
+    preps: Vec<Prep>,
+    depths: Vec<usize>,
+    parents: Vec<Position>,
+    work: Vec<(usize, f64, Position, usize)>,
+    outs: Vec<Vec<(f64, Position)>>,
+    failed: Vec<Option<String>>,
+    flying: Option<(Vec<Job>, crate::replacenode::JobsFlight, crate::served::Stats)>,
+}
+
+impl Real<'_, '_> {
+    /// Each cell read on after its pauses' scores (`resume_read`, `turn_cut_tail`), in order.
+    fn turns_tail(
+        &mut self,
+        cuts: Vec<Cut>,
+        frames: Vec<Frame>,
+        values: Vec<Option<Vec<f64>>>,
+    ) -> Result<Vec<Turn<Position, Box<Held>>>, smnode::Fault> {
+        let mut out = Vec::with_capacity(cuts.len());
+        for (frame, cut) in frames.into_iter().zip(cuts) {
+            let Frame { depth, parent, pair } = frame;
             let clock = Instant::now();
+            let replace = matches!(cut, Cut::Replace(_));
             let (mut prep, cut) = match cut {
                 Cut::Replace(mut prep) => {
                     // A replacement node's cell: the pair's phase, each draw at its weight.
-                    let Menu::Replace { rows, cols } = q.menu else {
+                    let Some(pair) = pair else {
                         return Err(json!({ "fault": "a replacement cell off a replacement node" }));
                     };
-                    let got = self.read.phase_branches(self.reg, q.state, [rows[q.a].clone(), cols[q.b].clone()]);
+                    let got = self.read.phase_branches(self.reg, &parent, pair);
                     prep.notes.append(&mut self.read.side_notes);
                     prep.replaced += 1;
                     let cut = match got {
@@ -827,7 +981,7 @@ impl Env for Real<'_, '_> {
                     self.read.turn_cut_tail(prep, branches, Some(got))
                 }
             };
-            if !matches!(q.menu, Menu::Replace { .. }) {
+            if !replace {
                 self.phases.resume += clock.elapsed().as_secs_f64() * 1e6;
             }
             if let Some(fault) = prep.fault.take() {
@@ -855,12 +1009,8 @@ impl Env for Real<'_, '_> {
         Ok(out)
     }
 
-    /// The batch's cells whose branches owe replacements (`turn_replace`'s loop, batched): each
-    /// round every owing branch's replacement node is encoded, all of them scored in one
-    /// request (`replacenode::score_jobs`), solved and read to the positions their phases end
-    /// in; a newcomer that faints on entering is replaced again in the next round (three times
-    /// at most). A refused replacement refuses its cell; a fault stops the read.
-    fn finish(&mut self, pending: Vec<Box<Held>>) -> Result<Vec<Branches<Position>>, smnode::Fault> {
+    /// `finish`'s work: each cell's kept branches, last first (`turn_replace`'s stack pops them so).
+    fn finish_open(&mut self, pending: Vec<Box<Held>>) -> Finishing {
         let n = pending.len();
         let mut preps: Vec<Prep> = Vec::with_capacity(n);
         let mut depths: Vec<usize> = Vec::with_capacity(n);
@@ -868,60 +1018,94 @@ impl Env for Real<'_, '_> {
         let mut work: Vec<(usize, f64, Position, usize)> = Vec::new();
         for (c, held) in pending.into_iter().enumerate() {
             let Held { prep, branches, depth, parent } = *held;
-            // `turn_replace`'s stack pops the kept branches last first.
             work.extend(branches.into_iter().rev().map(|(p, b)| (c, p, b, 0)));
             preps.push(prep);
             depths.push(depth);
             parents.push(parent);
         }
-        let mut outs: Vec<Vec<(f64, Position)>> = (0..n).map(|_| Vec::new()).collect();
-        let mut failed: Vec<Option<String>> = vec![None; n];
-        while !work.is_empty() {
-            let mut jobs: Vec<(usize, f64, Position, usize, ReplaceJob)> = Vec::new();
-            for (c, p, b, d) in std::mem::take(&mut work) {
-                if failed[c].is_some() {
-                    continue;
-                }
-                if b.ended || d >= 3 || !owes(&b) || self.replace_node(&b) {
-                    outs[c].push((p, b));
-                    continue;
-                }
-                match self.read.replace_job(self.reg, self.encoder, &b) {
-                    Ok(job) => jobs.push((c, p, b, d, job)),
-                    Err(Replacing::Refused(why)) => failed[c] = Some(why),
-                    Err(Replacing::Fault(fault)) => return Err(fault),
-                }
+        Finishing {
+            preps,
+            depths,
+            parents,
+            work,
+            outs: (0..n).map(|_| Vec::new()).collect(),
+            failed: vec![None; n],
+            flying: None,
+        }
+    }
+
+    /// The next round's replacement nodes encoded (the branches that owe none kept); None: no
+    /// round is left.
+    fn finish_jobs(&mut self, f: &mut Finishing) -> Result<Option<Vec<Job>>, smnode::Fault> {
+        if f.work.is_empty() {
+            return Ok(None);
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        for (c, p, b, d) in std::mem::take(&mut f.work) {
+            if f.failed[c].is_some() {
+                continue;
             }
-            jobs.retain(|j| failed[j.0].is_none());
-            if jobs.is_empty() {
-                break;
+            if b.ended || d >= 3 || !owes(&b) || self.replace_node(&b) {
+                f.outs[c].push((p, b));
+                continue;
             }
+            match self.read.replace_job(self.reg, self.encoder, &b) {
+                Ok(job) => jobs.push((c, p, b, d, job)),
+                Err(Replacing::Refused(why)) => f.failed[c] = Some(why),
+                Err(Replacing::Fault(fault)) => return Err(fault),
+            }
+        }
+        jobs.retain(|j| f.failed[j.0].is_none());
+        Ok((!jobs.is_empty()).then_some(jobs))
+    }
+
+    /// The rounds left, each scored in one request (`replacenode::score_jobs`) and read on.
+    fn finish_rounds(&mut self, f: &mut Finishing) -> Result<(), smnode::Fault> {
+        while let Some(jobs) = self.finish_jobs(f)? {
             let mut stats = crate::served::Stats::default();
             let refs: Vec<&crate::replacenode::EncodedJob> = jobs.iter().map(|j| &j.4.job).collect();
             let values = crate::replacenode::score_jobs(self.leaf_server, &self.encoder.widths, &refs, &mut stats)?;
             drop(refs);
-            let wait = stats.wait_ns as f64 / 1e3;
-            self.phases.replace_wait += wait;
-            self.read.wait_us += wait;
-            self.read.leaf_requests += stats.requests;
-            for ((c, p, b, d, job), values) in jobs.into_iter().zip(values) {
-                if failed[c].is_some() {
-                    continue;
+            self.replace_counted(&stats);
+            self.finish_apply(f, jobs, values)?;
+        }
+        Ok(())
+    }
+
+    /// A replacement round's requests counted.
+    fn replace_counted(&mut self, stats: &crate::served::Stats) {
+        let wait = stats.wait_ns as f64 / 1e3;
+        self.phases.replace_wait += wait;
+        self.read.wait_us += wait;
+        self.read.leaf_requests += stats.requests;
+    }
+
+    /// A round's scored nodes solved and read to the positions their phases end in (the next
+    /// round's work).
+    fn finish_apply(&mut self, f: &mut Finishing, jobs: Vec<Job>, values: Vec<Vec<f64>>) -> Result<(), smnode::Fault> {
+        for ((c, p, b, d, job), values) in jobs.into_iter().zip(values) {
+            if f.failed[c].is_some() {
+                continue;
+            }
+            let got = self.read.replace_finish(self.reg, &b, &job, values);
+            f.preps[c].notes.append(&mut self.read.side_notes);
+            match got {
+                Ok((list, cells)) => {
+                    f.preps[c].replaced += 1;
+                    f.preps[c].replace_cells += cells;
+                    f.work.extend(list.into_iter().map(|(w, after)| (c, p * w, after, d + 1)));
                 }
-                let got = self.read.replace_finish(self.reg, &b, &job, values);
-                preps[c].notes.append(&mut self.read.side_notes);
-                match got {
-                    Ok((list, cells)) => {
-                        preps[c].replaced += 1;
-                        preps[c].replace_cells += cells;
-                        work.extend(list.into_iter().map(|(w, after)| (c, p * w, after, d + 1)));
-                    }
-                    Err(Replacing::Refused(why)) => failed[c] = Some(why),
-                    Err(Replacing::Fault(fault)) => return Err(fault),
-                }
+                Err(Replacing::Refused(why)) => f.failed[c] = Some(why),
+                Err(Replacing::Fault(fault)) => return Err(fault),
             }
         }
-        let mut answers = Vec::with_capacity(n);
+        Ok(())
+    }
+
+    /// Each cell closed: its replaced branches (sorted by weight), or refused.
+    fn finish_close(&mut self, f: Finishing) -> Result<Vec<Branches<Position>>, smnode::Fault> {
+        let Finishing { preps, depths, parents, mut outs, mut failed, .. } = f;
+        let mut answers = Vec::with_capacity(preps.len());
         for (c, mut prep) in preps.into_iter().enumerate() {
             let prep = match failed[c].take() {
                 Some(why) => {

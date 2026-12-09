@@ -275,6 +275,29 @@ pub trait Env {
     ) -> Result<Vec<Turn<Self::State, Self::Pending>>, Fault>;
     /// The batch's pending turns, in order, finished together.
     fn finish(&mut self, pending: Vec<Self::Pending>) -> Result<Vec<Branches<Self::State>>, Fault>;
+    /// Pipelining (`Tree::pipe_step`): `turns`, or None with a request of theirs left with the
+    /// server (only where `defer`), `turns_end` reading it and answering. The tree works on
+    /// meanwhile without touching the asks' cells. Some: answered at once (the default).
+    fn turns_begin(
+        &mut self,
+        asks: &[TurnAsk<'_, Self::State, Self::Menu>],
+        _defer: bool,
+    ) -> Result<Option<Vec<Turn<Self::State, Self::Pending>>>, Fault> {
+        self.turns(asks).map(Some)
+    }
+    /// The answer to the last `turns_begin` that returned None.
+    fn turns_end(&mut self) -> Result<Vec<Turn<Self::State, Self::Pending>>, Fault> {
+        Err(serde_json::json!({ "fault": "no turns are in flight" }))
+    }
+    /// Pipelining: `finish`, or None with a request of theirs left with the server (only where
+    /// `defer`), `finish_end` reading it and answering. Some: answered at once (the default).
+    fn finish_begin(&mut self, pending: Vec<Self::Pending>, _defer: bool) -> Result<Option<Vec<Branches<Self::State>>>, Fault> {
+        self.finish(pending).map(Some)
+    }
+    /// The answer to the last `finish_begin` that returned None.
+    fn finish_end(&mut self) -> Result<Vec<Branches<Self::State>>, Fault> {
+        Err(serde_json::json!({ "fault": "no pending turns are in flight" }))
+    }
 
     /// Information sets: the mark of a state type `k` reached from a parent marked `parent`
     /// (the root's is `!0`): which of type k's hidden parts are still unseen. A part seen once

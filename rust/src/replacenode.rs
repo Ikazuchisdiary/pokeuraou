@@ -182,17 +182,61 @@ pub(crate) fn score_jobs(
     jobs: &[&EncodedJob],
     stats: &mut Stats,
 ) -> Result<Vec<Vec<f64>>, Value> {
-    let mut out: Vec<Vec<f64>> = Vec::with_capacity(jobs.len());
+    let flight = score_jobs_begin(server, widths, jobs, stats)?;
+    score_jobs_end(server, widths, jobs, flight, stats)
+}
+
+/// `score_jobs` with its first request left with the server (`score_jobs_end` reads it and asks
+/// the rest): the caller works while the server scores. Nothing else may use the first
+/// connection to `server` meanwhile (`served::abandon` closes it if the answer is not read).
+pub(crate) struct JobsFlight {
+    groups: Vec<std::ops::Range<usize>>,
+    first: Option<crate::served::Batch>,
+}
+
+/// `score_jobs`' groups, the first sent.
+pub(crate) fn score_jobs_begin(
+    server: &Server,
+    widths: &crate::encode::Widths,
+    jobs: &[&EncodedJob],
+    stats: &mut Stats,
+) -> Result<JobsFlight, Value> {
     let counts: Vec<usize> = jobs.iter().map(|j| j.rows).collect();
     let groups = if packing().map_err(|e| json!({ "fault": e }))? {
         packs(&counts)
     } else {
         (0..counts.len()).map(|j| j..j + 1).collect()
     };
+    let first = match groups.first() {
+        None => None,
+        Some(group) => {
+            let blocks: Vec<&crate::encode::Encoded> = jobs[group.clone()].iter().map(|j| &j.encoded).collect();
+            Some(crate::served::begin(server, widths, &blocks, &counts[group.clone()], stats).map_err(server_failed)?)
+        }
+    };
+    Ok(JobsFlight { groups, first })
+}
+
+/// The values of `score_jobs_begin`'s jobs (the same `jobs`), each job's apart: the first
+/// request's answer read, the other groups asked one after another.
+pub(crate) fn score_jobs_end(
+    server: &Server,
+    widths: &crate::encode::Widths,
+    jobs: &[&EncodedJob],
+    flight: JobsFlight,
+    stats: &mut Stats,
+) -> Result<Vec<Vec<f64>>, Value> {
+    let JobsFlight { groups, mut first } = flight;
+    let mut out: Vec<Vec<f64>> = Vec::with_capacity(jobs.len());
     for group in groups {
-        let blocks: Vec<&crate::encode::Encoded> = jobs[group.clone()].iter().map(|j| &j.encoded).collect();
-        let rows: Vec<usize> = counts[group].to_vec();
-        let batch = crate::served::begin(server, widths, &blocks, &rows, stats).map_err(server_failed)?;
+        let rows: Vec<usize> = jobs[group.clone()].iter().map(|j| j.rows).collect();
+        let batch = match first.take() {
+            Some(batch) => batch,
+            None => {
+                let blocks: Vec<&crate::encode::Encoded> = jobs[group].iter().map(|j| &j.encoded).collect();
+                crate::served::begin(server, widths, &blocks, &rows, stats).map_err(server_failed)?
+            }
+        };
         let values = crate::served::finish(server, batch, stats).map_err(server_failed)?;
         let mut at = 0usize;
         for r in rows {
