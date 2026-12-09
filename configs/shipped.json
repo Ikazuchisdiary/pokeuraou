@@ -33,12 +33,12 @@
     },
     "gen9championsvgc2026regmd": {
       "value": [
-        "data/models/value-md3.pt",
-        "data/models/value-md3-s1.pt"
+        "data/models/value-md4.pt",
+        "data/models/value-md4-s1.pt"
       ],
       "vpq": [
-        "data/models/vpq-md3.pt",
-        "data/models/vpq-md3-s1.pt"
+        "data/models/vpq-md4.pt",
+        "data/models/vpq-md4-s1.pt"
       ],
       "q": "data/models/q-mc6.pt",
       "pool": "regmd-eval",
