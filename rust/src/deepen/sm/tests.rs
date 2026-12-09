@@ -431,3 +431,15 @@ fn a_cts_union_keys_moves_by_id_not_by_move_slot() {
     assert_eq!(cols, vec![vec![0, 1], vec![2, 1]]);
     assert_eq!(avail, vec![vec![true, true, false], vec![false, true, true]]);
 }
+
+/// `smStart`'s `pipe`: 1 when absent or null, 1 or 2 when given, anything else refused.
+#[test]
+fn the_pipe_setting_is_one_or_two() {
+    assert_eq!(pipe_of(&json!({})), Ok(1));
+    assert_eq!(pipe_of(&json!({ "pipe": null })), Ok(1));
+    assert_eq!(pipe_of(&json!({ "pipe": 1 })), Ok(1));
+    assert_eq!(pipe_of(&json!({ "pipe": 2 })), Ok(2));
+    for bad in [json!(0), json!(3), json!(-1), json!(1.5), json!("2"), json!(true)] {
+        assert!(pipe_of(&json!({ "pipe": bad.clone() })).is_err(), "{bad}");
+    }
+}

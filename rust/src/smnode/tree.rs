@@ -18,13 +18,16 @@ pub struct Node<S, M> {
     /// Backups through the node, its own leaf's evaluation the first.
     pub visits: u64,
     /// Selections at the node (virtual visits included).
-    sel: u64,
+    pub(super) sel: u64,
     pub depth: usize,
     pub exp: Option<Box<Exp<M>>>,
     /// Read as a leaf for good (no expansion).
     pub dead: bool,
     /// Its leaf or its expansion is asked in the batch under way.
-    queued: bool,
+    pub(super) queued: bool,
+    /// Pipelining (`pipe.rs`): its leaf or its expansion is asked by the batch in flight, so the
+    /// batch under way waits for it (never set with one batch at a time).
+    pub(super) flying: bool,
     /// The value its parents read (the leaf's before `n_min` visits of an expanded node).
     pub value: f64,
     /// Information sets: the root type the node's position is one of, its mark
@@ -95,6 +98,8 @@ pub const ROOT: u32 = 0;
 pub(super) const NONE: u32 = u32::MAX;
 /// A cell whose turn the batch finishes (`Turn::Pending`).
 pub(super) const PENDING: u32 = u32::MAX;
+/// A cell a descent asked to resolve: (node, cell index, depth, k, a, b).
+pub(super) type Ask = (u32, usize, usize, usize, usize, usize);
 
 impl<S, M> Tree<S, M> {
     /// A tree whose root is `state`, expanded with `exp` over types weighted `w` (`flip`:
@@ -129,6 +134,7 @@ impl<S, M> Tree<S, M> {
             exp: None,
             dead: false,
             queued: false,
+            flying: false,
             value: leaf,
             ty: 0,
             mark: !0,
@@ -491,6 +497,7 @@ impl<S, M> Tree<S, M> {
             exp: None,
             dead: false,
             queued: false,
+            flying: false,
             value: f64::NAN,
             ty: ty as u32,
             mark,
@@ -542,13 +549,19 @@ impl<S, M> Tree<S, M> {
         &mut self,
         leaf_q: &mut Vec<u32>,
         exp_q: &mut Vec<u32>,
-        asks: &mut Vec<(u32, usize, usize, usize, usize, usize)>,
+        asks: &mut Vec<Ask>,
     ) -> Result<Path, Fault> {
         let mut at = ROOT;
         let mut steps: Vec<Step> = Vec::new();
         let p = self.params.clone();
         let end = loop {
             let node = &mut self.nodes[at as usize];
+            if node.flying {
+                // Pipelining: the batch in flight asked this node's leaf or expansion; the
+                // descent waits for it as for a pending cell (it replays known values).
+                self.counts.pipe_waits += 1;
+                break End::Still;
+            }
             if node.leaf.is_nan() {
                 if !node.queued {
                     node.queued = true;
@@ -689,7 +702,7 @@ impl<S, M> Tree<S, M> {
         depth: usize,
         (k, a, b): (usize, usize, usize),
         step: &mut Step,
-        asks: &mut Vec<(u32, usize, usize, usize, usize, usize)>,
+        asks: &mut Vec<Ask>,
     ) -> Taken {
         if cell.refused || cell.chance == PENDING {
             if cell.chance == PENDING {
@@ -861,20 +874,43 @@ impl<S, M> Tree<S, M> {
     /// and expansions in one request each, and the paths backed up in order. Returns whether
     /// it did anything.
     pub fn batch<E: Env<State = S, Menu = M>>(&mut self, env: &mut E) -> Result<bool, Fault> {
-        let started = std::time::Instant::now();
         let mut leaf_q: Vec<u32> = Vec::new();
         let mut exp_q: Vec<u32> = Vec::new();
-        let mut paths = Vec::with_capacity(self.params.batch);
         let made_before = self.counts.cells_made;
-        let turns_before = self.clock.turns;
-        let mut asks: Vec<(u32, usize, usize, usize, usize, usize)> = Vec::new();
+        let mut asks: Vec<Ask> = Vec::new();
+        let paths = self.select(&mut leaf_q, &mut exp_q, &mut asks)?;
+        // The expansions are known once the descents are made: started now, their request is
+        // read while the turns are resolved (without information sets: a set's later members
+        // wait for its first member's menu).
+        if self.params.overlap && !self.is_on && !exp_q.is_empty() {
+            self.expand_start(env, &exp_q)?;
+        }
+        self.resolve(env, &asks, &mut leaf_q)?;
+        if !leaf_q.is_empty() {
+            let clock = std::time::Instant::now();
+            let states: Vec<&S> = leaf_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
+            let values = env.leaves(&states)?;
+            self.take_leaves(&leaf_q, values)?;
+            self.clock.leaves += clock.elapsed().as_secs_f64() * 1e6;
+        }
+        let had_exp = !exp_q.is_empty();
+        if had_exp {
+            self.expand_all(env, exp_q)?;
+        }
+        Ok(self.land(&paths, !leaf_q.is_empty(), had_exp, made_before))
+    }
+
+    /// A batch's descents: `params.batch` productive ones, `attempts` times as many at most.
+    pub(super) fn select(&mut self, leaf_q: &mut Vec<u32>, exp_q: &mut Vec<u32>, asks: &mut Vec<Ask>) -> Result<Vec<Path>, Fault> {
+        let started = std::time::Instant::now();
+        let mut paths = Vec::with_capacity(self.params.batch);
         let want = self.params.batch.max(1);
         let cap = want * self.params.attempts.max(1);
         let mut productive = 0usize;
         self.plan.clear();
         self.group.clear();
         while productive < want && paths.len() < cap {
-            let path = self.descend(&mut leaf_q, &mut exp_q, &mut asks)?;
+            let path = self.descend(leaf_q, exp_q, asks)?;
             if path.end == End::Still {
                 self.counts.still += 1;
             } else {
@@ -882,18 +918,24 @@ impl<S, M> Tree<S, M> {
             }
             paths.push(path);
         }
-        self.clock.select += started.elapsed().as_secs_f64() * 1e6 - (self.clock.turns - turns_before);
-        // The expansions are known once the descents are made: started now, their request is
-        // read while the turns are resolved (without information sets: a set's later members
-        // wait for its first member's menu).
-        if self.params.overlap && !self.is_on && !exp_q.is_empty() {
-            let clock = std::time::Instant::now();
-            let states: Vec<&S> = exp_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
-            if env.expand_early(&states)? {
-                self.counts.overlapped += 1;
-            }
-            self.clock.expand += clock.elapsed().as_secs_f64() * 1e6;
+        self.clock.select += started.elapsed().as_secs_f64() * 1e6;
+        Ok(paths)
+    }
+
+    /// The expansions of `exp_q` started (`Env::expand_early`).
+    pub(super) fn expand_start<E: Env<State = S, Menu = M>>(&mut self, env: &mut E, exp_q: &[u32]) -> Result<(), Fault> {
+        let clock = std::time::Instant::now();
+        let states: Vec<&S> = exp_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
+        if env.expand_early(&states)? {
+            self.counts.overlapped += 1;
         }
+        self.clock.expand += clock.elapsed().as_secs_f64() * 1e6;
+        Ok(())
+    }
+
+    /// The batch's cells resolved (`Env::turns`, then its pending turns `Env::finish`ed together)
+    /// and made, their new children's leaves queued in `leaf_q`.
+    pub(super) fn resolve<E: Env<State = S, Menu = M>>(&mut self, env: &mut E, asks: &[Ask], leaf_q: &mut Vec<u32>) -> Result<(), Fault> {
         let mut pend: Vec<(u32, usize, usize, (usize, usize, usize), E::Pending)> = Vec::new();
         if !asks.is_empty() {
             let clock = std::time::Instant::now();
@@ -916,7 +958,7 @@ impl<S, M> Tree<S, M> {
             for (&(at, idx, depth, k, a, b), turn) in asks.iter().zip(got) {
                 match turn {
                     Turn::Ready(branches) => {
-                        if !self.make_cell(env, at, idx, depth, (k, a, b), branches, &mut leaf_q) {
+                        if !self.make_cell(env, at, idx, depth, (k, a, b), branches, leaf_q) {
                             self.counts.still += 1;
                         }
                     }
@@ -935,108 +977,117 @@ impl<S, M> Tree<S, M> {
                 return Err(serde_json::json!({ "fault": "the pending turns were answered another count" }));
             }
             for ((at, idx, depth, cell), branches) in places.into_iter().zip(done) {
-                self.make_cell(env, at, idx, depth, cell, branches, &mut leaf_q);
+                self.make_cell(env, at, idx, depth, cell, branches, leaf_q);
             }
             self.clock.turns += clock.elapsed().as_secs_f64() * 1e6;
         }
-        if !leaf_q.is_empty() {
+        Ok(())
+    }
+
+    /// The leaves of `leaf_q` take their values (`Env::leaves`' answer, in its order).
+    pub(super) fn take_leaves(&mut self, leaf_q: &[u32], values: Vec<f64>) -> Result<(), Fault> {
+        if values.len() != leaf_q.len() {
+            return Err(serde_json::json!({ "fault": "the leaves were answered another count" }));
+        }
+        for (&id, v) in leaf_q.iter().zip(values) {
+            let node = &mut self.nodes[id as usize];
+            node.leaf = v;
+            node.value = v;
+            node.visits = node.visits.max(1);
+            node.queued = false;
+            node.flying = false;
+        }
+        self.counts.leaf_evals += leaf_q.len() as u64;
+        self.counts.leaf_requests += 1;
+        Ok(())
+    }
+
+    /// The nodes of `exp_q` expanded (a request a pass) and installed.
+    pub(super) fn expand_all<E: Env<State = S, Menu = M>>(&mut self, env: &mut E, exp_q: Vec<u32>) -> Result<(), Fault> {
+        let k0 = self.params.k0;
+        let mut todo = exp_q;
+        while !todo.is_empty() {
+            // Information sets: at most one member of a brand-new set (no `menu_from` yet)
+            // expands per pass so same-batch siblings inherit its reading-side menu on the
+            // next pass rather than expanding with independent Q menus.
+            let (pass, next) = if self.is_on {
+                let mut seen_new = std::collections::HashSet::new();
+                let (mut pass, mut next) = (Vec::with_capacity(todo.len()), Vec::new());
+                for id in todo {
+                    let set = self.nodes[id as usize].set;
+                    if set != NONE && self.sets[set as usize].menu_from == NONE && !seen_new.insert(set) {
+                        next.push(id);
+                    } else {
+                        pass.push(id);
+                    }
+                }
+                (pass, next)
+            } else {
+                (todo, Vec::new())
+            };
+            todo = next;
             let clock = std::time::Instant::now();
-            let states: Vec<&S> = leaf_q.iter().map(|&id| &self.nodes[id as usize].state).collect();
-            let values = env.leaves(&states)?;
-            if values.len() != leaf_q.len() {
-                return Err(serde_json::json!({ "fault": "the leaves were answered another count" }));
-            }
-            for (&id, v) in leaf_q.iter().zip(values) {
-                let node = &mut self.nodes[id as usize];
-                node.leaf = v;
-                node.value = v;
-                node.visits = node.visits.max(1);
-                node.queued = false;
-            }
-            self.counts.leaf_evals += leaf_q.len() as u64;
-            self.counts.leaf_requests += 1;
-            self.clock.leaves += clock.elapsed().as_secs_f64() * 1e6;
-        }
-        let had_exp = !exp_q.is_empty();
-        if had_exp {
-            let k0 = self.params.k0;
-            let mut todo = exp_q;
-            while !todo.is_empty() {
-                // Information sets: at most one member of a brand-new set (no `menu_from` yet)
-                // expands per pass so same-batch siblings inherit its reading-side menu on the
-                // next pass rather than expanding with independent Q menus.
-                let (pass, next) = if self.is_on {
-                    let mut seen_new = std::collections::HashSet::new();
-                    let (mut pass, mut next) = (Vec::with_capacity(todo.len()), Vec::new());
-                    for id in todo {
+            let states: Vec<&S> = pass.iter().map(|&id| &self.nodes[id as usize].state).collect();
+            let got = if self.is_on {
+                // A member of a set some member was expanded in: that member's menu gives its
+                // reading side's.
+                let own: Vec<Option<&M>> = pass
+                    .iter()
+                    .map(|&id| {
                         let set = self.nodes[id as usize].set;
-                        if set != NONE && self.sets[set as usize].menu_from == NONE && !seen_new.insert(set) {
-                            next.push(id);
+                        let from = if set == NONE { NONE } else { self.sets[set as usize].menu_from };
+                        if from == NONE {
+                            None
                         } else {
-                            pass.push(id);
+                            self.nodes[from as usize].exp.as_ref().map(|e| &e.menu)
                         }
-                    }
-                    (pass, next)
-                } else {
-                    (todo, Vec::new())
-                };
-                todo = next;
-                let clock = std::time::Instant::now();
-                let states: Vec<&S> = pass.iter().map(|&id| &self.nodes[id as usize].state).collect();
-                let got = if self.is_on {
-                    // A member of a set some member was expanded in: that member's menu gives its
-                    // reading side's.
-                    let own: Vec<Option<&M>> = pass
-                        .iter()
-                        .map(|&id| {
-                            let set = self.nodes[id as usize].set;
-                            let from = if set == NONE { NONE } else { self.sets[set as usize].menu_from };
-                            if from == NONE {
-                                None
-                            } else {
-                                self.nodes[from as usize].exp.as_ref().map(|e| &e.menu)
-                            }
-                        })
-                        .collect();
-                    env.expand_in(&states, &own)?
-                } else {
-                    env.expand(&states)?
-                };
-                if got.len() != pass.len() {
-                    return Err(serde_json::json!({ "fault": "the expansions were answered another count" }));
-                }
-                let leaves: Vec<f64> = pass.iter().map(|&id| self.nodes[id as usize].leaf).collect();
-                env.expanded_leaves(&leaves);
-                self.clock.expand += clock.elapsed().as_secs_f64() * 1e6;
-                let clock = std::time::Instant::now();
-                for (&id, exp) in pass.iter().zip(got) {
-                    self.nodes[id as usize].queued = false;
-                    match exp {
-                        None => self.nodes[id as usize].dead = true,
-                        Some(exp) if self.nodes[id as usize].set != NONE => self.install_member(&*env, id, exp),
-                        Some(exp) => {
-                            let width = [k0.min(exp.n[0]), k0.min(exp.n[1])];
-                            self.install(id, exp, vec![1.0], false, width, true);
-                        }
-                    }
-                }
-                self.counts.expansions += pass.len() as u64;
-                self.counts.expand_requests += 1;
-                self.clock.backup += clock.elapsed().as_secs_f64() * 1e6;
+                    })
+                    .collect();
+                env.expand_in(&states, &own)?
+            } else {
+                env.expand(&states)?
+            };
+            if got.len() != pass.len() {
+                return Err(serde_json::json!({ "fault": "the expansions were answered another count" }));
             }
+            let leaves: Vec<f64> = pass.iter().map(|&id| self.nodes[id as usize].leaf).collect();
+            env.expanded_leaves(&leaves);
+            self.clock.expand += clock.elapsed().as_secs_f64() * 1e6;
+            let clock = std::time::Instant::now();
+            for (&id, exp) in pass.iter().zip(got) {
+                self.nodes[id as usize].queued = false;
+                self.nodes[id as usize].flying = false;
+                match exp {
+                    None => self.nodes[id as usize].dead = true,
+                    Some(exp) if self.nodes[id as usize].set != NONE => self.install_member(&*env, id, exp),
+                    Some(exp) => {
+                        let width = [k0.min(exp.n[0]), k0.min(exp.n[1])];
+                        self.install(id, exp, vec![1.0], false, width, true);
+                    }
+                }
+            }
+            self.counts.expansions += pass.len() as u64;
+            self.counts.expand_requests += 1;
+            self.clock.backup += clock.elapsed().as_secs_f64() * 1e6;
         }
+        Ok(())
+    }
+
+    /// The batch's paths backed up in order and the batch counted: whether it did anything
+    /// (evaluated leaves, expanded, or made cells since `made_before`).
+    pub(super) fn land(&mut self, paths: &[Path], leaves: bool, had_exp: bool, made_before: u64) -> bool {
         let clock = std::time::Instant::now();
-        for path in &paths {
+        for path in paths {
             self.backup(path);
         }
         self.clock.backup += clock.elapsed().as_secs_f64() * 1e6;
         self.counts.batches += 1;
         self.counts.sims += paths.len() as u64;
-        let busy = !leaf_q.is_empty() || had_exp || self.counts.cells_made > made_before;
+        let busy = leaves || had_exp || self.counts.cells_made > made_before;
         if !busy {
             self.counts.idle_batches += 1;
         }
-        Ok(busy)
+        busy
     }
 
     /// The sample a stopped descent returns (`Backup::Sample`'s; side 0's).

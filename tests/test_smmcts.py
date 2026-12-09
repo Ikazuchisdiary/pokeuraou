@@ -697,3 +697,83 @@ def test_mid_turn_replacements_scored_together_read_the_same_tree(pool, monkeypa
     resumed = {key: sum(int(s["sm"]["resumeRequests"]) for s in snaps)
                for key, (snaps, _rows) in reads.items()}
     assert 0 < resumed["1", 1] < resumed["0", 1], resumed
+
+
+def test_a_condition_names_its_pipe() -> None:
+    """``sm_pipe=1|2`` reaches the agent and `smStart`'s ``sm.pipe``, written only when 2 (the
+    port's default, one batch at a time, is the setting left out)."""
+    from pokeuraou import timematch
+
+    plain = timematch.parse_condition("a:seconds=1,search=sm")
+    assert plain.sm_pipe is None and "pipe" not in plain.describe()
+    assert "sm_pipe" not in plain.to_json()
+    piped = timematch.parse_condition("b:seconds=1,search=sm,sm_pipe=2")
+    assert piped.sm_pipe == 2 and "M-SM pipe 2" in piped.describe()
+    assert piped.to_json()["sm_pipe"] == 2
+    assert timematch.parse_condition("c:seconds=1,sm_pipe=1").sm_pipe == 1
+    for bad in ("0", "3", "x", "1.5", "-1"):
+        with pytest.raises(ValueError, match="sm_pipe"):
+            timematch.parse_condition(f"d:seconds=1,sm_pipe={bad}")
+    assert "pipe" not in engine_deepen.sm_settings()
+    assert "pipe" not in engine_deepen.sm_settings(pipe=1)
+    assert engine_deepen.sm_settings(pipe=2)["pipe"] == 2
+    for bad in (0, 3):
+        with pytest.raises(ValueError, match="pipe"):
+            engine_deepen.sm_settings(pipe=bad)
+    from pokeuraou.regulation import load_regulation
+
+    match = timematch.Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None,
+                            leaf_name="x", rank_fill="q-nocover", bench_drop="none", tested=piped,
+                            other=plain, seed=0, max_turns=1)
+    assert match.agent(piped).sm_pipe == 2 and match.agent(plain).sm_pipe is None
+
+
+def test_a_pipelined_read_is_one_tree_a_seed_and_lands_everything(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """``pipe: 2`` (a batch's leaves and vp expansions with the server, on a second connection,
+    while the next batch is selected and its turns resolved) reads one tree a seed: twice the
+    same, and the same on one thread and on four, on open, faint, self-switch and hidden
+    positions, for either prior. ``pipe: 1`` is the read without the setting, to the bit. The
+    positive controls: the pipelined reads read another tree than one batch at a time, and with
+    the vp prior every expanded node's V was still held to its leaf (each expansion read the
+    reply its own batch sent)."""
+    from pokeuraou import engine_client
+
+    open_ = _positions(pool, 2, seed=83)
+    cases = [(pos, me, None) for pos in open_ for me in (0, 1)]
+    cases += [(pos, 0, None) for pos in _weak_positions(pool, 1, seed=41)]
+    cases += [(pos, 1, None) for pos in _parting_shot_positions(pool, 1, seed=43)]
+    cases.append((open_[0], 0, _hidden_spreads(pool, open_[0])))
+    before = engine_client.port_threads()
+    reads: dict[int, list] = {}
+    differs = 0
+    try:
+        for threads in (1, 4):
+            engine_client.set_port_threads(threads)
+            reads[threads] = []
+            for prior in ("vp", "q"):
+                for pos, me, spreads in cases:
+                    def read(**more):  # noqa: ANN003, ANN202
+                        return _sm_read(pool, pos, me, vp_served, 1200, exact=spreads is None,  # noqa: B023
+                                        spreads=spreads, sm={"batch": 16, "prior": prior, **more})  # noqa: B023
+                    got1, one = read()
+                    _g, one_named = read(pipe=1)
+                    assert _same(one, one_named) == {} and "pipe" not in one_named["sm"]
+                    got2, two = read(pipe=2)
+                    _h, again = read(pipe=2)
+                    assert _same(two, again) == {}, _same(two, again)
+                    assert got2.strategy.tolist() == _h.strategy.tolist() and got2.value == _h.value
+                    assert two["sm"]["pipe"] == 2 and two["sm"]["sims"] > 0
+                    assert two["sm"]["expansions"] > 0 and two["sm"]["leafEvals"] > 0
+                    assert 0 <= two["sm"]["pipeWaits"] <= two["sm"]["still"]
+                    if prior == "vp":
+                        assert two["sm"]["vpLeafChecked"] == two["sm"]["expansions"]
+                        assert two["sm"]["vpLeafMaxDiff"] < 1e-6, two["sm"]["vpLeafMaxDiff"]
+                    differs += _same(one, two) != {}
+                    assert np.isfinite(got1.value) and np.isfinite(got2.value)
+                    reads[threads].append((got2.strategy.tolist(), got2.value, two))
+    finally:
+        engine_client.set_port_threads(before)
+    for (s1, v1, one), (s4, v4, four) in zip(reads[1], reads[4], strict=True):
+        assert _same(one, four) == {}, _same(one, four)
+        assert s1 == s4 and v1 == v4
+    assert differs > 0, "every pipelined read was the one-at-a-time read: nothing overlapped"

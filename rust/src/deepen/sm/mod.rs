@@ -35,7 +35,7 @@
 //!           "qWidth": 48, "qFirst": true, "anchorQ": true, "oracleEvery": 4, "maxDepth": 64,
 //!           "maxNodes": 2000000, "backup": "nash" | "sample", "decidedNode": 1e-6,
 //!           "prior": "q" | "vp", "vpServer": S?, "vpProperties": bool?, "vpTemp": 1,
-//!           "infoSet": false, "isAlign": 4, "overlap": true } }
+//!           "infoSet": false, "isAlign": 4, "overlap": true, "pipe": 1 } }
 //! { "kind": "smRun", "id": n, "ms": t?, "cells": c?, "sims": s?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool? }
 //! { "kind": "smEnd", "id": n }
@@ -75,9 +75,14 @@
 //! position (`Position::detached`), and taken back in the order they were asked: a read is the
 //! same tree to the bit at any thread count.
 //!
+//! **Pipelining** (`"pipe": 2`; 1, one batch at a time, by default): a batch's leaves and vp
+//! expansions are with the server while the next batch is selected and its turns resolved
+//! (`pipe.rs`, `smnode::Tree::pipe_step`); the snapshot's `sm` adds `pipe` and `pipeWaits`.
+//!
 //! **Files**: `mod.rs` M-SM's state (`Sm`), its settings, `smStart` / `smRun` and the read's
 //! sync with the tree; `env.rs` the tree's environment of real positions (`Real`); `hidden.rs`
-//! the information sets' hidden Pokemon; `vp.rs` the vp prior; `decide.rs` `sm_decide`.
+//! the information sets' hidden Pokemon; `vp.rs` the vp prior; `pipe.rs` the pipelined run;
+//! `decide.rs` `sm_decide`.
 
 use super::*;
 use crate::smnode::{self, Branches, Env, Expansion, Next, Params, Tree, Turn, TurnAsk};
@@ -85,6 +90,7 @@ use crate::smnode::{self, Branches, Env, Expansion, Next, Params, Tree, Turn, Tu
 mod decide;
 mod env;
 mod hidden;
+mod pipe;
 #[cfg(test)]
 mod tests;
 mod vp;
@@ -148,6 +154,20 @@ pub(super) struct Sm {
     solved: bool,
     /// The vp prior: each expanded node's leaf against the VPQ's own V of it (`VpCheck`).
     vp_check: VpCheck,
+    /// Batches overlapped (`"pipe"`): 1, one at a time (`Tree::batch`); 2, one in flight at the
+    /// server while the next is selected and resolved (`Tree::pipe_step`).
+    pipe: usize,
+}
+
+/// The `pipe` setting of `smStart`'s `sm`: 1 (the default) or 2.
+fn pipe_of(value: &Value) -> Result<usize, String> {
+    match value.get("pipe").filter(|v| !v.is_null()) {
+        None => Ok(1),
+        Some(v) => match v.as_u64() {
+            Some(n @ (1 | 2)) => Ok(n as usize),
+            _ => Err(format!("sm's pipe is 1 or 2, not {v}")),
+        },
+    }
 }
 
 /// The `sm` settings of `smStart`.
@@ -265,9 +285,13 @@ impl Read {
         sm: &mut Sm,
         limits: (Option<u64>, Option<u64>, Option<f64>, Option<u64>),
     ) -> Result<&'static str, Value> {
+        if sm.pipe > 1 {
+            return self.sm_run_pipe(reg, encoder, sm, limits);
+        }
         let (cells, sims, ms, steps) = limits;
         let started = Instant::now();
         let mut taken = 0u64;
+        let mut no_pipe = None;
         let why = loop {
             if self.exhausted {
                 break "exhausted";
@@ -320,6 +344,7 @@ impl Read {
                     early: None,
                     vp_values: Vec::new(),
                     vp_check: &mut sm.vp_check,
+                    pipe_leaf: &mut no_pipe,
                 };
                 sm.tree.batch(&mut env)?
             };
@@ -439,6 +464,11 @@ impl Read {
         sm_out["isFalseMerges"] = json!(a.false_merges);
         sm_out["isRootCellsMultiType"] = json!(a.root_pairs);
         sm_out["isRootCellsShared"] = json!(a.root_pairs_shared);
+        if sm.pipe > 1 {
+            // Only off the default, so one batch at a time answers as before, to the byte.
+            sm_out["pipe"] = json!(sm.pipe);
+            sm_out["pipeWaits"] = json!(c.pipe_waits);
+        }
         out
     }
 }
@@ -449,6 +479,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
     let settings = value.get("sm").cloned().unwrap_or(json!({}));
     let (params, q_width, tau, q_first, oracle_every) = params_of(&settings).map_err(fault)?;
     let vp = vp_of(&settings).map_err(fault)?;
+    let pipe = pipe_of(&settings).map_err(fault)?;
     let leaf_server = crate::served::Server::from_json(&read.child_base["server"]).map_err(fault)?;
     // The vp prior asks no Q (Milestone 2B-1's self-play has none): without a `qServer` the
     // field holds the vp arm's server, which only the Q prior would ask.
@@ -499,6 +530,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         replace_cache: std::collections::HashMap::new(),
         solved: false,
         vp_check: VpCheck::default(),
+        pipe,
     }));
     Ok(())
 }

@@ -179,6 +179,10 @@ SM_PRIOR = "q"
 #: below the root is one completion's, read with full information); an open root reads the same
 #: tree either way.
 SM_INFO_SET = False
+#: M-SM's batches overlapped (`rust/src/deepen/sm/pipe.rs`): 1, one batch at a time (the port's
+#: default), or 2, a batch's leaves and expansions with the server while the next batch is
+#: selected and its turns resolved.
+SM_PIPES = (1, 2)
 #: Phase C-2: an M-SM read on the wall clock caps its tree at its budget's seconds times
 #: `SM_NODES_PER_SECOND` nodes, within [`SM_MIN_NODES`, `SM_MAX_NODES`] (`sm_max_nodes`); a read
 #: on counted work keeps the port's conservative default (`SM_MIN_NODES`, 400k, ~4.3 GB) so
@@ -226,12 +230,15 @@ def sm_root(search: str | None, prior: str | None, root: str | None) -> str:
 
 def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | None = None,
                 prior: str | None = None, vp_temp: float | None = None,
-                info_set: bool | None = None, **more: Any) -> dict[str, Any]:  # noqa: ANN401
+                info_set: bool | None = None, pipe: int | None = None,
+                **more: Any) -> dict[str, Any]:  # noqa: ANN401
     """`smStart`'s ``sm`` settings: the batch, k0 and the anchoring (None: `SM_BATCH`, `SM_K0`,
     `SM_ANCHOR`), the prior (None: `SM_PRIOR`; written only when it is not ``q``), the vp
     prior's softmax temperature ``vp_temp`` (``vpTemp``; None: the port's 1), the information
-    sets ``info_set`` (``infoSet``; None: `SM_INFO_SET`; written only when on) and any of
-    `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
+    sets ``info_set`` (``infoSet``; None: `SM_INFO_SET`; written only when on), the batches
+    overlapped ``pipe`` (1 or 2; None: the port's 1, one batch at a time; written only when 2:
+    `rust/src/deepen/sm/pipe.rs`) and any of `rust/src/smmcts.rs`' other keys given by name
+    (``seed``, ``rmIters``, ``tau``, ...)."""
     out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
                            "k0": int(SM_K0 if k0 is None else k0),
                            "anchorQ": bool(SM_ANCHOR if anchor is None else anchor)}
@@ -246,6 +253,11 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
         out["vpTemp"] = float(vp_temp)
     if SM_INFO_SET if info_set is None else info_set:
         out["infoSet"] = True
+    if pipe is not None:
+        if pipe not in SM_PIPES:
+            raise ValueError(f"M-SM's pipe is one of {SM_PIPES}, not {pipe!r}")
+        if pipe != 1:
+            out["pipe"] = int(pipe)
     out.update({k: v for k, v in more.items() if v is not None})
     return out
 
@@ -790,7 +802,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
            "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_MAX_NODES", "SM_MIN_NODES",
-           "SM_NODES_PER_SECOND", "SM_ROOT", "SM_ROOTS", "Answer",
+           "SM_NODES_PER_SECOND", "SM_PIPES", "SM_ROOT", "SM_ROOTS", "Answer",
            "ChildOracle", "ChildOracleSetting", "budget_limit", "child_oracle_label", "child_settings",
            "deepen_move", "resolve_budget", "sm_max_nodes", "sm_root", "sm_settings", "union_menus",
            "world_key"]

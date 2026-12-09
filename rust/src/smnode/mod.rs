@@ -61,15 +61,20 @@
 //! take that cell for the later types, and in a set the first of them met, the later ones play
 //! its reading-side action. The types so resolve and expand one public cell together.
 //!
+//! **Pipelining** (`pipe.rs`, `Tree::pipe_step`): a batch's front (descents, turns) while the
+//! batch before it is with the server, its leaves and expansions read and sent around the next
+//! batch's; `Tree::batch` is one batch at a time.
+//!
 //! **Layout**: this file holds the environment's interface (`Env`, `Params` and the types a
 //! turn and an expansion pass); `exp.rs` a node's expansion and its RM+, `tree.rs` the tree,
-//! its descents, batch and backup, `infoset.rs` the information sets, `util.rs` the counts,
-//! the generator and the clock.
+//! its descents, batch and backup, `pipe.rs` two batches overlapped, `infoset.rs` the
+//! information sets, `util.rs` the counts, the generator and the clock.
 
 use serde_json::Value;
 
 mod exp;
 mod infoset;
+mod pipe;
 mod tree;
 mod util;
 #[cfg(test)]
@@ -77,6 +82,7 @@ mod tests;
 
 pub use exp::{Cell, Chance, Exp, Kid};
 pub use infoset::InfoSet;
+pub use pipe::Flight;
 // `Tree::is_stats`'s type: no caller names it, but it stays `smnode::IsStats` as before the split.
 #[allow(unused_imports)]
 pub use infoset::IsStats;
@@ -296,4 +302,13 @@ pub trait Env {
     /// The leaf values of the states the last `expand` was asked for, in its order (an expander
     /// that values its states as well may hold its values to them).
     fn expanded_leaves(&mut self, _leaves: &[f64]) {}
+    /// Pipelining (`Tree::pipe_step`): `leaves` of `states` asked and left with the server,
+    /// the next `leaves_receive` reading the answer; Some: answered at once (the default).
+    fn leaves_send(&mut self, states: &[&Self::State]) -> Result<Option<Vec<f64>>, Fault> {
+        self.leaves(states).map(Some)
+    }
+    /// The answer to the last `leaves_send` that returned None.
+    fn leaves_receive(&mut self) -> Result<Vec<f64>, Fault> {
+        Err(serde_json::json!({ "fault": "no leaves are in flight" }))
+    }
 }

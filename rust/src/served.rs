@@ -85,6 +85,12 @@ thread_local! {
     /// IKA-389: the same for the Q's block (`qrank.RemoteQ._block`), a connection of its own
     /// so the leaf's and the Q's do not replace each other.
     static Q_CLIENT: RefCell<Vec<Client>> = const { RefCell::new(Vec::new()) };
+    /// M-SM's pipelining (`begin_pipe`): a second connection to the leaf's server, for the one
+    /// request left in flight while the first carries the others.
+    static PIPE_CLIENT: RefCell<Vec<Client>> = const { RefCell::new(Vec::new()) };
+    /// The blocks (by name) whose upper half holds a pipelined request in flight: the other
+    /// requests on them are laid in the lower half (`send`'s limit).
+    static PIPE_HELD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// IKA-473: the process's requests to the inference servers, counted for the worker's report.
@@ -295,11 +301,19 @@ pub fn begin(
     if total == 0 {
         return Ok(batch);
     }
+    // With a pipelined request in flight on the block (`begin_pipe`), the requests are cut to
+    // fit its lower half.
+    let floor = pipe_floor(server);
+    let chunk = match floor {
+        None => server.batch,
+        Some(limit) => server.batch.min((limit.saturating_sub(64 * (fields(widths).len() + 1)) / row_bytes(widths)).max(1)),
+    };
     with_client(server, |client| {
         let mut start = 0;
         while start < total {
-            let stop = (start + server.batch).min(total);
-            let result_offset = send(client, server, widths, blocks, rows, start, stop, stats)?;
+            let stop = (start + chunk).min(total);
+            let limit = floor.unwrap_or(client.capacity);
+            let result_offset = send(client, server, widths, blocks, rows, start, stop, stats, 0, limit)?;
             if stop < total {
                 receive(client, &mut batch.values[start..stop], result_offset, stats)?;
             } else {
@@ -322,7 +336,93 @@ pub fn finish(server: &Server, mut batch: Batch, stats: &mut Stats) -> Result<Ve
     Ok(batch.values)
 }
 
-/// Rows [start, stop) of the batch laid into the block and asked for; where the answer goes.
+/// Where a pipelined request's arrays start in `server`'s block: its upper half.
+fn pipe_base(server: &Server) -> usize {
+    (server.capacity / 2) & !63
+}
+
+/// The upper bound of the other requests' arrays in `server`'s block while a pipelined request
+/// is in flight on it (None: none is).
+fn pipe_floor(server: &Server) -> Option<usize> {
+    PIPE_HELD.with(|held| held.borrow().iter().any(|s| *s == server.shm)).then(|| pipe_base(server))
+}
+
+/// A row's bytes: its arrays' and its answer's.
+fn row_bytes(widths: &crate::encode::Widths) -> usize {
+    fields(widths).iter().map(|(_, _, shape)| shape.iter().product::<usize>() * 4).sum::<usize>() + 8
+}
+
+/// The bytes a request of `n` rows lays out: its arrays, 64-byte aligned, and its answer.
+fn request_bytes(widths: &crate::encode::Widths, n: usize) -> usize {
+    let mut offset = 0usize;
+    for (_, _, shape) in fields(widths).iter() {
+        offset = align(offset) + n * shape.iter().product::<usize>() * 4;
+    }
+    align(offset) + n * 8
+}
+
+/// A pipelined batch (`begin_pipe`): one request on the second connection, its answer unread.
+pub struct PipeBatch {
+    values: Vec<f64>,
+    /// Where its answer lies in the block; None for an empty batch (nothing was sent).
+    result_offset: Option<usize>,
+}
+
+/// M-SM's pipelining: the rows of `blocks` sent as one request on a second connection to the
+/// server, laid in the upper half of its block, and left with the server (`finish_pipe` reads
+/// the answer). Meanwhile the first connection carries the caller's other requests, laid in the
+/// lower half. One pipelined request per block at a time. None: the rows do not fit one request
+/// or the upper half (the caller asks on the first connection instead).
+pub fn begin_pipe(
+    server: &Server,
+    widths: &crate::encode::Widths,
+    blocks: &[&Encoded],
+    rows: &[usize],
+    stats: &mut Stats,
+) -> Result<Option<PipeBatch>, Failed> {
+    let total: usize = rows.iter().sum();
+    if total == 0 {
+        return Ok(Some(PipeBatch { values: Vec::new(), result_offset: None }));
+    }
+    let base = pipe_base(server);
+    if total > server.batch || base + request_bytes(widths, total) > server.capacity || pipe_floor(server).is_some() {
+        return Ok(None);
+    }
+    let result_offset = with_client_of(&PIPE_CLIENT, server, |client| {
+        send(client, server, widths, blocks, rows, 0, total, stats, base, client.capacity)
+    })?;
+    PIPE_HELD.with(|held| held.borrow_mut().push(server.shm.clone()));
+    Ok(Some(PipeBatch { values: vec![0.0f64; total], result_offset: Some(result_offset) }))
+}
+
+/// The pipelined batch's values, once its answer is read.
+pub fn finish_pipe(server: &Server, mut batch: PipeBatch, stats: &mut Stats) -> Result<Vec<f64>, Failed> {
+    let Some(result_offset) = batch.result_offset else { return Ok(batch.values) };
+    let got = with_client_of(&PIPE_CLIENT, server, |client| receive(client, &mut batch.values, result_offset, stats));
+    release_pipe(server);
+    got.map(|()| batch.values)
+}
+
+/// A pipelined batch left unread (its reader stopped on a fault): its connection closed, so no
+/// later request reads its answer, and the block's upper half released.
+pub fn abandon_pipe(server: &Server) {
+    PIPE_CLIENT.with(|cell| {
+        cell.borrow_mut().retain(|c| !(c.address == server.address && c.shm == server.shm && c.capacity == server.capacity))
+    });
+    release_pipe(server);
+}
+
+fn release_pipe(server: &Server) {
+    PIPE_HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(at) = held.iter().position(|s| *s == server.shm) {
+            held.remove(at);
+        }
+    });
+}
+
+/// Rows [start, stop) of the batch laid into the block from `base` (below `limit`) and asked
+/// for; where the answer goes.
 #[allow(clippy::too_many_arguments)]
 fn send(
     client: &mut Client,
@@ -333,6 +433,8 @@ fn send(
     start: usize,
     stop: usize,
     stats: &mut Stats,
+    base: usize,
+    limit: usize,
 ) -> Result<usize, Failed> {
     let fields = fields(widths);
     let per_row: Vec<usize> = fields.iter().map(|(_, _, shape)| shape.iter().product::<usize>() * 4).collect();
@@ -340,7 +442,7 @@ fn send(
     let n = stop - start;
     let copied = Instant::now();
     let mut layout = Vec::with_capacity(fields.len());
-    let mut offset = 0usize;
+    let mut offset = base;
     for (k, (name, dtype, shape)) in fields.iter().enumerate() {
         offset = align(offset);
         let nbytes = n * per_row[k];
@@ -353,12 +455,12 @@ fn send(
     }
     let result_offset = align(offset);
     let needed = result_offset + n * 8;
-    if needed > client.capacity {
+    if needed > limit {
         return Err(Failed::Refused {
             error: format!(
                 "one chunk of {n} rows needs {:.0} MB and the buffer is {:.0} MB",
-                needed as f64 / 1e6,
-                client.capacity as f64 / 1e6
+                (needed - base) as f64 / 1e6,
+                (limit - base) as f64 / 1e6
             ),
             oom: false,
             cap_gb: None,

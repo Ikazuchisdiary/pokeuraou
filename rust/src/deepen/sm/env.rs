@@ -132,6 +132,15 @@ pub(super) struct Real<'a, 'r> {
     /// The VPQ's V of the positions the last `expand` ranked (None where it ranked none).
     pub(super) vp_values: Vec<Option<f64>>,
     pub(super) vp_check: &'a mut VpCheck,
+    /// Pipelining (`sm.pipe` 2): the batch's leaves in flight on the second connection.
+    pub(super) pipe_leaf: &'a mut Option<LeafFlight>,
+}
+
+/// Pipelining: a batch's leaves asked on the second connection (`served::begin_pipe`), their
+/// answer unread.
+pub(super) struct LeafFlight {
+    batch: crate::served::PipeBatch,
+    stats: crate::served::Stats,
 }
 
 impl Drop for Real<'_, '_> {
@@ -293,6 +302,29 @@ impl Real<'_, '_> {
         if states.is_empty() {
             return Ok(Vec::new());
         }
+        let (encoded, rows) = self.encode_leaves(states);
+        let mut stats = crate::served::Stats::default();
+        let blocks: Vec<&crate::encode::Encoded> = encoded.iter().collect();
+        let batch = crate::served::begin(self.leaf_server, &self.encoder.widths, &blocks, &rows, &mut stats)
+            .map_err(crate::beliefnode::server_failed)?;
+        let values = crate::served::finish(self.leaf_server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
+        self.leaves_counted(&stats, states.len());
+        Ok(values)
+    }
+
+    /// A leaf request's wait and counts taken in.
+    fn leaves_counted(&mut self, stats: &crate::served::Stats, n: usize) {
+        let wait = stats.wait_ns as f64 / 1e3;
+        self.phases.leaf_wait += wait;
+        self.read.wait_us += wait;
+        self.read.leaf_requests += stats.requests;
+        self.read.fills += 1;
+        self.read.spent += n as u64;
+    }
+
+    /// The leaves' encodings (on the pool's threads from `LEAF_PAR_MIN` positions) and each
+    /// block's rows.
+    fn encode_leaves(&mut self, states: &[&Position]) -> (Vec<crate::encode::Encoded>, Vec<usize>) {
         let clock = Instant::now();
         let rules = self.read.child_rules;
         // The rows are the server's in the order asked, however they are cut into blocks.
@@ -319,18 +351,7 @@ impl Real<'_, '_> {
             }
         };
         self.phases.encode += clock.elapsed().as_secs_f64() * 1e6;
-        let mut stats = crate::served::Stats::default();
-        let blocks: Vec<&crate::encode::Encoded> = encoded.iter().collect();
-        let batch = crate::served::begin(self.leaf_server, &self.encoder.widths, &blocks, &rows, &mut stats)
-            .map_err(crate::beliefnode::server_failed)?;
-        let values = crate::served::finish(self.leaf_server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
-        let wait = stats.wait_ns as f64 / 1e3;
-        self.phases.leaf_wait += wait;
-        self.read.wait_us += wait;
-        self.read.leaf_requests += stats.requests;
-        self.read.fills += 1;
-        self.read.spent += states.len() as u64;
-        Ok(values)
+        (encoded, rows)
     }
 
     /// `Env::expand` by the Q's matrices, the reading side's menu given where `forced` names
@@ -530,6 +551,42 @@ impl Env for Real<'_, '_> {
 
     fn expand(&mut self, states: &[&Position]) -> Result<Vec<Option<Expansion<Menu>>>, smnode::Fault> {
         self.expand_q(states, &[])
+    }
+
+    /// Pipelining: the leaves sent on the second connection and left with the server; asked and
+    /// answered at once on the first where a replacement node is among them (information sets:
+    /// its leaf is scored in requests of its own), or the rows do not fit one pipelined request.
+    fn leaves_send(&mut self, states: &[&Position]) -> Result<Option<Vec<f64>>, smnode::Fault> {
+        if states.is_empty() || self.pipe_leaf.is_some() || states.iter().any(|s| self.replace_node(s)) {
+            return self.leaves(states).map(Some);
+        }
+        let (encoded, rows) = self.encode_leaves(states);
+        let mut stats = crate::served::Stats::default();
+        let blocks: Vec<&crate::encode::Encoded> = encoded.iter().collect();
+        let sent = crate::served::begin_pipe(self.leaf_server, &self.encoder.widths, &blocks, &rows, &mut stats)
+            .map_err(crate::beliefnode::server_failed)?;
+        match sent {
+            Some(batch) => {
+                // Counted as sent (`spent` reads the budget before the answer is in).
+                self.read.spent += states.len() as u64;
+                *self.pipe_leaf = Some(LeafFlight { batch, stats });
+                Ok(None)
+            }
+            None => {
+                let batch = crate::served::begin(self.leaf_server, &self.encoder.widths, &blocks, &rows, &mut stats)
+                    .map_err(crate::beliefnode::server_failed)?;
+                let values = crate::served::finish(self.leaf_server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
+                self.leaves_counted(&stats, states.len());
+                Ok(Some(values))
+            }
+        }
+    }
+
+    fn leaves_receive(&mut self) -> Result<Vec<f64>, smnode::Fault> {
+        let LeafFlight { batch, mut stats } = self.pipe_leaf.take().ok_or_else(|| json!({ "fault": "no leaves are in flight" }))?;
+        let values = crate::served::finish_pipe(self.leaf_server, batch, &mut stats).map_err(crate::beliefnode::server_failed)?;
+        self.leaves_counted(&stats, 0);
+        Ok(values)
     }
 
     fn expand_early(&mut self, states: &[&Position]) -> Result<bool, smnode::Fault> {

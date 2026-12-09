@@ -138,6 +138,8 @@ class Condition:
     #: M-SM's information sets below a hidden root (``sm_is=on|off``, Milestone 3-A), or None:
     #: `engine_deepen.SM_INFO_SET` (off).
     sm_info_set: bool | None = None
+    #: M-SM's batches overlapped (``sm_pipe=1|2``), or None: the port's 1 (one batch at a time).
+    sm_pipe: int | None = None
     #: How M-SM's root menus are ranked (``sm_root=q|vp``), or None: `engine_deepen.SM_ROOT`
     #: (q, the Q's ``q-nocover``). ``vp`` ranks them by the vp prior's VPQ arm, so a condition of
     #: ``search=sm,sm_prior=vp,sm_root=vp`` asks no Q (needs both).
@@ -197,13 +199,15 @@ class Condition:
             + (f", M-SM information sets {'on' if self.sm_info_set else 'off'}"
                if self.sm_info_set is not None else "")
             + (f", M-SM root menus {self.sm_root}" if self.sm_root is not None else "")
+            + (f", M-SM pipe {self.sm_pipe}" if self.sm_pipe is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
-        if out["sm_root"] is None:
-            # Written only when named, so a run's settings from before it read the same.
-            del out["sm_root"]
+        for key in ("sm_root", "sm_pipe"):
+            if out[key] is None:
+                # Written only when named, so a run's settings from before it read the same.
+                del out[key]
         out["oracle"] = self.oracle_label()
         out["priceCores"] = self.price_cores
         return out
@@ -214,7 +218,7 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "width", "selection",
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
-                  "sm_prior", "vp_temp", "sm_is", "sm_root")
+                  "sm_prior", "vp_temp", "sm_is", "sm_root", "sm_pipe")
 
 
 def _oracle(spec: str) -> int | None:
@@ -293,6 +297,10 @@ def parse_condition(spec: str) -> Condition:
             got[key] = _flag(value)
         elif key == "sm_is":
             got["sm_info_set"] = _flag(value)
+        elif key == "sm_pipe":
+            if not value.isdigit() or int(value) not in engine_deepen.SM_PIPES:
+                raise ValueError(f"sm_pipe is one of {engine_deepen.SM_PIPES}, not {value!r}")
+            got[key] = int(value)
         elif key == "sm_root":
             if value not in engine_deepen.SM_ROOTS:
                 raise ValueError(f"sm_root is one of {engine_deepen.SM_ROOTS}, not {value!r}")
@@ -731,6 +739,7 @@ class Match:
             sm_batch=condition.sm_batch, sm_k0=condition.sm_k0, sm_anchor=condition.sm_anchor,
             sm_prior=condition.sm_prior, sm_vp_temp=condition.vp_temp,
             sm_info_set=condition.sm_info_set, sm_root=condition.sm_root,
+            sm_pipe=condition.sm_pipe,
         )
 
 

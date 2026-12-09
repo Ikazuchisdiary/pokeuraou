@@ -1230,3 +1230,383 @@ fn a_bayesian_root_of_per_type_menus_reads_its_ragged_game() {
     let open = read(false);
     assert!(open.root().avg_value() < solved.value() - 0.05, "{} {}", open.root().avg_value(), solved.value());
 }
+
+// -----------------------------------------------------------------------------------------
+// One batch at a time, to the bit
+// -----------------------------------------------------------------------------------------
+
+/// FNV-1a over a tree's nodes (values, leaves, visits, cells, strategies), its root's average
+/// strategies and its counts.
+fn digest<S, M>(t: &Tree<S, M>) -> u64 {
+    fn eat(h: &mut u64, v: u64) {
+        for b in v.to_le_bytes() {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for n in &t.nodes {
+        eat(&mut h, n.value.to_bits());
+        eat(&mut h, n.leaf.to_bits());
+        eat(&mut h, n.visits);
+        if let Some(e) = &n.exp {
+            for v in &e.vals {
+                eat(&mut h, v.to_bits());
+            }
+            for c in &e.cells {
+                eat(&mut h, c.n as u64);
+                eat(&mut h, c.chance as u64);
+            }
+            for v in e.x.iter().chain(e.y.iter().flatten()) {
+                eat(&mut h, v.to_bits());
+            }
+        }
+    }
+    let e = t.root();
+    for v in e.avg_x() {
+        eat(&mut h, v.to_bits());
+    }
+    for k in 0..e.w.len() {
+        for v in e.avg_y(k) {
+            eat(&mut h, v.to_bits());
+        }
+    }
+    let c = &t.counts;
+    for v in [c.sims, c.batches, c.leaf_evals, c.expansions, c.cells_made, c.still, c.waits, t.nodes.len() as u64] {
+        eat(&mut h, v);
+    }
+    h
+}
+
+/// The trees `one_batch_at_a_time_reads_the_tree_it_read_before_pipelining` reads: the depth-2
+/// game at two seeds and batch sizes, its Bayesian root flipped, and the information sets' two
+/// games on either seat.
+fn golden_digests() -> Vec<u64> {
+    let (game, _) = depth2();
+    let mut out = vec![
+        digest(&run(&game, Params { seed: 9, ..Params::default() }, 3000)),
+        digest(&run(&game, Params { seed: 4, batch: 64, ..Params::default() }, 6000)),
+        digest(&run_with(&game, Params::default(), 3000, vec![0.3, 0.7], true)),
+    ];
+    for flip in [false, true] {
+        out.push(digest(&is_run(&safe_or_gamble(flip), is_params(true), 3000, vec![0.5, 0.5], flip)));
+        out.push(digest(&is_run(&signaling(flip), is_params(true), 3000, vec![0.5, 0.5], flip)));
+    }
+    out
+}
+
+/// One batch at a time (`Tree::batch`, `pipe: 1`) reads the tree it read before the batch was
+/// cut into the pieces pipelining shares, to the bit: the digests were read off the code before
+/// the change (commit 222eb3b1).
+#[test]
+fn one_batch_at_a_time_reads_the_tree_it_read_before_pipelining() {
+    let got = golden_digests();
+    eprintln!("digests: {:#018x?}", got);
+    assert_eq!(got, GOLDEN);
+}
+
+/// `golden_digests` read off commit 222eb3b1 (before pipelining).
+const GOLDEN: [u64; 7] = [
+    0x134cca65bee62df8,
+    0x071124b94a0e1597,
+    0xeb78426ea828d253,
+    0xc2a79195ae501183,
+    0x8418e1352c700073,
+    0x773d21c20c745ef2,
+    0x653c12578c9e7554,
+];
+
+// -----------------------------------------------------------------------------------------
+// Pipelining (`pipe.rs`)
+// -----------------------------------------------------------------------------------------
+
+/// An environment whose leaves stay in flight until read (`Env::leaves_send` returns None and
+/// `leaves_receive` answers), one request at a time, as the real one's second connection; and
+/// whose expansions check that no leaf they expand is still unread.
+struct Flying<E> {
+    inner: E,
+    /// The leaves sent and not read yet.
+    held: Option<Vec<f64>>,
+    sent: u64,
+}
+
+impl<E: Env> Env for Flying<E> {
+    type State = E::State;
+    type Menu = E::Menu;
+    type Pending = E::Pending;
+    fn key(&mut self, s: &E::State) -> u64 {
+        self.inner.key(s)
+    }
+    fn same(&self, a: &E::State, b: &E::State) -> bool {
+        self.inner.same(a, b)
+    }
+    fn leaves(&mut self, states: &[&E::State]) -> Result<Vec<f64>, Fault> {
+        self.inner.leaves(states)
+    }
+    fn expand(&mut self, states: &[&E::State]) -> Result<Vec<Option<Expansion<E::Menu>>>, Fault> {
+        self.inner.expand(states)
+    }
+    fn turns(&mut self, asks: &[TurnAsk<'_, E::State, E::Menu>]) -> Result<Vec<Turn<E::State, E::Pending>>, Fault> {
+        self.inner.turns(asks)
+    }
+    fn finish(&mut self, pending: Vec<E::Pending>) -> Result<Vec<Branches<E::State>>, Fault> {
+        self.inner.finish(pending)
+    }
+    fn reveal(&mut self, k: usize, parent: u64, s: &E::State) -> u64 {
+        self.inner.reveal(k, parent, s)
+    }
+    fn public_key(&mut self, k: usize, mark: u64, s: &E::State) -> u64 {
+        self.inner.public_key(k, mark, s)
+    }
+    fn public_same(&self, a: (&E::State, usize, u64), b: (&E::State, usize, u64)) -> bool {
+        self.inner.public_same(a, b)
+    }
+    fn action_keys(&self, menu: &E::Menu, side: usize, n: usize) -> Vec<u64> {
+        self.inner.action_keys(menu, side, n)
+    }
+    fn expand_in(&mut self, states: &[&E::State], own: &[Option<&E::Menu>]) -> Result<Vec<Option<Expansion<E::Menu>>>, Fault> {
+        self.inner.expand_in(states, own)
+    }
+    fn leaves_send(&mut self, states: &[&E::State]) -> Result<Option<Vec<f64>>, Fault> {
+        assert!(self.held.is_none(), "a second leaf request while one is in flight");
+        self.held = Some(self.inner.leaves(states)?);
+        self.sent += 1;
+        Ok(None)
+    }
+    fn leaves_receive(&mut self) -> Result<Vec<f64>, Fault> {
+        Ok(self.held.take().expect("a leaf request in flight"))
+    }
+}
+
+/// The synthetic root `run_with` reads from (its k0-wide widths, its table).
+fn new_root(game: &Game, params: &Params, w: Vec<f64>, flip: bool) -> Tree<usize, ()> {
+    let g = &game.nodes[0];
+    let root_exp = || {
+        let mut exp = expansion(g);
+        exp.value = None;
+        if exp.first.is_empty() {
+            exp.first_dims = [0, 0];
+        } else if w.len() > 1 {
+            exp.first = exp.first.repeat(w.len());
+        }
+        exp
+    };
+    let mut tree = Tree::new(params.clone(), 0usize, 0, g.leaf, root_exp(), w.clone(), flip);
+    {
+        let e = tree.nodes[0].exp.as_mut().unwrap();
+        e.widens = true;
+        let width = [params.k0.min(g.m), params.k0.min(g.n)];
+        if width != e.width {
+            tree.nodes[0].exp = None;
+            tree.install(0, root_exp(), w.clone(), flip, width, true);
+        }
+    }
+    tree.table.insert(0, vec![0]);
+    tree
+}
+
+/// Pipelined steps until `sims` simulations are landed or in flight (`sm_run_pipe`'s budget),
+/// then the last batch landed; each step's batch's simulations.
+fn pipe_until<S, M, E: Env<State = S, Menu = M>>(tree: &mut Tree<S, M>, env: &mut E, sims: u64) -> Vec<u64> {
+    let mut flight: Option<Flight> = None;
+    let mut steps = Vec::new();
+    while tree.counts.sims + flight.as_ref().map_or(0, Flight::sims) < sims {
+        let (next, busy) = tree.pipe_step(env, flight.take()).unwrap();
+        assert_eq!(busy.is_some(), !steps.is_empty(), "a landing on every step but the first");
+        steps.push(next.sims());
+        flight = Some(next);
+    }
+    if let Some(f) = flight {
+        tree.pipe_drain(env, f).unwrap();
+    }
+    steps
+}
+
+fn run_pipe(game: &Game, params: Params, sims: usize) -> Tree<usize, ()> {
+    run_pipe_with(game, params, sims, vec![1.0], false)
+}
+
+fn run_pipe_with(game: &Game, params: Params, sims: usize, w: Vec<f64>, flip: bool) -> Tree<usize, ()> {
+    let mut env = Flying { inner: GEnv { game, leaves: 0 }, held: None, sent: 0 };
+    let mut tree = new_root(game, &params, w, flip);
+    pipe_until(&mut tree, &mut env, sims as u64);
+    assert!(env.held.is_none(), "a leaf request left unread");
+    tree
+}
+
+fn is_run_pipe(nodes: &[IsNode], params: Params, sims: usize, w: Vec<f64>, flip: bool) -> Tree<(usize, usize), (usize, usize)> {
+    let mut env = Flying { inner: IsEnv { nodes, own: flip as usize }, held: None, sent: 0 };
+    let [m, n] = nodes[0].dims[0];
+    let exp = Expansion { menu: (0, 0), n: [m, n], prior: [uniform(m), uniform(n)], first_dims: [0, 0], first: Vec::new(), value: None };
+    let mut tree = Tree::new(params, (0usize, 0usize), u64::MAX, nodes[0].leaf, exp, w, flip);
+    pipe_until(&mut tree, &mut env, sims as u64);
+    assert!(env.held.is_none(), "a leaf request left unread");
+    tree
+}
+
+/// What a landed tree must hold: no node marked queued or in flight, no cell pending, and at
+/// every expanded node its selections (the virtual visits, counted at selection) equal its
+/// cells' backups and its visits less its leaf's, each side's action counts summing to them.
+fn landed_clean<S, M>(tree: &Tree<S, M>) -> Result<(), String> {
+    for (id, node) in tree.nodes.iter().enumerate() {
+        if node.queued || node.flying {
+            return Err(format!("node {id}: queued {} flying {}", node.queued, node.flying));
+        }
+        let Some(e) = &node.exp else { continue };
+        if e.cells.iter().any(|c| c.chance == PENDING) {
+            return Err(format!("node {id}: a pending cell"));
+        }
+        let backed: u64 = e.cells.iter().map(|c| c.n as u64).sum();
+        if node.sel != backed || node.visits != backed + 1 {
+            return Err(format!("node {id}: {} selections, {backed} cell backups, {} visits", node.sel, node.visits));
+        }
+        for side in 0..2 {
+            let acts: u64 = e.act[side].iter().map(|n| *n as u64).sum();
+            if acts != node.sel {
+                return Err(format!("node {id}: side {side}'s actions counted {acts}, selections {}", node.sel));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The pipelined read lands every batch it sends: no mark, pending cell or selection outlives
+/// it, on the depth-2 game, its Bayesian root flipped, a mirror matrix game and both
+/// information-set games. The positive control: one step without its landing leaves the marks
+/// and the selections ahead of the backups, and the check says so.
+#[test]
+fn a_pipelined_read_leaves_nothing_in_flight() {
+    let (game, _) = depth2();
+    for batch in [1usize, 16, 64] {
+        let t = run_pipe(&game, Params { batch, ..Params::default() }, 4000);
+        landed_clean(&t).unwrap_or_else(|e| panic!("batch {batch}: {e}"));
+        assert!(t.counts.pipe_waits > 0 || batch == 1, "batch {batch}: no descent met the batch in flight");
+    }
+    let t = run_pipe_with(&game, Params::default(), 3000, vec![0.3, 0.7], true);
+    landed_clean(&t).unwrap();
+    for flip in [false, true] {
+        let t = is_run_pipe(&safe_or_gamble(flip), is_params(true), 3000, vec![0.5, 0.5], flip);
+        landed_clean(&t).unwrap();
+        let t = is_run_pipe(&signaling(flip), is_params(true), 3000, vec![0.5, 0.5], flip);
+        landed_clean(&t).unwrap();
+    }
+    // The control: a batch left in flight.
+    let mut env = Flying { inner: GEnv { game: &game, leaves: 0 }, held: None, sent: 0 };
+    let mut tree = new_root(&game, &Params::default(), vec![1.0], false);
+    let (flight, _) = tree.pipe_step(&mut env, None).unwrap();
+    let marked = tree.nodes.iter().filter(|n| n.flying).count();
+    assert!(marked > 0, "the first batch asked nothing");
+    let err = landed_clean(&tree).expect_err("the check passed a tree with a batch in flight");
+    eprintln!("in flight: {marked} nodes marked; the check: {err}");
+    tree.pipe_drain(&mut env, flight).unwrap();
+    landed_clean(&tree).unwrap();
+}
+
+/// A seed reads the same pipelined tree twice, another seed another one.
+#[test]
+fn a_pipelined_seed_reads_the_same_tree_twice() {
+    let (game, _) = depth2();
+    let a = run_pipe(&game, Params { seed: 9, ..Params::default() }, 3000);
+    let b = run_pipe(&game, Params { seed: 9, ..Params::default() }, 3000);
+    let c = run_pipe(&game, Params { seed: 10, ..Params::default() }, 3000);
+    assert_eq!(digest(&a), digest(&b));
+    assert_ne!(digest(&a), digest(&c), "another seed should move the bits");
+    // And it is another read than one batch at a time (a batch selects before the last lands).
+    let one = run(&game, Params { seed: 9, ..Params::default() }, 3000);
+    assert_ne!(digest(&a), digest(&one), "the pipelined read is the unpipelined one: nothing overlapped");
+    for flip in [false, true] {
+        let x = is_run_pipe(&signaling(flip), is_params(true), 2000, vec![0.5, 0.5], flip);
+        let y = is_run_pipe(&signaling(flip), is_params(true), 2000, vec![0.5, 0.5], flip);
+        assert_eq!(digest(&x), digest(&y), "flip={flip}");
+    }
+}
+
+/// A pipelined read still reads the depth-2 game's backward-induction value, the mirror game's
+/// half, and the information sets' Safe (where PIMC is fooled).
+#[test]
+fn a_pipelined_read_converges_as_one_batch_at_a_time_does() {
+    let (game, root_matrix) = depth2();
+    let tree = run_pipe(&game, Params::default(), 30_000);
+    let (x, y) = root_eq(&tree);
+    let (v, _, _) = lp_value(&root_matrix, 3, 3);
+    let (err, gap) = ((tree.root().avg_value() - v).abs(), exploitability(&root_matrix, 3, 3, &x, &y));
+    eprintln!("depth-2, pipelined: value error {err:.5}, exploitability {gap:.5}, waits {}", tree.counts.pipe_waits);
+    assert!(err < DEPTH2_TOL && gap < DEPTH2_TOL, "{err} {gap}");
+    let mut rng = Rng::new(3);
+    let m = 5;
+    let mut p = vec![0.5; m * m];
+    for i in 0..m {
+        for j in (i + 1)..m {
+            let v = rng.unit();
+            p[i * m + j] = v;
+            p[j * m + i] = 1.0 - v;
+        }
+    }
+    let mirror = matrix_game(&p, m, m, [uniform(m), uniform(m)], None);
+    let tree = run_pipe(&mirror, Params::default(), 30_000);
+    let (x, y) = root_eq(&tree);
+    let v = tree.root().avg_value();
+    assert!((v - 0.5).abs() < 0.005 && tv(&x, &y) < 0.02, "{v} {x:?} {y:?}");
+    for flip in [false, true] {
+        let is = is_run_pipe(&safe_or_gamble(flip), is_params(true), 6000, vec![0.5, 0.5], flip);
+        let (v, x) = (is.root().avg_value(), is.root().avg_x());
+        assert!((v - SAFE).abs() < 0.01 && x[0] > 0.95, "flip={flip}: {v} {x:?}");
+    }
+}
+
+/// Small budgets (1, 16, 20, 32 simulations): the pipelined run stops once the landed and the
+/// in-flight simulations reach the budget, so it takes the steps one batch at a time takes
+/// batches (the same rule, `sm_run`'s), and lands everything.
+#[test]
+fn a_pipelined_budget_stops_where_one_batch_at_a_time_would() {
+    let (game, _) = depth2();
+    for budget in [1u64, 16, 20, 32, 100] {
+        let params = Params { seed: 5, ..Params::default() };
+        let mut env = Flying { inner: GEnv { game: &game, leaves: 0 }, held: None, sent: 0 };
+        let mut tree = new_root(&game, &params, vec![1.0], false);
+        let each = pipe_until(&mut tree, &mut env, budget);
+        let steps = each.len() as u64;
+        landed_clean(&tree).unwrap();
+        // One batch at a time: batches until the budget is reached.
+        let mut one = new_root(&game, &params, vec![1.0], false);
+        let mut genv = GEnv { game: &game, leaves: 0 };
+        let mut batches = 0;
+        while one.counts.sims < budget {
+            one.batch(&mut genv).unwrap();
+            batches += 1;
+        }
+        eprintln!("budget {budget}: pipelined {} sims in {steps} steps, one at a time {} in {batches}", tree.counts.sims, one.counts.sims);
+        assert!(tree.counts.sims >= budget, "budget {budget}: {} sims", tree.counts.sims);
+        assert_eq!(tree.counts.batches, steps);
+        // The first batch selects on the same tree either way.
+        if budget <= 16 {
+            assert_eq!((steps, tree.counts.sims), (batches, one.counts.sims), "budget {budget}");
+            assert_eq!(digest(&tree), digest(&one), "budget {budget}: one batch, the same read");
+        }
+        // No step past the one that reached the budget: the steps before the last fell short.
+        assert_eq!(tree.counts.sims, each.iter().sum::<u64>());
+        assert!(tree.counts.sims - each.last().copied().unwrap_or(0) < budget, "budget {budget}: {each:?}");
+    }
+}
+
+/// A root of one action a side whose only cell is a finished game, and one whose cell leads to a
+/// finished child: the pipelined read idles there and lands clean.
+#[test]
+fn a_pipelined_read_of_a_single_cell_root_lands_clean() {
+    let finished = matrix_game(&[0.7], 1, 1, [uniform(1), uniform(1)], None);
+    let t = run_pipe(&finished, Params::default(), 200);
+    landed_clean(&t).unwrap();
+    assert!((t.root().avg_value() - 0.7).abs() < 1e-9, "{}", t.root().avg_value());
+    assert_eq!(t.counts.leaf_evals, 0);
+    let chain = Game {
+        nodes: vec![
+            GNode { m: 1, n: 1, cells: vec![vec![(1.0, Some(1), 0.0)]], by_type: Vec::new(), leaf: 0.5, prior: [uniform(1), uniform(1)], first: None },
+            GNode { m: 1, n: 1, cells: vec![vec![(1.0, None, 0.25)]], by_type: Vec::new(), leaf: 0.4, prior: [uniform(1), uniform(1)], first: None },
+        ],
+    };
+    let t = run_pipe(&chain, Params::default(), 400);
+    landed_clean(&t).unwrap();
+    assert!((t.root().avg_value() - 0.25).abs() < 1e-9, "{}", t.root().avg_value());
+    assert_eq!(t.counts.leaf_evals, 1);
+    assert!(t.counts.pipe_waits > 0, "no descent waited on the child in flight");
+}

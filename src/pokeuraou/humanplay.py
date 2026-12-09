@@ -1204,6 +1204,9 @@ class Agent:
     #: M-SM's information sets below a hidden root (None: `engine_deepen.SM_INFO_SET`, off;
     #: Milestone 3-A).
     sm_info_set: bool | None = None
+    #: M-SM's batches overlapped, 1 or 2 (None: the port's 1, one batch at a time;
+    #: `engine_deepen.SM_PIPES`).
+    sm_pipe: int | None = None
     #: How the root menus are ranked (None: `engine_deepen.SM_ROOT`, ``q``): ``vp`` ranks them by
     #: the vp prior's VPQ arm (`rootmenus.vp_menus`), so the move asks no Q. Only with
     #: ``search="sm"`` and ``sm_prior="vp"``.
@@ -1996,7 +1999,7 @@ class HumanGame:
                 child_cache=agent.child_cache, search=agent.search,
                 sm={"batch": agent.sm_batch, "k0": agent.sm_k0, "anchor": agent.sm_anchor,
                     "prior": agent.sm_prior, "vp_temp": agent.sm_vp_temp,
-                    "info_set": agent.sm_info_set},
+                    "info_set": agent.sm_info_set, "pipe": agent.sm_pipe},
             )
         except EquilibriumError:
             return None
@@ -2584,6 +2587,7 @@ def play(
         **({"smPrior": agent.sm_prior} if agent.sm_prior is not None else {}),
         **({"smVpTemp": agent.sm_vp_temp} if agent.sm_vp_temp is not None else {}),
         **({"smInfoSet": agent.sm_info_set} if agent.sm_info_set is not None else {}),
+        **({"smPipe": agent.sm_pipe} if agent.sm_pipe is not None else {}),
         "rule": {
             "widths": list(WIDTHS),
             "widthShare": WIDTH_SHARE,

@@ -35,6 +35,9 @@ pub struct Counts {
     pub is_unmapped: u64,
     /// Batches whose expansions were started before their turns (`Params::overlap`).
     pub overlapped: u64,
+    /// Pipelining: descents that stopped on a node the batch in flight is evaluating or
+    /// expanding (included in `still`; 0 with one batch at a time).
+    pub pipe_waits: u64,
 }
 
 impl Counts {
