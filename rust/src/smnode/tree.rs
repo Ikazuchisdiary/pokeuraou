@@ -193,6 +193,7 @@ impl<S, M> Tree<S, M> {
             first_dims: exp.first_dims,
             first: exp.first,
             cells: Vec::new(),
+            vals: Vec::new(),
             act: [vec![0; width[0]], vec![0; width[1]]],
             types: vec![0; kn],
             r0: vec![0.0; width[0]],
@@ -210,16 +211,18 @@ impl<S, M> Tree<S, M> {
         };
         let member = e.own_map.is_some();
         let mut cells = Vec::with_capacity(kn * width[0] * width[1]);
+        let mut vals = Vec::with_capacity(kn * width[0] * width[1]);
         for k in 0..kn {
             for a in 0..width[0] {
                 for b in 0..width[1] {
                     let refused = e.unmapped(own, a, b);
-                    let v = if refused { leaf_own } else { e.first_value(k, a, b, leaf_own) };
-                    cells.push(Cell { v, n: 0, chance: 0, refused, sum: 0.0 });
+                    vals.push(if refused { leaf_own } else { e.first_value(k, a, b, leaf_own) });
+                    cells.push(Cell { n: 0, chance: 0, refused, sum: 0.0 });
                 }
             }
         }
         e.cells = cells;
+        e.vals = vals;
         if !member {
             let iters = self.params.rm_iters.max(1);
             e.rm_plus(iters, self.params.avg_power);
@@ -321,6 +324,7 @@ impl<S, M> Tree<S, M> {
             }
         }
         let mut cells = Vec::with_capacity(kn * m * n);
+        let mut vals = Vec::with_capacity(kn * m * n);
         for k in 0..kn {
             for (i, ri) in rows_from.iter().enumerate() {
                 for (j, cj) in cols_from.iter().enumerate() {
@@ -331,9 +335,13 @@ impl<S, M> Tree<S, M> {
                             if c.chance > 0 && c.chance != PENDING {
                                 self.chances[(c.chance - 1) as usize].from = (ROOT, k as u32, i as u32, j as u32);
                             }
-                            cells.push(c)
+                            cells.push(c);
+                            vals.push(e.val(k, *a, *b));
                         }
-                        _ => cells.push(Cell { v: first[(k * m + i) * n + j] as f64, n: 0, chance: 0, refused: false, sum: 0.0 }),
+                        _ => {
+                            cells.push(Cell { n: 0, chance: 0, refused: false, sum: 0.0 });
+                            vals.push(first[(k * m + i) * n + j] as f64);
+                        }
                     }
                 }
             }
@@ -344,6 +352,7 @@ impl<S, M> Tree<S, M> {
             *t = cols_from.iter().map(|c| c.map_or(0, |b| t[b])).collect();
         }
         e.cells = cells;
+        e.vals = vals;
         e.n = [m, n];
         e.width = [m, n];
         e.first_dims = [m, n];
@@ -1039,6 +1048,7 @@ impl<S, M> Tree<S, M> {
                 Some(s) => {
                     let e = self.nodes[s.node as usize].exp.as_ref().expect("expanded");
                     let cell = e.cell(s.k as usize, s.a as usize, s.b as usize);
+                    let value = e.val(s.k as usize, s.a as usize, s.b as usize);
                     // A branch's and a chance's values are side 0's already; only the cell's own
                     // value is in the node's orientation.
                     if cell.chance > 0 && cell.chance != PENDING {
@@ -1049,9 +1059,9 @@ impl<S, M> Tree<S, M> {
                         return self.chance_value(cell.chance);
                     }
                     if e.flip {
-                        1.0 - cell.v
+                        1.0 - value
                     } else {
-                        cell.v
+                        value
                     }
                 }
             },
@@ -1085,14 +1095,14 @@ impl<S, M> Tree<S, M> {
                 Backup::Nash => {
                     if let Some(v) = fresh {
                         if v.is_finite() {
-                            cell.v = own(v);
+                            e.vals[idx] = own(v);
                         }
                     }
                 }
                 Backup::Sample => {
                     if sample.is_finite() {
                         cell.sum += own(sample);
-                        cell.v = cell.sum / cell.n as f64;
+                        e.vals[idx] = cell.sum / cell.n as f64;
                     }
                 }
             }
@@ -1149,7 +1159,7 @@ impl<S, M> Tree<S, M> {
                 for b in 0..e.width[1] {
                     let c = e.cell(k, a, b);
                     if c.chance > 0 && c.chance != PENDING && c.n > 0 {
-                        read.push(((k, a, b), c.v));
+                        read.push(((k, a, b), e.val(k, a, b)));
                     } else if c.refused {
                         refused.push((k, a, b));
                     }
@@ -1179,7 +1189,8 @@ pub(super) fn decided_at<M>(e: &Exp<M>, below: f64) -> bool {
                 if c.n == 0 {
                     return false;
                 }
-                if c.v * (1.0 - c.v) >= below {
+                let v = e.val(k, a, b);
+                if v * (1.0 - v) >= below {
                     return false;
                 }
                 any = true;

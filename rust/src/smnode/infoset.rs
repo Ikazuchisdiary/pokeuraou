@@ -1,6 +1,6 @@
 //! Information sets (Milestone 3-A): the members' shared reading-side RM+ and their reaches.
 
-use super::exp::normalised;
+use super::exp::normalise_into;
 use super::tree::{decided_at, NONE};
 use super::{Tree, REACH_FLOOR, ROOT};
 
@@ -34,14 +34,14 @@ impl InfoSet {
     /// The shared average strategy (the current one before any).
     #[cfg(test)]
     pub fn avg_x(&self) -> Vec<f64> {
-        normalised(&self.s).unwrap_or_else(|| self.x.clone())
+        super::exp::normalised(&self.s).unwrap_or_else(|| self.x.clone())
     }
 
     /// The members' posterior `p(k | h)` (their reaches normalised; alike where none is
     /// positive).
     #[cfg(test)]
     pub fn posterior(&self) -> Vec<f64> {
-        normalised(&self.reach).unwrap_or_else(|| vec![1.0 / self.reach.len().max(1) as f64; self.reach.len()])
+        super::exp::normalised(&self.reach).unwrap_or_else(|| vec![1.0 / self.reach.len().max(1) as f64; self.reach.len()])
     }
 }
 
@@ -135,11 +135,10 @@ impl<S, M> Tree<S, M> {
                 let e = self.nodes[m as usize].exp.as_ref().expect("expanded");
                 let (w0, w1) = (e.width[0], e.width[1]);
                 if own == 0 {
-                    for (a, ua) in u.iter_mut().enumerate() {
-                        let base = a * w1;
+                    for (ua, row) in u.iter_mut().zip(e.vals.chunks_exact(w1)) {
                         let mut acc = 0.0;
-                        for b in 0..w1 {
-                            acc += e.cells[base + b].v * e.y[0][b];
+                        for (c, y) in row.iter().zip(&e.y[0]) {
+                            acc += c * y;
                         }
                         *ua += p * acc;
                     }
@@ -147,7 +146,7 @@ impl<S, M> Tree<S, M> {
                     for (b, ub) in u.iter_mut().enumerate() {
                         let mut acc = 0.0;
                         for a in 0..w0 {
-                            acc += e.x[a] * e.cells[a * w1 + b].v;
+                            acc += e.x[a] * e.vals[a * w1 + b];
                         }
                         *ub += p * (1.0 - acc);
                     }
@@ -157,7 +156,9 @@ impl<S, M> Tree<S, M> {
             for (r, u) in r.iter_mut().zip(&u) {
                 *r = (*r + u - v).max(0.0);
             }
-            x = normalised(&r).unwrap_or_else(|| vec![1.0 / width as f64; width]);
+            if !normalise_into(&r, &mut x) {
+                x = vec![1.0 / width as f64; width];
+            }
             let tw = if power == 1.0 { t } else if power == 2.0 { t * t } else { t.powf(power) };
             for (s, x) in s.iter_mut().zip(&x) {
                 *s += tw * x;
@@ -174,14 +175,16 @@ impl<S, M> Tree<S, M> {
                         }
                         let base = a * w1;
                         for (b, c) in col.iter_mut().enumerate() {
-                            *c += xa * e.cells[base + b].v;
+                            *c += xa * e.vals[base + b];
                         }
                     }
                     let vk: f64 = col.iter().zip(&e.y[0]).map(|(c, y)| c * y).sum();
                     for (r, c) in e.r1[0].iter_mut().zip(&col) {
                         *r = (*r + vk - c).max(0.0);
                     }
-                    e.y[0] = normalised(&e.r1[0]).unwrap_or_else(|| vec![1.0 / w1 as f64; w1]);
+                    if !normalise_into(&e.r1[0], &mut e.y[0]) {
+                        e.y[0] = vec![1.0 / w1 as f64; w1];
+                    }
                     for (s, y) in e.s1[0].iter_mut().zip(&e.y[0]) {
                         *s += tw * y;
                     }
@@ -192,7 +195,7 @@ impl<S, M> Tree<S, M> {
                         let base = a * w1;
                         let mut acc = 0.0;
                         for (b, xb) in x.iter().enumerate() {
-                            acc += e.cells[base + b].v * xb;
+                            acc += e.vals[base + b] * xb;
                         }
                         *ra = acc;
                     }
@@ -200,7 +203,9 @@ impl<S, M> Tree<S, M> {
                     for (r, u) in e.r0.iter_mut().zip(&row) {
                         *r = (*r + u - va).max(0.0);
                     }
-                    e.x = normalised(&e.r0).unwrap_or_else(|| vec![1.0 / w0 as f64; w0]);
+                    if !normalise_into(&e.r0, &mut e.x) {
+                        e.x = vec![1.0 / w0 as f64; w0];
+                    }
                     for (s, x) in e.s0.iter_mut().zip(&e.x) {
                         *s += tw * x;
                     }

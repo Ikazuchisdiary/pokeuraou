@@ -15,9 +15,10 @@ pub struct Chance {
     pub from: (u32, u32, u32, u32),
 }
 
+/// A cell's counts and marks; its value is `Exp::vals` (kept apart so RM+, which reads every value
+/// and nothing else, scans dense `f64`s).
 #[derive(Clone, Copy)]
 pub struct Cell {
-    pub v: f64,
     /// Backups through the cell.
     pub n: u32,
     /// 0: not resolved; else the chance's index + 1.
@@ -38,6 +39,8 @@ pub struct Exp<M> {
     pub(super) first: Vec<f32>,
     /// `[K][width0][width1]`.
     pub cells: Vec<Cell>,
+    /// The cells' values, `[K][width0][width1]` as `cells` (the node's orientation).
+    pub vals: Vec<f64>,
     /// Selections of each action (virtual visits included).
     pub(super) act: [Vec<u32>; 2],
     /// Selections of each type.
@@ -95,6 +98,12 @@ impl<M> Exp<M> {
         &self.cells[self.at(k, a, b)]
     }
 
+    /// Cell (k, a, b)'s value.
+    #[inline]
+    pub fn val(&self, k: usize, a: usize, b: usize) -> f64 {
+        self.vals[self.at(k, a, b)]
+    }
+
     pub(super) fn first_value(&self, k: usize, a: usize, b: usize, leaf: f64) -> f64 {
         let [f0, f1] = self.first_dims;
         if a < f0 && b < f1 {
@@ -141,20 +150,27 @@ impl<M> Exp<M> {
         normalised(&self.s1[k]).unwrap_or_else(|| self.y[k].clone())
     }
 
-    /// `sum_k w_k x' M_k y_k`.
-    pub fn value_of(&self, x: &[f64], ys: &[Vec<f64>]) -> f64 {
+    /// The value of the average strategies: `sum_k w_k x' M_k y_k` (no allocation below
+    /// `STACK_W` actions a side).
+    pub fn avg_value(&self) -> f64 {
         let (w0, w1) = (self.width[0], self.width[1]);
+        let mut xb = Scratch::new(w0);
+        let mut yb = Scratch::new(w1);
+        let x = xb.get();
+        let y = yb.get();
+        average_into(&self.s0, &self.x, x);
         let mut total = 0.0;
         for k in 0..self.kn() {
+            average_into(&self.s1[k], &self.y[k], y);
+            let block = &self.vals[k * w0 * w1..(k + 1) * w0 * w1];
             let mut v = 0.0;
-            for (a, xa) in x.iter().enumerate().take(w0) {
+            for (xa, row) in x.iter().zip(block.chunks_exact(w1)) {
                 if *xa == 0.0 {
                     continue;
                 }
-                let row = &self.cells[self.at(k, a, 0)..self.at(k, a, 0) + w1];
                 let mut r = 0.0;
-                for (c, yb) in row.iter().zip(&ys[k]) {
-                    r += c.v * yb;
+                for (c, yb) in row.iter().zip(y.iter()) {
+                    r += c * yb;
                 }
                 v += xa * r;
             }
@@ -163,51 +179,70 @@ impl<M> Exp<M> {
         total
     }
 
-    pub fn avg_value(&self) -> f64 {
-        let x = self.avg_x();
-        let ys: Vec<Vec<f64>> = (0..self.kn()).map(|k| self.avg_y(k)).collect();
-        self.value_of(&x, &ys)
-    }
-
     /// Full-information RM+ (alternating; iteration t weighs t^power in the averages) on the
     /// matrix as it stands.
     pub(super) fn rm_plus(&mut self, iters: usize, power: f64) {
         let (w0, w1, kn) = (self.width[0], self.width[1], self.kn());
-        let mut u_row = vec![0.0; w0];
-        let mut u_col = vec![0.0; w1];
+        let mut row_buf = Scratch::new(w0);
+        let mut col_buf = Scratch::new(w1);
+        let u_row = row_buf.get();
+        let u_col = col_buf.get();
         for _ in 0..iters {
             self.t += 1.0;
             u_row.iter_mut().for_each(|u| *u = 0.0);
             for k in 0..kn {
                 let wk = self.w[k];
-                for (a, u) in u_row.iter_mut().enumerate() {
-                    let base = (k * w0 + a) * w1;
-                    let mut r = 0.0;
-                    for b in 0..w1 {
-                        r += self.cells[base + b].v * self.y[k][b];
+                let y = &self.y[k][..w1];
+                let block = &self.vals[k * w0 * w1..(k + 1) * w0 * w1];
+                // Four rows at once; each row's own sum keeps the order of one row at a time.
+                let mut quads = block.chunks_exact(4 * w1);
+                let mut a = 0;
+                for quad in &mut quads {
+                    let (r0, rest) = quad.split_at(w1);
+                    let (r1, rest) = rest.split_at(w1);
+                    let (r2, r3) = rest.split_at(w1);
+                    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                    for ((((yb, c0), c1), c2), c3) in y.iter().zip(r0).zip(r1).zip(r2).zip(r3) {
+                        s0 += c0 * yb;
+                        s1 += c1 * yb;
+                        s2 += c2 * yb;
+                        s3 += c3 * yb;
                     }
-                    *u += wk * r;
+                    u_row[a] += wk * s0;
+                    u_row[a + 1] += wk * s1;
+                    u_row[a + 2] += wk * s2;
+                    u_row[a + 3] += wk * s3;
+                    a += 4;
+                }
+                for row in quads.remainder().chunks_exact(w1) {
+                    let mut r = 0.0;
+                    for (c, yb) in row.iter().zip(y) {
+                        r += c * yb;
+                    }
+                    u_row[a] += wk * r;
+                    a += 1;
                 }
             }
             let v: f64 = u_row.iter().zip(&self.x).map(|(u, x)| u * x).sum();
-            for (r, u) in self.r0.iter_mut().zip(&u_row) {
+            for (r, u) in self.r0.iter_mut().zip(u_row.iter()) {
                 *r = (*r + u - v).max(0.0);
             }
-            self.x = normalised(&self.r0).unwrap_or_else(|| vec![1.0 / w0 as f64; w0]);
+            if !normalise_into(&self.r0, &mut self.x) {
+                self.x = vec![1.0 / w0 as f64; w0];
+            }
             for k in 0..kn {
                 u_col.iter_mut().for_each(|u| *u = 0.0);
-                for a in 0..w0 {
-                    let xa = self.x[a];
-                    if xa == 0.0 {
+                let block = &self.vals[k * w0 * w1..(k + 1) * w0 * w1];
+                for (xa, row) in self.x.iter().zip(block.chunks_exact(w1)) {
+                    if *xa == 0.0 {
                         continue;
                     }
-                    let base = (k * w0 + a) * w1;
-                    for (b, u) in u_col.iter_mut().enumerate() {
-                        *u += xa * self.cells[base + b].v;
+                    for (u, c) in u_col.iter_mut().zip(row) {
+                        *u += xa * c;
                     }
                 }
                 let vk: f64 = u_col.iter().zip(&self.y[k]).map(|(u, y)| u * y).sum();
-                for (r, u) in self.r1[k].iter_mut().zip(&u_col) {
+                for (r, u) in self.r1[k].iter_mut().zip(u_col.iter()) {
                     *r = (*r + vk - u).max(0.0);
                 }
                 if let Some(avail) = &self.col_avail {
@@ -217,7 +252,9 @@ impl<M> Exp<M> {
                         }
                     }
                 }
-                self.y[k] = normalised(&self.r1[k]).unwrap_or_else(|| self.col_uniform(k, w1));
+                if !normalise_into(&self.r1[k], &mut self.y[k]) {
+                    self.y[k] = self.col_uniform(k, w1);
+                }
             }
             let t = if power == 1.0 { self.t } else if power == 2.0 { self.t * self.t } else { self.t.powf(power) };
             for (s, x) in self.s0.iter_mut().zip(&self.x) {
@@ -244,20 +281,23 @@ impl<M> Exp<M> {
         }
         let (o0, o1, kn) = (self.width[0], self.width[1], self.kn());
         let mut cells = Vec::with_capacity(kn * want[0] * want[1]);
+        let mut vals = Vec::with_capacity(kn * want[0] * want[1]);
         for k in 0..kn {
             for a in 0..want[0] {
                 for b in 0..want[1] {
                     if a < o0 && b < o1 {
                         cells.push(self.cells[(k * o0 + a) * o1 + b]);
+                        vals.push(self.vals[(k * o0 + a) * o1 + b]);
                     } else {
-                        let v = self.first_value(k, a, b, leaf);
+                        vals.push(self.first_value(k, a, b, leaf));
                         let refused = self.unmapped(own, a, b);
-                        cells.push(Cell { v, n: 0, chance: 0, refused, sum: 0.0 });
+                        cells.push(Cell { n: 0, chance: 0, refused, sum: 0.0 });
                     }
                 }
             }
         }
         self.cells = cells;
+        self.vals = vals;
         self.width = want;
         for v in [&mut self.r0, &mut self.s0, &mut self.x] {
             v.resize(want[0], 0.0);
@@ -284,11 +324,59 @@ impl<M> Exp<M> {
     }
 }
 
+/// `normalised` into `out` (resized to `v`'s length); false where `normalised` is None (`out` untouched).
+pub(super) fn normalise_into(v: &[f64], out: &mut Vec<f64>) -> bool {
+    let total: f64 = v.iter().sum();
+    if total > 0.0 && total.is_finite() {
+        out.clear();
+        out.extend(v.iter().map(|x| x / total));
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn normalised(v: &[f64]) -> Option<Vec<f64>> {
     let total: f64 = v.iter().sum();
     if total > 0.0 && total.is_finite() {
         Some(v.iter().map(|x| x / total).collect())
     } else {
         None
+    }
+}
+
+/// `out` = `sums` normalised, else `current` (the average strategy, as `Exp::avg_x`).
+fn average_into(sums: &[f64], current: &[f64], out: &mut [f64]) {
+    let total: f64 = sums.iter().sum();
+    if total > 0.0 && total.is_finite() {
+        for (o, x) in out.iter_mut().zip(sums) {
+            *o = x / total;
+        }
+    } else {
+        out.copy_from_slice(current);
+    }
+}
+
+/// Actions a side may have on the stack in a scratch row or column.
+pub(super) const STACK_W: usize = 64;
+
+/// A zeroed scratch vector of length `n`: on the stack up to `STACK_W`, else on the heap.
+pub(super) struct Scratch {
+    stack: [f64; STACK_W],
+    heap: Vec<f64>,
+    n: usize,
+}
+
+impl Scratch {
+    pub(super) fn new(n: usize) -> Scratch {
+        Scratch { stack: [0.0; STACK_W], heap: if n > STACK_W { vec![0.0; n] } else { Vec::new() }, n }
+    }
+
+    pub(super) fn get(&mut self) -> &mut [f64] {
+        if self.n > STACK_W {
+            &mut self.heap
+        } else {
+            &mut self.stack[..self.n]
+        }
     }
 }

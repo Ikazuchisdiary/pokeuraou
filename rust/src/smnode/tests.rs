@@ -453,8 +453,9 @@ fn a_flipped_roots_sample_is_side_zeros() {
             // The cell's own value was its chance's at its last backup (the children have
             // moved since): side 1's, near `1 - got`. A second flip would put the sample
             // near `c.v`, 2|c.v - 0.5| away, and `seen` counts the cells where that shows.
-            assert!((got - (1.0 - c.v)).abs() < 0.02, "{got} {}", c.v);
-            seen += usize::from((c.v - 0.5).abs() > 0.03);
+            let cv = e.val(0, a, b);
+            assert!((got - (1.0 - cv)).abs() < 0.02, "{got} {cv}");
+            seen += usize::from((cv - 0.5).abs() > 0.03);
         }
     }
     assert!(seen >= 3, "too few cells away from a half to see a flip: {seen}");
