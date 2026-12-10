@@ -597,9 +597,15 @@ def served_arms(args: argparse.Namespace, values: list[Path]) -> tuple[dict, dic
 
 def _condition_in_flight(condition: object) -> int:
     """Concurrent inference requests one process can keep in flight for ``condition``."""
-    base = max(1, int(getattr(condition, "sm_lanes", None) or 1),
-               int(getattr(condition, "sm_trees", None) or 1))
-    extra = 1 if getattr(condition, "sm_async_oracle", None) else 0
+    from pokeuraou import engine_deepen
+
+    trees = int(getattr(condition, "sm_trees", None) or engine_deepen.SM_TREES)
+    raw_lanes = getattr(condition, "sm_lanes", None)
+    lanes = (0 if trees > 1 else engine_deepen.SM_LANES) if raw_lanes is None else int(raw_lanes)
+    base = max(1, lanes, trees)
+    raw_async = getattr(condition, "sm_async_oracle", None)
+    async_on = engine_deepen.SM_ASYNC_ORACLE if raw_async is None else raw_async
+    extra = 1 if async_on else 0
     return base + extra
 
 

@@ -217,10 +217,13 @@ def test_a_condition_names_its_search() -> None:
         timematch.parse_condition("c:seconds=1,sm_batch=0")
     assert engine_deepen.sm_settings() == {"batch": engine_deepen.SM_BATCH, "k0": engine_deepen.SM_K0,
                                            "anchorQ": engine_deepen.SM_ANCHOR,
-                                           "pipe": engine_deepen.SM_PIPE}
+                                           "pipe": engine_deepen.SM_PIPE,
+                                           "asyncOracle": engine_deepen.SM_ASYNC_ORACLE,
+                                           "lanes": engine_deepen.SM_LANES}
     assert engine_deepen.sm_settings(batch=None, k0=8, seed=3) == {
         "batch": engine_deepen.SM_BATCH, "k0": 8, "anchorQ": True,
-        "pipe": engine_deepen.SM_PIPE, "seed": 3}
+        "pipe": engine_deepen.SM_PIPE, "asyncOracle": engine_deepen.SM_ASYNC_ORACLE,
+        "lanes": engine_deepen.SM_LANES, "seed": 3}
     assert engine_deepen.sm_settings(anchor=False)["anchorQ"] is False
     off = timematch.parse_condition("d:seconds=1,search=sm,sm_anchor=off")
     assert off.sm_anchor is False and "M-SM anchor off" in off.describe()
@@ -1019,7 +1022,7 @@ def test_a_condition_names_its_async_oracle() -> None:
                             leaf_name="x", rank_fill="q-nocover", bench_drop="none", tested=named,
                             other=plain, seed=0, max_turns=1)
     assert match.agent(named).sm_async_oracle is True and match.agent(plain).sm_async_oracle is None
-    assert "asyncOracle" not in engine_deepen.sm_settings()
+    assert engine_deepen.sm_settings()["asyncOracle"] is engine_deepen.SM_ASYNC_ORACLE
     assert "asyncOracle" not in engine_deepen.sm_settings(async_oracle=False)
     assert engine_deepen.sm_settings(async_oracle=True)["asyncOracle"] is True
     assert engine_deepen.sm_settings(async_oracle="wait")["asyncOracle"] == "wait"
@@ -1065,8 +1068,12 @@ def test_a_condition_names_its_lanes_vloss_and_skip_floors() -> None:
     assert (agent.sm_lanes, agent.sm_vloss, agent.sm_skip_live, agent.sm_skip_still) == (3, 1.0, 0.25, 0.5)
     assert match.agent(plain).sm_lanes is None
     plain_sm = engine_deepen.sm_settings()
-    assert not {"lanes", "vloss", "skipDoneMinLive", "skipDoneMinStill"} & set(plain_sm)
-    assert engine_deepen.sm_settings(lanes=0, vloss=0.0, skip_min_live=0.0, skip_min_still=0.0) == plain_sm
+    assert plain_sm["lanes"] == engine_deepen.SM_LANES
+    assert not {"vloss", "skipDoneMinLive", "skipDoneMinStill"} & set(plain_sm)
+    assert "lanes" not in engine_deepen.sm_settings(lanes=0)
+    assert engine_deepen.sm_settings(lanes=engine_deepen.SM_LANES, vloss=0.0,
+                                     skip_min_live=0.0, skip_min_still=0.0) == plain_sm
+    assert "lanes" not in engine_deepen.sm_settings(trees=4)
     on = engine_deepen.sm_settings(lanes=3, vloss=1, skip_min_live=0.25, skip_min_still=0.5)
     assert (on["lanes"], on["vloss"], on["skipDoneMinLive"], on["skipDoneMinStill"]) == (3, 1.0, 0.25, 0.5)
     for wrong in ({"lanes": 9}, {"lanes": True}, {"lanes": 1.0}, {"vloss": -1.0},

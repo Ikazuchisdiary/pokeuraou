@@ -211,16 +211,19 @@ SM_MAX_TREES = 16
 #: road: a read on counted work leaves it off (`deepen_move`), so a count-clock game is the same
 #: game with it named or not. ``"wait"`` waits for each job where the oracle would run on the
 #: read's thread: the same tree to the bit (kept on counted work too; a check, not a setting to
-#: play). Off by default.
-SM_ASYNC_ORACLE: bool | str = False
+#: play). On by default (2026-12-10 4 s wall SPRT(-10, 0) H1 at pair 262 with `SM_LANES=4`,
+#: AIVAT +1.48 Elo [-7.53, +10.49], +37.9% median steps/move).
+SM_ASYNC_ORACLE: bool | str = True
 SM_ASYNC_ORACLES = (False, True, "wait")
 #: M-SM's lanes (`rust/src/smnode/lanes.rs`, `rust/src/deepen/sm/lanes.rs`): up to ``SM_LANES``
 #: batches of the one tree in flight at once, each batch's turns, leaves and expansions on a lane
 #: thread of its own (its own connections and block), the tree selected, made and backed up on
 #: the read's thread. The answers are read in the order sent, so a read on counted work is the
 #: same tree on every run. 0: off (written only when on); at most `SM_MAX_LANES`; not with
-#: ``trees`` above 1 nor information sets (the port refuses the first and ignores the second).
-SM_LANES = 0
+#: ``trees`` above 1 nor information sets (an unset ``lanes`` drops to 0 when ``trees > 1``,
+#: explicit ``lanes > 0`` with ``trees > 1`` is refused, and information sets ignore lanes).
+#: Default 4 (2026-12-10 4 s wall SPRT(-10, 0) H1 at pair 262 with `SM_ASYNC_ORACLE=True`).
+SM_LANES = 4
 SM_MAX_LANES = 8
 #: M-SM's in-flight damping (`smnode::Params::vloss`): a descent's draw at a node weighs each
 #: action by ``1 / (1 + vloss * in_flight)``, both sides alike, the counts released when the
@@ -348,7 +351,7 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
         raise ValueError(f"M-SM's async_oracle is one of {SM_ASYNC_ORACLES}, not {chosen_async!r}")
     if chosen_async:
         out["asyncOracle"] = chosen_async
-    chosen_lanes = SM_LANES if lanes is None else lanes
+    chosen_lanes = (0 if chosen_trees > 1 else SM_LANES) if lanes is None else lanes
     if isinstance(chosen_lanes, bool) or not isinstance(chosen_lanes, int) \
             or not 0 <= chosen_lanes <= SM_MAX_LANES:
         raise ValueError(f"M-SM's lanes is 0 to {SM_MAX_LANES}, not {chosen_lanes!r}")
@@ -695,6 +698,10 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
             if settings.get("asyncOracle") != "wait":
                 # The async oracle's widenings land when the helper answers: wall time too.
                 settings.pop("asyncOracle", None)
+            if (sm or {}).get("lanes") is None:
+                # Default multi-lane parallelism targets wall-clock multi-core reads; counted
+                # reads keep `pipe` unless `lanes` was named explicitly.
+                settings.pop("lanes", None)
         if "maxNodes" not in settings:
             # A wall read's tree is capped by its seconds; an endless one (analysis) by its cap,
             # or `SM_MAX_NODES`. A counted read (a stepped endless one too) keeps the port's cap.
