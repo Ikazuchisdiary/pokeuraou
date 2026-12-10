@@ -112,7 +112,7 @@ from pokeuraou.workqueue import DEFAULT_POLL, WorkClient, cut_torn_tails, run_wo
 
 GAME_FILES = "games-*worker*.jsonl"
 #: Every file a worker appends to: cut of a torn last line after a stop or before a resume.
-WRITTEN_FILES = (GAME_FILES, "transcripts-worker*.jsonl")
+WRITTEN_FILES = (GAME_FILES, "transcripts-worker*.jsonl", "ctslog-worker*.jsonl")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -255,6 +255,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cts-particles", type=int, default=None,
                     help=f"with --cts: candidate sets kept per opposing species "
                     f"(default {ctsmatch.DEFAULT_PARTICLES})")
+    ap.add_argument("--cts-exclude-pool", action="store_true",
+                    help="with --cts: leave out of the prior every field team whose six (species, "
+                    "item, ability) copy a team of the match pool (ctsmatch.without_teams): an "
+                    "honest held-out prior for an evaluation pool drawn from the same field. Play "
+                    "(play_human, ranked_entry) keeps the full prior. Default: off")
+    ap.add_argument("--cts-log", action="store_true",
+                    help="with --cts: also write each game's seat log (every observation and "
+                    "world read, ctsmatch.CtsLog) to ctslog-worker<k>.jsonl, which "
+                    "tools/belief_replay.py replays under any belief. The games are the same")
     ap.add_argument("--cts-selection", choices=ctsmatch.SELECTION_STAGES, default=None,
                     help="with --cts: the K-sheet selection's stage: sm (an M-SM rectangle on the "
                     "VPQ, the ranked screen's; default) or d1 (the leaf alone)")
@@ -285,8 +294,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if args.cts_sheets < 1 or args.cts_particles < 1:
             ap.error("--cts-sheets and --cts-particles are 1 or more")
     elif any(v is not None for v in (args.cts_prior, args.cts_sheets, args.cts_particles,
-                                     args.cts_selection)):
-        ap.error("--cts-prior / --cts-sheets / --cts-particles / --cts-selection are --cts's")
+                                     args.cts_selection)) or args.cts_exclude_pool or args.cts_log:
+        ap.error("--cts-prior / --cts-sheets / --cts-particles / --cts-selection / "
+                 "--cts-exclude-pool / --cts-log are --cts's")
+    elif any("cts_belief=" in spec.replace("-", "_") for spec in args.arm):
+        ap.error("cts_belief= is a --cts condition's")
     args.parallel = resolve_parallel(args.parallel, args.arm)
     args.pool = resolve_pool(args.pool, args.regulation)
     if args.sprt_aivat:
@@ -316,16 +328,24 @@ def cts_settings(args: argparse.Namespace) -> tuple[ctsmatch.CtsSettings, dict]:
     from pokeuraou.pool import find_pool
     from pokeuraou.regulation import load_regulation
 
+    exclude = None
+    if getattr(args, "cts_exclude_pool", False):
+        from pokeuraou.pool import load_pool
+
+        exclude = load_pool(find_pool(args.pool)).teams
     try:
         prior, about = ctsmatch.load_prior(load_regulation(pool_regulation(args.pool)), args.cts_prior,
-                                           pool_file=find_pool(args.pool))
+                                           pool_file=find_pool(args.pool), exclude=exclude)
     except (FileNotFoundError, ValueError) as problem:
         raise SystemExit(f"--cts: {problem}") from problem
+    log = bool(getattr(args, "cts_log", False))
     return (
         ctsmatch.CtsSettings(prior=prior, sheets=args.cts_sheets, particles=args.cts_particles,
-                             selection=args.cts_selection),
+                             selection=args.cts_selection, log=log),
         {"cts": True, "ctsPrior": about, "ctsSheets": args.cts_sheets,
-         "ctsParticles": args.cts_particles, "ctsSelection": args.cts_selection},
+         "ctsParticles": args.cts_particles, "ctsSelection": args.cts_selection,
+         **({"ctsExcludePool": True} if exclude is not None else {}),
+         **({"ctsLog": True} if log else {})},
     )
 
 
@@ -899,6 +919,14 @@ def worker(args: argparse.Namespace) -> None:
                                             games=(0,) if args.single_game else (0, 1))
             accounts = ([line.pop("transcript") for line in lines]
                         if args.transcript or args.save_match_dir else [])
+            cts_logs = [line.pop("ctsLog") for line in lines if "ctsLog" in line]
+            if cts_logs:
+                with (args.out / f"ctslog-worker{args.worker}.jsonl").open("ab") as handle:
+                    for line, one in zip(lines, cts_logs, strict=True):
+                        head = {k: line[k] for k in ("pair", "game", "seed", "teams", "conditions",
+                                                     "testedSide", "outcome", "turns")}
+                        handle.write((json.dumps({**head, "ctsLog": one}, ensure_ascii=False)
+                                      + "\n").encode("utf-8"))
             peak = watch.peak
             for line in lines:
                 line["worker"] = args.worker

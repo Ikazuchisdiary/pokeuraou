@@ -133,6 +133,9 @@ class CtsSettings:
     sheets: int = DEFAULT_SHEETS
     particles: int = DEFAULT_PARTICLES
     selection: str = "sm"
+    #: ``--cts-log``: each game line carries its seats' `CtsLog` (``ctsLog``), which
+    #: ``tools/belief_replay.py`` replays offline. The games are the same with it on.
+    log: bool = False
 
 
 def _digest(path: Path) -> str:
@@ -187,13 +190,45 @@ def without_moves(prior: FieldPrior, moves: Collection[str]) -> FieldPrior:
     )
 
 
+def team_key(sets: Sequence[Any]) -> frozenset[tuple[str, str, str]]:  # noqa: ANN401
+    """A team's (species, item, ability) six, as `without_teams` compares them: a field team's
+    `TeamMember` list or a pool roster's `SampledSet` list."""
+    return frozenset(
+        (to_id(str(s.species)), to_id(str(s.item or "")), to_id(str(s.ability or ""))) for s in sets)
+
+
+def without_teams(prior: FieldPrior, teams: Sequence[Any]) -> tuple[FieldPrior, int]:  # noqa: ANN401
+    """``prior`` with every field team whose six (species, item, ability) equal one of
+    ``teams`` (rosters, or member lists) left out, and how many were.
+
+    A held-out prior for a match on ``teams``' pool: a decklist that copies an evaluated team
+    would otherwise hand a seat that team's sets through the composition weighting (the
+    ``regmd-eval`` pool is 60 of 60 inside ``limitless-regmd``). Real play keeps the full
+    prior."""
+    keys = {team_key(getattr(t, "sets", t)) for t in teams}
+    kept = [team for team in prior.standings.teams if team_key(team.members) not in keys]
+    removed = len(prior.standings.teams) - len(kept)
+    if not removed:
+        return prior, 0
+    spreads = [(sid, nature, sp) for sid, have in prior.spreads.items() for nature, sp in have]
+    out = FieldPrior(
+        prior.reg, replace(prior.standings, teams=kept), None, event_file=prior.event_file,
+        spread_sets=spreads, pool_label=prior.pool_id, pool_teams=prior.pool_teams,
+        smoothing=prior.smoothing,
+    )
+    return out, removed
+
+
 def load_prior(
     reg: Regulation, given: Path | None = None, *, data_dir: Path | None = None,
-    pool_file: Path | None = None,
+    pool_file: Path | None = None, exclude: Sequence[Any] | None = None,  # noqa: ANN401
 ) -> tuple[FieldPrior, dict[str, Any]]:
     """The run's `FieldPrior` and what ``settings.json`` records of it: the field source and
     the pool files its spreads come from, each with its sha256, and the moves left off it
-    (those pools' ``excludedMoves``, ``pool_file``'s among them)."""
+    (those pools' ``excludedMoves``, ``pool_file``'s among them).
+
+    ``exclude`` (``--cts-exclude-pool``: the match pool's rosters) leaves out every field
+    team that copies one of them (`without_teams`); ``excludedTeams`` says how many."""
     root = Path(data_dir or repo_root() / "data")
     path = prior_path(reg, given, data_dir=root)
     try:
@@ -209,10 +244,14 @@ def load_prior(
         data = json.loads(Path(one).read_bytes().decode("utf-8"))
         if data.get("regulation") == reg.meta.format_id:
             excluded |= {to_id(m) for m in data.get("excludedMoves") or ()}
+    about: dict[str, Any] = {}
+    if exclude is not None:
+        prior, removed = without_teams(prior, exclude)
+        about["excludedTeams"] = removed
     return without_moves(prior, excluded), {
         "path": str(path), "sha256": _digest(path), "teams": len(prior.standings.teams),
         "spreadPools": {name: _digest(path_) for name, path_ in files.items()},
-        "excludedMoves": sorted(excluded),
+        "excludedMoves": sorted(excluded), **about,
     }
 
 
@@ -689,18 +728,68 @@ def _side_name(side: int, viewer: int) -> str:
     return "ally" if side == viewer else "opponent"
 
 
+def seen_to_json(seen: Seen) -> dict[str, Any]:
+    return {"nodes": seen.nodes, "unordered": seen.unordered,
+            "entered": sorted([int(s), str(w)] for s, w in seen.entered)}
+
+
+def seen_from_json(data: dict[str, Any]) -> Seen:
+    return Seen(nodes=list(data.get("nodes") or []), unordered=list(data.get("unordered") or []),
+                entered={(int(s), str(w)) for s, w in data.get("entered") or []})
+
+
+class CtsLog:
+    """Every call a game's two seats received, in order (``--cts-log``): ``observe`` (a
+    stretch's start position and what it showed, the same for both seats) and ``worlds`` (a
+    seat reading its worlds at a position). `tools/belief_replay.py` feeds them to fresh seats
+    under any belief, so a belief is judged offline on the games' own observations. Each
+    position is stored once."""
+
+    def __init__(self) -> None:
+        self.positions: list[dict[str, Any]] = []
+        self._index: dict[str, int] = {}
+        self.events: list[dict[str, Any]] = []
+
+    def _ref(self, pos: Position) -> int:
+        data = pos.to_json()
+        text = json.dumps(data, sort_keys=True)
+        found = self._index.get(text)
+        if found is None:
+            found = self._index[text] = len(self.positions)
+            self.positions.append(data)
+        return found
+
+    def observe(self, before: Position, seen: Seen) -> None:
+        self.events.append({"kind": "observe", "pos": self._ref(before), "seen": seen_to_json(seen)})
+
+    def worlds(self, side: int, pos: Position, bench_drop: str) -> None:
+        self.events.append({"kind": "worlds", "side": side, "pos": self._ref(pos),
+                            "benchDrop": bench_drop})
+
+    def to_json(self) -> dict[str, Any]:
+        return {"version": 1, "positions": self.positions, "events": self.events}
+
+
 class CtsSeat:
     """One seat's knowledge of the other side across a game."""
 
     def __init__(  # noqa: PLR0913 - the seat, the prior and its selection belief
         self, reg: Regulation, side: int, opponent_sheet: Sequence[SampledSet], settings: CtsSettings,
         *, bench_prior: BenchPrior | None = None, node: Any = None,  # noqa: ANN401
+        belief: str | None = None, log: CtsLog | None = None,
     ) -> None:
         self.reg = reg
         self.side = side
         self.opp = 1 - side
         self.settings = settings
         self.node = node
+        #: How the seat reads the other side's sets (`cts_belief.belief_config`; the
+        #: condition's ``cts_belief``, None: v1).
+        self.belief = cts_belief.belief_config(belief)
+        self.log = log
+        #: The seat's state for a v2 belief (`cts_belief.SeatBelief`): the six's field teams
+        #: indexed once, the joint read of the last decision.
+        self._seat_belief = cts_belief.SeatBelief(reg, settings.prior, self.belief)
         #: The six species of team preview, in the sheet's order: all that is known at start.
         self.six = [to_id(s.species) for s in opponent_sheet]
         # The true sets: read only to tell that an item or ability changed (`public_mon`),
@@ -723,24 +812,17 @@ class CtsSeat:
         decisions = self.record["decisions"]
         if self._beliefs is not None and self._beliefs[0] == len(decisions):
             return self._beliefs[1]
-        from .cts_likelihood import extract_match_evidence
-
-        observed = cts_belief.extract_turn_observations(self.record, self.reg, len(decisions))
-        evidence, skipped = extract_match_evidence(self.record, self.reg, len(decisions))
-        out = {}
-        for sid in self.six:
-            fallback = blank_set(self.reg, sid)
-            out[sid] = cts_belief.build_species_belief(
-                self.reg, self.settings.prior, sid, self.six, obs_dict=observed.get(sid),
-                fallback_sheet_mon={
-                    "species": sid, "ability": fallback.ability, "item": None,
-                    "nature": fallback.nature, "sp": dict(fallback.sp), "moves": [],
-                },
-                max_candidates=self.settings.particles, evidence=evidence.get(sid),
-                evidence_skipped=[s for s in skipped if s["species"] == sid], node=self.node,
-            )
+        fallbacks = {sid: blank_set(self.reg, sid) for sid in self.six}
+        out = self._seat_belief.read(
+            self.record, self.six, fallbacks, particles=self.settings.particles, node=self.node)
         self._beliefs = (len(decisions), out)
         return out
+
+    @property
+    def joint(self) -> Any:  # noqa: ANN401
+        """The last read's `cts_belief.JointRead` (v2's team-paste mixture), or None."""
+        self.beliefs()
+        return self._seat_belief.joint
 
     def _shown_abilities(self) -> set[str]:
         return {sid for sid, b in self.beliefs().items() if b.observed_ability}
@@ -759,11 +841,14 @@ class CtsSeat:
         """The positions this seat cannot tell apart, heaviest first, weights summing to 1:
         the set worlds (up to ``sheets``, branching over the uncertain active Pokemon) times
         every way of filling the unseen slots of each."""
+        if self.log is not None:
+            self.log.worlds(self.side, pos, bench_drop)
         self.seen = seen_identities(pos, self.opp, self.seen)
         beliefs = self.beliefs()
         active = [identity(m) for m in pos.sides[self.opp].active_pokemon()
                   if m is not None and not m.fainted]
-        combos = cts_belief.set_combos(active, beliefs, max_worlds=self.settings.sheets)
+        combos = cts_belief.set_combos(active, beliefs, max_worlds=self.settings.sheets,
+                                       joint=self._seat_belief.joint)
         best = self.best_sets()
         items: list[Determinization] = []
         for weight, chosen in combos:
@@ -832,6 +917,9 @@ class CtsSeat:
 
     def observe(self, before: Position, seen: Seen) -> None:
         """Adds a stretch of the game that began at ``before`` to the record."""
+        if self.log is not None and self.side == 0:
+            # Both seats are given every stretch: one copy is logged.
+            self.log.observe(before, seen)
         self.seen = seen_identities(before, self.opp, self.seen) | {
             who for side, who in seen.entered if side == self.opp}
         self._append(before, seen.nodes)
@@ -845,6 +933,7 @@ class CtsSeat:
         evidence = [e for b in beliefs.values() for e in b.evidence]
         return {
             "side": self.side,
+            "belief": self.belief.name,
             "updates": self.diag["updates"],
             "seenSpecies": len(self.seen),
             "revealedMoves": sum(len(b.observed_moves) for b in beliefs.values()),
@@ -1316,6 +1405,11 @@ def solve_selection_seat(  # noqa: PLR0913 - the team, the six, the leaf and the
 # ----------------------------------------------------------------------------- a pair
 
 
+def _set_log(one: SampledSet) -> dict[str, Any]:
+    return {"species": one.species, "ability": one.ability, "item": one.item,
+            "nature": one.nature, "sp": dict(one.sp), "moves": list(one.moves)}
+
+
 def play_pair(
     match: timematch.Match, pair: int, teams: tuple[Any, Any], games: tuple[int, ...] = (0, 1),
 ) -> list[dict[str, Any]]:
@@ -1353,9 +1447,11 @@ def play_pair(
                                  np.random.default_rng([match.seed, pair, 1, side]))
             for side in (0, 1)
         )
+        log = CtsLog() if settings.log else None
         cts_seats = tuple(
             CtsSeat(reg, side, six[1 - side], settings, bench_prior=BenchPrior.of(
-                mine[side].entry, 1, species[1 - side], epsilon=humanplay.BELIEF_EPSILON, temperature=1.0))
+                mine[side].entry, 1, species[1 - side], epsilon=humanplay.BELIEF_EPSILON, temperature=1.0),
+                belief=getattr(conditions[side], "cts_belief", None), log=log)
             for side in (0, 1)
         )
         seat_vpqs = (match.vpq_of(conditions[0]), match.vpq_of(conditions[1]))
@@ -1387,6 +1483,11 @@ def play_pair(
              "selectionFallbacks": mine[seat.side].info["fallbacks"]}
             for seat in cts_seats
         ]}
+        if log is not None:
+            line["ctsLog"] = {
+                "sheets": [[_set_log(s) for s in side] for side in six],
+                "picks": [list(p) for p in picks], **log.to_json(),
+            }
         if ledger is not None:
             line["aivat"] = ledger.to_json(detail=match.aivat_detail)
         if match.transcript:
@@ -1422,6 +1523,7 @@ __all__ = [
     "DEFAULT_SHEETS",
     "SELECTION_STAGES",
     "CtsGame",
+    "CtsLog",
     "CtsSeat",
     "CtsSettings",
     "arm_spec",
@@ -1432,8 +1534,12 @@ __all__ = [
     "play_pair",
     "prior_path",
     "public_position",
+    "seen_from_json",
+    "seen_to_json",
     "solve_selection_seat",
     "summarise",
+    "team_key",
     "turn_seen",
     "without_moves",
+    "without_teams",
 ]

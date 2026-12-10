@@ -472,6 +472,11 @@ class SpeciesCtsBelief:
     joint: list[dict[str, Any]] = field(default_factory=list)
     evidence: list[dict[str, Any]] = field(default_factory=list)
     evidence_skipped: list[dict[str, Any]] = field(default_factory=list)
+    #: The whole posterior the candidates were cut from (`rankedentry.SetPosterior`, every
+    #: set), and each candidate's member set keys (`set_key_of`): what an offline replay
+    #: scores and v2's joint worlds read. Not in the JSON.
+    posterior: Any = field(default=None, repr=False, compare=False)
+    cluster_keys: list[frozenset] = field(default_factory=list, repr=False, compare=False)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -598,6 +603,12 @@ def _candidate_to_sampled(
     )
 
 
+def set_key_of(cand: Candidate) -> tuple[Any, ...]:
+    """A whole set's key, as `rankedentry.SetBelief.posterior` and a field member's
+    ``_set_key`` write it: (ability, item, nature, sorted moves)."""
+    return (cand.ability, cand.item, cand.nature, tuple(cand.moves))
+
+
 def _cluster_sets(sets: Sequence[Any]) -> list[tuple[Candidate, float, str]]:
     """The posterior's sets grouped into battle-distinct candidates, heaviest first.
 
@@ -606,6 +617,11 @@ def _cluster_sets(sets: Sequence[Any]) -> list[tuple[Candidate, float, str]]:
     fourth move are one candidate (its representative the heaviest set, its probability the
     group's), so the top K span different items instead of one item's move variants. The
     count is the group's field members."""
+    return [(cand, prob, source) for cand, prob, source, _keys in _cluster_groups(sets)]
+
+
+def _cluster_groups(sets: Sequence[Any]) -> list[tuple[Candidate, float, str, frozenset]]:
+    """`_cluster_sets` with each group's member set keys (`set_key_of`)."""
     groups: list[list[Any]] = []
     for one in sets:
         cand = one.candidate
@@ -624,37 +640,51 @@ def _cluster_sets(sets: Sequence[Any]) -> list[tuple[Candidate, float, str]]:
         prob = sum(g.prob for g in group)
         count = sum(g.candidate.count for g in group)
         source = "tournament" if any(g.source == "field" for g in group) else "marginal"
-        out.append((replace(rep.candidate, count=count), prob, source))
+        keys = frozenset(set_key_of(g.candidate) for g in group)
+        out.append((replace(rep.candidate, count=count), prob, source, keys))
     out.sort(key=lambda kv: -kv[1])
     return out
 
 
-def build_species_belief(
+@dataclass
+class _SpeciesStage:
+    """`build_species_belief`'s first half: what was seen of one species and the posterior
+    read from it, before it is cut into candidates (a v2 belief reweights ``posterior`` in
+    between, `SeatBelief`)."""
+
+    base_sid: str
+    obs_moves: list[str]
+    obs_ability: str | None
+    obs_item: str | None
+    obs_mega: bool
+    mega_form: str | None
+    obs_mega_ability: str | None
+    base_abilities: set[str]
+    notes: list[str]
+    obs_obj: Observation
+    ruled_out_items: list[str]
+    overlap_tier: int = 1
+    prior_count: int = 0
+    consistent_count: int = 0
+    posterior: Any = None
+    joint: JointPosterior | None = None
+    scored: Any = None
+    #: The field read succeeded: the candidates are cut from ``posterior``.
+    clustered: bool = False
+    #: The species' observed `rankedentry.SetBelief` (its ``seen`` rules field members in or out).
+    belief: Any = None
+
+
+def _species_stage(
     reg: Regulation,
     prior: FieldPrior | None,
     species_id: str,
     foe_six: Sequence[str],
-    obs_dict: dict[str, Any] | None = None,
-    override: dict[str, Any] | None = None,
-    fallback_sheet_mon: dict[str, Any] | None = None,
-    max_candidates: int = 4,
-    smoothing: Smoothing | None = None,
-    evidence: Sequence[Any] | None = None,
-    evidence_skipped: Sequence[dict[str, Any]] = (),
-    node: Any = None,  # noqa: ANN401
-) -> SpeciesCtsBelief:
-    """Build posterior CTS belief and top-K candidate sets for one opponent species.
-
-    The candidates are `SetBelief.posterior`'s sets (``smoothing`` overrides the prior's):
-    field sets consistent with what was seen and, at a small share, sets built from the
-    species' marginals that carry every observation; their probabilities and ``other_prob``
-    sum to 1.
-
-    ``evidence`` (`cts_likelihood.SpeedObservation` / `DamageObservation`) reweights those
-    sets by the Rust engine's likelihoods over (item, ability, nature, SP archetype)
-    (`rankedentry.joint_posterior`); each candidate's ``spreads`` then carry the posterior
-    archetype weights and its ``sp`` the heaviest archetype. ``node`` is the Rust node to
-    ask (default `engine_client.require_node`)."""
+    obs_dict: dict[str, Any] | None,
+    smoothing: Smoothing | None,
+    evidence: Sequence[Any] | None,
+    node: Any,  # noqa: ANN401
+) -> _SpeciesStage:
     base_sid = _base_species(reg, to_id(species_id))
     obs_d = obs_dict or {}
     obs_moves = [to_id(str(m)) for m in (obs_d.get("moves") or []) if to_id(str(m)) in reg.moves]
@@ -690,35 +720,89 @@ def build_species_belief(
             if to_id(str(a)) in reg.abilities
         ),
     )
-    ruled_out_items = sorted(obs_obj.ruled_out_items(obs_ability))
-    overlap_tier = 1
-    prior_count = 0
-    consistent_count = 0
-    ranked: list[tuple[Candidate, float, str]] = []
-    posterior = None
-    joint: JointPosterior | None = None
-    scored = None
+    stage = _SpeciesStage(
+        base_sid=base_sid, obs_moves=obs_moves, obs_ability=obs_ability, obs_item=obs_item,
+        obs_mega=obs_mega, mega_form=mega_form, obs_mega_ability=obs_mega_ability,
+        base_abilities=base_abilities, notes=notes, obs_obj=obs_obj,
+        ruled_out_items=sorted(obs_obj.ruled_out_items(obs_ability)),
+    )
 
     if prior is not None and base_sid in prior.entries:
         try:
             sb = prior.belief(base_sid, [to_id(s) for s in foe_six], smoothing=smoothing)
-            overlap_tier = sb.overlap
-            prior_count = len(sb.field)
-            posterior = sb.observe(obs_obj).posterior()
-            if evidence and posterior.sets:
-                joint, scored = _apply_evidence(
-                    reg, prior, base_sid, posterior, evidence, obs_ability, node
+            stage.overlap_tier = sb.overlap
+            stage.prior_count = len(sb.field)
+            stage.belief = sb.observe(obs_obj)
+            stage.posterior = stage.belief.posterior()
+            if evidence and stage.posterior.sets:
+                stage.joint, stage.scored = _apply_evidence(
+                    reg, prior, base_sid, stage.posterior, evidence, obs_ability, node
                 )
-                posterior = joint.posterior
-            consistent_count = posterior.consistent
-            ranked = _cluster_sets(posterior.sets)
-            if posterior.sets and posterior.field_mass <= 0.0:
+                stage.posterior = stage.joint.posterior
+            stage.consistent_count = stage.posterior.consistent
+            stage.clustered = True
+            if stage.posterior.sets and stage.posterior.field_mass <= 0.0:
                 notes.append("見たことと合う型が大会データに無いので、各部分の出現率から型を組み立てた")
         except (UnknownSpecies, RankedError):
-            ranked = []
+            stage.clustered = False
     elif prior is None:
         notes.append("大会データが無いので、型は対戦の記録のシートから作った")
+    return stage
 
+
+def build_species_belief(
+    reg: Regulation,
+    prior: FieldPrior | None,
+    species_id: str,
+    foe_six: Sequence[str],
+    obs_dict: dict[str, Any] | None = None,
+    override: dict[str, Any] | None = None,
+    fallback_sheet_mon: dict[str, Any] | None = None,
+    max_candidates: int = 4,
+    smoothing: Smoothing | None = None,
+    evidence: Sequence[Any] | None = None,
+    evidence_skipped: Sequence[dict[str, Any]] = (),
+    node: Any = None,  # noqa: ANN401
+) -> SpeciesCtsBelief:
+    """Build posterior CTS belief and top-K candidate sets for one opponent species.
+
+    The candidates are `SetBelief.posterior`'s sets (``smoothing`` overrides the prior's):
+    field sets consistent with what was seen and, at a small share, sets built from the
+    species' marginals that carry every observation; their probabilities and ``other_prob``
+    sum to 1.
+
+    ``evidence`` (`cts_likelihood.SpeedObservation` / `DamageObservation`) reweights those
+    sets by the Rust engine's likelihoods over (item, ability, nature, SP archetype)
+    (`rankedentry.joint_posterior`); each candidate's ``spreads`` then carry the posterior
+    archetype weights and its ``sp`` the heaviest archetype. ``node`` is the Rust node to
+    ask (default `engine_client.require_node`)."""
+    stage = _species_stage(reg, prior, species_id, foe_six, obs_dict, smoothing, evidence, node)
+    return _finish_species_belief(
+        reg, prior, stage, override=override, fallback_sheet_mon=fallback_sheet_mon,
+        max_candidates=max_candidates, evidence=evidence, evidence_skipped=evidence_skipped,
+    )
+
+
+def _finish_species_belief(
+    reg: Regulation,
+    prior: FieldPrior | None,
+    stage: _SpeciesStage,
+    *,
+    override: dict[str, Any] | None,
+    fallback_sheet_mon: dict[str, Any] | None,
+    max_candidates: int,
+    evidence: Sequence[Any] | None,
+    evidence_skipped: Sequence[dict[str, Any]],
+) -> SpeciesCtsBelief:
+    """`build_species_belief`'s second half: the candidates, the marginal reads and the JSON
+    parts, from ``stage``'s posterior."""
+    base_sid = stage.base_sid
+    obs_moves, obs_ability, obs_item = stage.obs_moves, stage.obs_ability, stage.obs_item
+    obs_mega, mega_form, obs_obj = stage.obs_mega, stage.mega_form, stage.obs_obj
+    base_abilities, notes = stage.base_abilities, stage.notes
+    posterior, joint, scored = stage.posterior, stage.joint, stage.scored
+    groups = _cluster_groups(posterior.sets) if stage.clustered else []
+    ranked = [(cand, prob, source) for cand, prob, source, _keys in groups]
     # Build top-K distinct whole-set candidates
     candidates: list[CtsCandidateSet] = []
     other_prob = 0.0
@@ -879,9 +963,9 @@ def build_species_belief(
 
     return SpeciesCtsBelief(
         species=base_sid,
-        overlap_tier=overlap_tier,
-        prior_count=prior_count,
-        consistent_count=consistent_count,
+        overlap_tier=stage.overlap_tier,
+        prior_count=stage.prior_count,
+        consistent_count=stage.consistent_count,
         observed_moves=obs_moves,
         observed_ability=obs_ability,
         observed_item=obs_item,
@@ -892,9 +976,9 @@ def build_species_belief(
         item_probs=item_probs[:4],
         ability_probs=ability_probs[:3],
         other_prob=0.0 if override_active else other_prob,
-        observed_mega_ability=obs_mega_ability,
+        observed_mega_ability=stage.obs_mega_ability,
         notes=notes,
-        excluded_items=ruled_out_items,
+        excluded_items=stage.ruled_out_items,
         excluded_abilities=sorted(obs_obj.excluded_abilities),
         sp_probs=(
             [{"label": k, "prob": round(v, 4)} for k, v in joint.sp_probs().items()]
@@ -906,6 +990,10 @@ def build_species_belief(
             if evidence else []
         ),
         evidence_skipped=list(evidence_skipped),
+        posterior=posterior,
+        cluster_keys=(
+            [] if override_active else [keys for _c, _p, _s, keys in groups[: len(candidates)]]
+        ),
     )
 
 
@@ -1123,12 +1211,22 @@ def set_combos(
     max_worlds: int = 4,
     certainty_threshold: float = 0.85,
     min_candidate_prob: float = 0.05,
+    joint: Any = None,  # noqa: ANN401 - a JointRead
 ) -> list[tuple[float, dict[str, CtsCandidateSet]]]:
     """`build_cts_worlds`'s choice of worlds without a position: up to ``max_worlds`` (weight,
     species -> set) over the uncertain ``active`` species, heaviest first; the species not
-    named take their likeliest set. Nothing uncertain is one empty choice of weight 1."""
+    named take their likeliest set. Nothing uncertain is one empty choice of weight 1.
+
+    ``joint`` (a v2 belief's `JointRead`) weighs each choice by the team-paste mixture
+    instead of the product of the species' probabilities."""
     dims = _branch_dims(active, beliefs, max_worlds, certainty_threshold, min_candidate_prob)
-    return _joint_combos(dims, max_worlds) if dims else [(1.0, {})]
+    if not dims:
+        return [(1.0, {})]
+    if joint is not None:
+        got = joint.combos(dims, max_worlds)
+        if got:
+            return got
+    return _joint_combos(dims, max_worlds)
 
 
 def build_cts_worlds(
@@ -1826,11 +1924,440 @@ def cts_belief_summary(
     }
 
 
+
+
+# ----------------------------------------------------------------------------- belief v2
+
+
+#: The negative-evidence rules a v2 belief can apply (`cts_soft`).
+NEGATIVE_RULES = ("entry", "leftovers", "sitrus", "sash", "lifeorb")
+
+
+@dataclass(frozen=True)
+class BeliefConfig:
+    """How a CTS seat reads the other side's sets (``cts_belief=`` of a ``--cts`` condition).
+
+    ``v1`` is the per-species product (`build_species_belief`, unchanged). The v2 parts, each
+    off in v1 and each its own knob for the ablations:
+
+    - ``joint``: the prior mass of the team-paste component (`JointRead`), field teams sharing
+      at least ``joint_min_shared`` of the six weighted ``joint_decay ** (K - k)``;
+    - ``negative``: the bounded negative-evidence rules (`cts_soft`), each scaling the sets
+      it speaks against by ``negative_floor`` (never zero);
+    - ``choice``: the likelihood ratio for a Choice item of each move repeated in one stay
+      (`cts_soft`; 1 is off);
+    - ``clause``: an item another of the six has shown is scaled by ``negative_floor`` (the
+      Item Clause), and a world whose two branching sets share an item is dropped from the
+      product part."""
+
+    name: str = "v1"
+    joint: float = 0.0
+    joint_min_shared: int = 2
+    joint_decay: float = 0.4
+    negative: frozenset[str] = frozenset()
+    negative_floor: float = 0.02
+    choice: float = 1.0
+    clause: bool = False
+
+    @property
+    def is_v1(self) -> bool:
+        return (self.joint <= 0.0 and not self.negative and self.choice == 1.0
+                and not self.clause)
+
+
+#: v2 as the offline replay chose it (`tools/belief_replay.py`, 520 CTS games, held-out
+#: and shipped priors): the paste at prior mass 0.5 (0.35 ties on item and ability, 0.5 reads
+#: full sets better), every negative rule (no false positive against the true sheets), the
+#: Item Clause, and no Choice factor (its ratio, 2.8 as counted, moved v2's log-loss and
+#: Brier score the wrong way by a hair: ``choice2`` is there to try).
+V2_JOINT = 0.5
+V2_CHOICE = 1.0
+V2_NEGATIVE = frozenset(NEGATIVE_RULES)
+
+
+def belief_config(spec: str | None) -> BeliefConfig:
+    """A ``cts_belief=`` spec: ``v1`` or ``v2``, then ``+``-joined knobs: ``joint`` (or
+    ``joint0.3``: its prior mass), ``shared3`` (the least species a pasted team shares),
+    ``decay0.5``, ``neg`` (every rule) or ``neg_<rule>`` (one of `NEGATIVE_RULES`), ``floor0.05``,
+    ``choice`` (or ``choice2.5``: its ratio), ``clause``, and ``nojoint`` / ``noneg`` /
+    ``nochoice`` / ``noclause`` to turn a part of v2 off. None is v1."""
+    text = (spec or "v1").strip().lower()
+    tokens = [t for t in text.split("+") if t]
+    if not tokens or tokens[0] not in ("v1", "v2"):
+        raise ValueError(f"a CTS belief is v1 or v2 with +knobs, not {spec!r}")
+    if tokens[0] == "v2":
+        cfg = BeliefConfig(name=text, joint=V2_JOINT, negative=V2_NEGATIVE, choice=V2_CHOICE,
+                           clause=True)
+    else:
+        cfg = BeliefConfig(name=text)
+
+    def number(token: str, head: str) -> float:
+        try:
+            return float(token[len(head):])
+        except ValueError:
+            raise ValueError(f"{token!r} in CTS belief {spec!r}: {head} takes a number") from None
+
+    for token in tokens[1:]:
+        if token == "joint":
+            cfg = replace(cfg, joint=cfg.joint or V2_JOINT)
+        elif token.startswith("joint"):
+            cfg = replace(cfg, joint=number(token, "joint"))
+        elif token.startswith("shared"):
+            cfg = replace(cfg, joint_min_shared=int(number(token, "shared")))
+        elif token.startswith("decay"):
+            cfg = replace(cfg, joint_decay=number(token, "decay"))
+        elif token == "neg":
+            cfg = replace(cfg, negative=frozenset(NEGATIVE_RULES))
+        elif token.startswith("neg_"):
+            rule = token[4:]
+            if rule not in NEGATIVE_RULES:
+                raise ValueError(f"{token!r} in CTS belief {spec!r}: rules are {NEGATIVE_RULES}")
+            cfg = replace(cfg, negative=cfg.negative | {rule})
+        elif token.startswith("floor"):
+            cfg = replace(cfg, negative_floor=number(token, "floor"))
+        elif token == "choice":
+            cfg = replace(cfg, choice=V2_CHOICE if V2_CHOICE != 1.0 else 2.0)
+        elif token.startswith("choice"):
+            cfg = replace(cfg, choice=number(token, "choice"))
+        elif token == "clause":
+            cfg = replace(cfg, clause=True)
+        elif token == "nojoint":
+            cfg = replace(cfg, joint=0.0)
+        elif token == "noneg":
+            cfg = replace(cfg, negative=frozenset())
+        elif token == "nochoice":
+            cfg = replace(cfg, choice=1.0)
+        elif token == "noclause":
+            cfg = replace(cfg, clause=False)
+        else:
+            raise ValueError(f"unknown knob {token!r} in CTS belief {spec!r}")
+    if not 0.0 <= cfg.joint < 1.0 or not 0.0 < cfg.negative_floor <= 1.0 or cfg.choice <= 0.0:
+        raise ValueError(f"CTS belief {spec!r}: joint is in [0, 1), floor in (0, 1], choice > 0")
+    if cfg.joint_min_shared < 2 or not 0.0 < cfg.joint_decay <= 1.0:
+        raise ValueError(f"CTS belief {spec!r}: shared is 2 or more, decay in (0, 1]")
+    return cfg
+
+
+def apply_factors(posterior: Any, factors: Sequence[Any]) -> Any:  # noqa: ANN401
+    """``posterior`` (a `rankedentry.SetPosterior`) with each set scaled by the soft factors
+    that match it (`cts_soft.SoftFactor.weight`), renormalised; its ``evidence`` carries the
+    factors' mean."""
+    if not factors or not posterior.sets:
+        return posterior
+    scaled = []
+    for one in posterior.sets:
+        c = one.candidate
+        w = 1.0
+        for f in factors:
+            w *= f.weight(c.item, c.ability)
+        scaled.append((one, one.prob * w))
+    total = sum(v for _o, v in scaled)
+    if total <= 0.0:
+        return posterior
+    ranked = sorted(scaled, key=lambda kv: -kv[1])
+    sets = tuple(replace(one, prob=v / total) for one, v in ranked)
+    field_mass = sum(one.prob for one in sets if one.source == "field")
+    return replace(posterior, sets=sets, field_mass=field_mass, marginal_mass=1.0 - field_mass,
+                   evidence=posterior.evidence * total)
+
+
+@dataclass(frozen=True)
+class PasteIndex:
+    """The field teams of one opposing six that share at least ``min_shared`` of it: each
+    team's prior weight (``decay ** (K - k)``, normalised) and its member of each shared
+    species. Built once per seat (the six is fixed at team preview)."""
+
+    six: tuple[str, ...]
+    weights: np.ndarray
+    members: tuple[dict[str, Any], ...]
+
+    @classmethod
+    def build(cls, prior: FieldPrior, six: Sequence[str], *, min_shared: int, decay: float) -> PasteIndex:
+        wanted = frozenset(six)
+        weights: list[float] = []
+        members: list[dict[str, Any]] = []
+        for index, species in enumerate(prior.team_species):
+            shared = species & wanted
+            if len(shared) < min_shared:
+                continue
+            team = prior.standings.teams[index]
+            got = {m.species: m for m in team.members if m.species in shared}
+            weights.append(decay ** (len(wanted) - len(got)))
+            members.append(got)
+        w = np.asarray(weights, dtype=np.float64)
+        if w.size:
+            w = w / w.sum()
+        return cls(tuple(six), w, tuple(members))
+
+
+def _member_key(member: Any) -> tuple[Any, ...]:  # noqa: ANN401
+    return (member.ability, member.item, member.nature, tuple(sorted(member.moves)))
+
+
+@dataclass
+class JointRead:
+    """A v2 belief's team-paste mixture over the opposing six.
+
+    Two components. The product one is v1's: each species' posterior on its own. The paste
+    one picks a field team ``t`` (prior ``pi_t``) whose members are the sets of the species it
+    shares; the rest are the product's. Given the observations ``O``:
+    ``P(O | t) / P(O | product) = prod_{s in t} L_s(m_ts) / Z_s`` (``L_s`` a set's likelihood
+    of what species ``s`` showed, ``Z_s`` its evidence under the product, `SetPosterior.evidence`),
+    so the paste component's posterior mass is ``a R / (a R + 1 - a)`` with ``R = sum_t pi_t
+    r_t`` and its teams weigh ``pi_t r_t / R``. A team any of whose members contradicts what
+    was seen weighs 0; with every team at 0 the read is v1's (an unseen paste)."""
+
+    #: The paste component's posterior mass.
+    w: float
+    #: The paste teams' posterior weights (within the component) and their members' set keys.
+    teams: list[tuple[float, dict[str, tuple[Any, ...]]]]
+    #: Per species, the product component's posterior over set keys.
+    product: dict[str, dict[tuple[Any, ...], float]]
+    clause: bool = False
+    #: Per species, each candidate's member keys and item (`bind`).
+    cluster_keys: dict[str, list[frozenset]] = field(default_factory=dict)
+    cluster_items: dict[str, list[str | None]] = field(default_factory=dict)
+
+    def marginal(self, sid: str) -> dict[tuple[Any, ...], float]:
+        """Species ``sid``'s set keys under the mixture."""
+        prod = self.product.get(sid, {})
+        pinned: dict[tuple[Any, ...], float] = {}
+        held = 0.0
+        for wt, keys in self.teams:
+            key = keys.get(sid)
+            if key is not None:
+                pinned[key] = pinned.get(key, 0.0) + wt
+                held += wt
+        free = (1.0 - self.w) + self.w * (1.0 - held)
+        out = {k: free * p for k, p in prod.items()}
+        for key, wt in pinned.items():
+            out[key] = out.get(key, 0.0) + self.w * wt
+        return out
+
+    def bind(self, beliefs: dict[str, SpeciesCtsBelief]) -> None:
+        for sid, b in beliefs.items():
+            self.cluster_keys[sid] = list(b.cluster_keys)
+            self.cluster_items[sid] = [c.sampled.item for c in b.candidates[: len(b.cluster_keys)]]
+
+    def prob(self, choice: dict[str, frozenset]) -> float:
+        """The mixture's probability that each species in ``choice`` holds one of its keys."""
+        prod = 1.0
+        mass = {}
+        for sid, keys in choice.items():
+            table = self.product.get(sid, {})
+            mass[sid] = sum(table.get(k, 0.0) for k in keys)
+            prod *= mass[sid]
+        paste = 0.0
+        for wt, members in self.teams:
+            term = wt
+            for sid, keys in choice.items():
+                key = members.get(sid)
+                term *= mass[sid] if key is None else (1.0 if key in keys else 0.0)
+                if term == 0.0:
+                    break
+            paste += term
+        return (1.0 - self.w) * prod + self.w * paste
+
+    def combos(
+        self, dims: Sequence[tuple[str, list[CtsCandidateSet]]], max_worlds: int,
+    ) -> list[tuple[float, dict[str, CtsCandidateSet]]]:
+        """`set_combos`'s worlds over ``dims`` weighed by the mixture (the heaviest
+        ``max_worlds``, summing to 1); empty when a species has no bound candidate keys."""
+        for sid, live in dims:
+            keys = self.cluster_keys.get(sid) or []
+            if any(c.index >= len(keys) for c in live):
+                return []
+        # The teams grouped by the candidate each pins of every branching species (-1: one
+        # outside the live candidates, None: the team does not hold the species).
+        sids = [sid for sid, _ in dims]
+        index_of = {
+            sid: {key: c.index for c in live for key in self.cluster_keys[sid][c.index]}
+            for sid, live in dims
+        }
+        groups: dict[tuple[int | None, ...], float] = {}
+        for wt, members in self.teams:
+            sig = tuple(
+                None if members.get(sid) is None else index_of[sid].get(members[sid], -1)
+                for sid in sids
+            )
+            groups[sig] = groups.get(sig, 0.0) + wt
+        mass = {
+            sid: {c.index: sum(self.product.get(sid, {}).get(k, 0.0)
+                               for k in self.cluster_keys[sid][c.index]) for c in live}
+            for sid, live in dims
+        }
+        combos: list[tuple[float, dict[str, CtsCandidateSet]]] = []
+        for prod in itertools.product(*(cands for _, cands in dims)):
+            mapping = {sid: cand for sid, cand in zip(sids, prod, strict=True)}
+            p_prod = 1.0
+            for sid, cand in mapping.items():
+                p_prod *= mass[sid][cand.index]
+            if self.clause:
+                items = [self.cluster_items[sid][c.index] for sid, c in mapping.items()]
+                items = [i for i in items if i]
+                if len(items) != len(set(items)):
+                    p_prod = 0.0
+            p_paste = 0.0
+            for sig, wt in groups.items():
+                term = wt
+                for sid, pinned, cand in zip(sids, sig, prod, strict=True):
+                    term *= mass[sid][cand.index] if pinned is None else float(pinned == cand.index)
+                    if term == 0.0:
+                        break
+                p_paste += term
+            combos.append(((1.0 - self.w) * p_prod + self.w * p_paste, mapping))
+        combos.sort(key=lambda x: -x[0])
+        combos = combos[:max_worlds]
+        total = sum(w for w, _ in combos)
+        if total <= 0.0:
+            return []
+        return [(w / total, mapping) for w, mapping in combos]
+
+
+class SeatBelief:
+    """One CTS seat's read of the other side's six under a `BeliefConfig`: v1's per-species
+    `build_species_belief` unchanged, or v2's soft factors (`cts_soft`) and team-paste mixture
+    (`JointRead`) on the same per-species posteriors."""
+
+    def __init__(self, reg: Regulation, prior: FieldPrior, config: BeliefConfig) -> None:
+        self.reg = reg
+        self.prior = prior
+        self.config = config
+        #: The last read's mixture (v2 with ``joint``), else None.
+        self.joint: JointRead | None = None
+        #: The last read's soft factors by species (v2), for the replay's audit.
+        self.factors: dict[str, list[Any]] = {}
+        self._paste: PasteIndex | None = None
+
+    def read(
+        self, record: dict[str, Any], six: Sequence[str], fallbacks: dict[str, SampledSet],
+        *, particles: int, node: Any = None,  # noqa: ANN401
+    ) -> dict[str, SpeciesCtsBelief]:
+        """Each of ``six``'s `SpeciesCtsBelief` from ``record`` (a seat's record: everything
+        before its last decision). ``fallbacks`` stand in for a species the field lacks."""
+        from .cts_likelihood import extract_match_evidence
+
+        reg, prior, cfg = self.reg, self.prior, self.config
+        n = len(record["decisions"])
+        observed = extract_turn_observations(record, reg, n)
+        evidence, skipped = extract_match_evidence(record, reg, n)
+
+        def sheet(sid: str) -> dict[str, Any]:
+            fb = fallbacks[sid]
+            return {"species": sid, "ability": fb.ability, "item": None, "nature": fb.nature,
+                    "sp": dict(fb.sp), "moves": []}
+
+        if cfg.is_v1:
+            self.joint = None
+            return {
+                sid: build_species_belief(
+                    reg, prior, sid, six, obs_dict=observed.get(sid), fallback_sheet_mon=sheet(sid),
+                    max_candidates=particles, evidence=evidence.get(sid),
+                    evidence_skipped=[s for s in skipped if s["species"] == sid], node=node,
+                )
+                for sid in six
+            }
+        from .cts_soft import soft_factors
+
+        stages = {sid: _species_stage(reg, prior, sid, six, observed.get(sid), None,
+                                      evidence.get(sid), node) for sid in six}
+        self.factors = soft_factors(record, reg, n, cfg, observed, six)
+        for sid, stage in stages.items():
+            got = self.factors.get(sid)
+            if got and stage.clustered and stage.posterior is not None:
+                stage.posterior = apply_factors(stage.posterior, got)
+        joint = self._joint(six, stages) if cfg.joint > 0.0 else None
+        out = {
+            sid: _finish_species_belief(
+                reg, prior, stage, override=None, fallback_sheet_mon=sheet(sid),
+                max_candidates=particles, evidence=evidence.get(sid),
+                evidence_skipped=[s for s in skipped if s["species"] == sid],
+            )
+            for sid, stage in stages.items()
+        }
+        if joint is not None:
+            joint.bind(out)
+        self.joint = joint
+        return out
+
+    def _joint(self, six: Sequence[str], stages: dict[str, _SpeciesStage]) -> JointRead | None:
+        cfg = self.config
+        if self._paste is None or self._paste.six != tuple(six):
+            self._paste = PasteIndex.build(self.prior, six, min_shared=cfg.joint_min_shared,
+                                           decay=cfg.joint_decay)
+        paste = self._paste
+        live = {sid: st for sid, st in stages.items()
+                if st.clustered and st.posterior is not None and st.posterior.sets}
+        product = {sid: {set_key_of(one.candidate): one.prob for one in st.posterior.sets}
+                   for sid, st in live.items()}
+        if not paste.members:
+            return None
+        factors = self.factors
+        ratio_cache: dict[tuple[str, tuple[Any, ...]], float] = {}
+
+        def ratio(sid: str, member: Any) -> float:  # noqa: ANN401
+            key = _member_key(member)
+            got = ratio_cache.get((sid, key))
+            if got is not None:
+                return got
+            st = live.get(sid)
+            if st is None:
+                value = 1.0  # a species with no field read: the product's guess for it
+            elif not st.belief.seen.consistent(member):
+                value = 0.0
+            else:
+                like = 1.0
+                if st.joint is not None and st.joint.key_like:
+                    like = st.joint.key_like.get((member.item, member.ability, member.nature), 0.0)
+                for f in factors.get(sid, ()):
+                    like *= f.weight(member.item, member.ability)
+                z = st.posterior.evidence
+                value = like / z if z > 0.0 else 0.0
+            ratio_cache[(sid, key)] = value
+            return value
+
+        r = np.zeros(len(paste.members))
+        for t, members in enumerate(paste.members):
+            value = 1.0
+            for sid, member in members.items():
+                value *= ratio(sid, member)
+                if value == 0.0:
+                    break
+            r[t] = value
+        posterior_w = paste.weights * r
+        big = float(posterior_w.sum())
+        if big <= 0.0:
+            return None
+        w = cfg.joint * big / (cfg.joint * big + 1.0 - cfg.joint)
+        teams = [
+            (float(pw / big), {sid: _member_key(m) for sid, m in paste.members[t].items() if sid in live})
+            for t, pw in enumerate(posterior_w) if pw > 0.0
+        ]
+        joint = JointRead(w=w, teams=teams, product=product, clause=cfg.clause)
+        for sid, st in live.items():
+            mixed = joint.marginal(sid)
+            sets = [replace(one, prob=mixed.get(set_key_of(one.candidate), 0.0))
+                    for one in st.posterior.sets]
+            total = sum(one.prob for one in sets) or 1.0
+            sets = sorted((replace(one, prob=one.prob / total) for one in sets), key=lambda s: -s.prob)
+            field_mass = sum(one.prob for one in sets if one.source == "field")
+            st.posterior = replace(st.posterior, sets=tuple(sets), field_mass=field_mass,
+                                   marginal_mass=1.0 - field_mass)
+        return joint
+
+
 __all__ = [
+    "NEGATIVE_RULES",
+    "BeliefConfig",
     "CtsCandidateSet",
     "CtsWorld",
+    "JointRead",
+    "PasteIndex",
+    "SeatBelief",
     "SpeciesCtsBelief",
     "WorldGame",
+    "apply_factors",
+    "belief_config",
     "apply_cts_override_to_match",
     "build_cts_worlds",
     "build_match_cts_belief",

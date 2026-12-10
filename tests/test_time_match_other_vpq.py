@@ -263,7 +263,7 @@ def test_one_server_holds_every_arm_with_servers_1(tmp_path: Path, monkeypatch) 
     one = started[0]
     assert set(one["arms"]) == {"value", tm.OTHER_ARM}
     assert set(one["vpq_arms"]) == {"vpq", tm.OTHER_VPQ_ARM} and set(one["q_arms"]) == {"q"}
-    assert one["slots"] == 3
+    assert one["slots"] == 8
     worker = commands[0]
     assert _flag(worker, "--inference") == _flag(worker, "--other-inference") == "127.0.0.1:10"
     assert _flag(worker, "--other-arm") == tm.OTHER_ARM

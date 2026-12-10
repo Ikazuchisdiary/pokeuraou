@@ -417,6 +417,10 @@ class SetPosterior:
     marginal_mass: float
     #: How many field members are consistent with what was seen.
     consistent: int
+    #: The probability of what was seen under the prior (the mass the sets kept before
+    #: renormalising; `joint_posterior` and a v2 belief's soft factors multiply theirs in, in
+    #: their own units). A v2 belief's team-paste mixture divides by it (`cts_belief.JointRead`).
+    evidence: float = 1.0
 
     def item_probs(self) -> dict[str | None, float]:
         out: dict[str | None, float] = {}
@@ -558,7 +562,8 @@ class SetBelief:
             for key, value in ranked
         )
         field_mass = sum(one.prob for one in sets if one.source == "field")
-        return SetPosterior(self.species, sets, field_mass, 1.0 - field_mass, n_consistent)
+        return SetPosterior(self.species, sets, field_mass, 1.0 - field_mass, n_consistent,
+                            evidence=total)
 
     def _marginal_sets(
         self,
@@ -1168,6 +1173,9 @@ class JointPosterior:
     #: Per observation: (lowest, highest) raw probability over the candidates it was read for,
     #: or None when no candidate could read it.
     ranges: tuple[tuple[float, float] | None, ...] = ()
+    #: Per (item, ability, nature): the observations' likelihood, archetypes summed under
+    #: their prior weights, in units where the likeliest candidate is 1.
+    key_like: dict[SetKey, float] = field(default_factory=dict)
 
     def sp_probs(self) -> dict[str, float]:
         """The archetype labels' posterior probability over every set."""
@@ -1259,14 +1267,17 @@ def joint_posterior(
                                               one.candidate.nature), 1.0))
               for one in posterior.sets]
     total = sum(v for _o, v in scaled)
+    evidence = posterior.evidence * total
     if total <= 0.0:
         scaled = [(one, one.prob) for one in posterior.sets]
         total = sum(v for _o, v in scaled) or 1.0
+        evidence = posterior.evidence
     # Stable on ties: sets the evidence cannot tell apart keep the prior's order.
     ranked = sorted(scaled, key=lambda kv: -kv[1])
     sets = tuple(replace(one, prob=v / total) for one, v in ranked)
     field_mass = sum(one.prob for one in sets if one.source == "field")
-    new_post = replace(posterior, sets=sets, field_mass=field_mass, marginal_mass=1.0 - field_mass)
+    new_post = replace(posterior, sets=sets, field_mass=field_mass, marginal_mass=1.0 - field_mass,
+                       evidence=evidence)
     key_prob: dict[SetKey, float] = {}
     for one in sets:
         k = (one.candidate.item, one.candidate.ability, one.candidate.nature)
@@ -1275,7 +1286,8 @@ def joint_posterior(
         ((cand, key_prob.get(key, 0.0) * share) for key, rows in spreads.items() for cand, share in rows),
         key=lambda kv: (-kv[1], str(kv[0].item), str(kv[0].ability), kv[0].nature, kv[0].label),
     )
-    return JointPosterior(posterior.species, new_post, spreads, tuple(joint), tuple(ranges))
+    return JointPosterior(posterior.species, new_post, spreads, tuple(joint), tuple(ranges),
+                          key_like=key_like)
 
 
 def blank_set(reg: Regulation, species_id: str) -> OpponentSet:

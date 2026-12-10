@@ -167,6 +167,9 @@ class Condition:
     #: vp prior's VPQ arm, so a condition of
     #: ``search=sm,sm_prior=vp,sm_root=vp`` asks no Q (needs both).
     sm_root: str | None = None
+    #: Closed team sheet only (``time_match --cts``): how the seat reads the other side's sets
+    #: (``cts_belief=v2``; `cts_belief.belief_config`), or None: ``v1``.
+    cts_belief: str | None = None
 
     def __post_init__(self) -> None:
         engine_deepen.sm_root(self.search, self.sm_prior, self.sm_root)
@@ -237,13 +240,14 @@ class Condition:
                else "")
             + (f", M-SM skip floors still {self.sm_skip_still:g}" if self.sm_skip_still is not None
                else "")
+            + (f", CTS belief {self.cts_belief}" if self.cts_belief is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
         for key in ("sm_root", "sm_pipe", "sm_oracle_free_ms", "sm_oracle_ms", "sm_skip_done",
                     "sm_trees", "sm_async_oracle", "sm_lanes", "sm_vloss", "sm_skip_live",
-                    "sm_skip_still"):
+                    "sm_skip_still", "cts_belief"):
             if out[key] is None:
                 # Written only when named, so a run's settings from before it read the same.
                 del out[key]
@@ -259,7 +263,7 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
                   "sm_prior", "vp_temp", "sm_is", "sm_root", "sm_pipe", "sm_oracle_free_ms",
                   "sm_oracle_ms", "sm_skip_done", "sm_trees", "sm_async_oracle", "sm_lanes",
-                  "sm_vloss", "sm_skip_live", "sm_skip_still")
+                  "sm_vloss", "sm_skip_live", "sm_skip_still", "cts_belief")
 
 
 def _oracle(spec: str) -> int | None:
@@ -360,6 +364,10 @@ def parse_condition(spec: str) -> Condition:
             if not value.isdigit() or not 1 <= int(value) <= engine_deepen.SM_MAX_TREES:
                 raise ValueError(f"sm_trees is 1 to {engine_deepen.SM_MAX_TREES}, not {value!r}")
             got[key] = int(value)
+        elif key == "cts_belief":
+            from .cts_belief import belief_config
+
+            got[key] = belief_config(value).name  # refuses a belief it cannot read
         elif key == "sm_pipe":
             if not value.isdigit() or int(value) not in engine_deepen.SM_PIPES:
                 raise ValueError(f"sm_pipe is one of {engine_deepen.SM_PIPES}, not {value!r}")
