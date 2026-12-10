@@ -90,6 +90,11 @@
 //!
 //! **Skip done** (`"skipDone": true`; off by default): `smnode::Params::skip_done`.
 //!
+//! **The async oracle** (`"asyncOracle": true`; off by default): the swap oracle and its LP on a
+//! helper thread while the batches go on (`asyncorc.rs`). A wall-clock road: a read on counted
+//! work leaves it off (`engine_deepen.deepen_move` drops it), except `"wait"`, the same tree to
+//! the bit as the oracle on the read's thread.
+//!
 //! **Files**: `mod.rs` M-SM's state (`Sm`), its settings, `smStart` / `smRun` and the read's
 //! sync with the tree; `env.rs` the tree's environment of real positions (`Real`); `hidden.rs`
 //! the information sets' hidden Pokemon; `vp.rs` the vp prior; `pipe.rs` the pipelined run;
@@ -98,6 +103,7 @@
 use super::*;
 use crate::smnode::{self, Branches, Env, Expansion, Next, Params, Tree, Turn, TurnAsk};
 
+mod asyncorc;
 mod decide;
 mod env;
 mod hidden;
@@ -203,6 +209,8 @@ pub(super) struct Sm {
     worker: bool,
     keep_flight: bool,
     kept: Option<pipe::InFlight>,
+    /// The swap oracle on a helper thread (`asyncorc.rs`; None: on the read's thread).
+    async_orc: Option<asyncorc::AsyncOracle>,
 }
 
 /// `"oracleFreeMs"` / `"oracleMs"`: the swap oracle on its batch schedule for the read's first
@@ -366,10 +374,24 @@ impl Read {
         if sm.worker {
             return;
         }
+        if let Some(a) = sm.async_orc.as_mut() {
+            a.synced();
+        }
         if sm.par.is_some() {
             return self.sm_sync_par(sm);
         }
         let clock = Instant::now();
+        self.sm_cells(sm);
+        sm.solved = self.root.solve();
+        sm.phases.solve += clock.elapsed().as_secs_f64() * 1e6;
+    }
+
+    /// `sm_sync` without its LP: the tree's (or the trees' merged) resolved cells written into
+    /// the root's prices, its `deep` and refused cells as M-SM holds them.
+    fn sm_cells(&mut self, sm: &Sm) {
+        if sm.par.is_some() {
+            return self.sm_cells_par(sm);
+        }
         let (read, refused) = sm.tree.root_cells();
         let n = self.root.n();
         let side = self.root.side;
@@ -382,8 +404,54 @@ impl Read {
         // A CTS root's cells off a world's menu are masked, not refused.
         let avail = self.root.avail.clone();
         self.root.refused.extend(refused.into_iter().filter(|&(k, _, j)| avail.as_ref().is_none_or(|a| a[k][j])));
-        sm.solved = self.root.solve();
-        sm.phases.solve += clock.elapsed().as_secs_f64() * 1e6;
+    }
+
+    /// The async oracle's turn before a batch (`begun` the batches begun): an answer that came
+    /// in installed, and a job sent where one is due (`"wait"`: and waited for). Some: the root's
+    /// menus moved from these by a widening installed after the last call to `land` (the caller
+    /// lands its batch in flight there, then `sm_remap`s).
+    fn sm_async_turn(
+        &mut self,
+        reg: &Reg,
+        sm: &mut Sm,
+        begun: u64,
+        round: bool,
+        land: &mut dyn FnMut(&mut Read, &mut Sm) -> Result<(), Value>,
+    ) -> Result<(), Value> {
+        let clock = Instant::now();
+        let got = (|| {
+            if let Some((own, other)) = self.async_take(sm, false)? {
+                land(self, sm)?;
+                self.sm_remap(reg, sm, &own, &other)?;
+            }
+            if self.async_due(sm, begun, round) {
+                self.async_send(reg, sm);
+                if sm.async_orc.as_ref().is_some_and(|a| a.mode == asyncorc::Mode::Wait) {
+                    if let Some((own, other)) = self.async_take(sm, true)? {
+                        land(self, sm)?;
+                        self.sm_remap(reg, sm, &own, &other)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        sm.phases.oracle += clock.elapsed().as_secs_f64() * 1e6;
+        got
+    }
+
+    /// The async oracle at a slice's end, nothing in flight: an answer in is installed (the
+    /// slice's LP comes next). A job still out stays out for the next slice.
+    fn sm_async_end(&mut self, reg: &Reg, sm: &mut Sm) -> Result<(), Value> {
+        if sm.async_orc.is_none() {
+            return Ok(());
+        }
+        let clock = Instant::now();
+        let got = self.async_take(sm, false).and_then(|moved| match moved {
+            Some((own, other)) => self.sm_remap(reg, sm, &own, &other),
+            None => Ok(()),
+        });
+        sm.phases.oracle += clock.elapsed().as_secs_f64() * 1e6;
+        got
     }
 
     /// The root's menus changed (from `own`/`other` as they were): M-SM's root follows, each
@@ -443,7 +511,10 @@ impl Read {
                 self.exhausted = true;
                 break "decided";
             }
-            if self.oracle.is_some() && sm.oracle_due(sm.tree.counts.batches % sm.oracle_every == 0) {
+            if sm.async_orc.is_some() {
+                // One batch at a time: nothing in flight to land before a remap.
+                self.sm_async_turn(reg, sm, sm.tree.counts.batches, false, &mut |_, _| Ok(()))?;
+            } else if self.oracle.is_some() && sm.oracle_due(sm.tree.counts.batches % sm.oracle_every == 0) {
                 let clock = Instant::now();
                 self.sm_sync(sm);
                 let (own, other) = (self.root.own.clone(), self.root.other.clone());
@@ -503,6 +574,7 @@ impl Read {
                 }
             }
         };
+        self.sm_async_end(reg, sm)?;
         self.sm_sync(sm);
         if self.root_decided() && !self.decided {
             // Read on the next slice: the stop is checked before a batch.
@@ -644,6 +716,20 @@ impl Read {
             sm_out["treeStops"] = json!(par.stops());
             sm_out["treeDims"] = json!(par.dims());
         }
+        if let Some(a) = &sm.async_orc {
+            // Only off the default, so the oracle on the read's thread answers as before.
+            let s = &a.stats;
+            sm_out["asyncOracle"] = if a.mode == asyncorc::Mode::Wait { json!("wait") } else { json!(true) };
+            sm_out["asyncOracleRuns"] = json!(s.runs);
+            sm_out["asyncOracleWidened"] = json!(s.widened);
+            sm_out["asyncOracleSwapKept"] = json!(s.swap_kept);
+            sm_out["asyncOracleStale"] = json!(s.stale);
+            sm_out["asyncOracleBusy"] = json!(a.busy());
+            sm_out["asyncOracleMs"] = json!(s.helper_us / 1e3);
+            sm_out["asyncOracleLatencyMs"] = json!(s.latency_us / 1e3);
+            sm_out["asyncOracleSendMs"] = json!(s.send_us / 1e3);
+            sm_out["asyncOracleBlockedMs"] = json!(s.blocked_us / 1e3);
+        }
         out
     }
 }
@@ -659,6 +745,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
     let pipe = pipe_of(&settings).map_err(fault)?;
     let oracle_clock = oracle_clock_of(&settings).map_err(fault)?;
     let trees = rootpar::trees_of(&settings).map_err(fault)?;
+    let async_mode = asyncorc::mode_of(&settings).map_err(fault)?;
     let (seed, max_nodes) = (params.seed, params.max_nodes);
     let leaf_server = crate::served::Server::from_json(&read.child_base["server"]).map_err(fault)?;
     // The vp prior asks no Q (Milestone 2B-1's self-play has none): without a `qServer` the
@@ -692,6 +779,8 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         // Phase C-1: each world's type plays only its own menu's columns.
         tree.mask_root_columns(avail.clone());
     }
+    // The async oracle where the read has an oracle (a root-parallel tree's read has none).
+    let async_orc = async_mode.filter(|_| read.oracle.is_some()).map(|mode| asyncorc::AsyncOracle::open(read, mode));
     read.sm = Some(Box::new(Sm {
         tree,
         leaf_server,
@@ -720,6 +809,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         worker: false,
         keep_flight: false,
         kept: None,
+        async_orc,
     }));
     if trees > 1 {
         // The trees below the root, each a copy of the root this read filled once.
@@ -750,8 +840,22 @@ pub fn sm_run(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Val
         None => Ok(0),
         Some(lists) => match (read_codes(&lists[0], "grow[0]"), read_codes(&lists[1], "grow[1]")) {
             (Ok(a), Ok(b)) => {
+                // A job out reads the menus as they are: its answer is in before they grow.
+                let drained = read.async_take(&mut sm, true).and_then(|moved| match moved {
+                    Some((own, other)) => read.sm_remap(reg, &mut sm, &own, &other),
+                    None => Ok(()),
+                });
+                if let Err(fault) = drained {
+                    read.sm = Some(sm);
+                    READS.with(|reads| reads.borrow_mut().insert(id, read));
+                    return fault;
+                }
                 let (own, other) = (read.root.own.clone(), read.root.other.clone());
                 read.sm_sync(&mut sm);
+                if let Some(orc) = sm.async_orc.as_mut() {
+                    // `grow` adds to the oracle's candidates: the next job carries the state.
+                    orc.stale_oracle();
+                }
                 match read.grow(reg, encoder, [a, b]) {
                     Ok(g) if g > 0 => read.sm_remap(reg, &mut sm, &own, &other).map(|_| g),
                     got => got,

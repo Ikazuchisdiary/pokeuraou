@@ -996,3 +996,120 @@ def test_root_parallel_trees_on_the_wall_clock_stop_on_time(pool, vp_served) -> 
     assert len(sm["treeStops"]) == 4
     assert abs(sum(got.strategy) - 1.0) < 1e-9
     assert took < 10.0, took
+
+
+def test_a_condition_names_its_async_oracle() -> None:
+    """``sm_async_oracle=on|off`` reaches the agent, `smStart`'s ``sm.asyncOracle`` (written only
+    when on) and the tools' ``--sm-async-oracle``; anything else is refused."""
+    import argparse
+
+    from pokeuraou import agent_config, timematch
+    from pokeuraou.regulation import load_regulation
+
+    plain = timematch.parse_condition("a:seconds=1,search=sm")
+    assert plain.sm_async_oracle is None and "async oracle" not in plain.describe()
+    assert "sm_async_oracle" not in plain.to_json()
+    named = timematch.parse_condition("b:seconds=1,search=sm,sm_async_oracle=on")
+    assert named.sm_async_oracle is True and "M-SM async oracle on" in named.describe()
+    assert named.to_json()["sm_async_oracle"] is True
+    assert timematch.parse_condition("c:seconds=1,sm_async_oracle=off").sm_async_oracle is False
+    with pytest.raises(ValueError, match="on or off"):
+        timematch.parse_condition("d:seconds=1,sm_async_oracle=2")
+    match = timematch.Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None,
+                            leaf_name="x", rank_fill="q-nocover", bench_drop="none", tested=named,
+                            other=plain, seed=0, max_turns=1)
+    assert match.agent(named).sm_async_oracle is True and match.agent(plain).sm_async_oracle is None
+    assert "asyncOracle" not in engine_deepen.sm_settings()
+    assert "asyncOracle" not in engine_deepen.sm_settings(async_oracle=False)
+    assert engine_deepen.sm_settings(async_oracle=True)["asyncOracle"] is True
+    assert engine_deepen.sm_settings(async_oracle="wait")["asyncOracle"] == "wait"
+    for wrong in (1, "on", 2.0):
+        with pytest.raises(ValueError, match="async_oracle"):
+            engine_deepen.sm_settings(async_oracle=wrong)
+    parser = argparse.ArgumentParser()
+    agent_config.add_search_args(parser)
+    assert parser.parse_args([]).sm_async_oracle is None
+    assert parser.parse_args(["--sm-async-oracle", "on"]).sm_async_oracle is True
+    assert parser.parse_args(["--sm-async-oracle", "off"]).sm_async_oracle is False
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--sm-async-oracle", "yes"])
+    config = agent_config.AgentConfig(regulation="r", value_paths=(), q_path=None, search="sm",
+                                      sm_async_oracle=True)
+    assert config.analysis_sm() == {"async_oracle": True}
+    assert "async oracle" in config.describe_search()
+
+
+def test_the_async_oracle_on_counted_work_reads_the_oracles_own_tree(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """On counted cells (`deepen_move`): ``async_oracle=True`` is dropped (the port echoes none of
+    it), the same tree to the bit as without it; ``"wait"`` runs the swap oracle on the helper
+    thread and waits for each job, the same tree to the bit as the oracle on the read's thread,
+    for one tree and four, one batch at a time and two. The positive controls: the helper
+    answered jobs and some of them widened the root."""
+    from pokeuraou.actions import side_actions
+
+    open_ = _positions(pool, 2, seed=83)
+    cases = [(pos, me, (side_actions(pool.reg, pos, 0), side_actions(pool.reg, pos, 1)))
+             for pos in open_ for me in (0, 1)]
+    runs = widened = 0
+    for pos, me, outside in cases:
+        for more in ({"pipe": 1}, {"pipe": 2}, {"pipe": 2, "trees": 4}):
+            def read(**extra):  # noqa: ANN003, ANN202
+                return _sm_read(pool, pos, me, vp_served, 1500, outside=outside,  # noqa: B023
+                                sm={"batch": 8, "prior": "vp", **more, **extra})  # noqa: B023
+            g0, base = read()
+            g1, dropped = read(async_oracle=True)
+            assert _same(base, dropped) == {}, _same(base, dropped)
+            assert "asyncOracle" not in dropped["sm"]
+            g2, waited = read(async_oracle="wait")
+            assert _same(base, waited) == {}, _same(base, waited)
+            assert (waited["widened"], waited["swapped"], waited["probed"]) == (
+                base["widened"], base["swapped"], base["probed"])
+            assert g0.strategy.tolist() == g1.strategy.tolist() == g2.strategy.tolist()
+            sm = waited["sm"]
+            assert sm["asyncOracle"] == "wait" and sm["asyncOracleStale"] == 0, sm
+            assert sm["asyncOracleSwapKept"] == 0 and not sm["asyncOracleBusy"]
+            runs += sm["asyncOracleRuns"]
+            widened += sm["asyncOracleWidened"]
+            assert sm["asyncOracleWidened"] == waited["widened"]
+    assert runs > 0, "the helper never answered a job"
+    assert widened > 0, "the helper never widened a root"
+
+
+def test_the_async_oracle_on_the_wall_clock_widens_without_waiting(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """A wall read with ``async_oracle=True`` (two batches in flight; one tree and four) sends
+    its jobs, installs their answers between batches and stops on time; the trees keep the
+    read's menus through its widenings and every expanded node's leaf is checked. The positive
+    controls: jobs were answered and some widened a root."""
+    import time
+
+    from pokeuraou.actions import side_actions
+    from pokeuraou.deepen import WallBudget
+
+    runs = widened = 0
+    for pos in _positions(pool, 2, seed=83):
+        ours = narrow(pool.reg, pos, 0, limit=6).actions
+        theirs = narrow(pool.reg, pos, 1, limit=6).actions
+        outside = (side_actions(pool.reg, pos, 0), side_actions(pool.reg, pos, 1))
+        for more in ({}, {"trees": 4}):
+            seen: list = []
+            began = time.perf_counter()
+            got = humanplay.solve_move(
+                pool.reg, pos, 0, list(ours), list(theirs), None, vp_served,
+                budget=ChanceConfig.matrix(), exact=True, outside=outside,
+                search_budget=WallBudget(ms=800.0), progress=seen.append, search="sm",
+                sm={"batch": 8, "prior": "vp", "pipe": 2, "async_oracle": True, **more})
+            took = time.perf_counter() - began
+            snap = seen[-1].root.port
+            sm = snap["sm"]
+            assert sm["asyncOracle"] is True and sm["sims"] > 0, sm
+            assert sm["vpLeafChecked"] == sm["expansions"] and sm["vpLeafMaxDiff"] < 1e-6
+            assert sm["asyncOracleStale"] == 0
+            if "treeDims" in sm:
+                dims = [len(snap["own"]), len(snap["other"])]
+                assert all(d == [dims, dims] for d in sm["treeDims"]), (dims, sm["treeDims"])
+            assert abs(sum(got.strategy) - 1.0) < 1e-9 and np.isfinite(got.value)
+            assert took < 10.0, took
+            runs += sm["asyncOracleRuns"]
+            widened += sm["asyncOracleWidened"]
+    assert runs > 0, "no job was answered"
+    assert widened > 0, "no job widened a root"

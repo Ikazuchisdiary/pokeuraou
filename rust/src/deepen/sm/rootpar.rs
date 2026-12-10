@@ -315,7 +315,7 @@ impl Report {
 
 /// A read of `root` with every setting at its default, every counter at 0, no oracle, no stop
 /// on a decided root and no M-SM attached.
-fn bare_read(root: Root, base: Value, child_base: Value, q_server: Value) -> Read {
+pub(super) fn bare_read(root: Root, base: Value, child_base: Value, q_server: Value) -> Read {
     Read {
         base,
         child_base,
@@ -542,6 +542,11 @@ impl RootPar {
         })
     }
 
+    /// The root's cells some tree resolved or refused (the async oracle's swap check).
+    pub(super) fn busy(&self) -> HashSet<(usize, usize, usize)> {
+        self.last.iter().flat_map(|r| r.cells.iter().map(|c| c.0).chain(r.refused.iter().copied())).collect()
+    }
+
     /// Whether every tree's tree ran out (`Read::exhausted`).
     fn all_exhausted(&self) -> bool {
         self.last.iter().all(|r| r.exhausted)
@@ -682,6 +687,13 @@ impl Read {
     /// (`merge_cells`), and the root's LP on them.
     pub(super) fn sm_sync_par(&mut self, sm: &mut Sm) {
         let clock = Instant::now();
+        self.sm_cells_par(sm);
+        sm.solved = self.root.solve();
+        sm.phases.solve += clock.elapsed().as_secs_f64() * 1e6;
+    }
+
+    /// `sm_sync_par` without its LP: the trees' merged cells as the root's prices.
+    pub(super) fn sm_cells_par(&mut self, sm: &Sm) {
         let par = sm.par.as_ref().expect("a root-parallel read");
         let lists: Vec<(&[RootCell], &[(usize, usize, usize)])> = par.last.iter().map(|r| (&r.cells[..], &r.refused[..])).collect();
         let (read, refused) = merge_cells(&lists);
@@ -695,8 +707,6 @@ impl Read {
         }
         let avail = self.root.avail.clone();
         self.root.refused.extend(refused.into_iter().filter(|&(k, _, j)| avail.as_ref().is_none_or(|a| a[k][j])));
-        sm.solved = self.root.solve();
-        sm.phases.solve += clock.elapsed().as_secs_f64() * 1e6;
     }
 
     /// `sm_remap` on a root-parallel read: every tree lands its batch in flight and follows the
@@ -755,9 +765,16 @@ impl Read {
                 let mut round_ms: Option<f64> = ms.map(|t| (t - started.elapsed().as_secs_f64() * 1e3).max(0.0));
                 if self.oracle.is_some() {
                     let now = sm.started.elapsed().as_secs_f64() * 1e3;
+                    let run_async = sm.async_orc.is_some();
+                    if run_async {
+                        // Between rounds the trees hold nothing but their kept batches, which
+                        // `sm_remap_par` lands: an answer in is installed, and a job sent where
+                        // the helper is idle and the oracle due.
+                        self.sm_async_turn(reg, sm, 0, true, &mut |_, _| Ok(()))?;
+                    }
                     match sm.oracle_clock {
                         Some(clock) if now >= clock.free_ms => {
-                            if sm.oracle_due(true) {
+                            if !run_async && sm.oracle_due(true) {
                                 self.sm_oracle_par(reg, encoder, sm)?;
                             }
                             let since = sm.last_oracle.map_or(clock.every_ms, |l| now - l);
@@ -765,7 +782,7 @@ impl Read {
                             round_ms = Some(round_ms.map_or(wait, |r| r.min(wait)));
                         }
                         _ => {
-                            if sm.oracle_due(true) {
+                            if !run_async && sm.oracle_due(true) {
                                 self.sm_oracle_par(reg, encoder, sm)?;
                             }
                             round_steps = Some(sm.oracle_every);
@@ -799,6 +816,7 @@ impl Read {
         sm.par = Some(par);
         let why = got?;
         landed?;
+        self.sm_async_end(reg, sm)?;
         self.sm_sync(sm);
         self.elapsed += started.elapsed();
         Ok(why)

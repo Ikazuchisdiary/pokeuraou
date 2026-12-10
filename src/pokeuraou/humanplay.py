@@ -1218,6 +1218,8 @@ class Agent:
     sm_skip_done: bool | None = None
     #: Root-parallel M-SM's trees (None: `engine_deepen.SM_TREES`, 1).
     sm_trees: int | None = None
+    #: M-SM's async oracle (None: `engine_deepen.SM_ASYNC_ORACLE`, off). Wall-clock reads only.
+    sm_async_oracle: bool | None = None
     #: How the root menus are ranked (None: `engine_deepen.sm_root`'s default, ``vp`` on M-SM's
     #: vp prior, else ``q``): ``vp`` ranks them by the vp prior's VPQ arm (`rootmenus.vp_menus`),
     #: so the move asks no Q. Only with ``search="sm"`` and ``sm_prior="vp"``.
@@ -2012,7 +2014,8 @@ class HumanGame:
                     "prior": agent.sm_prior, "vp_temp": agent.sm_vp_temp,
                     "info_set": agent.sm_info_set, "pipe": agent.sm_pipe,
                     "oracle_free_ms": agent.sm_oracle_free_ms, "oracle_ms": agent.sm_oracle_ms,
-                    "skip_done": agent.sm_skip_done, "trees": agent.sm_trees},
+                    "skip_done": agent.sm_skip_done, "trees": agent.sm_trees,
+                    "async_oracle": agent.sm_async_oracle},
             )
         except EquilibriumError:
             return None
@@ -2605,6 +2608,7 @@ def play(
         **({"smOracleMs": agent.sm_oracle_ms} if agent.sm_oracle_ms is not None else {}),
         **({"smSkipDone": agent.sm_skip_done} if agent.sm_skip_done is not None else {}),
         **({"smTrees": agent.sm_trees} if agent.sm_trees is not None else {}),
+        **({"smAsyncOracle": agent.sm_async_oracle} if agent.sm_async_oracle is not None else {}),
         # The root menus' ranking (``vp``: the VPQ's, not the record's rank fill), when named.
         **({"smRoot": agent.sm_root} if agent.sm_root is not None else {}),
         "rule": {

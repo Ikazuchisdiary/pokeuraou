@@ -13,7 +13,8 @@ inference server and rank their menus the same way. Before Phase E-2c that set-u
 * `AgentConfig`: those files and that search with the settings the tools share.
 * `add_model_args`: the model flags (``--value``, ``--q-model``, ``--vpq-model`` / ``--vpq``),
   registered the same way in every tool; `add_search_args` the search flags (``--search``,
-  ``--sm-prior``, ``--sm-root``, ``--sm-pipe``, ``--sm-trees``); `add_regulation_args` / `resolve_pool` the
+  ``--sm-prior``, ``--sm-root``, ``--sm-pipe``, ``--sm-trees``, ``--sm-async-oracle``);
+  `add_regulation_args` / `resolve_pool` the
   pool and the regulation (``--pool``, ``--regulation``; unnamed, the registry's default
   regulation's shipped pool).
 * `build_served_arms`: the inference server's value / Q / VPQ arms and the leaf on them.
@@ -160,6 +161,8 @@ class AgentConfig:
     sm_skip_done: bool | None = None
     #: Root-parallel M-SM's trees (None: `engine_deepen.SM_TREES`, 1).
     sm_trees: int | None = None
+    #: M-SM's async oracle (None: `engine_deepen.SM_ASYNC_ORACLE`, off). Wall-clock reads only.
+    sm_async_oracle: bool | None = None
     #: The data directory the shipped paths were placed under (None: the repository's).
     data_root: Path | None = None
 
@@ -220,9 +223,11 @@ class AgentConfig:
         menus = (f", root menus {engine_deepen.sm_root(search, self.sm_prior, self.sm_root)}"
                  if root else "")
         trees = self.sm_trees or engine_deepen.SM_TREES
+        on = engine_deepen.SM_ASYNC_ORACLE if self.sm_async_oracle is None else self.sm_async_oracle
         return (f"search sm (prior {self.sm_prior or engine_deepen.SM_PRIOR}{menus}, "
                 f"pipe {self.sm_pipe or engine_deepen.SM_PIPE}"
-                + (f", {trees} trees" if trees > 1 else "") + ")")
+                + (f", {trees} trees" if trees > 1 else "")
+                + (", async oracle" if on else "") + ")")
 
     def analysis_sm(self) -> dict[str, Any] | None:
         """M-SM's settings as `analysis.Settings.sm` takes them (None: the defaults)."""
@@ -230,7 +235,8 @@ class AgentConfig:
                                  ("oracle_free_ms", self.sm_oracle_free_ms),
                                  ("oracle_ms", self.sm_oracle_ms),
                                  ("skip_done", self.sm_skip_done),
-                                 ("trees", self.sm_trees)) if v is not None}
+                                 ("trees", self.sm_trees),
+                                 ("async_oracle", self.sm_async_oracle)) if v is not None}
         return out or None
 
 
@@ -254,13 +260,24 @@ def add_model_args(
 
 
 #: The search flags `add_search_args` registers: a tool that declares one itself drifts.
-SEARCH_FLAGS = ("--search", "--sm-prior", "--sm-root", "--sm-pipe", "--sm-trees")
+SEARCH_FLAGS = ("--search", "--sm-prior", "--sm-root", "--sm-pipe", "--sm-trees",
+                "--sm-async-oracle")
+
+
+def _on_off(text: str) -> bool:
+    """``on`` / ``off`` as a flag's value."""
+    if text == "on":
+        return True
+    if text == "off":
+        return False
+    raise argparse.ArgumentTypeError(f"on or off, not {text!r}")
 
 
 def add_search_args(parser: argparse.ArgumentParser, *, include_root: bool = True) -> None:
     """The search flags, one way in every tool: ``--search``, ``--sm-prior``, ``--sm-root``
-    (unless ``include_root=False``: a reading whose root menus are its fill's), ``--sm-pipe``
-    and ``--sm-trees``. Each defaults to None: `AgentConfig.resolve` resolves it (`resolve_search`)."""
+    (unless ``include_root=False``: a reading whose root menus are its fill's), ``--sm-pipe``,
+    ``--sm-trees`` and ``--sm-async-oracle``. Each defaults to None: `AgentConfig.resolve` resolves
+    it (`resolve_search`)."""
     parser.add_argument("--search", choices=engine_deepen.SEARCHES, default=None,
                         help=f"the search below the root. Default: {engine_deepen.SEARCH} "
                         "(M-SM); deepen is the best-first deepening, kept for comparisons")
@@ -279,6 +296,12 @@ def add_search_args(parser: argparse.ArgumentParser, *, include_root: bool = Tru
                         help="root-parallel M-SM: independent trees below one root, each on a "
                         "thread of its own, their root cells merged. Default: "
                         f"{engine_deepen.SM_TREES}. Read only with --search sm")
+    parser.add_argument("--sm-async-oracle", type=_on_off, choices=(True, False), default=None,
+                        metavar="on|off",
+                        help="M-SM's swap oracle and its LP on a helper thread while the batches "
+                        "go on (wall-clock reads only). Default: "
+                        f"{'on' if engine_deepen.SM_ASYNC_ORACLE else 'off'}. Read only with "
+                        "--search sm")
 
 
 def add_regulation_args(parser: argparse.ArgumentParser, *, pool_help: str | None = None) -> None:

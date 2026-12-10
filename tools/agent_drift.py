@@ -86,10 +86,12 @@ MODEL_FLAGS = ("--value", "--q-model", "--vpq-model", "--vpq")
 #: Tools that call `add_model_args`.
 MODEL_FLAG_TOOLS = ("play_human.py", "analyze.py", "ranked_entry.py", "time_match.py")
 #: The search flags `add_search_args` registers (``--search``, ``--sm-prior``, ``--sm-root``,
-#: ``--sm-pipe``, ``--sm-trees``): the same names, choices and defaults (None: `agent_config.resolve_search`,
-#: M-SM on the vp prior where a VPQ is read) in every tool that takes them. A tool that declares
-#: one itself drifts. The time match names them per condition (`timematch.CONDITION_KEYS`).
-SEARCH_FLAGS = ("--search", "--sm-prior", "--sm-root", "--sm-pipe", "--sm-trees")
+#: ``--sm-pipe``, ``--sm-trees``, ``--sm-async-oracle``): the same names, choices and defaults
+#: (None: `agent_config.resolve_search`, M-SM on the vp prior where a VPQ is read) in every tool
+#: that takes them. A tool that declares one itself drifts. The time match names them per
+#: condition (`timematch.CONDITION_KEYS`).
+SEARCH_FLAGS = ("--search", "--sm-prior", "--sm-root", "--sm-pipe", "--sm-trees",
+                "--sm-async-oracle")
 #: Tools that call `add_search_args`.
 SEARCH_FLAG_TOOLS = ("play_human.py", "analyze.py", "ranked_entry.py", "ranked_position_controls.py")
 
@@ -231,7 +233,7 @@ SM_AGENT_FIELDS = {
     "sm_batch": "batch", "sm_k0": "k0", "sm_anchor": "anchor", "sm_prior": "prior",
     "sm_vp_temp": "vp_temp", "sm_info_set": "info_set", "sm_pipe": "pipe",
     "sm_oracle_free_ms": "oracle_free_ms", "sm_oracle_ms": "oracle_ms", "sm_skip_done": "skip_done",
-    "sm_trees": "trees",
+    "sm_trees": "trees", "sm_async_oracle": "async_oracle",
 }
 SM_MOVE_FIELDS = ("search", "sm_root")
 #: A time-match condition's M-SM field for each Agent field it fills (`timematch.Match.agent`).
@@ -451,7 +453,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"\n  SHARED: {'; '.join(shared)}.\n  Take the set-up from pokeuraou.agent_config and "
             "register --value / --q-model / --vpq-model with its add_model_args and --search / "
-            "--sm-prior / --sm-root / --sm-pipe / --sm-trees with its add_search_args."
+            "--sm-prior / --sm-root / --sm-pipe / --sm-trees / --sm-async-oracle with its "
+            "add_search_args."
         )
     return 1 if (worker or unresolved or play_drift or sm or shared) else 0
 

@@ -340,7 +340,7 @@ def load_analyzer(args):  # noqa: ANN001, ANN201
     config = AgentConfig.resolve(reg, data_root=args.data, use_vpq=None,
                                  oracle_width=oracle_width_for("sall"), search=args.search,
                                  sm_prior=args.sm_prior, sm_pipe=args.sm_pipe,
-                                 sm_trees=args.sm_trees)
+                                 sm_trees=args.sm_trees, sm_async_oracle=args.sm_async_oracle)
     say = lambda t: print(t, file=sys.stderr)  # noqa: E731
     # IKA-460: the leaf is the Rust inference server's (it needs a CUDA card).
     served = build_served_arms(reg, config, say)

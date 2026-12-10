@@ -151,6 +151,7 @@ impl Root {
 }
 
 /// The swap oracle's state (`deepen._BeliefOracle`).
+#[derive(Clone)]
 pub(super) struct Oracle {
     pub(super) candidates: [Vec<SideAct>; 2],
     /// Each choice text's id (interned on first sight): `known` is keyed by two of them, so a

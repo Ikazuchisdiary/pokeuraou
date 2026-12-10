@@ -100,8 +100,25 @@ impl Read {
 
     /// `_BeliefOracle.widen`: the outside action that gains most joins, if one gains.
     pub(super) fn widen(&mut self, reg: &Reg, encoder: &crate::encode::Encoder) -> Result<bool, Value> {
+        let Some((role, key)) = self.widen_add(reg, encoder)? else { return Ok(false) };
+        self.swap_out(role, &key);
+        self.widen_stall();
+        Ok(true)
+    }
+
+    /// The oracle stops widening once it has widened `cap` times.
+    pub(super) fn widen_stall(&mut self) {
+        let oracle = self.oracle.as_mut().expect("an oracle");
+        if oracle.widened as usize >= oracle.cap {
+            oracle.stalled = true;
+        }
+    }
+
+    /// `widen` up to its swap: the outside action that gains most joins (its role and choice
+    /// text), if one gains and the root's LP solves with it (`swap_out` comes next).
+    pub(super) fn widen_add(&mut self, reg: &Reg, encoder: &crate::encode::Encoder) -> Result<Option<(usize, String)>, Value> {
         if self.oracle.as_ref().is_none_or(|o| o.stalled) {
-            return Ok(false);
+            return Ok(None);
         }
         let root = &self.root;
         let (m, n) = (root.m(), root.n());
@@ -145,7 +162,7 @@ impl Read {
                 }
             }
         }
-        let Some((_, role, action)) = best else { return Ok(false) };
+        let Some((_, role, action)) = best else { return Ok(None) };
         let key = choice(&action);
         let others: Vec<SideAct> = if role == 0 { self.root.other.clone() } else { self.root.own.clone() };
         let pair = |a: Option<u32>, o: Option<u32>| if role == 0 { (a, o) } else { (o, a) };
@@ -200,15 +217,10 @@ impl Read {
                 self.root.other.pop();
             }
             self.oracle.as_mut().expect("an oracle").dropped[role].insert(key);
-            return Ok(false);
+            return Ok(None);
         }
         self.oracle.as_mut().expect("an oracle").widened += 1;
-        self.swap_out(role, &key);
-        let oracle = self.oracle.as_mut().expect("an oracle");
-        if oracle.widened as usize >= oracle.cap {
-            oracle.stalled = true;
-        }
-        Ok(true)
+        Ok(Some((role, key)))
     }
 
     /// Widen the root mid-read (`deepen._grow_belief`, IKA-354): `add` is side 0's and side 1's
@@ -280,7 +292,7 @@ impl Read {
 
     /// `_BeliefOracle._swap_out`: a weightless action of the role, with no refined or refused
     /// cell, leaves -- the one that loses most.
-    fn swap_out(&mut self, role: usize, added: &str) {
+    pub(super) fn swap_out(&mut self, role: usize, added: &str) {
         let root = &self.root;
         let (m, n) = (root.m(), root.n());
         let (weightless, loss): (Vec<bool>, Vec<f64>) = if role == 0 {

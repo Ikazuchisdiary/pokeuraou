@@ -151,6 +151,9 @@ class Condition:
     #: Root-parallel M-SM's trees (``sm_trees=4``: four trees below one root, each on a thread of
     #: its own), or None: `engine_deepen.SM_TREES` (1).
     sm_trees: int | None = None
+    #: M-SM's async oracle (``sm_async_oracle=on|off``: the swap oracle on a helper thread; wall
+    #: clock only), or None: `engine_deepen.SM_ASYNC_ORACLE` (off).
+    sm_async_oracle: bool | None = None
     #: How M-SM's root menus are ranked (``sm_root=q|vp``), or None: `engine_deepen.sm_root`'s
     #: default (vp on M-SM's vp prior, else q, the Q's ``q-nocover``). ``vp`` ranks them by the
     #: vp prior's VPQ arm, so a condition of
@@ -218,12 +221,14 @@ class Condition:
             + (f", M-SM skip done {'on' if self.sm_skip_done else 'off'}"
                if self.sm_skip_done is not None else "")
             + (f", M-SM trees {self.sm_trees}" if self.sm_trees is not None else "")
+            + (f", M-SM async oracle {'on' if self.sm_async_oracle else 'off'}"
+               if self.sm_async_oracle is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
         for key in ("sm_root", "sm_pipe", "sm_oracle_free_ms", "sm_oracle_ms", "sm_skip_done",
-                    "sm_trees"):
+                    "sm_trees", "sm_async_oracle"):
             if out[key] is None:
                 # Written only when named, so a run's settings from before it read the same.
                 del out[key]
@@ -238,7 +243,7 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
                   "sm_prior", "vp_temp", "sm_is", "sm_root", "sm_pipe", "sm_oracle_free_ms",
-                  "sm_oracle_ms", "sm_skip_done", "sm_trees")
+                  "sm_oracle_ms", "sm_skip_done", "sm_trees", "sm_async_oracle")
 
 
 def _oracle(spec: str) -> int | None:
@@ -317,7 +322,7 @@ def parse_condition(spec: str) -> Condition:
             got[key] = _flag(value)
         elif key == "sm_is":
             got["sm_info_set"] = _flag(value)
-        elif key == "sm_skip_done":
+        elif key in ("sm_skip_done", "sm_async_oracle"):
             got[key] = _flag(value)
         elif key in ("sm_oracle_free_ms", "sm_oracle_ms"):
             if not (np.isfinite(float(value)) and float(value) >= 0.0):
@@ -771,7 +776,7 @@ class Match:
             sm_info_set=condition.sm_info_set, sm_root=condition.sm_root,
             sm_pipe=condition.sm_pipe, sm_oracle_free_ms=condition.sm_oracle_free_ms,
             sm_oracle_ms=condition.sm_oracle_ms, sm_skip_done=condition.sm_skip_done,
-            sm_trees=condition.sm_trees,
+            sm_trees=condition.sm_trees, sm_async_oracle=condition.sm_async_oracle,
         )
 
 

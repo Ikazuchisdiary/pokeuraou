@@ -206,6 +206,14 @@ SM_SKIP_DONE = False
 #: 1: one tree (the port's default; written only when more). At most `SM_MAX_TREES`.
 SM_TREES = 1
 SM_MAX_TREES = 16
+#: M-SM's async oracle (`rust/src/deepen/sm/asyncorc.rs`): the root's swap oracle and its LP on a
+#: helper thread while the batches go on, a widening installed between batches. A wall-clock
+#: road: a read on counted work leaves it off (`deepen_move`), so a count-clock game is the same
+#: game with it named or not. ``"wait"`` waits for each job where the oracle would run on the
+#: read's thread: the same tree to the bit (kept on counted work too; a check, not a setting to
+#: play). Off by default.
+SM_ASYNC_ORACLE: bool | str = False
+SM_ASYNC_ORACLES = (False, True, "wait")
 #: Phase C-2: an M-SM read on the wall clock caps its tree at its budget's seconds times
 #: `SM_NODES_PER_SECOND` nodes, within [`SM_MIN_NODES`, `SM_MAX_NODES`] (`sm_max_nodes`); a read
 #: on counted work keeps the port's conservative default (`SM_MIN_NODES`, 400k, ~4.3 GB) so
@@ -256,6 +264,7 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
                 info_set: bool | None = None, pipe: int | None = None,
                 oracle_free_ms: float | None = None, oracle_ms: float | None = None,
                 skip_done: bool | None = None, trees: int | None = None,
+                async_oracle: bool | str | None = None,
                 **more: Any) -> dict[str, Any]:  # noqa: ANN401
     """`smStart`'s ``sm`` settings: the batch, k0 and the anchoring (None: `SM_BATCH`, `SM_K0`,
     `SM_ANCHOR`), the prior (None: `SM_PRIOR`; written only when it is not ``q``), the vp
@@ -266,7 +275,9 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
     (``oracleFreeMs`` / ``oracleMs``; None: `SM_ORACLE_FREE_MS`, `SM_ORACLE_MS`; written only
     when ``oracle_ms`` is named; a wall read's only, `deepen_move`), the endgame skip
     ``skip_done`` (``skipDone``; None: `SM_SKIP_DONE`; written only when on), the root-parallel
-    trees ``trees`` (1 to `SM_MAX_TREES`; None: `SM_TREES`; written only when more than 1) and
+    trees ``trees`` (1 to `SM_MAX_TREES`; None: `SM_TREES`; written only when more than 1), the
+    async oracle ``async_oracle`` (``asyncOracle``: True, False or ``"wait"``; None:
+    `SM_ASYNC_ORACLE`; written only when on; a wall read's only but ``"wait"``, `deepen_move`) and
     any of `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
     out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
                            "k0": int(SM_K0 if k0 is None else k0),
@@ -306,6 +317,12 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
         raise ValueError(f"M-SM's trees is 1 to {SM_MAX_TREES}, not {chosen_trees!r}")
     if chosen_trees > 1:
         out["trees"] = int(chosen_trees)
+    chosen_async = SM_ASYNC_ORACLE if async_oracle is None else async_oracle
+    if not any(chosen_async is v or (isinstance(v, str) and chosen_async == v)
+               for v in SM_ASYNC_ORACLES):
+        raise ValueError(f"M-SM's async_oracle is one of {SM_ASYNC_ORACLES}, not {chosen_async!r}")
+    if chosen_async:
+        out["asyncOracle"] = chosen_async
     out.update({k: v for k, v in more.items() if v is not None})
     return out
 
@@ -627,6 +644,9 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
             # so a count-clock game does not follow the machine's speed.
             settings.pop("oracleMs", None)
             settings.pop("oracleFreeMs", None)
+            if settings.get("asyncOracle") != "wait":
+                # The async oracle's widenings land when the helper answers: wall time too.
+                settings.pop("asyncOracle", None)
         if "maxNodes" not in settings:
             # A wall read's tree is capped by its seconds; an endless one (analysis) by its cap,
             # or `SM_MAX_NODES`. A counted read (a stepped endless one too) keeps the port's cap.
@@ -856,6 +876,7 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
            "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_MAX_NODES", "SM_MIN_NODES",
            "SM_NODES_PER_SECOND", "SM_PIPE", "SM_PIPES", "SM_ROOT", "SM_ROOTS", "SM_TREES",
+           "SM_ASYNC_ORACLE", "SM_ASYNC_ORACLES",
            "SM_MAX_TREES", "Answer",
            "ChildOracle", "ChildOracleSetting", "budget_limit", "child_oracle_label", "child_settings",
            "deepen_move", "resolve_budget", "sm_max_nodes", "sm_root", "sm_settings", "union_menus",

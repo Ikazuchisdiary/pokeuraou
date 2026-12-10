@@ -81,6 +81,8 @@ impl Read {
                     let busy = self.sm_land(reg, encoder, sm, &mut held, flight)?;
                     self.sm_idle(sm, busy);
                 }
+                // Nothing in flight now: an answer in is installed before the slice's LP.
+                self.sm_async_end(reg, sm)?;
             }
             Ok(why)
         });
@@ -129,7 +131,17 @@ impl Read {
             }
             // The batches begun: the oracle runs where one batch at a time would run it.
             let begun = sm.tree.counts.batches + held.flight.is_some() as u64;
-            if self.oracle.is_some() && sm.oracle_due(begun % sm.oracle_every == 0) {
+            if sm.async_orc.is_some() {
+                // A widening installed: the batch in flight is backed up on the cells it
+                // descended first, as below.
+                self.sm_async_turn(reg, sm, begun, false, &mut |read, sm| {
+                    if let Some(flight) = held.flight.take() {
+                        let busy = read.sm_land(reg, encoder, sm, held, flight)?;
+                        read.sm_idle(sm, busy);
+                    }
+                    Ok(())
+                })?;
+            } else if self.oracle.is_some() && sm.oracle_due(begun % sm.oracle_every == 0) {
                 let clock = Instant::now();
                 self.sm_sync(sm);
                 let (own, other) = (self.root.own.clone(), self.root.other.clone());
