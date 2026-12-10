@@ -595,18 +595,30 @@ def served_arms(args: argparse.Namespace, values: list[Path]) -> tuple[dict, dic
     return arms, vpq_arms
 
 
-def served_slots(args: argparse.Namespace, share: float = 1.0) -> int:
+def _condition_in_flight(condition: object) -> int:
+    """Concurrent inference requests one process can keep in flight for ``condition``."""
+    base = max(1, int(getattr(condition, "sm_lanes", None) or 1),
+               int(getattr(condition, "sm_trees", None) or 1))
+    extra = 1 if getattr(condition, "sm_async_oracle", None) else 0
+    return base + extra
+
+
+def served_slots(args: argparse.Namespace, share: float = 1.0, *,
+                 conditions: tuple[object, ...] = ()) -> int:
     """Each pool's slots on a --served server that gets ``share`` of the processes' requests:
-    the requests that can be in flight there at once. A game process asks one thing at a time
-    (its leaf, VPQ and AIVAT calls are one thread's); a selection pool's readers ask at once, so
-    it gets the share's portion of the bound (capped across servers to fit a 12 GB card)."""
+    the requests that can be in flight there at once. A plain process asks one thing at a time,
+    while multi-lane / root-parallel / async-oracle conditions keep several requests in flight
+    per process; capped per server share to fit a 12 GB card."""
+    cap = max(2, math.ceil(MAX_SERVED_SLOTS * share))
     if args.selection_pool:
-        return max(2, math.ceil(MAX_SERVED_SLOTS * share))
-    return max(2, min(MAX_SERVED_SLOTS, -(-int(args.parallel * share * 2) // 2)))
+        return cap
+    per_process = max((_condition_in_flight(c) for c in conditions), default=1)
+    needed = math.ceil(args.parallel * share * per_process)
+    return max(2, min(cap, needed))
 
 
 def served_plan(args: argparse.Namespace, values: list[Path], *,
-                with_q: bool = True) -> tuple[list[dict], str]:
+                with_q: bool = True, conditions: tuple[object, ...] = ()) -> tuple[list[dict], str]:
     """The --served servers (each its value arms, VPQ arms, whether it holds the Q, its slots and
     its log's name) and how the processes use them: ``one`` (every arm on one server), ``split``
     (one server a condition: the tested's with the Q, the other's arms named ``value`` / ``vpq``
@@ -614,12 +626,13 @@ def served_plan(args: argparse.Namespace, values: list[Path], *,
     server k % 2). ``with_q`` False: no server holds the Q (no condition asks it)."""
     arms, vpq_arms = served_arms(args, values)
     if args.servers == 1 or args.parallel == 1:
-        return [{"arms": arms, "vpq": vpq_arms, "q": with_q, "slots": served_slots(args),
+        return [{"arms": arms, "vpq": vpq_arms, "q": with_q,
+                 "slots": served_slots(args, conditions=conditions),
                  "log": "inference.log"}], "one"
     if OTHER_ARM in arms or OTHER_VPQ_ARM in vpq_arms:
         # Each server is asked by every process, for its condition's moves: about half of them
         # at once (7 processes: 4 slots, waits of 0.00 ms a request; 5 cost 1.1 GB more peak).
-        slots = served_slots(args, 0.5)
+        slots = served_slots(args, 0.5, conditions=conditions)
         tested = {"arms": {"value": arms["value"]},
                   "vpq": {"vpq": vpq_arms["vpq"]} if "vpq" in vpq_arms else {},
                   "q": with_q, "slots": slots, "log": "inference.log"}
@@ -627,7 +640,8 @@ def served_plan(args: argparse.Namespace, values: list[Path], *,
                  "vpq": {"vpq": vpq_arms[OTHER_VPQ_ARM]} if OTHER_VPQ_ARM in vpq_arms else {},
                  "q": False, "slots": slots, "log": "inference-other.log"}
         return [tested, other], "split"
-    return [{"arms": arms, "vpq": vpq_arms, "q": with_q, "slots": served_slots(args, 0.5),
+    return [{"arms": arms, "vpq": vpq_arms, "q": with_q,
+             "slots": served_slots(args, 0.5, conditions=conditions),
              "log": f"inference{'' if k == 0 else '-1'}.log"} for k in range(2)], "dealt"
 
 
@@ -1281,7 +1295,8 @@ def driver(args: argparse.Namespace, argv: list[str]) -> int:
             from pokeuraou.pool import load_pool
 
             regulation = load_pool(args.pool).reg.meta.format_id
-            plan, mode = served_plan(args, values, with_q=q_path is not None)
+            plan, mode = served_plan(args, values, with_q=q_path is not None,
+                                     conditions=(tested, other))
             addresses = []
             for one in plan:
                 process, address = start_server(
