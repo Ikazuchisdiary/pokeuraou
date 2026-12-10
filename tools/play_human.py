@@ -346,7 +346,8 @@ def main(argv: list[str] | None = None) -> None:
         ponder=args.ponder == "on", ponder_seconds=args.ponder_seconds,
         selection_reading=selection_reading, selection_seconds=selection_seconds,
         search=config.search, sm_prior=config.sm_prior, sm_root=config.sm_root,
-        sm_pipe=config.sm_pipe,
+        sm_pipe=config.sm_pipe, sm_oracle_free_ms=config.sm_oracle_free_ms,
+        sm_oracle_ms=config.sm_oracle_ms, sm_skip_done=config.sm_skip_done,
     )
     if config.reads_q_below_root:
         install_deepening_q(q_path, encoder, address, say)

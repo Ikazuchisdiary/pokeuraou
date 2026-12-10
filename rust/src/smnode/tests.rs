@@ -2160,3 +2160,149 @@ fn a_pending_cell_is_made_where_it_lies_after_a_widening() {
     assert!(e.cells[moved].chance > 0 && e.cells[moved].chance != PENDING, "the cell was not made where it lies");
     assert_eq!(e.cells[idx].chance, stale, "the stale index's cell was written");
 }
+
+// -----------------------------------------------------------------------------------------
+// Skip done (`Params::skip_done`)
+// -----------------------------------------------------------------------------------------
+
+/// The live child of `done_or_live`: a mixed 2 x 2 game of finished cells (row plays 0.3 / 0.7,
+/// worth 0.55), never decided.
+const LIVE_P: [f64; 4] = [0.2, 0.9, 0.7, 0.4];
+
+/// A one-cell root whose turn is a chance: a finished game worth `v_done` at weight 0.9 and,
+/// at 0.1, `live` (None: the `LIVE_P` game; Some(v): a 2 x 2 node every cell of which is a
+/// finished game worth v, decided once read). With the chance's exact value.
+fn done_or_live(v_done: f64, live: Option<f64>) -> (Game, f64) {
+    let p: Vec<f64> = match live {
+        None => LIVE_P.to_vec(),
+        Some(v) => vec![v; 4],
+    };
+    let (v_live, _, _) = lp_value(&p, 2, 2);
+    let root = GNode {
+        m: 1,
+        n: 1,
+        cells: vec![vec![(0.9, None, v_done), (0.1, Some(1), 0.0)]],
+        by_type: Vec::new(),
+        leaf: 0.5,
+        prior: [uniform(1), uniform(1)],
+        first: None,
+    };
+    let child = GNode {
+        m: 2,
+        n: 2,
+        cells: p.iter().map(|v| vec![(1.0, None, *v)]).collect(),
+        by_type: Vec::new(),
+        leaf: 0.5,
+        prior: [uniform(2), uniform(2)],
+        first: None,
+    };
+    (Game { nodes: vec![root, child] }, 0.9 * v_done + 0.1 * v_live)
+}
+
+/// The root cell's chance: its kids' (weight, descents) and its value (`Tree::chance_value`).
+fn root_chance(tree: &Tree<usize, ()>) -> (Vec<(f64, u32)>, f64) {
+    let c = tree.root().cell(0, 0, 0).chance;
+    assert!(c > 0 && c != PENDING, "the root cell was not made");
+    let kids = tree.chances[(c - 1) as usize].kids.iter().map(|(w, _, n)| (*w, *n)).collect();
+    (kids, tree.chance_value(c))
+}
+
+/// Test 1: a chance of a finished game (0.9) and a live node (0.1). With `skip_done` every
+/// descent goes to the live node -- the finished game is never chosen -- and the cell's value
+/// stays the chance's weighted mean, 0.9 v_done + 0.1 v_live, read to the live node's
+/// convergence: no bias from the visits. The positive control: without it 9 descents in 10
+/// replay the finished game and the live node gets a tenth of them.
+#[test]
+fn skip_done_sends_every_descent_to_the_live_child_and_keeps_the_chance_unbiased() {
+    let (game, truth) = done_or_live(0.8, None);
+    let sims = 4000;
+    let on = run(&game, Params { seed: 5, skip_done: true, ..Params::default() }, sims);
+    let off = run(&game, Params { seed: 5, ..Params::default() }, sims);
+    let (kids_on, v_on) = root_chance(&on);
+    let (kids_off, v_off) = root_chance(&off);
+    let live_on = on.nodes[1].visits;
+    let live_off = off.nodes[1].visits;
+    eprintln!(
+        "skip: kids {kids_on:?} value {v_on:.5} live visits {live_on} skips {}; plain: kids {kids_off:?} value \
+         {v_off:.5} live visits {live_off}; truth {truth:.5}",
+        on.counts.skips
+    );
+    assert_eq!(kids_on[0].1, 0, "a descent chose the finished game");
+    assert!(kids_on[1].1 as u64 >= sims as u64 - 64, "the live child missed descents: {kids_on:?}");
+    assert_eq!(on.counts.skips, kids_on[1].1 as u64, "each choice passed the finished game over");
+    // The value is the weighted mean of the children's own values, exactly as before...
+    let mean = |t: &Tree<usize, ()>| 0.9 * 0.8 + 0.1 * t.nodes[1].value;
+    assert!((v_on - mean(&on)).abs() < 1e-12 && (v_off - mean(&off)).abs() < 1e-12);
+    // ...and with ten times the live child's visits it reads the true chance value.
+    assert!((v_on - truth).abs() < 1e-3, "skip_done biased the chance: {v_on} vs {truth}");
+    assert!((on.root().avg_value() - truth).abs() < 1e-3, "{}", on.root().avg_value());
+    // The control: the plain choice follows the weights and starves the live child.
+    let share = kids_off[0].1 as f64 / (kids_off[0].1 + kids_off[1].1) as f64;
+    assert!((share - 0.9).abs() < 0.01, "the plain choice is not stratified: {share}");
+    assert!(live_on > 5 * live_off, "skip_done did not move the visits: {live_on} vs {live_off}");
+    assert_eq!(off.counts.skips, 0);
+}
+
+/// Test 2: a chance whose children are all finished games, or a finished game and a node that
+/// decides: the choice falls back to the plain stratified one (no live child to send it to)
+/// without a stall, a panic or a loop -- the all-finished tree is the plain tree to the bit --
+/// and the value stays the weighted mean of the known values.
+#[test]
+fn skip_done_falls_back_when_no_child_is_live() {
+    // All finished.
+    let mut game = done_or_live(0.8, None).0;
+    game.nodes[0].cells[0] = vec![(0.9, None, 0.8), (0.1, None, 0.3)];
+    let on = run(&game, Params { seed: 3, skip_done: true, ..Params::default() }, 2000);
+    let off = run(&game, Params { seed: 3, ..Params::default() }, 2000);
+    assert_eq!(digest(&on), digest(&off), "with nothing live the skip changed the tree");
+    let (kids, v) = root_chance(&on);
+    assert!((v - 0.75).abs() < 1e-12, "{v}");
+    assert!(kids[0].1 > 0 && kids[1].1 > 0, "{kids:?}");
+    assert_eq!(on.counts.skips, 0);
+    // A finished game and a node that decides (every cell worth 1): once decided, the
+    // descents go back to the finished game.
+    let (game, truth) = done_or_live(0.8, Some(1.0));
+    let on = run(&game, Params { seed: 3, skip_done: true, ..Params::default() }, 2000);
+    let decided = on.nodes[1].exp.as_ref().is_some_and(|e| e.decided);
+    let (kids, v) = root_chance(&on);
+    eprintln!("decided child: kids {kids:?} value {v:.6} truth {truth:.6} skips {}", on.counts.skips);
+    assert!(decided, "the all-1 child did not decide");
+    assert!(on.counts.skips > 0, "the finished game was never passed over while the child was live");
+    assert!(kids[0].1 > 1000, "the choice did not fall back to the finished game: {kids:?}");
+    assert!((v - truth).abs() < 1e-9, "{v} vs {truth}");
+}
+
+/// Test 3: off (the default) is the tree before it, to the bit (`GOLDEN`: commit 222eb3b1), and
+/// on it changes nothing where it may not act: under `Backup::Sample` (whose cell value is the
+/// descents' mean, which skipping would bias) and with information sets (a member's reach is
+/// refreshed on its edge's descents). The positive control: on the done-or-live game it moves
+/// the tree.
+#[test]
+fn skip_done_off_is_the_tree_before_it_and_on_acts_only_under_nash_without_information_sets() {
+    assert_eq!(golden_digests(), GOLDEN, "skip_done off moved the golden trees");
+    let explicit_off = digest(&run(&depth2().0, Params { seed: 9, skip_done: false, ..Params::default() }, 3000));
+    assert_eq!(explicit_off, GOLDEN[0]);
+    let (game, _) = done_or_live(0.8, None);
+    let sample = |skip_done: bool| {
+        digest(&run(&game, Params { seed: 7, backup: Backup::Sample, skip_done, ..Params::default() }, 2000))
+    };
+    assert_eq!(sample(true), sample(false), "skip_done acted under the sample backup");
+    for flip in [false, true] {
+        let params = Params { skip_done: true, ..is_params(true) };
+        assert_eq!(digest(&is_run(&safe_or_gamble(flip), params.clone(), 3000, vec![0.5, 0.5], flip)), GOLDEN[3 + 2 * flip as usize]);
+        assert_eq!(digest(&is_run(&signaling(flip), params, 3000, vec![0.5, 0.5], flip)), GOLDEN[4 + 2 * flip as usize]);
+    }
+    let nash = |skip_done: bool| digest(&run(&game, Params { seed: 7, skip_done, ..Params::default() }, 2000));
+    assert_ne!(nash(true), nash(false), "the control: skip_done did not act on the done-or-live game");
+}
+
+/// The pipelined read (`Tree::pipe_step`) skips alike and lands clean.
+#[test]
+fn skip_done_pipelined_lands_clean_and_skips() {
+    let (game, truth) = done_or_live(0.8, None);
+    let tree = run_pipe(&game, Params { seed: 5, skip_done: true, ..Params::default() }, 4000);
+    landed_clean(&tree).unwrap();
+    let (kids, v) = root_chance(&tree);
+    assert_eq!(kids[0].1, 0, "{kids:?}");
+    assert!((v - truth).abs() < 1e-3, "{v} vs {truth}");
+}

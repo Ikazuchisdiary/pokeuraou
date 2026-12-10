@@ -1209,6 +1209,13 @@ class Agent:
     #: M-SM's batches overlapped, 1 or 2 (None: the port's 1, one batch at a time;
     #: `engine_deepen.SM_PIPES`).
     sm_pipe: int | None = None
+    #: M-SM's swap-oracle clock in ms: on the batch schedule for the first ``sm_oracle_free_ms``,
+    #: then at most once each ``sm_oracle_ms`` (None: `engine_deepen.SM_ORACLE_FREE_MS`,
+    #: `SM_ORACLE_MS`, off). Wall-clock reads only.
+    sm_oracle_free_ms: float | None = None
+    sm_oracle_ms: float | None = None
+    #: M-SM's endgame skip (None: `engine_deepen.SM_SKIP_DONE`, off).
+    sm_skip_done: bool | None = None
     #: How the root menus are ranked (None: `engine_deepen.sm_root`'s default, ``vp`` on M-SM's
     #: vp prior, else ``q``): ``vp`` ranks them by the vp prior's VPQ arm (`rootmenus.vp_menus`),
     #: so the move asks no Q. Only with ``search="sm"`` and ``sm_prior="vp"``.
@@ -2001,7 +2008,9 @@ class HumanGame:
                 child_cache=agent.child_cache, search=agent.search,
                 sm={"batch": agent.sm_batch, "k0": agent.sm_k0, "anchor": agent.sm_anchor,
                     "prior": agent.sm_prior, "vp_temp": agent.sm_vp_temp,
-                    "info_set": agent.sm_info_set, "pipe": agent.sm_pipe},
+                    "info_set": agent.sm_info_set, "pipe": agent.sm_pipe,
+                    "oracle_free_ms": agent.sm_oracle_free_ms, "oracle_ms": agent.sm_oracle_ms,
+                    "skip_done": agent.sm_skip_done},
             )
         except EquilibriumError:
             return None
@@ -2590,6 +2599,9 @@ def play(
         **({"smVpTemp": agent.sm_vp_temp} if agent.sm_vp_temp is not None else {}),
         **({"smInfoSet": agent.sm_info_set} if agent.sm_info_set is not None else {}),
         **({"smPipe": agent.sm_pipe} if agent.sm_pipe is not None else {}),
+        **({"smOracleFreeMs": agent.sm_oracle_free_ms} if agent.sm_oracle_free_ms is not None else {}),
+        **({"smOracleMs": agent.sm_oracle_ms} if agent.sm_oracle_ms is not None else {}),
+        **({"smSkipDone": agent.sm_skip_done} if agent.sm_skip_done is not None else {}),
         # The root menus' ranking (``vp``: the VPQ's, not the record's rank fill), when named.
         **({"smRoot": agent.sm_root} if agent.sm_root is not None else {}),
         "rule": {

@@ -44,6 +44,9 @@ pub struct Counts {
     /// Pipelining: descents that stopped on a node the batch in flight is evaluating or
     /// expanding (included in `still`; 0 with one batch at a time).
     pub pipe_waits: u64,
+    /// `Params::skip_done`: chance choices that passed over a finished, decided or dead child
+    /// for a live one.
+    pub skips: u64,
 }
 
 impl Counts {

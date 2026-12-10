@@ -443,3 +443,56 @@ fn the_pipe_setting_is_one_or_two() {
         assert!(pipe_of(&json!({ "pipe": bad.clone() })).is_err(), "{bad}");
     }
 }
+
+/// `oracleFreeMs` / `oracleMs`: left out, no clock (the batch schedule, as before); `oracleMs`
+/// alone throttles from the start; `oracleFreeMs` alone, a negative or a non-number is refused.
+/// `skipDone` reaches the tree's `Params` (off by default).
+#[test]
+fn the_oracle_clock_and_skip_done_are_read_off_sm() {
+    assert_eq!(oracle_clock_of(&json!({})).unwrap(), None);
+    assert_eq!(oracle_clock_of(&json!({"oracleMs": null, "oracleFreeMs": null})).unwrap(), None);
+    assert_eq!(
+        oracle_clock_of(&json!({"oracleFreeMs": 500, "oracleMs": 250})).unwrap(),
+        Some(OracleClock { free_ms: 500.0, every_ms: 250.0 })
+    );
+    assert_eq!(oracle_clock_of(&json!({"oracleMs": 100})).unwrap(), Some(OracleClock { free_ms: 0.0, every_ms: 100.0 }));
+    assert!(oracle_clock_of(&json!({"oracleFreeMs": 500})).is_err());
+    assert!(oracle_clock_of(&json!({"oracleMs": -1})).is_err());
+    assert!(oracle_clock_of(&json!({"oracleMs": "250"})).is_err());
+    let (plain, ..) = params_of(&json!({})).unwrap();
+    assert!(!plain.skip_done);
+    let (on, ..) = params_of(&json!({"skipDone": true})).unwrap();
+    assert!(on.skip_done);
+    assert!(params_of(&json!({"skipDone": 1})).is_err());
+}
+
+/// The oracle's clock: inside the free window it runs on the batch schedule (`due`), whatever
+/// the time since it last ran; after it, on the clock alone -- once `every_ms` has passed since
+/// it last ran (or at once if it never ran), whatever the batch schedule says.
+#[test]
+fn the_oracle_clock_runs_freely_then_once_an_interval() {
+    let clock = OracleClock { free_ms: 500.0, every_ms: 250.0 };
+    // The free window: the batch schedule's answer, even right after a run.
+    assert!(clock.go(true, 10.0, Some(9.9)));
+    assert!(!clock.go(false, 10.0, None));
+    assert!(clock.go(true, 499.9, Some(499.0)));
+    // After it: the interval.
+    assert!(!clock.go(true, 600.0, Some(499.0)), "ran before 250 ms had passed");
+    assert!(clock.go(false, 749.0, Some(499.0)), "the batch schedule held back a run that was due by the clock");
+    assert!(clock.go(true, 500.0, None));
+    // A whole simulated read: 4 s of batches 2 ms apart, every 4th due by the batches.
+    let (mut last, mut runs_free, mut runs_after) = (None, 0, 0);
+    for batch in 0..2000u64 {
+        let now = batch as f64 * 2.0;
+        if clock.go(batch % 4 == 0, now, last) {
+            last = Some(now);
+            if now < 500.0 {
+                runs_free += 1;
+            } else {
+                runs_after += 1;
+            }
+        }
+    }
+    assert_eq!(runs_free, 63, "the free window runs every 4th batch");
+    assert_eq!(runs_after, 14, "then once each 250 ms ({runs_after})");
+}

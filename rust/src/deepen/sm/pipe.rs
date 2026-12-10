@@ -127,7 +127,7 @@ impl Read {
             }
             // The batches begun: the oracle runs where one batch at a time would run it.
             let begun = sm.tree.counts.batches + held.flight.is_some() as u64;
-            if self.oracle.is_some() && begun % sm.oracle_every == 0 {
+            if self.oracle.is_some() && sm.oracle_due(begun % sm.oracle_every == 0) {
                 let clock = Instant::now();
                 self.sm_sync(sm);
                 let (own, other) = (self.root.own.clone(), self.root.other.clone());

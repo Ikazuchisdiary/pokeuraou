@@ -188,6 +188,18 @@ SM_INFO_SET = False
 #: dedicated GPU t8).
 SM_PIPES = (1, 2)
 SM_PIPE = 2
+#: M-SM's swap-oracle clock (`rust/src/deepen/sm/mod.rs`): the root's swap oracle and LP sync
+#: run every 4 batches for the read's first ``SM_ORACLE_FREE_MS`` of wall time, then at most once
+#: each ``SM_ORACLE_MS``; each slice still ends with the root's LP. None: off (every 4 batches,
+#: as before). A wall-clock schedule: a read on counted work leaves it off (`deepen_move`), so a
+#: count-clock game is the same game with it named or not.
+SM_ORACLE_FREE_MS: float | None = None
+SM_ORACLE_MS: float | None = None
+#: M-SM's endgame skip (`smnode::Params::skip_done`): a chance's stratified choice passes over
+#: its finished games, decided and dead children while a live one is left. Unbiased under the
+#: Nash backup (a cell's value is the chance's weighted mean of its children's values); the port
+#: ignores it under the sample backup and with information sets. Off by default.
+SM_SKIP_DONE = False
 #: Phase C-2: an M-SM read on the wall clock caps its tree at its budget's seconds times
 #: `SM_NODES_PER_SECOND` nodes, within [`SM_MIN_NODES`, `SM_MAX_NODES`] (`sm_max_nodes`); a read
 #: on counted work keeps the port's conservative default (`SM_MIN_NODES`, 400k, ~4.3 GB) so
@@ -236,14 +248,19 @@ def sm_root(search: str | None, prior: str | None, root: str | None) -> str:
 def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | None = None,
                 prior: str | None = None, vp_temp: float | None = None,
                 info_set: bool | None = None, pipe: int | None = None,
+                oracle_free_ms: float | None = None, oracle_ms: float | None = None,
+                skip_done: bool | None = None,
                 **more: Any) -> dict[str, Any]:  # noqa: ANN401
     """`smStart`'s ``sm`` settings: the batch, k0 and the anchoring (None: `SM_BATCH`, `SM_K0`,
     `SM_ANCHOR`), the prior (None: `SM_PRIOR`; written only when it is not ``q``), the vp
     prior's softmax temperature ``vp_temp`` (``vpTemp``; None: the port's 1), the information
     sets ``info_set`` (``infoSet``; None: `SM_INFO_SET`; written only when on), the batches
     overlapped ``pipe`` (1 or 2; None: the port's 1, one batch at a time; written only when 2:
-    `rust/src/deepen/sm/pipe.rs`) and any of `rust/src/smmcts.rs`' other keys given by name
-    (``seed``, ``rmIters``, ``tau``, ...)."""
+    `rust/src/deepen/sm/pipe.rs`), the swap oracle's clock ``oracle_free_ms`` / ``oracle_ms``
+    (``oracleFreeMs`` / ``oracleMs``; None: `SM_ORACLE_FREE_MS`, `SM_ORACLE_MS`; written only
+    when ``oracle_ms`` is named; a wall read's only, `deepen_move`), the endgame skip
+    ``skip_done`` (``skipDone``; None: `SM_SKIP_DONE`; written only when on) and any of
+    `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
     out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
                            "k0": int(SM_K0 if k0 is None else k0),
                            "anchorQ": bool(SM_ANCHOR if anchor is None else anchor)}
@@ -263,6 +280,19 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
         raise ValueError(f"M-SM's pipe is one of {SM_PIPES}, not {chosen_pipe!r}")
     if chosen_pipe != 1:
         out["pipe"] = int(chosen_pipe)
+    every = SM_ORACLE_MS if oracle_ms is None else oracle_ms
+    free = SM_ORACLE_FREE_MS if oracle_free_ms is None else oracle_free_ms
+    for name, ms in (("oracle_ms", every), ("oracle_free_ms", free)):
+        if ms is not None and not (math.isfinite(ms) and ms >= 0.0):
+            raise ValueError(f"M-SM's {name} is a count of milliseconds, 0 or more, not {ms!r}")
+    if every is not None:
+        if free is not None:
+            out["oracleFreeMs"] = float(free)
+        out["oracleMs"] = float(every)
+    elif oracle_free_ms is not None:
+        raise ValueError("M-SM's oracle_free_ms needs oracle_ms (the interval after it)")
+    if SM_SKIP_DONE if skip_done is None else skip_done:
+        out["skipDone"] = True
     out.update({k: v for k, v in more.items() if v is not None})
     return out
 
@@ -579,6 +609,11 @@ def deepen_move(  # noqa: PLR0913, PLR0915, C901 - the node, the budget and the 
     children = {} if with_sm else child_settings(child_oracle, child_cache)
     start.update(children)
     if settings is not None:
+        if not (isinstance(sb, WallBudget) or (isinstance(sb, EndlessBudget) and not sb.stepped)):
+            # The oracle's clock is wall time: a read on counted work keeps the batch schedule,
+            # so a count-clock game does not follow the machine's speed.
+            settings.pop("oracleMs", None)
+            settings.pop("oracleFreeMs", None)
         if "maxNodes" not in settings:
             # A wall read's tree is capped by its seconds; an endless one (analysis) by its cap,
             # or `SM_MAX_NODES`. A counted read (a stepped endless one too) keeps the port's cap.

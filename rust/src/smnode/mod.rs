@@ -160,6 +160,16 @@ pub struct Params {
     /// `Env::leaves_alike` holds for both parts against the whole; else the early answer is
     /// dropped and the whole asked in one. The same tree to the bit either way.
     pub leaf_split: bool,
+    /// A chance's stratified choice passes over its finished games, decided and dead children
+    /// while a live one is left (a child that can still be evaluated, expanded or descended):
+    /// in an endgame most descents otherwise stop on a branch whose value is known. Only with
+    /// `Backup::Nash` and without information sets: the cell's value is the chance's weighted
+    /// mean of its children's values (`Tree::chance_value`), which reads every child at its own
+    /// probability whatever the visits, so skipping biases nothing. `Backup::Sample` averages
+    /// the descents' samples (the skipped children's would drop out) and an information set's
+    /// member reach is refreshed on its edge's descents, so both keep the plain choice. Off: the
+    /// tree before it, to the bit.
+    pub skip_done: bool,
 }
 
 impl Default for Params {
@@ -189,6 +199,7 @@ impl Default for Params {
             overlap: true,
             leaf_overlap: true,
             leaf_split: false,
+            skip_done: false,
         }
     }
 }

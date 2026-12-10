@@ -153,6 +153,11 @@ class AgentConfig:
     sm_root: str | None = None
     #: M-SM's batches overlapped (None: `engine_deepen.SM_PIPE`, 2).
     sm_pipe: int | None = None
+    #: M-SM's swap-oracle clock and endgame skip (None: `engine_deepen.SM_ORACLE_FREE_MS`,
+    #: `SM_ORACLE_MS`, `SM_SKIP_DONE`: off).
+    sm_oracle_free_ms: float | None = None
+    sm_oracle_ms: float | None = None
+    sm_skip_done: bool | None = None
     #: The data directory the shipped paths were placed under (None: the repository's).
     data_root: Path | None = None
 
@@ -217,7 +222,10 @@ class AgentConfig:
 
     def analysis_sm(self) -> dict[str, Any] | None:
         """M-SM's settings as `analysis.Settings.sm` takes them (None: the defaults)."""
-        out = {k: v for k, v in (("prior", self.sm_prior), ("pipe", self.sm_pipe)) if v is not None}
+        out = {k: v for k, v in (("prior", self.sm_prior), ("pipe", self.sm_pipe),
+                                 ("oracle_free_ms", self.sm_oracle_free_ms),
+                                 ("oracle_ms", self.sm_oracle_ms),
+                                 ("skip_done", self.sm_skip_done)) if v is not None}
         return out or None
 
 

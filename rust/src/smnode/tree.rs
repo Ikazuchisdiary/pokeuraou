@@ -481,6 +481,25 @@ impl<S, M> Tree<S, M> {
         }
     }
 
+    /// `Params::skip_done`: whether a descent into `kid` can still do anything -- not a finished
+    /// game, not a dead or decided node, not an evaluated node it may not expand (`max_depth`).
+    /// A node whose leaf or expansion is in flight is live: the wait is a moment's.
+    pub(super) fn kid_live(&self, kid: Kid) -> bool {
+        match kid {
+            Kid::Done(_) => false,
+            Kid::Node(c) => {
+                let node = &self.nodes[c as usize];
+                if node.dead {
+                    return false;
+                }
+                match &node.exp {
+                    Some(e) => !e.decided,
+                    None => node.leaf.is_nan() || node.flying || node.depth < self.params.max_depth,
+                }
+            }
+        }
+    }
+
     /// The node `state` stands for: the one the table holds, or a new one (its leaf to be
     /// evaluated).
     ///
@@ -781,20 +800,37 @@ impl<S, M> Tree<S, M> {
             asks.push((at, idx, depth, k, a, b));
             return Taken::Stop(End::Made);
         }
-        // Stratified: the branch with the fewest descents for its weight.
-        let chance = &mut self.chances[(cell.chance - 1) as usize];
-        let mut best = 0;
-        let mut low = f64::INFINITY;
-        for (i, (w, _, n)) in chance.kids.iter().enumerate() {
-            if *w <= 0.0 {
-                continue;
+        // Stratified: the branch with the fewest descents for its weight (`Params::skip_done`:
+        // among the live ones while there is one).
+        let ci = (cell.chance - 1) as usize;
+        let best = {
+            let chance = &self.chances[ci];
+            let skip = self.params.skip_done && self.params.backup == Backup::Nash && !self.is_on;
+            let any_live = skip && chance.kids.iter().any(|(w, kid, _)| *w > 0.0 && self.kid_live(*kid));
+            let mut best = 0;
+            let mut low = f64::INFINITY;
+            let mut passed = false;
+            for (i, (w, kid, n)) in chance.kids.iter().enumerate() {
+                if *w <= 0.0 {
+                    continue;
+                }
+                if any_live && !self.kid_live(*kid) {
+                    passed = true;
+                    continue;
+                }
+                let r = *n as f64 / w;
+                if r < low {
+                    low = r;
+                    best = i;
+                }
             }
-            let r = *n as f64 / w;
-            if r < low {
-                low = r;
-                best = i;
-            }
+            (best, passed)
+        };
+        let (best, passed) = best;
+        if passed {
+            self.counts.skips += 1;
         }
+        let chance = &mut self.chances[ci];
         chance.kids[best].2 += 1;
         step.branch = best as u32;
         let (bw, kid) = (chance.kids[best].0, chance.kids[best].1);

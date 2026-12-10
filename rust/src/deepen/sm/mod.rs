@@ -35,7 +35,8 @@
 //!           "qWidth": 48, "qFirst": true, "anchorQ": true, "oracleEvery": 4, "maxDepth": 64,
 //!           "maxNodes": 2000000, "backup": "nash" | "sample", "decidedNode": 1e-6,
 //!           "prior": "q" | "vp", "vpServer": S?, "vpProperties": bool?, "vpTemp": 1,
-//!           "infoSet": false, "isAlign": 4, "overlap": true, "pipe": 1 } }
+//!           "infoSet": false, "isAlign": 4, "overlap": true, "pipe": 1,
+//!           "oracleFreeMs": f?, "oracleMs": t?, "skipDone": false } }
 //! { "kind": "smRun", "id": n, "ms": t?, "cells": c?, "sims": s?, "steps": k?, "grow": [A0, A1]?,
 //!   "walk": bool? }
 //! { "kind": "smEnd", "id": n }
@@ -78,6 +79,16 @@
 //! **Pipelining** (`"pipe": 2`; 1, one batch at a time, by default): a batch's leaves and vp
 //! expansions are with the server while the next batch is selected and its turns resolved
 //! (`pipe.rs`, `smnode::Tree::pipe_step`); the snapshot's `sm` adds `pipe` and `pipeWaits`.
+//!
+//! **The oracle's clock** (`"oracleMs": t`, `"oracleFreeMs": f`; off by default): the swap
+//! oracle and the root LP sync it starts with run every `oracleEvery` batches for the read's
+//! first `f` ms of wall time (0 if left out), then at most once each `t` ms (the first batch
+//! after `t` ms since the last). Each `smRun` still ends with the root's LP (`sm_sync`), so the
+//! answer is the LP's on the last cells. A wall-clock schedule: a read on counted work leaves
+//! it off (`engine_deepen.deepen_move` drops it), or the tree would follow the machine's speed.
+//! Off: every `oracleEvery` batches, as before, to the bit.
+//!
+//! **Skip done** (`"skipDone": true`; off by default): `smnode::Params::skip_done`.
 //!
 //! **Files**: `mod.rs` M-SM's state (`Sm`), its settings, `smStart` / `smRun` and the read's
 //! sync with the tree; `env.rs` the tree's environment of real positions (`Real`); `hidden.rs`
@@ -157,6 +168,73 @@ pub(super) struct Sm {
     /// Batches overlapped (`"pipe"`): 1, one at a time (`Tree::batch`); 2, one in flight at the
     /// server while the next is selected and resolved (`Tree::pipe_step`).
     pipe: usize,
+    /// The swap oracle's wall-clock schedule (None: every `oracle_every` batches).
+    oracle_clock: Option<OracleClock>,
+    /// When `smStart` attached M-SM, and when the oracle last ran (ms after it).
+    started: Instant,
+    last_oracle: Option<f64>,
+    /// The oracle's runs (counted with `oracle_clock` only).
+    oracle_runs: u64,
+}
+
+/// `"oracleFreeMs"` / `"oracleMs"`: the swap oracle on its batch schedule for the read's first
+/// `free_ms`, then at most once each `every_ms` (wall time).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OracleClock {
+    free_ms: f64,
+    every_ms: f64,
+}
+
+impl Sm {
+    /// Whether the swap oracle runs before this batch, `due` its batch schedule's answer
+    /// (`oracle_every`): `due` itself without an `oracle_clock`; with one, `due` in the free
+    /// window and else whether `every_ms` has passed since it last ran. Asked only where the
+    /// read has an oracle.
+    fn oracle_due(&mut self, due: bool) -> bool {
+        let Some(clock) = self.oracle_clock else {
+            return due;
+        };
+        let now = self.started.elapsed().as_secs_f64() * 1e3;
+        let go = clock.go(due, now, self.last_oracle);
+        if go {
+            self.last_oracle = Some(now);
+            self.oracle_runs += 1;
+        }
+        go
+    }
+}
+
+impl OracleClock {
+    /// Whether the oracle runs `now` ms into the read, `due` its batch schedule's answer and
+    /// `last` when it last ran: `due` in the free window, else whether `every_ms` has passed.
+    fn go(self, due: bool, now: f64, last: Option<f64>) -> bool {
+        if now < self.free_ms {
+            due
+        } else {
+            last.is_none_or(|last| now - last >= self.every_ms)
+        }
+    }
+}
+
+/// The `oracleFreeMs` / `oracleMs` settings of `smStart`'s `sm` (None: off).
+fn oracle_clock_of(value: &Value) -> Result<Option<OracleClock>, String> {
+    let ms = |key: &str| -> Result<Option<f64>, String> {
+        match value.get(key).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(Some)
+                .ok_or_else(|| format!("sm's {key} is a count of milliseconds, 0 or more, not {v}")),
+        }
+    };
+    match (ms("oracleFreeMs")?, ms("oracleMs")?) {
+        (_, None) if value.get("oracleFreeMs").is_some_and(|v| !v.is_null()) => {
+            Err("sm's oracleFreeMs needs oracleMs (the interval after it)".into())
+        }
+        (_, None) => Ok(None),
+        (free, Some(every)) => Ok(Some(OracleClock { free_ms: free.unwrap_or(0.0), every_ms: every })),
+    }
 }
 
 /// The `pipe` setting of `smStart`'s `sm`: 1 (the default) or 2.
@@ -227,6 +305,10 @@ fn params_of(value: &Value) -> Result<(Params, usize, f64, bool, u64), String> {
         leaf_split: match value.get("leafSplit").filter(|v| !v.is_null()) {
             None => d.leaf_split,
             Some(v) => v.as_bool().ok_or("sm's leafSplit is not a flag")?,
+        },
+        skip_done: match value.get("skipDone").filter(|v| !v.is_null()) {
+            None => d.skip_done,
+            Some(v) => v.as_bool().ok_or("sm's skipDone is not a flag")?,
         },
     };
     if !(0.0..=1.0).contains(&params.gamma_max) || params.gamma_floor < 0.0 || params.gamma_floor > params.gamma_max {
@@ -319,7 +401,7 @@ impl Read {
                 self.exhausted = true;
                 break "decided";
             }
-            if self.oracle.is_some() && sm.tree.counts.batches % sm.oracle_every == 0 {
+            if self.oracle.is_some() && sm.oracle_due(sm.tree.counts.batches % sm.oracle_every == 0) {
                 let clock = Instant::now();
                 self.sm_sync(sm);
                 let (own, other) = (self.root.own.clone(), self.root.other.clone());
@@ -496,6 +578,15 @@ impl Read {
             sm_out["pipe"] = json!(sm.pipe);
             sm_out["pipeWaits"] = json!(c.pipe_waits);
         }
+        if let Some(clock) = sm.oracle_clock {
+            sm_out["oracleFreeMs"] = json!(clock.free_ms);
+            sm_out["oracleMs"] = json!(clock.every_ms);
+            sm_out["oracleRuns"] = json!(sm.oracle_runs);
+        }
+        if t.params.skip_done {
+            sm_out["skipDone"] = json!(true);
+            sm_out["skips"] = json!(c.skips);
+        }
         out
     }
 }
@@ -509,6 +600,7 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
     let (params, q_width, tau, q_first, oracle_every) = params_of(&settings).map_err(fault)?;
     let vp = vp_of(&settings).map_err(fault)?;
     let pipe = pipe_of(&settings).map_err(fault)?;
+    let oracle_clock = oracle_clock_of(&settings).map_err(fault)?;
     let leaf_server = crate::served::Server::from_json(&read.child_base["server"]).map_err(fault)?;
     // The vp prior asks no Q (Milestone 2B-1's self-play has none): without a `qServer` the
     // field holds the vp arm's server, which only the Q prior would ask.
@@ -561,6 +653,10 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         solved: false,
         vp_check: VpCheck::default(),
         pipe,
+        oracle_clock,
+        started: Instant::now(),
+        last_oracle: None,
+        oracle_runs: 0,
     }));
     Ok(())
 }

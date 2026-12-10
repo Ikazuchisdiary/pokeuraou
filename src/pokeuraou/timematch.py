@@ -141,6 +141,13 @@ class Condition:
     sm_info_set: bool | None = None
     #: M-SM's batches overlapped (``sm_pipe=1|2``), or None: the port's 1 (one batch at a time).
     sm_pipe: int | None = None
+    #: M-SM's swap-oracle clock (``sm_oracle_free_ms=500,sm_oracle_ms=250``: every 4 batches for
+    #: the first 500 ms, then at most once each 250 ms; wall clock only), or None:
+    #: `engine_deepen.SM_ORACLE_FREE_MS`, `SM_ORACLE_MS` (off).
+    sm_oracle_free_ms: float | None = None
+    sm_oracle_ms: float | None = None
+    #: M-SM's endgame skip (``sm_skip_done=on|off``), or None: `engine_deepen.SM_SKIP_DONE` (off).
+    sm_skip_done: bool | None = None
     #: How M-SM's root menus are ranked (``sm_root=q|vp``), or None: `engine_deepen.sm_root`'s
     #: default (vp on M-SM's vp prior, else q, the Q's ``q-nocover``). ``vp`` ranks them by the
     #: vp prior's VPQ arm, so a condition of
@@ -202,11 +209,16 @@ class Condition:
                if self.sm_info_set is not None else "")
             + (f", M-SM root menus {self.sm_root}" if self.sm_root is not None else "")
             + (f", M-SM pipe {self.sm_pipe}" if self.sm_pipe is not None else "")
+            + (f", M-SM oracle free {self.sm_oracle_free_ms:g} ms"
+               if self.sm_oracle_free_ms is not None else "")
+            + (f", M-SM oracle every {self.sm_oracle_ms:g} ms" if self.sm_oracle_ms is not None else "")
+            + (f", M-SM skip done {'on' if self.sm_skip_done else 'off'}"
+               if self.sm_skip_done is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
-        for key in ("sm_root", "sm_pipe"):
+        for key in ("sm_root", "sm_pipe", "sm_oracle_free_ms", "sm_oracle_ms", "sm_skip_done"):
             if out[key] is None:
                 # Written only when named, so a run's settings from before it read the same.
                 del out[key]
@@ -220,7 +232,8 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "width", "selection",
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
-                  "sm_prior", "vp_temp", "sm_is", "sm_root", "sm_pipe")
+                  "sm_prior", "vp_temp", "sm_is", "sm_root", "sm_pipe", "sm_oracle_free_ms",
+                  "sm_oracle_ms", "sm_skip_done")
 
 
 def _oracle(spec: str) -> int | None:
@@ -299,6 +312,12 @@ def parse_condition(spec: str) -> Condition:
             got[key] = _flag(value)
         elif key == "sm_is":
             got["sm_info_set"] = _flag(value)
+        elif key == "sm_skip_done":
+            got[key] = _flag(value)
+        elif key in ("sm_oracle_free_ms", "sm_oracle_ms"):
+            if not (np.isfinite(float(value)) and float(value) >= 0.0):
+                raise ValueError(f"{key} is a count of milliseconds, 0 or more, not {value!r}")
+            got[key] = float(value)
         elif key == "sm_pipe":
             if not value.isdigit() or int(value) not in engine_deepen.SM_PIPES:
                 raise ValueError(f"sm_pipe is one of {engine_deepen.SM_PIPES}, not {value!r}")
@@ -741,7 +760,8 @@ class Match:
             sm_batch=condition.sm_batch, sm_k0=condition.sm_k0, sm_anchor=condition.sm_anchor,
             sm_prior=condition.sm_prior, sm_vp_temp=condition.vp_temp,
             sm_info_set=condition.sm_info_set, sm_root=condition.sm_root,
-            sm_pipe=condition.sm_pipe,
+            sm_pipe=condition.sm_pipe, sm_oracle_free_ms=condition.sm_oracle_free_ms,
+            sm_oracle_ms=condition.sm_oracle_ms, sm_skip_done=condition.sm_skip_done,
         )
 
 

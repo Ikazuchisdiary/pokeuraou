@@ -784,3 +784,106 @@ def test_a_pipelined_read_is_one_tree_a_seed_and_lands_everything(pool, vp_serve
         assert _same(one, four) == {}, _same(one, four)
         assert s1 == s4 and v1 == v4
     assert differs > 0, "every pipelined read was the one-at-a-time read: nothing overlapped"
+
+
+def test_a_condition_names_its_oracle_clock_and_skip_done() -> None:
+    """``sm_oracle_free_ms`` / ``sm_oracle_ms`` / ``sm_skip_done`` reach the agent and
+    `smStart`'s ``sm`` (``oracleFreeMs``, ``oracleMs``, ``skipDone``), each written only when
+    named, so a condition without them reads and records as before."""
+    from pokeuraou import timematch
+    from pokeuraou.regulation import load_regulation
+
+    plain = timematch.parse_condition("a:seconds=1,search=sm")
+    assert (plain.sm_oracle_free_ms, plain.sm_oracle_ms, plain.sm_skip_done) == (None, None, None)
+    assert "M-SM oracle" not in plain.describe() and "skip done" not in plain.describe()
+    assert not {"sm_oracle_free_ms", "sm_oracle_ms", "sm_skip_done"} & set(plain.to_json())
+    named = timematch.parse_condition(
+        "b:seconds=1,search=sm,sm_oracle_free_ms=500,sm_oracle_ms=250,sm_skip_done=on")
+    assert (named.sm_oracle_free_ms, named.sm_oracle_ms, named.sm_skip_done) == (500.0, 250.0, True)
+    assert "M-SM oracle free 500 ms" in named.describe() and "skip done on" in named.describe()
+    assert named.to_json()["sm_oracle_ms"] == 250.0 and named.to_json()["sm_skip_done"] is True
+    for bad in ("sm_oracle_ms=-1", "sm_oracle_ms=nan", "sm_oracle_free_ms=x", "sm_skip_done=2"):
+        with pytest.raises(ValueError):
+            timematch.parse_condition(f"c:seconds=1,{bad}")
+    match = timematch.Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None,
+                            leaf_name="x", rank_fill="q-nocover", bench_drop="none", tested=named,
+                            other=plain, seed=0, max_turns=1)
+    agent = match.agent(named)
+    assert (agent.sm_oracle_free_ms, agent.sm_oracle_ms, agent.sm_skip_done) == (500.0, 250.0, True)
+    off = match.agent(plain)
+    assert (off.sm_oracle_free_ms, off.sm_oracle_ms, off.sm_skip_done) == (None, None, None)
+
+    base = engine_deepen.sm_settings()
+    assert not {"oracleMs", "oracleFreeMs", "skipDone"} & set(base)
+    on = engine_deepen.sm_settings(oracle_free_ms=500, oracle_ms=250, skip_done=True)
+    assert (on["oracleFreeMs"], on["oracleMs"], on["skipDone"]) == (500.0, 250.0, True)
+    assert "oracleFreeMs" not in engine_deepen.sm_settings(oracle_ms=100)
+    assert "skipDone" not in engine_deepen.sm_settings(skip_done=False)
+    with pytest.raises(ValueError, match="needs oracle_ms"):
+        engine_deepen.sm_settings(oracle_free_ms=500)
+    with pytest.raises(ValueError, match="oracle_ms"):
+        engine_deepen.sm_settings(oracle_ms=-5)
+
+
+def test_the_oracle_clock_is_a_wall_reads_and_skip_done_reads_one_tree_a_seed(pool, vp_served) -> None:  # noqa: ANN001, F811, PLR0914
+    """A read on counted cells drops the oracle's clock (`deepen_move`): the same tree, to the
+    bit, as without it, and the port echoes none of it. A wall read keeps it (the port echoes it
+    back). ``skip_done`` reads one tree a seed, passes children over on hidden, faint and
+    self-switch positions (the positive control: ``skips`` counts it and it moves some tree),
+    and left off is the read without it, to the bit."""
+    from pokeuraou.deepen import WallBudget
+
+    open_ = _positions(pool, 2, seed=83)
+    cases = [(pos, me, None) for pos in open_ for me in (0, 1)]
+    cases += [(pos, 0, None) for pos in _weak_positions(pool, 1, seed=41)]
+    cases += [(pos, me, None) for pos in _endgame_positions(pool, 2, seed=47) for me in (0, 1)]
+    cases += [(pos, 1, None) for pos in _parting_shot_positions(pool, 1, seed=43)]
+    cases.append((open_[0], 0, _hidden_spreads(pool, open_[0])))
+    skipped = moved = gained = 0
+    for pos, me, spreads in cases:
+        def read(**more):  # noqa: ANN003, ANN202
+            return _sm_read(pool, pos, me, vp_served, 1500, exact=spreads is None,  # noqa: B023
+                            spreads=spreads, sm={"batch": 8, "prior": "vp", **more})  # noqa: B023
+        _g, base = read()
+        _c, clocked = read(oracle_free_ms=0, oracle_ms=1)
+        assert _same(base, clocked) == {}, _same(base, clocked)
+        assert "oracleMs" not in clocked["sm"] and "skipDone" not in base["sm"]
+        _o, off = read(skip_done=False)
+        assert _same(base, off) == {}, _same(base, off)
+        g1, one = read(skip_done=True)
+        g2, two = read(skip_done=True)
+        assert _same(one, two) == {}, _same(one, two)
+        assert g1.strategy.tolist() == g2.strategy.tolist() and g1.value == g2.value
+        # Counted a chance choice at a time: a descent may pass children over at several.
+        assert one["sm"]["skipDone"] is True and one["sm"]["skips"] >= 0
+        skipped += one["sm"]["skips"] > 0
+        moved += _same(base, one) != {}
+        gained += one["sm"]["leafEvals"] > base["sm"]["leafEvals"]
+    assert skipped > 0, "skip_done never passed a child over"
+    assert moved > 0, "skip_done never moved a tree"
+    assert gained > 0, "skip_done never evaluated more leaves on the same cells"
+    pos = open_[0]
+    ours = narrow(pool.reg, pos, 0, limit=6).actions
+    theirs = narrow(pool.reg, pos, 1, limit=6).actions
+    seen: list = []
+    humanplay.solve_move(pool.reg, pos, 0, list(ours), list(theirs), None, vp_served,
+                         budget=ChanceConfig.matrix(), exact=True,
+                         search_budget=WallBudget(ms=300.0), progress=seen.append, search="sm",
+                         sm={"batch": 8, "prior": "vp", "oracle_free_ms": 100, "oracle_ms": 50})
+    wall = seen[-1].root.port["sm"]
+    assert (wall["oracleFreeMs"], wall["oracleMs"]) == (100.0, 50.0), wall
+    # No swap oracle on this read (no ``outside``): the clock is kept but never asked.
+    assert wall["oracleRuns"] == 0
+
+
+def _endgame_positions(pool, count: int, seed: int) -> list:  # noqa: ANN001, F811
+    """`_weak_positions` with both benches fainted: most turns end the game (an endgame)."""
+    out = []
+    for pos in _weak_positions(pool, count, seed=seed):
+        for side in pos.sides:
+            for mon in side.pokemon:
+                if mon.active_index is None:
+                    mon.hp = 0
+                    mon.fainted = True
+        out.append(pos)
+    return out
