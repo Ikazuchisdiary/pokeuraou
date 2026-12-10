@@ -154,6 +154,14 @@ class Condition:
     #: M-SM's async oracle (``sm_async_oracle=on|off``: the swap oracle on a helper thread; wall
     #: clock only), or None: `engine_deepen.SM_ASYNC_ORACLE` (off).
     sm_async_oracle: bool | None = None
+    #: M-SM's lanes (``sm_lanes=3``: three batches of the one tree in flight, each on a lane
+    #: thread of its own), in-flight damping (``sm_vloss=1``) and the adaptive skip's floors
+    #: (``sm_skip_live=0.25,sm_skip_still=0.5``, with ``sm_skip_done=on``), or None:
+    #: `engine_deepen.SM_LANES`, `SM_VLOSS`, `SM_SKIP_MIN_LIVE`, `SM_SKIP_MIN_STILL` (off).
+    sm_lanes: int | None = None
+    sm_vloss: float | None = None
+    sm_skip_live: float | None = None
+    sm_skip_still: float | None = None
     #: How M-SM's root menus are ranked (``sm_root=q|vp``), or None: `engine_deepen.sm_root`'s
     #: default (vp on M-SM's vp prior, else q, the Q's ``q-nocover``). ``vp`` ranks them by the
     #: vp prior's VPQ arm, so a condition of
@@ -223,12 +231,19 @@ class Condition:
             + (f", M-SM trees {self.sm_trees}" if self.sm_trees is not None else "")
             + (f", M-SM async oracle {'on' if self.sm_async_oracle else 'off'}"
                if self.sm_async_oracle is not None else "")
+            + (f", M-SM lanes {self.sm_lanes}" if self.sm_lanes is not None else "")
+            + (f", M-SM vloss {self.sm_vloss:g}" if self.sm_vloss is not None else "")
+            + (f", M-SM skip floors live {self.sm_skip_live:g}" if self.sm_skip_live is not None
+               else "")
+            + (f", M-SM skip floors still {self.sm_skip_still:g}" if self.sm_skip_still is not None
+               else "")
         )
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
         for key in ("sm_root", "sm_pipe", "sm_oracle_free_ms", "sm_oracle_ms", "sm_skip_done",
-                    "sm_trees", "sm_async_oracle"):
+                    "sm_trees", "sm_async_oracle", "sm_lanes", "sm_vloss", "sm_skip_live",
+                    "sm_skip_still"):
             if out[key] is None:
                 # Written only when named, so a run's settings from before it read the same.
                 del out[key]
@@ -243,7 +258,8 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
                   "sm_prior", "vp_temp", "sm_is", "sm_root", "sm_pipe", "sm_oracle_free_ms",
-                  "sm_oracle_ms", "sm_skip_done", "sm_trees", "sm_async_oracle")
+                  "sm_oracle_ms", "sm_skip_done", "sm_trees", "sm_async_oracle", "sm_lanes",
+                  "sm_vloss", "sm_skip_live", "sm_skip_still")
 
 
 def _oracle(spec: str) -> int | None:
@@ -327,6 +343,18 @@ def parse_condition(spec: str) -> Condition:
         elif key in ("sm_oracle_free_ms", "sm_oracle_ms"):
             if not (np.isfinite(float(value)) and float(value) >= 0.0):
                 raise ValueError(f"{key} is a count of milliseconds, 0 or more, not {value!r}")
+            got[key] = float(value)
+        elif key == "sm_lanes":
+            if not value.isdigit() or not 0 <= int(value) <= engine_deepen.SM_MAX_LANES:
+                raise ValueError(f"sm_lanes is 0 to {engine_deepen.SM_MAX_LANES}, not {value!r}")
+            got[key] = int(value)
+        elif key == "sm_vloss":
+            if not (np.isfinite(float(value)) and float(value) >= 0.0):
+                raise ValueError(f"sm_vloss is a number, 0 or more, not {value!r}")
+            got[key] = float(value)
+        elif key in ("sm_skip_live", "sm_skip_still"):
+            if not (np.isfinite(float(value)) and 0.0 <= float(value) <= 1.0):
+                raise ValueError(f"{key} is a share, 0 to 1, not {value!r}")
             got[key] = float(value)
         elif key == "sm_trees":
             if not value.isdigit() or not 1 <= int(value) <= engine_deepen.SM_MAX_TREES:
@@ -777,6 +805,8 @@ class Match:
             sm_pipe=condition.sm_pipe, sm_oracle_free_ms=condition.sm_oracle_free_ms,
             sm_oracle_ms=condition.sm_oracle_ms, sm_skip_done=condition.sm_skip_done,
             sm_trees=condition.sm_trees, sm_async_oracle=condition.sm_async_oracle,
+            sm_lanes=condition.sm_lanes, sm_vloss=condition.sm_vloss,
+            sm_skip_live=condition.sm_skip_live, sm_skip_still=condition.sm_skip_still,
         )
 
 

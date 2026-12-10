@@ -163,6 +163,12 @@ class AgentConfig:
     sm_trees: int | None = None
     #: M-SM's async oracle (None: `engine_deepen.SM_ASYNC_ORACLE`, off). Wall-clock reads only.
     sm_async_oracle: bool | None = None
+    #: M-SM's lanes, in-flight damping and the adaptive skip's floors (None:
+    #: `engine_deepen.SM_LANES`, `SM_VLOSS`, `SM_SKIP_MIN_LIVE`, `SM_SKIP_MIN_STILL`: off).
+    sm_lanes: int | None = None
+    sm_vloss: float | None = None
+    sm_skip_live: float | None = None
+    sm_skip_still: float | None = None
     #: The data directory the shipped paths were placed under (None: the repository's).
     data_root: Path | None = None
 
@@ -224,10 +230,14 @@ class AgentConfig:
                  if root else "")
         trees = self.sm_trees or engine_deepen.SM_TREES
         on = engine_deepen.SM_ASYNC_ORACLE if self.sm_async_oracle is None else self.sm_async_oracle
+        lanes = engine_deepen.SM_LANES if self.sm_lanes is None else self.sm_lanes
+        vloss = engine_deepen.SM_VLOSS if self.sm_vloss is None else self.sm_vloss
         return (f"search sm (prior {self.sm_prior or engine_deepen.SM_PRIOR}{menus}, "
                 f"pipe {self.sm_pipe or engine_deepen.SM_PIPE}"
                 + (f", {trees} trees" if trees > 1 else "")
-                + (", async oracle" if on else "") + ")")
+                + (", async oracle" if on else "")
+                + (f", {lanes} lanes" if lanes else "")
+                + (f", vloss {vloss:g}" if vloss else "") + ")")
 
     def analysis_sm(self) -> dict[str, Any] | None:
         """M-SM's settings as `analysis.Settings.sm` takes them (None: the defaults)."""
@@ -236,7 +246,10 @@ class AgentConfig:
                                  ("oracle_ms", self.sm_oracle_ms),
                                  ("skip_done", self.sm_skip_done),
                                  ("trees", self.sm_trees),
-                                 ("async_oracle", self.sm_async_oracle)) if v is not None}
+                                 ("async_oracle", self.sm_async_oracle),
+                                 ("lanes", self.sm_lanes), ("vloss", self.sm_vloss),
+                                 ("skip_min_live", self.sm_skip_live),
+                                 ("skip_min_still", self.sm_skip_still)) if v is not None}
         return out or None
 
 
@@ -261,7 +274,7 @@ def add_model_args(
 
 #: The search flags `add_search_args` registers: a tool that declares one itself drifts.
 SEARCH_FLAGS = ("--search", "--sm-prior", "--sm-root", "--sm-pipe", "--sm-trees",
-                "--sm-async-oracle")
+                "--sm-async-oracle", "--sm-lanes", "--sm-vloss")
 
 
 def _on_off(text: str) -> bool:
@@ -273,11 +286,22 @@ def _on_off(text: str) -> bool:
     raise argparse.ArgumentTypeError(f"on or off, not {text!r}")
 
 
+def _vloss(text: str) -> float:
+    """``--sm-vloss``'s value: a number, 0 or more."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"a number, 0 or more, not {text!r}") from None
+    if not (value >= 0.0 and value != float("inf")):
+        raise argparse.ArgumentTypeError(f"a number, 0 or more, not {text!r}")
+    return value
+
+
 def add_search_args(parser: argparse.ArgumentParser, *, include_root: bool = True) -> None:
     """The search flags, one way in every tool: ``--search``, ``--sm-prior``, ``--sm-root``
     (unless ``include_root=False``: a reading whose root menus are its fill's), ``--sm-pipe``,
-    ``--sm-trees`` and ``--sm-async-oracle``. Each defaults to None: `AgentConfig.resolve` resolves
-    it (`resolve_search`)."""
+    ``--sm-trees``, ``--sm-async-oracle``, ``--sm-lanes`` and ``--sm-vloss``. Each defaults to
+    None: `AgentConfig.resolve` resolves it (`resolve_search`)."""
     parser.add_argument("--search", choices=engine_deepen.SEARCHES, default=None,
                         help=f"the search below the root. Default: {engine_deepen.SEARCH} "
                         "(M-SM); deepen is the best-first deepening, kept for comparisons")
@@ -302,6 +326,15 @@ def add_search_args(parser: argparse.ArgumentParser, *, include_root: bool = Tru
                         "go on (wall-clock reads only). Default: "
                         f"{'on' if engine_deepen.SM_ASYNC_ORACLE else 'off'}. Read only with "
                         "--search sm")
+    parser.add_argument("--sm-lanes", type=int, choices=range(0, engine_deepen.SM_MAX_LANES + 1),
+                        default=None, metavar=f"0..{engine_deepen.SM_MAX_LANES}",
+                        help="M-SM's lanes: up to this many batches of the one tree in flight, "
+                        "each on a lane thread of its own (0: off). Default: "
+                        f"{engine_deepen.SM_LANES}. Read only with --search sm")
+    parser.add_argument("--sm-vloss", type=_vloss, default=None, metavar="X",
+                        help="M-SM's in-flight damping: a draw weighs an action by 1 / (1 + X * "
+                        "its descents in flight), both sides alike (0: off). Default: "
+                        f"{engine_deepen.SM_VLOSS:g}. Read only with --search sm")
 
 
 def add_regulation_args(parser: argparse.ArgumentParser, *, pool_help: str | None = None) -> None:

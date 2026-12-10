@@ -233,7 +233,8 @@ SM_AGENT_FIELDS = {
     "sm_batch": "batch", "sm_k0": "k0", "sm_anchor": "anchor", "sm_prior": "prior",
     "sm_vp_temp": "vp_temp", "sm_info_set": "info_set", "sm_pipe": "pipe",
     "sm_oracle_free_ms": "oracle_free_ms", "sm_oracle_ms": "oracle_ms", "sm_skip_done": "skip_done",
-    "sm_trees": "trees", "sm_async_oracle": "async_oracle",
+    "sm_trees": "trees", "sm_async_oracle": "async_oracle", "sm_lanes": "lanes",
+    "sm_vloss": "vloss", "sm_skip_live": "skip_min_live", "sm_skip_still": "skip_min_still",
 }
 SM_MOVE_FIELDS = ("search", "sm_root")
 #: A time-match condition's M-SM field for each Agent field it fills (`timematch.Match.agent`).

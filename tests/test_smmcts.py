@@ -1039,6 +1039,77 @@ def test_a_condition_names_its_async_oracle() -> None:
     assert "async oracle" in config.describe_search()
 
 
+def test_a_condition_names_its_lanes_vloss_and_skip_floors() -> None:
+    """``sm_lanes``, ``sm_vloss``, ``sm_skip_live`` and ``sm_skip_still`` reach the agent and
+    `smStart`'s ``sm`` (``lanes``, ``vloss``, ``skipDoneMinLive``, ``skipDoneMinStill``, written
+    only when on) and the tools' ``--sm-lanes`` / ``--sm-vloss``; out of range is refused, and
+    lanes with several trees too."""
+    from pokeuraou import agent_config, timematch
+    from pokeuraou.regulation import load_regulation
+
+    plain = timematch.parse_condition("a:seconds=1,search=sm")
+    assert (plain.sm_lanes, plain.sm_vloss, plain.sm_skip_live, plain.sm_skip_still) == (None,) * 4
+    assert not {"sm_lanes", "sm_vloss", "sm_skip_live", "sm_skip_still"} & set(plain.to_json())
+    named = timematch.parse_condition("b:seconds=1,search=sm,sm_lanes=3,sm_vloss=1,"
+                                      "sm_skip_done=on,sm_skip_live=0.25,sm_skip_still=0.5")
+    assert (named.sm_lanes, named.sm_vloss, named.sm_skip_live, named.sm_skip_still) == (3, 1.0, 0.25, 0.5)
+    assert "M-SM lanes 3" in named.describe() and "M-SM vloss 1" in named.describe()
+    assert named.to_json()["sm_lanes"] == 3 and named.to_json()["sm_skip_still"] == 0.5
+    for wrong in ("sm_lanes=9", "sm_lanes=x", "sm_vloss=-1", "sm_skip_live=1.5", "sm_skip_still=-0.1"):
+        with pytest.raises(ValueError):
+            timematch.parse_condition(f"c:seconds=1,{wrong}")
+    match = timematch.Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None,
+                            leaf_name="x", rank_fill="q-nocover", bench_drop="none", tested=named,
+                            other=plain, seed=0, max_turns=1)
+    agent = match.agent(named)
+    assert (agent.sm_lanes, agent.sm_vloss, agent.sm_skip_live, agent.sm_skip_still) == (3, 1.0, 0.25, 0.5)
+    assert match.agent(plain).sm_lanes is None
+    plain_sm = engine_deepen.sm_settings()
+    assert not {"lanes", "vloss", "skipDoneMinLive", "skipDoneMinStill"} & set(plain_sm)
+    assert engine_deepen.sm_settings(lanes=0, vloss=0.0, skip_min_live=0.0, skip_min_still=0.0) == plain_sm
+    on = engine_deepen.sm_settings(lanes=3, vloss=1, skip_min_live=0.25, skip_min_still=0.5)
+    assert (on["lanes"], on["vloss"], on["skipDoneMinLive"], on["skipDoneMinStill"]) == (3, 1.0, 0.25, 0.5)
+    for wrong in ({"lanes": 9}, {"lanes": True}, {"lanes": 1.0}, {"vloss": -1.0},
+                  {"vloss": float("nan")}, {"skip_min_live": 2.0}, {"skip_min_still": -0.5},
+                  {"lanes": 2, "trees": 4}):
+        with pytest.raises(ValueError):
+            engine_deepen.sm_settings(**wrong)
+    config = agent_config.AgentConfig(regulation="r", value_paths=(), q_path=None, search="sm",
+                                      sm_lanes=3, sm_vloss=1.0)
+    assert config.analysis_sm() == {"lanes": 3, "vloss": 1.0}
+    assert "3 lanes" in config.describe_search() and "vloss 1" in config.describe_search()
+
+
+def test_lanes_on_counted_work_read_one_tree_every_run(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """On counted cells, a read on 3 lanes (with and without damping) is the same tree to the bit
+    on a second run, and naming lanes 0, vloss 0 and the skip floors at 0 is the default read to
+    the bit. The positive controls: the lanes sent batches, and they read another tree than one
+    tree on one thread."""
+    from pokeuraou.actions import side_actions
+
+    moved = batches = 0
+    for pos in _positions(pool, 2, seed=83):
+        for me in (0, 1):
+            outside = (side_actions(pool.reg, pos, 0), side_actions(pool.reg, pos, 1))
+
+            def read(**extra):  # noqa: ANN003, ANN202
+                return _sm_read(pool, pos, me, vp_served, 1500, outside=outside,  # noqa: B023
+                                sm={"batch": 8, "prior": "vp", "pipe": 2, **extra})
+            g0, base = read()
+            _g, zeros = read(lanes=0, vloss=0.0, skip_min_live=0.0, skip_min_still=0.0)
+            assert _same(base, zeros) == {}, _same(base, zeros)
+            for extra in ({"lanes": 3}, {"lanes": 3, "vloss": 1.0}):
+                g1, first = read(**extra)
+                g2, again = read(**extra)
+                assert _same(first, again) == {}, (extra, _same(first, again))
+                assert g1.strategy.tolist() == g2.strategy.tolist()
+                assert first["sm"]["lanes"] == 3 and first["sm"]["laneBatches"] > 0, first["sm"]
+                batches += first["sm"]["laneBatches"]
+                moved += bool(_same(base, first))
+    assert batches > 0, "the lanes sent no batch"
+    assert moved > 0, "the lanes never read another tree than one thread's"
+
+
 def test_the_async_oracle_on_counted_work_reads_the_oracles_own_tree(pool, vp_served) -> None:  # noqa: ANN001, F811
     """On counted cells (`deepen_move`): ``async_oracle=True`` is dropped (the port echoes none of
     it), the same tree to the bit as without it; ``"wait"`` runs the swap oracle on the helper

@@ -26,7 +26,7 @@ pub(super) struct InFlight {
 }
 
 /// The tree and its environment of real positions, out of one `Sm`.
-fn split<'a, 'r>(
+pub(super) fn split<'a, 'r>(
     read: &'a mut Read,
     reg: &'a Reg,
     encoder: &'a crate::encode::Encoder<'r>,
@@ -211,7 +211,7 @@ impl Read {
     }
 
     /// A landed batch's work counted: 32 idle batches in a row exhaust the tree.
-    fn sm_idle(&mut self, sm: &mut Sm, busy: bool) {
+    pub(super) fn sm_idle(&mut self, sm: &mut Sm, busy: bool) {
         if busy {
             sm.idle_run = 0;
         } else {

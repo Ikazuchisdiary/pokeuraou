@@ -466,6 +466,25 @@ fn the_oracle_clock_and_skip_done_are_read_off_sm() {
     assert!(params_of(&json!({"skipDone": 1})).is_err());
 }
 
+/// `lanes`, `vloss` and the adaptive `skipDone` floors: left out, off (0); in range, read as
+/// given; out of range or not a number, refused.
+#[test]
+fn the_lanes_vloss_and_skip_floors_are_read_off_sm() {
+    assert_eq!(super::lanes::lanes_of(&json!({})), Ok(0));
+    assert_eq!(super::lanes::lanes_of(&json!({ "lanes": null })), Ok(0));
+    assert_eq!(super::lanes::lanes_of(&json!({ "lanes": 3 })), Ok(3));
+    for bad in [json!(9), json!(-1), json!(1.5), json!("2")] {
+        assert!(super::lanes::lanes_of(&json!({ "lanes": bad.clone() })).is_err(), "{bad}");
+    }
+    let (plain, ..) = params_of(&json!({})).unwrap();
+    assert_eq!((plain.vloss, plain.skip_min_live, plain.skip_min_still), (0.0, 0.0, 0.0));
+    let (on, ..) = params_of(&json!({"vloss": 1.5, "skipDoneMinLive": 0.25, "skipDoneMinStill": 0.5})).unwrap();
+    assert_eq!((on.vloss, on.skip_min_live, on.skip_min_still), (1.5, 0.25, 0.5));
+    for bad in [json!({"vloss": -0.1}), json!({"vloss": "1"}), json!({"skipDoneMinLive": 1.5}), json!({"skipDoneMinStill": -0.5})] {
+        assert!(params_of(&bad).is_err(), "{bad}");
+    }
+}
+
 /// The oracle's clock: inside the free window it runs on the batch schedule (`due`), whatever
 /// the time since it last ran; after it, on the clock alone -- once `every_ms` has passed since
 /// it last ran (or at once if it never ran), whatever the batch schedule says.

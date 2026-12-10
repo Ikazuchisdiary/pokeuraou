@@ -819,17 +819,22 @@ impl Position {
 // M-SM (Milestone 1C): a copy for another thread, and a structural hash
 // ---------------------------------------------------------------------------
 
-/// A blob of its own: the same map in a new `Rc` (`src`'s count is not touched).
-fn detached_blob(src: &Blob) -> Blob {
+/// A blob of its own: the same map in a new `Rc` (`src`'s count is not touched). `fresh`: an
+/// empty one is a new `Rc` too, not the thread's shared empty blob (`Position::sendable`).
+fn detached_blob(src: &Blob, fresh: bool) -> Blob {
     if src.is_empty() {
-        empty_blob()
+        if fresh {
+            Rc::new(Map::new())
+        } else {
+            empty_blob()
+        }
     } else {
         Rc::new((**src).clone())
     }
 }
 
 impl Effect {
-    fn detached(&self) -> Effect {
+    fn detached(&self, fresh: bool) -> Effect {
         Effect {
             id: self.id,
             duration: self.duration,
@@ -837,13 +842,13 @@ impl Effect {
             counter: self.counter,
             source_slot: self.source_slot,
             move_id: self.move_id,
-            extra: detached_blob(&self.extra),
+            extra: detached_blob(&self.extra, fresh),
         }
     }
 }
 
 impl Pokemon {
-    fn detached(&self) -> Pokemon {
+    fn detached(&self, fresh: bool) -> Pokemon {
         Pokemon {
             slot: self.slot,
             species: self.species,
@@ -864,7 +869,7 @@ impl Pokemon {
             status_duration: self.status_duration,
             status_counter: self.status_counter,
             boosts: self.boosts,
-            volatiles: self.volatiles.iter().map(Effect::detached).collect(),
+            volatiles: self.volatiles.iter().map(|e| e.detached(fresh)).collect(),
             unmodelled_volatiles: self.unmodelled_volatiles.clone(),
             is_mega: self.is_mega,
             active_index: self.active_index,
@@ -875,7 +880,7 @@ impl Pokemon {
             move_last_turn_failed: self.move_last_turn_failed,
             times_attacked: self.times_attacked,
             active_move_actions: self.active_move_actions,
-            ability_state: detached_blob(&self.ability_state),
+            ability_state: detached_blob(&self.ability_state, fresh),
             stats_override: self.stats_override,
             transformed: self.transformed,
             transform_base: self.transform_base.clone(),
@@ -885,15 +890,15 @@ impl Pokemon {
 }
 
 impl Side {
-    fn detached(&self) -> Side {
+    fn detached(&self, fresh: bool) -> Side {
         Side {
             id: Rc::from(&*self.id),
             name: Rc::from(&*self.name),
             active: Shared::new((*self.active).clone()),
-            pokemon: Shared::new(self.pokemon.iter().map(|m| Rc::new(m.detached())).collect()),
-            side_conditions: Shared::new(self.side_conditions.iter().map(Effect::detached).collect()),
+            pokemon: Shared::new(self.pokemon.iter().map(|m| Rc::new(m.detached(fresh))).collect()),
+            side_conditions: Shared::new(self.side_conditions.iter().map(|e| e.detached(fresh)).collect()),
             slot_conditions: Shared::new(
-                self.slot_conditions.iter().map(|g| g.iter().map(Effect::detached).collect()).collect(),
+                self.slot_conditions.iter().map(|g| g.iter().map(|e| e.detached(fresh)).collect()).collect(),
             ),
             mega_used: self.mega_used,
             mega_capable_slots: Shared::new((*self.mega_capable_slots).clone()),
@@ -1112,16 +1117,27 @@ impl Position {
     /// alone: no reference count of `self`'s is touched, so another thread may make one while
     /// nothing writes to `self` (M-SM's batch threads, `smmcts.rs`). `==` to `self`.
     pub fn detached(&self) -> Position {
+        self.detached_in(false)
+    }
+
+    /// `detached`, its empty blobs new `Rc`s too rather than the thread's shared one: a graph
+    /// that shares no `Rc` with anything, so it may be moved to another thread and used there
+    /// (M-SM's lanes, `deepen/sm/lanes.rs`). `==` to `self`.
+    pub fn sendable(&self) -> Position {
+        self.detached_in(true)
+    }
+
+    fn detached_in(&self, fresh: bool) -> Position {
         Position {
             format: Rc::from(&*self.format),
-            sides: [self.sides[0].detached(), self.sides[1].detached()],
+            sides: [self.sides[0].detached(fresh), self.sides[1].detached(fresh)],
             turn: self.turn,
             field: Field {
                 weather: self.field.weather,
                 weather_duration: self.field.weather_duration,
                 terrain: self.field.terrain,
                 terrain_duration: self.field.terrain_duration,
-                pseudo_weather: Shared::new(self.field.pseudo_weather.iter().map(Effect::detached).collect()),
+                pseudo_weather: Shared::new(self.field.pseudo_weather.iter().map(|e| e.detached(fresh)).collect()),
             },
             request_state: Rc::from(&*self.request_state),
             ended: self.ended,

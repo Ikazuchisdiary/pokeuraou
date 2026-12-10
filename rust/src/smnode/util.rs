@@ -47,6 +47,17 @@ pub struct Counts {
     /// `Params::skip_done`: chance choices that passed over a finished, decided or dead child
     /// for a live one.
     pub skips: u64,
+    /// Adaptive `skip_done`: chance choices at a finished child the gate kept plain (the live
+    /// children's weight under `Params::skip_min_live`, or the descents' still rate under
+    /// `Params::skip_min_still` outside an endgame).
+    pub skip_gated: u64,
+    /// In-flight damping (`Params::vloss`): draws whose weights were damped by a descent in flight.
+    pub damped: u64,
+    /// Lanes (`lanes.rs`): batches sent to a lane, batches landed with nothing to send, and the
+    /// microseconds the tree's thread waited for the lanes' answers.
+    pub lane_batches: u64,
+    pub lane_empty: u64,
+    pub lane_wait_us: f64,
 }
 
 impl Counts {

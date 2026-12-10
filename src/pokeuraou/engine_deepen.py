@@ -214,6 +214,25 @@ SM_MAX_TREES = 16
 #: play). Off by default.
 SM_ASYNC_ORACLE: bool | str = False
 SM_ASYNC_ORACLES = (False, True, "wait")
+#: M-SM's lanes (`rust/src/smnode/lanes.rs`, `rust/src/deepen/sm/lanes.rs`): up to ``SM_LANES``
+#: batches of the one tree in flight at once, each batch's turns, leaves and expansions on a lane
+#: thread of its own (its own connections and block), the tree selected, made and backed up on
+#: the read's thread. The answers are read in the order sent, so a read on counted work is the
+#: same tree on every run. 0: off (written only when on); at most `SM_MAX_LANES`; not with
+#: ``trees`` above 1 nor information sets (the port refuses the first and ignores the second).
+SM_LANES = 0
+SM_MAX_LANES = 8
+#: M-SM's in-flight damping (`smnode::Params::vloss`): a descent's draw at a node weighs each
+#: action by ``1 / (1 + vloss * in_flight)``, both sides alike, the counts released when the
+#: batch lands (the values and regrets are untouched). 0: off (written only when on).
+SM_VLOSS = 0.0
+#: Adaptive `SM_SKIP_DONE` (`smnode::Params::skip_min_live` / ``skip_min_still``): the skip acts
+#: at a chance only where its live children weigh at least ``SM_SKIP_MIN_LIVE`` of it, and only
+#: while the batches' running still share is at least ``SM_SKIP_MIN_STILL`` or the root is an
+#: endgame (``skipDoneEndAlive`` standing Pokemon or fewer, the port's 4). 0: no floor (written
+#: only when above). Read only with ``skip_done``.
+SM_SKIP_MIN_LIVE = 0.0
+SM_SKIP_MIN_STILL = 0.0
 #: Phase C-2: an M-SM read on the wall clock caps its tree at its budget's seconds times
 #: `SM_NODES_PER_SECOND` nodes, within [`SM_MIN_NODES`, `SM_MAX_NODES`] (`sm_max_nodes`); a read
 #: on counted work keeps the port's conservative default (`SM_MIN_NODES`, 400k, ~4.3 GB) so
@@ -264,7 +283,9 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
                 info_set: bool | None = None, pipe: int | None = None,
                 oracle_free_ms: float | None = None, oracle_ms: float | None = None,
                 skip_done: bool | None = None, trees: int | None = None,
-                async_oracle: bool | str | None = None,
+                async_oracle: bool | str | None = None, lanes: int | None = None,
+                vloss: float | None = None, skip_min_live: float | None = None,
+                skip_min_still: float | None = None,
                 **more: Any) -> dict[str, Any]:  # noqa: ANN401
     """`smStart`'s ``sm`` settings: the batch, k0 and the anchoring (None: `SM_BATCH`, `SM_K0`,
     `SM_ANCHOR`), the prior (None: `SM_PRIOR`; written only when it is not ``q``), the vp
@@ -277,7 +298,11 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
     ``skip_done`` (``skipDone``; None: `SM_SKIP_DONE`; written only when on), the root-parallel
     trees ``trees`` (1 to `SM_MAX_TREES`; None: `SM_TREES`; written only when more than 1), the
     async oracle ``async_oracle`` (``asyncOracle``: True, False or ``"wait"``; None:
-    `SM_ASYNC_ORACLE`; written only when on; a wall read's only but ``"wait"``, `deepen_move`) and
+    `SM_ASYNC_ORACLE`; written only when on; a wall read's only but ``"wait"``, `deepen_move`), the
+    lanes ``lanes`` (0 to `SM_MAX_LANES`; None: `SM_LANES`; written only when on), the in-flight
+    damping ``vloss`` (0 or more; None: `SM_VLOSS`; written only when on), the adaptive skip's
+    floors ``skip_min_live`` / ``skip_min_still`` (``skipDoneMinLive`` / ``skipDoneMinStill``,
+    shares 0 to 1; None: `SM_SKIP_MIN_LIVE`, `SM_SKIP_MIN_STILL`; written only when above 0) and
     any of `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
     out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
                            "k0": int(SM_K0 if k0 is None else k0),
@@ -323,6 +348,29 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
         raise ValueError(f"M-SM's async_oracle is one of {SM_ASYNC_ORACLES}, not {chosen_async!r}")
     if chosen_async:
         out["asyncOracle"] = chosen_async
+    chosen_lanes = SM_LANES if lanes is None else lanes
+    if isinstance(chosen_lanes, bool) or not isinstance(chosen_lanes, int) \
+            or not 0 <= chosen_lanes <= SM_MAX_LANES:
+        raise ValueError(f"M-SM's lanes is 0 to {SM_MAX_LANES}, not {chosen_lanes!r}")
+    if chosen_lanes > 0:
+        if chosen_trees > 1:
+            raise ValueError("M-SM's lanes read one tree: not with trees above 1")
+        out["lanes"] = int(chosen_lanes)
+    chosen_vloss = SM_VLOSS if vloss is None else vloss
+    if isinstance(chosen_vloss, bool) or not isinstance(chosen_vloss, (int, float)) \
+            or not (math.isfinite(chosen_vloss) and chosen_vloss >= 0.0):
+        raise ValueError(f"M-SM's vloss is a number, 0 or more, not {chosen_vloss!r}")
+    if chosen_vloss > 0.0:
+        out["vloss"] = float(chosen_vloss)
+    for name, key, given, default in (("skip_min_live", "skipDoneMinLive", skip_min_live, SM_SKIP_MIN_LIVE),
+                                      ("skip_min_still", "skipDoneMinStill", skip_min_still,
+                                       SM_SKIP_MIN_STILL)):
+        share = default if given is None else given
+        if isinstance(share, bool) or not isinstance(share, (int, float)) \
+                or not (math.isfinite(share) and 0.0 <= share <= 1.0):
+            raise ValueError(f"M-SM's {name} is a share, 0 to 1, not {share!r}")
+        if share > 0.0:
+            out[key] = float(share)
     out.update({k: v for k, v in more.items() if v is not None})
     return out
 
@@ -876,7 +924,8 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
            "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_MAX_NODES", "SM_MIN_NODES",
            "SM_NODES_PER_SECOND", "SM_PIPE", "SM_PIPES", "SM_ROOT", "SM_ROOTS", "SM_TREES",
-           "SM_ASYNC_ORACLE", "SM_ASYNC_ORACLES",
+           "SM_ASYNC_ORACLE", "SM_ASYNC_ORACLES", "SM_LANES", "SM_MAX_LANES", "SM_VLOSS",
+           "SM_SKIP_MIN_LIVE", "SM_SKIP_MIN_STILL",
            "SM_MAX_TREES", "Answer",
            "ChildOracle", "ChildOracleSetting", "budget_limit", "child_oracle_label", "child_settings",
            "deepen_move", "resolve_budget", "sm_max_nodes", "sm_root", "sm_settings", "union_menus",

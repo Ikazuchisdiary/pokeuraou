@@ -65,15 +65,28 @@
 //! batch before it is with the server, its leaves and expansions read and sent around the next
 //! batch's; `Tree::batch` is one batch at a time.
 //!
+//! **Lanes** (`lanes.rs`, `Tree::lanes_step`): up to `L` batches of the one tree in flight at
+//! once, each batch's turns, replacements, leaves and expansions done off the tree's thread by a
+//! `LaneIo` (two stages a batch: its turns, then its new leaves and its expansions), its cells
+//! made and its paths backed up on the tree's thread in the order the batches were sent.
+//!
+//! **In-flight damping** (`Params::vloss`): a descent draws each side's action from its strategy
+//! mixture with each action's weight divided by `1 + vloss * f(a)`, `f(a)` the descents in flight
+//! (selected, not yet backed up) that drew it at that node. Both sides alike, and no value and
+//! no regret moves: the matrix, its RM+ and its equilibrium are the undamped ones. 0: off, the
+//! tree before it to the bit.
+//!
 //! **Layout**: this file holds the environment's interface (`Env`, `Params` and the types a
 //! turn and an expansion pass); `exp.rs` a node's expansion and its RM+, `tree.rs` the tree,
-//! its descents, batch and backup, `pipe.rs` two batches overlapped, `infoset.rs` the
-//! information sets, `util.rs` the counts, the generator and the clock.
+//! its descents, batch and backup, `pipe.rs` two batches overlapped, `lanes.rs` several batches
+//! in flight on lanes, `infoset.rs` the information sets, `util.rs` the counts, the generator
+//! and the clock.
 
 use serde_json::Value;
 
 mod exp;
 mod infoset;
+mod lanes;
 mod pipe;
 mod tree;
 mod util;
@@ -82,6 +95,7 @@ mod tests;
 
 pub use exp::{Cell, Chance, Exp, Kid};
 pub use infoset::InfoSet;
+pub use lanes::{LaneIo, Lanes};
 pub use pipe::Flight;
 // `Tree::is_stats`'s type: no caller names it, but it stays `smnode::IsStats` as before the split.
 #[allow(unused_imports)]
@@ -170,6 +184,16 @@ pub struct Params {
     /// member reach is refreshed on its edge's descents, so both keep the plain choice. Off: the
     /// tree before it, to the bit.
     pub skip_done: bool,
+    /// Adaptive `skip_done`: a chance passes over its finished children only where its live
+    /// children's weight is at least this (0: any). So a rare live branch (a miss, a crit) does
+    /// not take every descent from a line that is all but decided.
+    pub skip_min_live: f64,
+    /// Adaptive `skip_done`: and only while the batches' share of descents that stopped with
+    /// nothing to evaluate (`Tree::still_rate`, a running mean) is at least this, or the root is
+    /// an endgame (`Tree::endgame`, the environment's). 0: always.
+    pub skip_min_still: f64,
+    /// In-flight damping (the module's docs): 0, off.
+    pub vloss: f64,
 }
 
 impl Default for Params {
@@ -200,6 +224,9 @@ impl Default for Params {
             leaf_overlap: true,
             leaf_split: false,
             skip_done: false,
+            skip_min_live: 0.0,
+            skip_min_still: 0.0,
+            vloss: 0.0,
         }
     }
 }
@@ -365,4 +392,8 @@ pub trait Env {
     /// `Params::leaf_split`: a batch's leaves were asked in `extra` requests more than one,
     /// `dropped` of them asked again (the batch counts as one request of its leaves).
     fn leaves_joined(&mut self, _extra: u64, _dropped: usize) {}
+    /// Lanes (`lanes.rs`): a child a lane made, taken in by the tree's thread before its cell is
+    /// made; `parent` the cell's node's state, `root_type` the cell's type where that node is the
+    /// root. (The real environment shares the parts the turn did not change with its parent.)
+    fn adopt(&mut self, _child: &mut Self::State, _parent: &Self::State, _root_type: Option<usize>) {}
 }

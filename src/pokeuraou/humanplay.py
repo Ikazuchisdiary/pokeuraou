@@ -1220,6 +1220,12 @@ class Agent:
     sm_trees: int | None = None
     #: M-SM's async oracle (None: `engine_deepen.SM_ASYNC_ORACLE`, off). Wall-clock reads only.
     sm_async_oracle: bool | None = None
+    #: M-SM's lanes, in-flight damping and the adaptive skip's floors (None:
+    #: `engine_deepen.SM_LANES`, `SM_VLOSS`, `SM_SKIP_MIN_LIVE`, `SM_SKIP_MIN_STILL`: off).
+    sm_lanes: int | None = None
+    sm_vloss: float | None = None
+    sm_skip_live: float | None = None
+    sm_skip_still: float | None = None
     #: How the root menus are ranked (None: `engine_deepen.sm_root`'s default, ``vp`` on M-SM's
     #: vp prior, else ``q``): ``vp`` ranks them by the vp prior's VPQ arm (`rootmenus.vp_menus`),
     #: so the move asks no Q. Only with ``search="sm"`` and ``sm_prior="vp"``.
@@ -2015,7 +2021,9 @@ class HumanGame:
                     "info_set": agent.sm_info_set, "pipe": agent.sm_pipe,
                     "oracle_free_ms": agent.sm_oracle_free_ms, "oracle_ms": agent.sm_oracle_ms,
                     "skip_done": agent.sm_skip_done, "trees": agent.sm_trees,
-                    "async_oracle": agent.sm_async_oracle},
+                    "async_oracle": agent.sm_async_oracle, "lanes": agent.sm_lanes,
+                    "vloss": agent.sm_vloss, "skip_min_live": agent.sm_skip_live,
+                    "skip_min_still": agent.sm_skip_still},
             )
         except EquilibriumError:
             return None
@@ -2609,6 +2617,10 @@ def play(
         **({"smSkipDone": agent.sm_skip_done} if agent.sm_skip_done is not None else {}),
         **({"smTrees": agent.sm_trees} if agent.sm_trees is not None else {}),
         **({"smAsyncOracle": agent.sm_async_oracle} if agent.sm_async_oracle is not None else {}),
+        **({"smLanes": agent.sm_lanes} if agent.sm_lanes is not None else {}),
+        **({"smVloss": agent.sm_vloss} if agent.sm_vloss is not None else {}),
+        **({"smSkipLive": agent.sm_skip_live} if agent.sm_skip_live is not None else {}),
+        **({"smSkipStill": agent.sm_skip_still} if agent.sm_skip_still is not None else {}),
         # The root menus' ranking (``vp``: the VPQ's, not the record's rank fill), when named.
         **({"smRoot": agent.sm_root} if agent.sm_root is not None else {}),
         "rule": {

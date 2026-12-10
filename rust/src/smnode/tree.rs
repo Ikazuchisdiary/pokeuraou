@@ -94,6 +94,12 @@ pub struct Tree<S, M> {
     group: Vec<(u32, u32)>,
     /// The last batch's leaves (`Params::leaf_split`: the guess of a batch's whole).
     leaf_hint: usize,
+    /// Adaptive `skip_done` (`Params::skip_min_still`): the batches' share of descents that
+    /// stopped with nothing to evaluate, a running mean (each batch weighs `STILL_RATE_WEIGHT`).
+    pub still_rate: f64,
+    /// Adaptive `skip_done`: the root is an endgame (the environment's say; the gate opens on
+    /// it whatever the still rate).
+    pub endgame: bool,
     /// The pool a node of several types runs its RM+ on (`Exp::rm_plus_crew`), None: one thread.
     pub pool: Option<&'static crate::par::Pool>,
     /// A node's RM+ runs on the pool from this many cells (`CREW_MIN_CELLS`) and types
@@ -108,6 +114,9 @@ pub struct Tree<S, M> {
 /// without beating single-threaded RM+ at 8 threads.
 pub const CREW_MIN_CELLS: usize = 8192;
 pub const CREW_MIN_TYPES: usize = 8;
+
+/// `Tree::still_rate`: a batch's still share weighs this in the running mean.
+pub const STILL_RATE_WEIGHT: f64 = 0.25;
 
 /// The tree, handed to a team's member 0 (`Tree::land`), which is the asking thread itself
 /// (`par::Pool::team`): it never reaches another thread.
@@ -182,6 +191,8 @@ impl<S, M> Tree<S, M> {
             plan: Vec::new(),
             group: Vec::new(),
             leaf_hint: 0,
+            still_rate: 0.0,
+            endgame: false,
             pool: None,
             crew_min_cells: CREW_MIN_CELLS,
             crew_min_types: CREW_MIN_TYPES,
@@ -263,6 +274,7 @@ impl<S, M> Tree<S, M> {
             cells: Vec::new(),
             vals: Vec::new(),
             act: [vec![0; width[0]], vec![0; width[1]]],
+            fl: [Vec::new(), Vec::new()],
             types: vec![0; kn],
             r0: vec![0.0; width[0]],
             s0: vec![0.0; width[0]],
@@ -427,6 +439,10 @@ impl<S, M> Tree<S, M> {
         e.first = first;
         e.prior = [vec![1.0 / m as f64; m], vec![1.0 / n as f64; n]];
         e.act = [act0, act1];
+        // Remapped with nothing in flight (the batches land first): no descent is counted.
+        if !e.fl[0].is_empty() || !e.fl[1].is_empty() {
+            e.fl = [vec![0; m], vec![0; n]];
+        }
         e.r0 = vec![0.0; m];
         e.s0 = vec![0.0; m];
         e.x = vec![1.0 / m as f64; m];
@@ -495,6 +511,63 @@ impl<S, M> Tree<S, M> {
                 match &node.exp {
                     Some(e) => !e.decided,
                     None => node.leaf.is_nan() || node.flying || node.depth < self.params.max_depth,
+                }
+            }
+        }
+    }
+
+    /// In-flight damping (`Params::vloss`): whether a descent's draw at node `at` is damped and
+    /// counted in flight (not at an information set's member, nor at an information-set root:
+    /// their draws are the sets'). Its backup releases it under the same test.
+    #[inline]
+    pub(super) fn damps(&self, at: u32) -> bool {
+        self.params.vloss > 0.0 && !(at == ROOT && self.is_on) && self.nodes[at as usize].set == NONE
+    }
+
+    /// Adaptive `skip_done`: whether the still rate or an endgame opens the gate
+    /// (`Params::skip_min_still`; 0: open).
+    #[inline]
+    fn skip_open(&self) -> bool {
+        self.params.skip_min_still <= 0.0 || self.endgame || self.still_rate >= self.params.skip_min_still
+    }
+
+    /// The descents in flight a path counted (`damps`) released: its backup's, or a batch's let
+    /// go without one (`Tree::unselect`).
+    pub(super) fn release(&mut self, path: &Path) {
+        if self.params.vloss <= 0.0 {
+            return;
+        }
+        for step in &path.steps {
+            if !self.damps(step.node) {
+                continue;
+            }
+            let e = self.nodes[step.node as usize].exp.as_mut().expect("expanded");
+            for (side, i) in [(0usize, step.a as usize), (1usize, step.b as usize)] {
+                if let Some(f) = e.fl[side].get_mut(i) {
+                    debug_assert!(*f > 0, "a descent released twice");
+                    *f = f.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// A descent let go without its backup (`Tree::lanes_abandon`): its in-flight marks released
+    /// and its virtual visits taken back (each step's selection, type and actions), so the node
+    /// counts read as if it was never selected. Lanes read no information sets.
+    pub(super) fn unselect(&mut self, path: &Path) {
+        debug_assert!(!self.is_on, "an information-set descent let go");
+        self.release(path);
+        for step in &path.steps {
+            let node = &mut self.nodes[step.node as usize];
+            node.sel = node.sel.saturating_sub(1);
+            let e = node.exp.as_mut().expect("expanded");
+            let (k, a, b) = (step.k as usize, step.a as usize, step.b as usize);
+            if let Some(t) = e.types.get_mut(k) {
+                *t = t.saturating_sub(1);
+            }
+            for (side, i) in [(0usize, a), (1usize, b)] {
+                if let Some(n) = e.act[side].get_mut(i) {
+                    *n = n.saturating_sub(1);
                 }
             }
         }
@@ -595,7 +668,7 @@ impl<S, M> Tree<S, M> {
     }
 
     /// `sample` over the indices `mask` allows (all: None); `x` is 0 off them.
-    fn sample_masked(rng: &mut Rng, x: &[f64], prior: &[f64], act: &[u32], n: f64, gamma: f64, mask: Option<&[bool]>) -> usize {
+    pub(super) fn sample_masked(rng: &mut Rng, x: &[f64], prior: &[f64], act: &[u32], n: f64, gamma: f64, mask: Option<&[bool]>) -> usize {
         let w = x.len();
         let root = n.max(1.0).sqrt();
         let mut e = vec![0.0; w];
@@ -622,6 +695,62 @@ impl<S, M> Tree<S, M> {
             }
         }
         last
+    }
+
+    /// `sample_masked` with each index's weight divided by `1 + vloss * fl[a]` (`Params::vloss`)
+    /// and the weights renormalised; one draw of `rng` as `sample_masked`'s (with nothing damped,
+    /// its draw to the bit). Whether a weight was damped is the second answer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample_damped(
+        rng: &mut Rng,
+        x: &[f64],
+        prior: &[f64],
+        act: &[u32],
+        n: f64,
+        gamma: f64,
+        mask: Option<&[bool]>,
+        fl: &[u32],
+        vloss: f64,
+    ) -> (usize, bool) {
+        let w = x.len();
+        let root = n.max(1.0).sqrt();
+        let mut e = vec![0.0; w];
+        let mut total = 0.0;
+        for a in 0..w {
+            if mask.is_some_and(|m| !m.get(a).copied().unwrap_or(false)) {
+                continue;
+            }
+            let p = prior.get(a).copied().unwrap_or(0.0).max(1e-6);
+            e[a] = p * root / (1.0 + act[a] as f64);
+            total += e[a];
+        }
+        let mut damped = false;
+        let mut p = vec![0.0; w];
+        let mut sum = 0.0;
+        for a in 0..w {
+            let mut v = (1.0 - gamma) * x[a] + gamma * e[a] / total;
+            let f = fl.get(a).copied().unwrap_or(0);
+            if f > 0 && v > 0.0 {
+                v /= 1.0 + vloss * f as f64;
+                damped = true;
+            }
+            p[a] = v;
+            sum += v;
+        }
+        // Undamped, the plain draw to the bit (`sample_masked` reads its weights unscaled).
+        let u = if damped { rng.unit() * sum } else { rng.unit() };
+        let mut acc = 0.0;
+        let mut last = 0;
+        for (a, v) in p.iter().enumerate() {
+            if *v > 0.0 {
+                last = a;
+            }
+            acc += v;
+            if u < acc {
+                return (a, damped);
+            }
+        }
+        (last, damped)
     }
 
     /// One descent from the root: the selections it made (counted at once: virtual visits)
@@ -725,7 +854,23 @@ impl<S, M> Tree<S, M> {
                 best
             };
             e.types[k] += 1;
-            let (a, b) = if node.set == NONE {
+            let (a, b) = if node.set == NONE && p.vloss > 0.0 {
+                // In-flight damping (`Params::vloss`): each side's draw against its descents in
+                // flight here; then this descent's own counted (released at its backup).
+                if e.fl[0].len() != e.width[0] {
+                    e.fl[0].resize(e.width[0], 0);
+                }
+                if e.fl[1].len() != e.width[1] {
+                    e.fl[1].resize(e.width[1], 0);
+                }
+                let (a, da) = Self::sample_damped(&mut self.rng, &e.x, &e.prior[0], &e.act[0], big_n, gamma, None, &e.fl[0], p.vloss);
+                let mask = e.col_avail.as_ref().map(|avail| &avail[k][..]);
+                let (b, db) = Self::sample_damped(&mut self.rng, &e.y[k], &e.prior[1], &e.act[1], big_n, gamma, mask, &e.fl[1], p.vloss);
+                e.fl[0][a] += 1;
+                e.fl[1][b] += 1;
+                self.counts.damped += da as u64 + db as u64;
+                (a, b)
+            } else if node.set == NONE {
                 let a = Self::sample(&mut self.rng, &e.x, &e.prior[0], &e.act[0], big_n, gamma);
                 let b = match &e.col_avail {
                     None => Self::sample(&mut self.rng, &e.y[k], &e.prior[1], &e.act[1], big_n, gamma),
@@ -806,7 +951,20 @@ impl<S, M> Tree<S, M> {
         let best = {
             let chance = &self.chances[ci];
             let skip = self.params.skip_done && self.params.backup == Backup::Nash && !self.is_on;
-            let any_live = skip && chance.kids.iter().any(|(w, kid, _)| *w > 0.0 && self.kid_live(*kid));
+            let mut any_live = skip && chance.kids.iter().any(|(w, kid, _)| *w > 0.0 && self.kid_live(*kid));
+            if any_live && (self.params.skip_min_live > 0.0 || self.params.skip_min_still > 0.0) {
+                // Adaptive: only where the live children weigh enough and the batches stall.
+                let any_done = chance.kids.iter().any(|(w, kid, _)| *w > 0.0 && !self.kid_live(*kid));
+                if any_done {
+                    let live_w: f64 = chance.kids.iter().filter(|(w, kid, _)| *w > 0.0 && self.kid_live(*kid)).map(|(w, _, _)| *w).sum();
+                    let total_w: f64 = chance.kids.iter().filter(|(w, _, _)| *w > 0.0).map(|(w, _, _)| *w).sum();
+                    let share = if total_w > 0.0 { live_w / total_w } else { 0.0 };
+                    if share < self.params.skip_min_live || !self.skip_open() {
+                        any_live = false;
+                        self.counts.skip_gated += 1;
+                    }
+                }
+            }
             let mut best = 0;
             let mut low = f64::INFINITY;
             let mut passed = false;
@@ -925,6 +1083,22 @@ impl<S, M> Tree<S, M> {
         branches: Branches<S>,
         leaf_q: &mut Vec<u32>,
     ) -> bool {
+        self.make_cell_from(env, at, depth, cell, branches, leaf_q, None)
+    }
+
+    /// `make_cell`; with `ords` (lanes, `lanes.rs`), each child queued for its leaf noted by its
+    /// ordinal among the batch's state branches (the counter `ords.0` runs over them).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn make_cell_from<E: Env<State = S, Menu = M>>(
+        &mut self,
+        env: &mut E,
+        at: u32,
+        depth: usize,
+        cell: (usize, usize, usize),
+        branches: Branches<S>,
+        leaf_q: &mut Vec<u32>,
+        mut ords: Option<(&mut usize, &mut Vec<usize>)>,
+    ) -> bool {
         let idx = self.nodes[at as usize].exp.as_ref().expect("expanded").at(cell.0, cell.1, cell.2);
         let Some(branches) = branches else {
             let e = self.nodes[at as usize].exp.as_mut().expect("expanded");
@@ -958,6 +1132,12 @@ impl<S, M> Tree<S, M> {
                     if (fresh || child.leaf.is_nan()) && !child.queued {
                         child.queued = true;
                         leaf_q.push(id);
+                        if let Some((ord, list)) = ords.as_mut() {
+                            list.push(**ord);
+                        }
+                    }
+                    if let Some((ord, _)) = ords.as_mut() {
+                        **ord += 1;
                     }
                     kids.push((w, Kid::Node(id), 0));
                 }
@@ -1112,6 +1292,10 @@ impl<S, M> Tree<S, M> {
                 productive += 1;
             }
             paths.push(path);
+        }
+        if self.params.skip_min_still > 0.0 && !paths.is_empty() {
+            let rate = (paths.len() - productive) as f64 / paths.len() as f64;
+            self.still_rate += STILL_RATE_WEIGHT * (rate - self.still_rate);
         }
         self.clock.select += started.elapsed().as_secs_f64() * 1e6;
         Ok(paths)
@@ -1319,6 +1503,31 @@ impl<S, M> Tree<S, M> {
         Ok(())
     }
 
+    /// Lanes (`lanes.rs`): the nodes of `exp_q` take the expansions a lane made of them, as
+    /// `expand_all` installs one pass (no information sets: a lane's tree has none).
+    pub(super) fn install_expansions(&mut self, exp_q: &[u32], got: Vec<Option<Expansion<M>>>) -> Result<(), Fault> {
+        if got.len() != exp_q.len() {
+            return Err(serde_json::json!({ "fault": "the expansions were answered another count" }));
+        }
+        let k0 = self.params.k0;
+        let clock = std::time::Instant::now();
+        for (&id, exp) in exp_q.iter().zip(got) {
+            self.nodes[id as usize].queued = false;
+            self.nodes[id as usize].flying = false;
+            match exp {
+                None => self.nodes[id as usize].dead = true,
+                Some(exp) => {
+                    let width = [k0.min(exp.n[0]), k0.min(exp.n[1])];
+                    self.install(id, exp, vec![1.0], false, width, true);
+                }
+            }
+        }
+        self.counts.expansions += exp_q.len() as u64;
+        self.counts.expand_requests += 1;
+        self.clock.backup += clock.elapsed().as_secs_f64() * 1e6;
+        Ok(())
+    }
+
     /// The batch's paths backed up in order and the batch counted: whether it did anything
     /// (evaluated leaves, expanded, or made cells since `made_before`).
     pub(super) fn land(&mut self, paths: &[Path], leaves: bool, had_exp: bool, made_before: u64) -> bool {
@@ -1416,6 +1625,7 @@ impl<S, M> Tree<S, M> {
     }
 
     fn backup(&mut self, path: &Path, crew: Option<&crate::par::Crew>) {
+        self.release(path);
         let mut sample = self.end_value(path);
         let iters = self.params.rm_iters;
         let power = self.params.avg_power;

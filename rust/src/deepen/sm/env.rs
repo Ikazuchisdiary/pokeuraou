@@ -489,6 +489,15 @@ impl Env for Real<'_, '_> {
         a == b
     }
 
+    /// Lanes: a lane's child shares what its turn did not change with the cell's own position
+    /// (a root cell's: its completion's), as `close` shares it.
+    fn adopt(&mut self, child: &mut Position, parent: &Position, root_type: Option<usize>) {
+        match root_type.and_then(|k| self.read.root.comps.get(k)) {
+            Some(comp) => child.share_from(comp),
+            None => child.share_from(parent),
+        }
+    }
+
     fn reveal(&mut self, k: usize, parent: u64, s: &Position) -> u64 {
         let Some(h) = self.hidden else { return parent };
         let mark = h.reveal(k, parent, s);

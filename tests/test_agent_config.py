@@ -177,16 +177,22 @@ def test_add_search_args_leaves_every_search_flag_to_the_config() -> None:
     ap = argparse.ArgumentParser()
     add_search_args(ap)
     assert ap.parse_args([]) == argparse.Namespace(search=None, sm_prior=None, sm_root=None,
-                                                   sm_pipe=None, sm_trees=None, sm_async_oracle=None)
+                                                   sm_pipe=None, sm_trees=None, sm_async_oracle=None,
+                                                   sm_lanes=None, sm_vloss=None)
     got = ap.parse_args(["--search", "deepen", "--sm-prior", "q", "--sm-root", "q", "--sm-pipe", "2",
-                         "--sm-trees", "4", "--sm-async-oracle", "on"])
-    assert (got.search, got.sm_prior, got.sm_root, got.sm_pipe, got.sm_trees, got.sm_async_oracle) == (
-        "deepen", "q", "q", 2, 4, True)
+                         "--sm-trees", "4", "--sm-async-oracle", "on", "--sm-lanes", "3",
+                         "--sm-vloss", "1.5"])
+    assert (got.search, got.sm_prior, got.sm_root, got.sm_pipe, got.sm_trees, got.sm_async_oracle,
+            got.sm_lanes, got.sm_vloss) == ("deepen", "q", "q", 2, 4, True, 3, 1.5)
     for bad in ("0", "17"):
         with pytest.raises(SystemExit):
             ap.parse_args(["--sm-trees", bad])
     with pytest.raises(SystemExit):
         ap.parse_args(["--sm-async-oracle", "1"])
+    for flag, bad in (("--sm-lanes", "9"), ("--sm-lanes", "-1"), ("--sm-vloss", "-0.5"),
+                      ("--sm-vloss", "x"), ("--sm-vloss", "inf")):
+        with pytest.raises(SystemExit):
+            ap.parse_args([flag, bad])
     rootless = argparse.ArgumentParser()
     add_search_args(rootless, include_root=False)
     with pytest.raises(SystemExit):

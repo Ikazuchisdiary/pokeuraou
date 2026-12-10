@@ -95,7 +95,7 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
         reg, value=args.value, q_model=args.q_model, vpq_model=getattr(args, "vpq_model", None),
         data_root=args.data_dir_root, oracle_width=oracle_width_for("sall"),
         search=args.search, sm_prior=args.sm_prior, sm_pipe=args.sm_pipe, sm_trees=args.sm_trees,
-        sm_async_oracle=args.sm_async_oracle)
+        sm_async_oracle=args.sm_async_oracle, sm_lanes=args.sm_lanes, sm_vloss=args.sm_vloss)
     q_path, vpq_models = config.q_path, config.vpq
 
     def say(text: str) -> None:

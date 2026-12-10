@@ -107,6 +107,7 @@ mod asyncorc;
 mod decide;
 mod env;
 mod hidden;
+mod lanes;
 mod pipe;
 mod rootpar;
 #[cfg(test)]
@@ -211,6 +212,9 @@ pub(super) struct Sm {
     kept: Option<pipe::InFlight>,
     /// The swap oracle on a helper thread (`asyncorc.rs`; None: on the read's thread).
     async_orc: Option<asyncorc::AsyncOracle>,
+    /// Lanes (`lanes.rs`, `"lanes"` 1 or more): the batches' work on lane threads, up to that
+    /// many batches of the tree in flight. None: the batches on the read's thread.
+    lanes: Option<lanes::LaneSet>,
 }
 
 /// `"oracleFreeMs"` / `"oracleMs"`: the swap oracle on its batch schedule for the read's first
@@ -346,7 +350,16 @@ fn params_of(value: &Value) -> Result<(Params, usize, f64, bool, u64), String> {
             None => d.skip_done,
             Some(v) => v.as_bool().ok_or("sm's skipDone is not a flag")?,
         },
+        skip_min_live: number("skipDoneMinLive", d.skip_min_live)?,
+        skip_min_still: number("skipDoneMinStill", d.skip_min_still)?,
+        vloss: number("vloss", d.vloss)?,
     };
+    if !(0.0..=1.0).contains(&params.skip_min_live) || !(0.0..=1.0).contains(&params.skip_min_still) {
+        return Err("sm's skipDoneMinLive and skipDoneMinStill are shares, 0 to 1".into());
+    }
+    if params.vloss < 0.0 {
+        return Err("sm's vloss is 0 or more".into());
+    }
     if !(0.0..=1.0).contains(&params.gamma_max) || params.gamma_floor < 0.0 || params.gamma_floor > params.gamma_max {
         return Err("sm wants 0 <= gammaFloor <= gammaMax <= 1".into());
     }
@@ -470,6 +483,11 @@ impl Read {
             self.sm_remap_par(reg, sm, &rows, &cols, &first)?;
         }
         sm.tree.remap_root(&rows, &cols, first);
+        if let Some(set) = sm.lanes.as_mut() {
+            // The lanes read root cells on the root's new menus (none is in flight here; a run
+            // on its lanes sends them itself, `lanes.rs`).
+            set.root(&self.root);
+        }
         Ok(())
     }
 
@@ -484,6 +502,9 @@ impl Read {
     ) -> Result<&'static str, Value> {
         if sm.par.is_some() {
             return self.sm_run_par(reg, encoder, sm, limits);
+        }
+        if sm.lanes.is_some() {
+            return self.sm_run_lanes(reg, encoder, sm, limits);
         }
         if sm.pipe > 1 {
             return self.sm_run_pipe(reg, encoder, sm, limits);
@@ -707,6 +728,27 @@ impl Read {
         if t.params.skip_done {
             sm_out["skipDone"] = json!(true);
             sm_out["skips"] = json!(c.skips);
+            if t.params.skip_min_live > 0.0 || t.params.skip_min_still > 0.0 {
+                sm_out["skipDoneMinLive"] = json!(t.params.skip_min_live);
+                sm_out["skipDoneMinStill"] = json!(t.params.skip_min_still);
+                sm_out["skipGated"] = json!(c.skip_gated);
+                sm_out["stillRate"] = json!(t.still_rate);
+                sm_out["endgame"] = json!(t.endgame);
+            }
+        }
+        if t.params.vloss > 0.0 {
+            // Only off the default, so an undamped read answers as before, to the byte.
+            sm_out["vloss"] = json!(t.params.vloss);
+            sm_out["damped"] = json!(c.damped);
+        }
+        if let Some(set) = &sm.lanes {
+            sm_out["lanes"] = json!(set.lanes());
+            sm_out["laneBatches"] = json!(c.lane_batches);
+            sm_out["laneEmpty"] = json!(c.lane_empty);
+            sm_out["laneWaitMs"] = json!(c.lane_wait_us / 1e3);
+            sm_out["laneBusyMs"] = json!(set.busy_us / 1e3);
+            sm_out["laneJobs"] = json!(set.jobs);
+            sm_out["pipeWaits"] = json!(c.pipe_waits);
         }
         if let Some(par) = par {
             // Only off the default, so one tree answers as before, to the byte.
@@ -745,6 +787,14 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
     let pipe = pipe_of(&settings).map_err(fault)?;
     let oracle_clock = oracle_clock_of(&settings).map_err(fault)?;
     let trees = rootpar::trees_of(&settings).map_err(fault)?;
+    let lanes = lanes::lanes_of(&settings).map_err(fault)?;
+    if lanes > 0 && trees > 1 {
+        return Err(fault("sm's lanes and trees are not run together".into()));
+    }
+    let end_alive = match settings.get("skipDoneEndAlive").filter(|v| !v.is_null()) {
+        None => 4,
+        Some(v) => v.as_u64().ok_or_else(|| fault("sm's skipDoneEndAlive is not a count".into()))? as usize,
+    };
     let async_mode = asyncorc::mode_of(&settings).map_err(fault)?;
     let (seed, max_nodes) = (params.seed, params.max_nodes);
     let leaf_server = crate::served::Server::from_json(&read.child_base["server"]).map_err(fault)?;
@@ -773,8 +823,15 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         (true, false) => Hidden::of(&read.root.comps, read.root.side),
         (true, true) => Hidden::of_cts(&read.root.comps, read.root.side),
     };
+    let adaptive = params.skip_done && (params.skip_min_live > 0.0 || params.skip_min_still > 0.0);
     let mut tree = Tree::new(params, state, 0, f64::NAN, exp, read.root.w.clone(), read.root.side == 1);
     tree.pool = crate::par::Pool::global();
+    if adaptive {
+        // Adaptive skip done: an endgame root (this many Pokemon standing or fewer, both sides)
+        // opens its gate whatever the still rate.
+        let standing: usize = read.root.comps[0].sides.iter().map(|s| s.pokemon.iter().filter(|p| !p.fainted && p.hp > 0).count()).sum();
+        tree.endgame = standing <= end_alive;
+    }
     if let Some(avail) = &read.root.avail {
         // Phase C-1: each world's type plays only its own menu's columns.
         tree.mask_root_columns(avail.clone());
@@ -810,7 +867,13 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         keep_flight: false,
         kept: None,
         async_orc,
+        lanes: None,
     }));
+    if lanes > 0 && !read.sm.as_ref().is_some_and(|sm| sm.tree.is_on) {
+        // Lanes run without information sets (a set's members read one another's menus).
+        let set = lanes::open_lanes(read, &settings, lanes)?;
+        read.sm.as_mut().expect("M-SM attached").lanes = Some(set);
+    }
     if trees > 1 {
         // The trees below the root, each a copy of the root this read filled once.
         let par = rootpar::start(read, &settings, trees, seed, max_nodes)?;

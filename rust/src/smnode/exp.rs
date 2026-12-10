@@ -43,6 +43,9 @@ pub struct Exp<M> {
     pub vals: Vec<f64>,
     /// Selections of each action (virtual visits included).
     pub(super) act: [Vec<u32>; 2],
+    /// In-flight damping (`Params::vloss`): each action's descents selected and not yet backed
+    /// up (empty until a damped draw at the node).
+    pub(super) fl: [Vec<u32>; 2],
     /// Selections of each type.
     pub(super) types: Vec<u64>,
     pub(super) r0: Vec<f64>,
@@ -413,6 +416,11 @@ impl<M> Exp<M> {
         }
         self.act[0].resize(want[0], 0);
         self.act[1].resize(want[1], 0);
+        for (side, w) in want.iter().enumerate() {
+            if !self.fl[side].is_empty() {
+                self.fl[side].resize(*w, 0);
+            }
+        }
         for t in self.tact.iter_mut() {
             t.resize(want[1], 0);
         }

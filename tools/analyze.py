@@ -184,7 +184,7 @@ def main(argv: list[str] | None = None) -> None:
         use_vpq=None, vpq_reason="--sm-prior vp",
         oracle_width=oracle_width_for(args.oracle), rank_fill=args.rank_fill,
         search=args.search, sm_prior=args.sm_prior, sm_pipe=args.sm_pipe, sm_trees=args.sm_trees,
-        sm_async_oracle=args.sm_async_oracle)
+        sm_async_oracle=args.sm_async_oracle, sm_lanes=args.sm_lanes, sm_vloss=args.sm_vloss)
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
     served = build_served_arms(reg, config, say, inference=args.inference)
     evaluate, name = served.evaluate, served.name

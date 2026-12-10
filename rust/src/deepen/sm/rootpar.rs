@@ -180,7 +180,7 @@ static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 
 /// A read's counters a tree moves (`Read`'s), as last read.
 #[derive(Clone, Copy, Default)]
-struct Tally {
+pub(super) struct Tally {
     spent: u64,
     refines: u64,
     fills: u64,
@@ -201,7 +201,7 @@ struct Tally {
 }
 
 impl Tally {
-    fn of(read: &Read) -> Tally {
+    pub(super) fn of(read: &Read) -> Tally {
         Tally {
             spent: read.spent,
             refines: read.refines,
@@ -224,7 +224,7 @@ impl Tally {
     }
 
     /// What moved from `was` to `self`, added to the read's counters.
-    fn add_to(&self, was: &Tally, read: &mut Read) {
+    pub(super) fn add_to(&self, was: &Tally, read: &mut Read) {
         read.spent += self.spent - was.spent;
         read.refines += self.refines - was.refines;
         read.fills += self.fills - was.fills;
@@ -382,7 +382,7 @@ pub(super) fn bare_read(root: Root, base: Value, child_base: Value, q_server: Va
 /// its servers' blocks the lane's own, the read's settings, and `bare_read`'s no oracle (the
 /// read's thread runs it), no stop on a decided root (the read's thread decides) and counters
 /// at 0.
-fn worker_read(main: &Read) -> Result<Read, String> {
+pub(super) fn worker_read(main: &Read) -> Result<Read, String> {
     let mut child_base = main.child_base.clone();
     child_base["server"] = crate::served::own_block_json(&main.child_base["server"])?;
     let q_server = crate::served::own_block_json(&main.q_server)?;
@@ -589,6 +589,8 @@ impl RootPar {
             out.overlapped += c.overlapped;
             out.pipe_waits += c.pipe_waits;
             out.skips += c.skips;
+            out.skip_gated += c.skip_gated;
+            out.damped += c.damped;
         }
         out
     }

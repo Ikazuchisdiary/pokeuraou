@@ -2306,3 +2306,347 @@ fn skip_done_pipelined_lands_clean_and_skips() {
     assert_eq!(kids[0].1, 0, "{kids:?}");
     assert!((v - truth).abs() < 1e-3, "{v} vs {truth}");
 }
+
+// -----------------------------------------------------------------------------------------
+// In-flight damping (`Params::vloss`), lanes (`lanes.rs`), adaptive `skip_done`
+// -----------------------------------------------------------------------------------------
+
+/// Every node's in-flight counts are zero (each descent counted at its draw was released).
+fn fl_clear<S, M>(tree: &Tree<S, M>) -> Result<(), String> {
+    for (id, node) in tree.nodes.iter().enumerate() {
+        let Some(e) = &node.exp else { continue };
+        for side in 0..2 {
+            if let Some(f) = e.fl[side].iter().find(|f| **f > 0) {
+                return Err(format!("node {id}: side {side} holds {f} descents in flight"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A mirror matrix game: p[j][i] = 1 - p[i][j], worth 0.5, both sides alike.
+fn mirror_game(m: usize, seed: u64) -> Game {
+    let mut rng = Rng::new(seed);
+    let mut p = vec![0.5; m * m];
+    for i in 0..m {
+        for j in (i + 1)..m {
+            let v = rng.unit();
+            p[i * m + j] = v;
+            p[j * m + i] = 1.0 - v;
+        }
+    }
+    matrix_game(&p, m, m, [uniform(m), uniform(m)], None)
+}
+
+/// With nothing in flight the damped draw is the plain one to the bit (the same index and one
+/// `rng` draw, so the streams stay in step); with descents in flight at an index only that
+/// index's weight shrinks, by `1 + vloss * fl`, the others keeping their ratios. And vloss 0 is
+/// the tree before it, to the bit; on a batch of 16 it acts (the positive control).
+#[test]
+fn damping_with_nothing_in_flight_is_the_plain_draw() {
+    type T = Tree<usize, ()>;
+    let mut gen = Rng::new(5);
+    for _ in 0..200 {
+        let w = 2 + (gen.unit() * 6.0) as usize;
+        let mut x: Vec<f64> = (0..w).map(|_| gen.unit()).collect();
+        let s: f64 = x.iter().sum();
+        x.iter_mut().for_each(|v| *v /= s);
+        let prior: Vec<f64> = (0..w).map(|_| gen.unit()).collect();
+        let act: Vec<u32> = (0..w).map(|_| (gen.unit() * 20.0) as u32).collect();
+        let (n, gamma) = (1.0 + gen.unit() * 500.0, 0.05 + 0.3 * gen.unit());
+        let seed = (gen.unit() * 1e9) as u64;
+        let (mut r1, mut r2) = (Rng::new(seed), Rng::new(seed));
+        let zeros = vec![0u32; w];
+        for _ in 0..20 {
+            let a = T::sample_masked(&mut r1, &x, &prior, &act, n, gamma, None);
+            let (b, damped) = T::sample_damped(&mut r2, &x, &prior, &act, n, gamma, None, &zeros, 1.0);
+            assert_eq!((a, damped), (b, false));
+        }
+        assert_eq!(r1.unit().to_bits(), r2.unit().to_bits(), "the damped draw took another count of draws");
+    }
+    // Index 0 with 3 in flight at vloss 1: its weight a quarter, the others' ratios kept.
+    let (x, prior, act) = (vec![0.5, 0.3, 0.2], vec![1.0; 3], vec![0u32; 3]);
+    let mut r = Rng::new(1);
+    let mut got = [0u32; 3];
+    for _ in 0..200_000 {
+        let (a, damped) = T::sample_damped(&mut r, &x, &prior, &act, 1.0, 0.0, None, &[3, 0, 0], 1.0);
+        assert!(damped);
+        got[a] += 1;
+    }
+    let f: Vec<f64> = got.iter().map(|g| *g as f64 / 200_000.0).collect();
+    let z = 0.125 + 0.3 + 0.2;
+    eprintln!("damped draw shares {f:?}");
+    for (fa, want) in f.iter().zip([0.125 / z, 0.3 / z, 0.2 / z]) {
+        assert!((fa - want).abs() < 0.005, "{f:?}");
+    }
+    let (game, _) = depth2();
+    assert_eq!(digest(&run(&game, Params { seed: 9, vloss: 0.0, ..Params::default() }, 3000)), GOLDEN[0]);
+    let plain = digest(&run(&game, Params { seed: 1, batch: 16, ..Params::default() }, 3000));
+    let damped = run(&game, Params { seed: 1, batch: 16, vloss: 1.0, ..Params::default() }, 3000);
+    assert!(damped.counts.damped > 0, "the control: no draw met a descent in flight");
+    assert_ne!(digest(&damped), plain, "the control: damping a batch's draws changed nothing");
+    fl_clear(&damped).unwrap();
+}
+
+/// Damping is symmetric: on a mirror game both sides' draws are damped alike, so the read stays
+/// worth a half with both sides playing alike (synchronous batches, pipelined, and on lanes);
+/// and every descent counted in flight is released by its backup.
+#[test]
+fn damping_keeps_a_mirror_game_symmetric_and_releases_every_descent() {
+    let game = mirror_game(5, 3);
+    let check = |tree: &Tree<usize, ()>, what: &str| {
+        let (x, y) = root_eq(tree);
+        let v = tree.root().avg_value();
+        eprintln!("{what}: value {v:.5}, TV(x, y) {:.5}, damped {}", tv(&x, &y), tree.counts.damped);
+        assert!(tree.counts.damped > 0, "{what}: nothing was damped");
+        assert!((v - 0.5).abs() < 0.005, "{what}: {v}");
+        assert!(tv(&x, &y) < 0.02, "{what}: {x:?} {y:?}");
+        fl_clear(tree).unwrap_or_else(|e| panic!("{what}: {e}"));
+    };
+    let params = Params { batch: 32, vloss: 1.0, ..Params::default() };
+    check(&run(&game, params.clone(), 30_000), "batches");
+    let t = run_pipe(&game, params.clone(), 30_000);
+    landed_clean(&t).unwrap();
+    check(&t, "pipelined");
+    let (t, got) = run_lanes(&game, params, 30_000, 3, None);
+    got.unwrap();
+    landed_clean(&t).unwrap();
+    check(&t, "lanes");
+    // The positive control: a pipelined batch in flight holds its descents' counts.
+    let mut env = Flying { inner: GEnv { game: &game, leaves: 0 }, held: None, sent: 0 };
+    let mut tree = new_root(&game, &Params { batch: 32, vloss: 1.0, ..Params::default() }, vec![1.0], false);
+    let (flight, _) = tree.pipe_step(&mut env, None).unwrap();
+    assert!(fl_clear(&tree).is_err(), "the control: a batch in flight counted nothing");
+    tree.pipe_drain(&mut env, flight).unwrap();
+    fl_clear(&tree).unwrap();
+}
+
+/// A synthetic `LaneIo` over the game: each lane holds its stage's answer until read, as the
+/// real lanes do; the `fail_at`-th read (from 0) faults.
+struct GLanes<'a> {
+    env: GEnv<'a>,
+    held: Vec<GHeld>,
+    reads: u64,
+    fail_at: Option<u64>,
+    /// The lanes in the order their answers were read.
+    order: Vec<usize>,
+}
+
+#[derive(Default)]
+struct GHeld {
+    turns: Option<Vec<(Branches<usize>, bool)>>,
+    kids: Vec<usize>,
+    exps: Vec<usize>,
+    eval: Option<(Vec<f64>, Vec<Option<Expansion<()>>>)>,
+}
+
+impl<'a> GLanes<'a> {
+    fn new(game: &'a Game, lanes: usize, fail_at: Option<u64>) -> GLanes<'a> {
+        GLanes { env: GEnv { game, leaves: 0 }, held: (0..lanes).map(|_| GHeld::default()).collect(), reads: 0, fail_at, order: Vec::new() }
+    }
+
+    fn read(&mut self, lane: usize) -> Result<(), Fault> {
+        let n = self.reads;
+        self.reads += 1;
+        self.order.push(lane);
+        if self.fail_at == Some(n) {
+            return Err(serde_json::json!({ "fault": "an injected lane fault" }));
+        }
+        Ok(())
+    }
+}
+
+impl LaneIo<usize, ()> for GLanes<'_> {
+    fn send_turns(&mut self, lane: usize, asks: &[TurnAsk<'_, usize, ()>], exps: &[&usize], _exp_leaves: &[f64]) -> Result<(), Fault> {
+        let h = &mut self.held[lane];
+        assert!(h.turns.is_none() && h.eval.is_none(), "lane {lane} sent to while busy");
+        let turns = self.env.turns(asks)?;
+        let mut kids = Vec::new();
+        let got: Vec<(Branches<usize>, bool)> = turns
+            .into_iter()
+            .map(|t| match t {
+                Turn::Ready(b) => {
+                    for (_, next) in b.iter().flatten() {
+                        if let Next::State(s) = next {
+                            kids.push(*s);
+                        }
+                    }
+                    (b, false)
+                }
+                Turn::Pending(()) => unreachable!("the game's turns are ready"),
+            })
+            .collect();
+        let h = &mut self.held[lane];
+        h.turns = Some(got);
+        h.kids = kids;
+        h.exps = exps.iter().map(|s| **s).collect();
+        Ok(())
+    }
+    fn recv_turns(&mut self, lane: usize) -> Result<Vec<(Branches<usize>, bool)>, Fault> {
+        let got = self.held[lane].turns.take().expect("turns in flight");
+        self.read(lane)?;
+        Ok(got)
+    }
+    fn send_eval(&mut self, lane: usize, extra: &[&usize], fresh: &[usize]) -> Result<(), Fault> {
+        let h = &self.held[lane];
+        let states: Vec<usize> = extra.iter().map(|s| **s).chain(fresh.iter().map(|i| h.kids[*i])).collect();
+        let exps = h.exps.clone();
+        let refs: Vec<&usize> = states.iter().collect();
+        let leaves = self.env.leaves(&refs)?;
+        let refs: Vec<&usize> = exps.iter().collect();
+        let expanded = self.env.expand(&refs)?;
+        self.held[lane].eval = Some((leaves, expanded));
+        Ok(())
+    }
+    fn recv_eval(&mut self, lane: usize) -> Result<(Vec<f64>, Vec<Option<Expansion<()>>>), Fault> {
+        let got = self.held[lane].eval.take().expect("an evaluation in flight");
+        self.read(lane)?;
+        Ok(got)
+    }
+}
+
+/// A read on `lanes` lanes of the synthetic `LaneIo` until `sims` simulations are landed or in
+/// flight, then every batch in flight landed (on a fault: let go).
+fn run_lanes(game: &Game, params: Params, sims: u64, lanes: usize, fail_at: Option<u64>) -> (Tree<usize, ()>, Result<(), Fault>) {
+    let mut tree = new_root(game, &params, vec![1.0], false);
+    let mut env = GEnv { game, leaves: 0 };
+    let mut io = GLanes::new(game, lanes, fail_at);
+    let mut q = Lanes::new(lanes);
+    let got = lanes_until(&mut tree, &mut env, &mut io, &mut q, sims);
+    if got.is_err() {
+        tree.lanes_abandon(&mut q);
+    }
+    assert_eq!(q.in_flight(), 0);
+    (tree, got)
+}
+
+fn lanes_until(tree: &mut Tree<usize, ()>, env: &mut GEnv, io: &mut GLanes, q: &mut Lanes, sims: u64) -> Result<(), Fault> {
+    let mut steps = 0u64;
+    while tree.counts.sims + q.sims() < sims {
+        tree.lanes_step(env, io, q)?;
+        steps += 1;
+        assert!(steps < 50 * sims + 1000, "the lanes made no progress");
+    }
+    tree.lanes_drain(env, io, q)?;
+    Ok(())
+}
+
+/// The lanes land every batch they send, and the answers' order (not the lanes' speed) makes the
+/// read: on the depth-2 game at 1 to 4 lanes, with and without damping, the tree is clean (no
+/// mark, pending cell, unbacked selection or descent in flight), the same to the bit on a second
+/// run, and reads the backward-induction value. Its answers come back in send order.
+#[test]
+fn lanes_land_clean_deterministically_and_read_the_depth_two_game() {
+    let (game, root_matrix) = depth2();
+    let (v, _, _) = lp_value(&root_matrix, 3, 3);
+    for lanes in 1..=4usize {
+        for vloss in [0.0, 1.0] {
+            let params = Params { batch: 16, vloss, ..Params::default() };
+            let (t, got) = run_lanes(&game, params.clone(), 30_000, lanes, None);
+            got.unwrap();
+            landed_clean(&t).unwrap_or_else(|e| panic!("{lanes} lanes, vloss {vloss}: {e}"));
+            fl_clear(&t).unwrap();
+            let (again, _) = run_lanes(&game, params, 30_000, lanes, None);
+            assert_eq!(digest(&t), digest(&again), "{lanes} lanes, vloss {vloss}: two runs read two trees");
+            let (x, y) = root_eq(&t);
+            let err = (t.root().avg_value() - v).abs();
+            let gap = exploitability(&root_matrix, 3, 3, &x, &y);
+            eprintln!(
+                "{lanes} lanes, vloss {vloss}: value error {err:.5}, exploitability {gap:.5}, batches {}, empty {}, waits {}",
+                t.counts.lane_batches, t.counts.lane_empty, t.counts.pipe_waits
+            );
+            assert!(err < DEPTH2_TOL && gap < DEPTH2_TOL, "{lanes} lanes, vloss {vloss}: {err} {gap}");
+            if lanes > 1 {
+                assert!(t.counts.pipe_waits > 0, "{lanes} lanes: no descent met a batch in flight");
+            }
+        }
+    }
+    // Answers are read in the order sent: with 3 lanes the reads cycle through the lanes.
+    let mut tree = new_root(&game, &Params::default(), vec![1.0], false);
+    let mut env = GEnv { game: &game, leaves: 0 };
+    let mut io = GLanes::new(&game, 3, None);
+    let mut q = Lanes::new(3);
+    lanes_until(&mut tree, &mut env, &mut io, &mut q, 2000).unwrap();
+    assert!(io.order.iter().any(|l| *l == 2), "a third lane never answered");
+}
+
+/// A fault lets every batch in flight go: the tree holds no trace of them (no mark, pending cell,
+/// selection or descent in flight) and a later read on it goes on to the depth-2 game's value.
+/// The positive control: the same fault without `lanes_abandon` leaves batches in the tree.
+#[test]
+fn a_lane_fault_lets_every_batch_in_flight_go() {
+    let (game, root_matrix) = depth2();
+    let (v, _, _) = lp_value(&root_matrix, 3, 3);
+    let params = Params { batch: 16, vloss: 1.0, ..Params::default() };
+    for fail_at in [0u64, 1, 4, 9] {
+        let (mut tree, got) = run_lanes(&game, params.clone(), 30_000, 3, Some(fail_at));
+        assert!(got.is_err(), "read {fail_at}: no fault");
+        landed_clean(&tree).unwrap_or_else(|e| panic!("fault at read {fail_at}: {e}"));
+        fl_clear(&tree).unwrap();
+        let mut env = GEnv { game: &game, leaves: 0 };
+        let mut io = GLanes::new(&game, 3, None);
+        let mut q = Lanes::new(3);
+        lanes_until(&mut tree, &mut env, &mut io, &mut q, 30_000).unwrap();
+        landed_clean(&tree).unwrap();
+        let (x, y) = root_eq(&tree);
+        let err = (tree.root().avg_value() - v).abs();
+        let gap = exploitability(&root_matrix, 3, 3, &x, &y);
+        assert!(err < DEPTH2_TOL && gap < DEPTH2_TOL, "after a fault at read {fail_at}: {err} {gap}");
+    }
+    // The control.
+    let mut tree = new_root(&game, &params, vec![1.0], false);
+    let mut env = GEnv { game: &game, leaves: 0 };
+    let mut io = GLanes::new(&game, 3, Some(4));
+    let mut q = Lanes::new(3);
+    assert!(lanes_until(&mut tree, &mut env, &mut io, &mut q, 30_000).is_err());
+    assert!(q.in_flight() > 0, "the control: nothing was in flight at the fault");
+    assert!(landed_clean(&tree).is_err(), "the control: the check passed a tree with batches let go unundone");
+    tree.lanes_abandon(&mut q);
+    landed_clean(&tree).unwrap();
+}
+
+/// `run` from a root whose `endgame` is set as given.
+fn run_endgame(game: &Game, params: Params, sims: usize, endgame: bool) -> Tree<usize, ()> {
+    let mut tree = new_root(game, &params, vec![1.0], false);
+    tree.endgame = endgame;
+    let mut env = GEnv { game, leaves: 0 };
+    for _ in 0..sims.div_ceil(params.batch.max(1)) {
+        tree.batch(&mut env).unwrap();
+    }
+    tree
+}
+
+/// Adaptive `skip_done` on the done-or-live chance (live share 0.1):
+/// - a live floor above the share closes the gate: the tree is `skip_done` off's, to the bit;
+/// - a stall floor the still rate reaches late closes it until then, unless the root is an
+///   endgame, where the tree is `skip_done` on's, to the bit;
+/// - a stall floor the finished game's replays reach opens it: the skip acts (the live child
+///   gets far more than its tenth) and is gated on some descents as the still rate falls.
+#[test]
+fn adaptive_skip_done_opens_on_its_floors() {
+    let (game, truth) = done_or_live(0.8, None);
+    let base = Params { seed: 7, skip_done: true, ..Params::default() };
+    let off = digest(&run_endgame(&game, Params { skip_done: false, ..base.clone() }, 3000, false));
+    let on = digest(&run_endgame(&game, base.clone(), 3000, false));
+    assert_ne!(off, on, "the control: skip_done did not act");
+    let live_floor = run_endgame(&game, Params { skip_min_live: 0.25, ..base.clone() }, 3000, true);
+    assert_eq!(digest(&live_floor), off, "a live share under the floor still skipped");
+    assert!(live_floor.counts.skip_gated > 0);
+    // A stall floor the batches reach only once every descent is still (the live child's cells
+    // all made): gated until then, but an endgame opens it from the first descent.
+    let stall_high = Params { skip_min_live: 0.05, skip_min_still: 0.999, ..base.clone() };
+    let late = run_endgame(&game, stall_high.clone(), 3000, false);
+    assert!(late.counts.skip_gated > 0, "a stall floor of 0.999 never closed the gate");
+    assert_ne!(digest(&late), on, "a stall floor of 0.999 skipped as skip_done on");
+    let endgame = run_endgame(&game, stall_high, 3000, true);
+    assert_eq!(digest(&endgame), on, "an endgame did not open the gate");
+    assert_eq!(endgame.counts.skip_gated, 0);
+    let stall = run_endgame(&game, Params { skip_min_live: 0.05, skip_min_still: 0.5, ..base.clone() }, 3000, false);
+    let (kids, value) = root_chance(&stall);
+    eprintln!("adaptive: kids {kids:?}, value {value:.5} (truth {truth:.5}), gated {}, still rate {:.3}", stall.counts.skip_gated, stall.still_rate);
+    assert!(stall.counts.skips > 0 && stall.counts.skip_gated > 0, "the gate never opened or never closed");
+    assert!(kids[1].1 as f64 > 0.3 * (kids[0].1 + kids[1].1) as f64, "the live child kept its tenth: {kids:?}");
+    assert!((value - truth).abs() < 0.01, "{value} vs {truth}");
+    // Off by default: the golden trees.
+    assert_eq!(golden_digests(), GOLDEN);
+}
