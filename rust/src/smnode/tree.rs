@@ -1526,6 +1526,28 @@ impl<S, M> Tree<S, M> {
         }
         (read, refused)
     }
+
+    /// `root_cells` with each resolved cell's visits (root-parallel M-SM's merge weighs the
+    /// trees' values by them).
+    #[allow(clippy::type_complexity)]
+    pub fn root_cell_counts(&self) -> (Vec<((usize, usize, usize), u32, f64)>, Vec<(usize, usize, usize)>) {
+        let e = self.root();
+        let mut read = Vec::new();
+        let mut refused = Vec::new();
+        for k in 0..e.kn() {
+            for a in 0..e.width[0] {
+                for b in 0..e.width[1] {
+                    let c = e.cell(k, a, b);
+                    if c.chance > 0 && c.chance != PENDING && c.n > 0 {
+                        read.push(((k, a, b), c.n, e.val(k, a, b)));
+                    } else if c.refused {
+                        refused.push((k, a, b));
+                    }
+                }
+            }
+        }
+        (read, refused)
+    }
 }
 
 /// Whether every visited cell the average strategies play has d(1 - d) below `below` (and

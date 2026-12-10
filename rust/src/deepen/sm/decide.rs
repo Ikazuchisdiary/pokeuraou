@@ -96,14 +96,17 @@ pub(crate) fn sm_decide(reg: &Reg, encoder: &crate::encode::Encoder, start: &Val
     if !row_regret.iter().all(|v| v.is_finite()) || !col_regret.iter().flatten().all(|v| v.is_finite()) {
         return Err(json!({ "fault": "non-finite M-SM root regrets" }));
     }
-    let c = &sm.tree.counts;
+    // A root-parallel read's counts are its trees' summed.
+    let summed = sm.par.as_ref().map(|p| p.counts());
+    let c = summed.as_ref().unwrap_or(&sm.tree.counts);
+    let nodes = sm.par.as_ref().map_or(sm.tree.nodes.len(), |p| p.nodes());
     let stats = json!({
         "side": root.side,
         "sims": c.sims,
         "batches": c.batches,
         "stopped": stopped,
         "types": root.prices.len(),
-        "nodes": sm.tree.nodes.len(),
+        "nodes": nodes,
         "maxDepth": c.max_depth,
         "leafEvals": c.leaf_evals,
         "expansions": c.expansions,

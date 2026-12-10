@@ -102,6 +102,7 @@ mod decide;
 mod env;
 mod hidden;
 mod pipe;
+mod rootpar;
 #[cfg(test)]
 mod tests;
 mod vp;
@@ -132,6 +133,24 @@ struct Phases {
     /// The expansions' legal pools and Q arrays, and their Q games solved and ranked.
     q_prep: f64,
     q_rank: f64,
+}
+
+impl Phases {
+    /// `other`'s phases added to these (root-parallel M-SM's trees summed).
+    fn add(&mut self, other: &Phases) {
+        self.encode += other.encode;
+        self.leaf_wait += other.leaf_wait;
+        self.replace_wait += other.replace_wait;
+        self.q_wait += other.q_wait;
+        self.solve += other.solve;
+        self.oracle += other.oracle;
+        self.resolve += other.resolve;
+        self.resume += other.resume;
+        self.resume_wait += other.resume_wait;
+        self.resume_requests += other.resume_requests;
+        self.q_prep += other.q_prep;
+        self.q_rank += other.q_rank;
+    }
 }
 
 /// M-SM's state in a read.
@@ -175,6 +194,15 @@ pub(super) struct Sm {
     last_oracle: Option<f64>,
     /// The oracle's runs (counted with `oracle_clock` only).
     oracle_runs: u64,
+    /// Root-parallel M-SM (`rootpar.rs`, `"trees"` 2 or more): the trees below the root, run on
+    /// their lanes; this `tree` is then the root's alone and never runs. None: one tree.
+    par: Option<rootpar::RootPar>,
+    /// A root-parallel read's tree on its lane: `sm_sync` leaves the root alone (the read's
+    /// thread merges the trees), and a run keeps its last batch in flight (`keep_flight`,
+    /// `kept`) until the lane is asked to land it.
+    worker: bool,
+    keep_flight: bool,
+    kept: Option<pipe::InFlight>,
 }
 
 /// `"oracleFreeMs"` / `"oracleMs"`: the swap oracle on its batch schedule for the read's first
@@ -335,6 +363,12 @@ impl Read {
     /// The root's prices of the cells M-SM resolved, its `deep` and refused cells as M-SM holds
     /// them, and the root's LP on them.
     fn sm_sync(&mut self, sm: &mut Sm) {
+        if sm.worker {
+            return;
+        }
+        if sm.par.is_some() {
+            return self.sm_sync_par(sm);
+        }
         let clock = Instant::now();
         let (read, refused) = sm.tree.root_cells();
         let n = self.root.n();
@@ -354,16 +388,21 @@ impl Read {
 
     /// The root's menus changed (from `own`/`other` as they were): M-SM's root follows, each
     /// kept action's cells kept.
-    fn sm_remap(&mut self, sm: &mut Sm, own: &[SideAct], other: &[SideAct]) {
+    fn sm_remap(&mut self, reg: &Reg, sm: &mut Sm, own: &[SideAct], other: &[SideAct]) -> Result<(), Value> {
         let index = |list: &[SideAct]| -> HashMap<String, usize> { list.iter().enumerate().map(|(i, a)| (choice(a), i)).collect() };
         let (was_own, was_other) = (index(own), index(other));
         let rows: Vec<Option<usize>> = self.root.own.iter().map(|a| was_own.get(&choice(a)).copied()).collect();
         let cols: Vec<Option<usize>> = self.root.other.iter().map(|a| was_other.get(&choice(a)).copied()).collect();
         if rows.iter().enumerate().all(|(i, r)| *r == Some(i)) && cols.iter().enumerate().all(|(j, c)| *c == Some(j)) && rows.len() == own.len() && cols.len() == other.len() {
-            return;
+            return Ok(());
         }
         let first = self.root_own();
+        if sm.par.is_some() {
+            // Every tree follows the root (each lands its batch in flight first).
+            self.sm_remap_par(reg, sm, &rows, &cols, &first)?;
+        }
         sm.tree.remap_root(&rows, &cols, first);
+        Ok(())
     }
 
     /// `smRun`'s batches until the budget, the slice or the tree runs out, or the root is
@@ -375,6 +414,9 @@ impl Read {
         sm: &mut Sm,
         limits: (Option<u64>, Option<u64>, Option<f64>, Option<u64>),
     ) -> Result<&'static str, Value> {
+        if sm.par.is_some() {
+            return self.sm_run_par(reg, encoder, sm, limits);
+        }
         if sm.pipe > 1 {
             return self.sm_run_pipe(reg, encoder, sm, limits);
         }
@@ -408,7 +450,7 @@ impl Read {
                 self.probe(reg, encoder)?;
                 let widened = self.widen(reg, encoder)?;
                 if widened {
-                    self.sm_remap(sm, &own, &other);
+                    self.sm_remap(reg, sm, &own, &other)?;
                 }
                 sm.phases.oracle += clock.elapsed().as_secs_f64() * 1e6;
             }
@@ -473,13 +515,19 @@ impl Read {
     fn sm_snapshot(&mut self, sm: &Sm, walk: bool) -> Value {
         let mut out = self.snapshot(walk);
         let t = &sm.tree;
-        let c = &t.counts;
+        // A root-parallel read's counts are its trees' (`rootpar.rs`); one tree's its own.
+        let par = sm.par.as_ref();
+        let summed = par.map(|p| p.counts());
+        let c = summed.as_ref().unwrap_or(&t.counts);
+        let nodes = par.map_or(t.nodes.len(), |p| p.nodes());
+        let (resolved_turns, reveals, replace_nodes) = par.map_or((sm.resolved_turns, sm.reveals, sm.replace_nodes), |p| p.turns());
+        let vp_check = par.map_or(sm.vp_check, |p| p.vp_check());
         out["search"] = json!("sm");
         out["batch"] = json!(t.params.batch);
-        out["nodes"] = json!(t.nodes.len());
+        out["nodes"] = json!(nodes);
         out["depth"] = json!(1 + c.max_depth);
-        let clock = &t.clock;
-        let p = &sm.phases;
+        let clock = &par.map_or(t.clock, |p| p.clock());
+        let p = &par.map_or(sm.phases, |p| p.phases(&sm.phases));
         out["phaseUs"] = json!({
             "select": clock.select,
             "turns": clock.turns,
@@ -500,6 +548,7 @@ impl Read {
             "qRank": p.q_rank,
         });
         let root = t.root();
+        let (root_value, root_x) = par.map_or_else(|| (root.avg_value(), root.avg_x()), |p| p.root_avg());
         out["sm"] = json!({
             "sims": c.sims,
             "batches": c.batches,
@@ -515,15 +564,15 @@ impl Read {
             "idleBatches": c.idle_batches,
             "still": c.still,
             "leafRequests": c.leaf_requests,
-            "resumeRequests": sm.phases.resume_requests,
+            "resumeRequests": p.resume_requests,
             "expandRequests": c.expand_requests,
             "overlap": t.params.overlap,
             "overlapped": c.overlapped,
-            "vpLeafChecked": sm.vp_check.checked,
-            "vpLeafMaxDiff": sm.vp_check.max,
-            "vpLeafMeanDiff": if sm.vp_check.checked > 0 { sm.vp_check.sum / sm.vp_check.checked as f64 } else { 0.0 },
-            "turns": sm.resolved_turns,
-            "nodes": t.nodes.len(),
+            "vpLeafChecked": vp_check.checked,
+            "vpLeafMaxDiff": vp_check.max,
+            "vpLeafMeanDiff": if vp_check.checked > 0 { vp_check.sum / vp_check.checked as f64 } else { 0.0 },
+            "turns": resolved_turns,
+            "nodes": nodes,
             "batch": t.params.batch,
             "k0": t.params.k0,
             "rmIters": t.params.rm_iters,
@@ -538,8 +587,8 @@ impl Read {
             "anchorValues": c.anchor_values,
             "anchorClamped": c.anchor_clamped,
             "waits": c.waits,
-            "rootValue": root.avg_value(),
-            "rootX": root.avg_x(),
+            "rootValue": root_value,
+            "rootX": root_x,
         });
         let is = t.is_stats();
         let sm_out = &mut out["sm"];
@@ -556,9 +605,9 @@ impl Read {
         sm_out["isDepth1MinorityShare"] = json!(share(is.depth1_minority, is.depth1_visits));
         sm_out["isDepth2MinorityShare"] = json!(share(is.depth2_minority, is.depth2_visits));
         sm_out["isUnmappedCells"] = json!(c.is_unmapped);
-        sm_out["isReplaceNodes"] = json!(sm.replace_nodes);
+        sm_out["isReplaceNodes"] = json!(replace_nodes);
         sm_out["isAvgTypesPerNode"] = json!(if is.sets > 0 { is.members as f64 / is.sets as f64 } else { 0.0 });
-        sm_out["isReveals"] = json!(sm.reveals);
+        sm_out["isReveals"] = json!(reveals);
         let a = sm.hidden.as_ref().filter(|_| t.is_on).map(|h| h.audit(t)).unwrap_or_default();
         let per = |m: u64, n: u64| if n > 0 { m as f64 / n as f64 } else { 0.0 };
         sm_out["isRevealedSets"] = json!(a.revealed_sets);
@@ -587,6 +636,14 @@ impl Read {
             sm_out["skipDone"] = json!(true);
             sm_out["skips"] = json!(c.skips);
         }
+        if let Some(par) = par {
+            // Only off the default, so one tree answers as before, to the byte.
+            sm_out["trees"] = json!(par.trees);
+            sm_out["rounds"] = json!(par.rounds);
+            sm_out["roundUs"] = json!(par.round_us);
+            sm_out["treeStops"] = json!(par.stops());
+            sm_out["treeDims"] = json!(par.dims());
+        }
         out
     }
 }
@@ -601,6 +658,8 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
     let vp = vp_of(&settings).map_err(fault)?;
     let pipe = pipe_of(&settings).map_err(fault)?;
     let oracle_clock = oracle_clock_of(&settings).map_err(fault)?;
+    let trees = rootpar::trees_of(&settings).map_err(fault)?;
+    let (seed, max_nodes) = (params.seed, params.max_nodes);
     let leaf_server = crate::served::Server::from_json(&read.child_base["server"]).map_err(fault)?;
     // The vp prior asks no Q (Milestone 2B-1's self-play has none): without a `qServer` the
     // field holds the vp arm's server, which only the Q prior would ask.
@@ -657,7 +716,16 @@ pub(super) fn attach(read: &mut Read, value: &Value) -> Result<(), Value> {
         started: Instant::now(),
         last_oracle: None,
         oracle_runs: 0,
+        par: None,
+        worker: false,
+        keep_flight: false,
+        kept: None,
     }));
+    if trees > 1 {
+        // The trees below the root, each a copy of the root this read filled once.
+        let par = rootpar::start(read, &settings, trees, seed, max_nodes)?;
+        read.sm.as_mut().expect("M-SM attached").par = Some(par);
+    }
     Ok(())
 }
 
@@ -684,11 +752,10 @@ pub fn sm_run(reg: &Reg, encoder: &crate::encode::Encoder, value: &Value) -> Val
             (Ok(a), Ok(b)) => {
                 let (own, other) = (read.root.own.clone(), read.root.other.clone());
                 read.sm_sync(&mut sm);
-                let got = read.grow(reg, encoder, [a, b]);
-                if matches!(got, Ok(g) if g > 0) {
-                    read.sm_remap(&mut sm, &own, &other);
+                match read.grow(reg, encoder, [a, b]) {
+                    Ok(g) if g > 0 => read.sm_remap(reg, &mut sm, &own, &other).map(|_| g),
+                    got => got,
                 }
-                got
             }
             (Err(e), _) | (_, Err(e)) => Err(json!({ "fault": e })),
         },

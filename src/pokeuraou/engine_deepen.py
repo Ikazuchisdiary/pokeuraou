@@ -200,6 +200,12 @@ SM_ORACLE_MS: float | None = None
 #: Nash backup (a cell's value is the chance's weighted mean of its children's values); the port
 #: ignores it under the sample backup and with information sets. Off by default.
 SM_SKIP_DONE = False
+#: Root-parallel M-SM (`rust/src/deepen/sm/rootpar.rs`): ``SM_TREES`` independent trees below
+#: one root filled once, each on a thread of its own with its own seed and a ``1 / trees`` share
+#: of the node cap, their root cells merged by visits before the root's LP and the swap oracle.
+#: 1: one tree (the port's default; written only when more). At most `SM_MAX_TREES`.
+SM_TREES = 1
+SM_MAX_TREES = 16
 #: Phase C-2: an M-SM read on the wall clock caps its tree at its budget's seconds times
 #: `SM_NODES_PER_SECOND` nodes, within [`SM_MIN_NODES`, `SM_MAX_NODES`] (`sm_max_nodes`); a read
 #: on counted work keeps the port's conservative default (`SM_MIN_NODES`, 400k, ~4.3 GB) so
@@ -249,7 +255,7 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
                 prior: str | None = None, vp_temp: float | None = None,
                 info_set: bool | None = None, pipe: int | None = None,
                 oracle_free_ms: float | None = None, oracle_ms: float | None = None,
-                skip_done: bool | None = None,
+                skip_done: bool | None = None, trees: int | None = None,
                 **more: Any) -> dict[str, Any]:  # noqa: ANN401
     """`smStart`'s ``sm`` settings: the batch, k0 and the anchoring (None: `SM_BATCH`, `SM_K0`,
     `SM_ANCHOR`), the prior (None: `SM_PRIOR`; written only when it is not ``q``), the vp
@@ -259,8 +265,9 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
     `rust/src/deepen/sm/pipe.rs`), the swap oracle's clock ``oracle_free_ms`` / ``oracle_ms``
     (``oracleFreeMs`` / ``oracleMs``; None: `SM_ORACLE_FREE_MS`, `SM_ORACLE_MS`; written only
     when ``oracle_ms`` is named; a wall read's only, `deepen_move`), the endgame skip
-    ``skip_done`` (``skipDone``; None: `SM_SKIP_DONE`; written only when on) and any of
-    `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
+    ``skip_done`` (``skipDone``; None: `SM_SKIP_DONE`; written only when on), the root-parallel
+    trees ``trees`` (1 to `SM_MAX_TREES`; None: `SM_TREES`; written only when more than 1) and
+    any of `rust/src/smmcts.rs`' other keys given by name (``seed``, ``rmIters``, ``tau``, ...)."""
     out: dict[str, Any] = {"batch": int(SM_BATCH if batch is None else batch),
                            "k0": int(SM_K0 if k0 is None else k0),
                            "anchorQ": bool(SM_ANCHOR if anchor is None else anchor)}
@@ -293,6 +300,12 @@ def sm_settings(batch: int | None = None, k0: int | None = None, anchor: bool | 
         raise ValueError("M-SM's oracle_free_ms needs oracle_ms (the interval after it)")
     if SM_SKIP_DONE if skip_done is None else skip_done:
         out["skipDone"] = True
+    chosen_trees = SM_TREES if trees is None else trees
+    if isinstance(chosen_trees, bool) or not isinstance(chosen_trees, int) \
+            or not 1 <= chosen_trees <= SM_MAX_TREES:
+        raise ValueError(f"M-SM's trees is 1 to {SM_MAX_TREES}, not {chosen_trees!r}")
+    if chosen_trees > 1:
+        out["trees"] = int(chosen_trees)
     out.update({k: v for k, v in more.items() if v is not None})
     return out
 
@@ -842,7 +855,8 @@ def _run(  # noqa: PLR0913, PLR0915, C901 - the read's slices and its report
 
 __all__ = ["BATCH", "BRANCHES", "CHILD_CACHE", "CHILD_ORACLE", "CHILD_WIDTH", "COUNTS", "SEARCH", "SEARCHES",
            "SLICE_MS", "SM_ANCHOR", "SM_BATCH", "SM_INFO_SET", "SM_K0", "SM_MAX_NODES", "SM_MIN_NODES",
-           "SM_NODES_PER_SECOND", "SM_PIPE", "SM_PIPES", "SM_ROOT", "SM_ROOTS", "Answer",
+           "SM_NODES_PER_SECOND", "SM_PIPE", "SM_PIPES", "SM_ROOT", "SM_ROOTS", "SM_TREES",
+           "SM_MAX_TREES", "Answer",
            "ChildOracle", "ChildOracleSetting", "budget_limit", "child_oracle_label", "child_settings",
            "deepen_move", "resolve_budget", "sm_max_nodes", "sm_root", "sm_settings", "union_menus",
            "world_key"]

@@ -94,7 +94,7 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
     config = AgentConfig.resolve(
         reg, value=args.value, q_model=args.q_model, vpq_model=getattr(args, "vpq_model", None),
         data_root=args.data_dir_root, oracle_width=oracle_width_for("sall"),
-        search=args.search, sm_prior=args.sm_prior, sm_pipe=args.sm_pipe)
+        search=args.search, sm_prior=args.sm_prior, sm_pipe=args.sm_pipe, sm_trees=args.sm_trees)
     q_path, vpq_models = config.q_path, config.vpq
 
     def say(text: str) -> None:

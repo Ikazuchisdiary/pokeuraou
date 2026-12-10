@@ -306,7 +306,7 @@ def main(argv: list[str] | None = None) -> None:
         reg, value=args.value, q_model=args.q_model, vpq_model=args.vpq_model,
         width_only=args.width_only, oracle_width=oracle_width_for(args.oracle),
         rank_fill=args.rank_fill, search=args.search, sm_prior=args.sm_prior,
-        sm_root=args.sm_root, sm_pipe=args.sm_pipe)
+        sm_root=args.sm_root, sm_pipe=args.sm_pipe, sm_trees=args.sm_trees)
     args.vpq_model = config.vpq  # the shipped VPQ, when left off and there
     # IKA-363: the forward passes on the machine's server; no CUDA context here.
     served = build_served_arms(reg, config, say, inference=args.inference)
@@ -348,6 +348,7 @@ def main(argv: list[str] | None = None) -> None:
         search=config.search, sm_prior=config.sm_prior, sm_root=config.sm_root,
         sm_pipe=config.sm_pipe, sm_oracle_free_ms=config.sm_oracle_free_ms,
         sm_oracle_ms=config.sm_oracle_ms, sm_skip_done=config.sm_skip_done,
+        sm_trees=config.sm_trees,
     )
     if config.reads_q_below_root:
         install_deepening_q(q_path, encoder, address, say)

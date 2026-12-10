@@ -177,9 +177,13 @@ def test_add_search_args_leaves_every_search_flag_to_the_config() -> None:
     ap = argparse.ArgumentParser()
     add_search_args(ap)
     assert ap.parse_args([]) == argparse.Namespace(search=None, sm_prior=None, sm_root=None,
-                                                   sm_pipe=None)
-    got = ap.parse_args(["--search", "deepen", "--sm-prior", "q", "--sm-root", "q", "--sm-pipe", "2"])
-    assert (got.search, got.sm_prior, got.sm_root, got.sm_pipe) == ("deepen", "q", "q", 2)
+                                                   sm_pipe=None, sm_trees=None)
+    got = ap.parse_args(["--search", "deepen", "--sm-prior", "q", "--sm-root", "q", "--sm-pipe", "2",
+                         "--sm-trees", "4"])
+    assert (got.search, got.sm_prior, got.sm_root, got.sm_pipe, got.sm_trees) == ("deepen", "q", "q", 2, 4)
+    for bad in ("0", "17"):
+        with pytest.raises(SystemExit):
+            ap.parse_args(["--sm-trees", bad])
     rootless = argparse.ArgumentParser()
     add_search_args(rootless, include_root=False)
     with pytest.raises(SystemExit):

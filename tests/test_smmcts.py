@@ -887,3 +887,112 @@ def _endgame_positions(pool, count: int, seed: int) -> list:  # noqa: ANN001, F8
                     mon.fainted = True
         out.append(pos)
     return out
+
+
+def test_a_condition_names_its_trees() -> None:
+    """``sm_trees=W`` reaches the agent and `smStart`'s ``sm.trees``, written only when more than
+    1 (a run's settings from before it read the same); 0, 17 and non-numbers are refused."""
+    from pokeuraou import timematch
+    from pokeuraou.regulation import load_regulation
+
+    plain = timematch.parse_condition("a:seconds=1,search=sm")
+    assert plain.sm_trees is None and "trees" not in plain.describe()
+    assert "sm_trees" not in plain.to_json()
+    named = timematch.parse_condition("b:seconds=1,search=sm,sm_trees=4")
+    assert named.sm_trees == 4 and "M-SM trees 4" in named.describe()
+    assert named.to_json()["sm_trees"] == 4
+    for bad in ("0", "17", "x", "-1", "2.5"):
+        with pytest.raises(ValueError, match="sm_trees"):
+            timematch.parse_condition(f"c:seconds=1,sm_trees={bad}")
+    match = timematch.Match(reg=load_regulation("gen9championsvgc2026regmc"), evaluate=None,
+                            leaf_name="x", rank_fill="q-nocover", bench_drop="none", tested=named,
+                            other=plain, seed=0, max_turns=1)
+    assert match.agent(named).sm_trees == 4 and match.agent(plain).sm_trees is None
+    assert "trees" not in engine_deepen.sm_settings()
+    assert "trees" not in engine_deepen.sm_settings(trees=1)
+    assert engine_deepen.sm_settings(trees=4)["trees"] == 4
+    for wrong in (0, 17, 2.0, True):
+        with pytest.raises(ValueError, match="trees"):
+            engine_deepen.sm_settings(trees=wrong)
+
+
+def test_root_parallel_trees_read_one_tree_a_seed_and_follow_the_oracle(pool, vp_served) -> None:  # noqa: ANN001, F811, PLR0914
+    """``trees: 4`` (root-parallel M-SM, `rust/src/deepen/sm/rootpar.rs`) on counted cells reads
+    the same trees twice, to the bit, and the same on one thread and on four, on open, faint,
+    self-switch and hidden positions, with and without the swap oracle; ``trees: 1`` is the read
+    without the setting, to the bit. Every tree's root keeps the read's menus through the
+    oracle's widenings (``treeDims``). The positive controls: four trees read another tree than
+    one, and the oracle widened some root."""
+    from pokeuraou import engine_client
+    from pokeuraou.actions import side_actions
+
+    open_ = _positions(pool, 2, seed=83)
+    cases = [(pos, me, None, None) for pos in open_ for me in (0, 1)]
+    cases += [(pos, 0, None, None) for pos in _weak_positions(pool, 1, seed=41)]
+    cases += [(pos, 1, None, None) for pos in _parting_shot_positions(pool, 1, seed=43)]
+    cases.append((open_[0], 0, _hidden_spreads(pool, open_[0]), None))
+    wide = [(side_actions(pool.reg, pos, 0), side_actions(pool.reg, pos, 1)) for pos in open_]
+    cases += [(pos, me, None, outside) for pos, outside in zip(open_, wide, strict=True) for me in (0, 1)]
+    before = engine_client.port_threads()
+    reads: dict[int, list] = {}
+    widened = moved = 0
+    try:
+        for threads in (1, 4):
+            engine_client.set_port_threads(threads)
+            reads[threads] = []
+            for pos, me, spreads, outside in cases:
+                def read(**more):  # noqa: ANN003, ANN202
+                    return _sm_read(pool, pos, me, vp_served, 1500, exact=spreads is None,  # noqa: B023
+                                    spreads=spreads, outside=outside,  # noqa: B023
+                                    sm={"batch": 8, "prior": "vp", **more})
+                _b, base = read()
+                _n, named = read(trees=1)
+                assert _same(base, named) == {}, _same(base, named)
+                assert "trees" not in base["sm"]
+                g1, one = read(trees=4)
+                g2, two = read(trees=4)
+                assert _same(one, two) == {}, _same(one, two)
+                assert g1.strategy.tolist() == g2.strategy.tolist() and g1.value == g2.value
+                sm = one["sm"]
+                assert sm["trees"] == 4 and sm["sims"] > 0 and sm["leafEvals"] > 0, sm
+                assert sm["vpLeafChecked"] == sm["expansions"] and sm["vpLeafMaxDiff"] < 1e-6
+                dims = [len(one["own"]), len(one["other"])]
+                assert all(d == [dims, dims] for d in sm["treeDims"]), (dims, sm["treeDims"])
+                assert one["cells"] >= 1500 and np.isfinite(g1.value)
+                widened += one["widened"] > 0
+                moved += _same(base, one) != {}
+                reads[threads].append((g1.strategy.tolist(), g1.value, one))
+    finally:
+        engine_client.set_port_threads(before)
+    for (s1, v1, one), (s4, v4, four) in zip(reads[1], reads[4], strict=True):
+        assert _same(one, four) == {}, _same(one, four)
+        assert s1 == s4 and v1 == v4
+    assert widened > 0, "the oracle never widened a root-parallel read"
+    assert moved > 0, "four trees always read the one tree's read"
+
+
+def test_root_parallel_trees_on_the_wall_clock_stop_on_time(pool, vp_served) -> None:  # noqa: ANN001, F811
+    """A wall read of four trees runs its rounds and stops on its budget (a slice ends with every
+    tree's batch landed and the merged root solved); the trees' counts are summed."""
+    import time
+
+    from pokeuraou.actions import side_actions
+    from pokeuraou.deepen import WallBudget
+
+    pos = _positions(pool, 1, seed=83)[0]
+    ours = narrow(pool.reg, pos, 0, limit=6).actions
+    theirs = narrow(pool.reg, pos, 1, limit=6).actions
+    outside = (side_actions(pool.reg, pos, 0), side_actions(pool.reg, pos, 1))
+    seen: list = []
+    began = time.perf_counter()
+    got = humanplay.solve_move(pool.reg, pos, 0, list(ours), list(theirs), None, vp_served,
+                               budget=ChanceConfig.matrix(), exact=True, outside=outside,
+                               search_budget=WallBudget(ms=600.0), progress=seen.append,
+                               search="sm", sm={"batch": 8, "prior": "vp", "trees": 4})
+    took = time.perf_counter() - began
+    snap = seen[-1].root.port
+    sm = snap["sm"]
+    assert sm["trees"] == 4 and sm["rounds"] > 0 and sm["sims"] > 0, sm
+    assert len(sm["treeStops"]) == 4
+    assert abs(sum(got.strategy) - 1.0) < 1e-9
+    assert took < 10.0, took

@@ -91,6 +91,46 @@ thread_local! {
     /// The blocks (by name) whose top holds a pipelined request in flight, and where it starts:
     /// the other requests on them are laid below it (`send`'s limit).
     static PIPE_HELD: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
+    /// Root-parallel M-SM (`deepen/sm/rootpar.rs`): this thread's own blocks, one per block the
+    /// caller named (its name and size), so the trees of one process never lay their arrays
+    /// into one block. Kept for the thread's life: the server keeps a block it attached by name,
+    /// and a lane thread lives as long as the process.
+    static OWN_BLOCKS: RefCell<Vec<(String, usize, Shared)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The blocks `own_block_json` made, numbered in the process (with the process id and a
+/// stamp, a name no other thread or process takes).
+static OWN_BLOCK_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Root-parallel M-SM: `server` (a `Server::from_json` object, or null) with its block replaced
+/// by this thread's own block of the same size (made on first use, kept for the thread's life).
+/// Null stays null.
+pub fn own_block_json(server: &Value) -> Result<Value, String> {
+    if server.is_null() {
+        return Ok(Value::Null);
+    }
+    let parsed = Server::from_json(server)?;
+    let name = OWN_BLOCKS.with(|own| -> Result<String, String> {
+        let mut own = own.borrow_mut();
+        if let Some((_, _, block)) = own.iter().find(|(s, c, _)| *s == parsed.shm && *c == parsed.capacity) {
+            return Ok(block.name().to_string());
+        }
+        let n = OWN_BLOCK_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let name = format!("pokeuraou_rp{}_{stamp:x}_{n}", std::process::id());
+        let block = Shared::create(&name, parsed.capacity).ok_or_else(|| format!("could not create a tree's block {name}"))?;
+        own.push((parsed.shm.clone(), parsed.capacity, block));
+        Ok(name)
+    })?;
+    let mut out = server.clone();
+    out["shm"] = Value::String(name);
+    Ok(out)
+}
+
+/// The blocks this thread made (`own_block_json`): the positive control of a test.
+#[cfg(test)]
+pub fn own_block_names() -> Vec<String> {
+    OWN_BLOCKS.with(|own| own.borrow().iter().map(|(_, _, b)| b.name().to_string()).collect())
 }
 
 /// IKA-473: the process's requests to the inference servers, counted for the worker's report.

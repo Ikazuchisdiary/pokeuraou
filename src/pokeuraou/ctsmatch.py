@@ -1011,7 +1011,8 @@ class CtsGame(timematch.TimedGame):
                 sm={"batch": agent.sm_batch, "k0": agent.sm_k0, "anchor": agent.sm_anchor,
                     "prior": "vp", "vp_temp": agent.sm_vp_temp, "info_set": agent.sm_info_set,
                     "pipe": agent.sm_pipe, "oracle_free_ms": agent.sm_oracle_free_ms,
-                    "oracle_ms": agent.sm_oracle_ms, "skip_done": agent.sm_skip_done},
+                    "oracle_ms": agent.sm_oracle_ms, "skip_done": agent.sm_skip_done,
+                    "trees": agent.sm_trees},
                 other_by_world=theirs if len(chosen) > 1 else None,
             )
 

@@ -251,6 +251,14 @@ impl Pool {
     }
 }
 
+/// Root-parallel M-SM's lane threads (`deepen/sm/rootpar.rs`): several of them run at once, so
+/// none of them may start a map on the process's pool (`Pool::run` takes one asker at a time).
+/// Marked as inside a map for good, `Pool::global` is None on them and their work runs on
+/// their own thread.
+pub fn mark_lane_thread() {
+    IN_MAP.with(|m| m.set(true));
+}
+
 /// Whether this thread is inside an item of a map or a team's body (where `Pool::global` is
 /// None and no map or team starts).
 pub fn in_map() -> bool {

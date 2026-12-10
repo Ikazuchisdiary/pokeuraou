@@ -148,6 +148,9 @@ class Condition:
     sm_oracle_ms: float | None = None
     #: M-SM's endgame skip (``sm_skip_done=on|off``), or None: `engine_deepen.SM_SKIP_DONE` (off).
     sm_skip_done: bool | None = None
+    #: Root-parallel M-SM's trees (``sm_trees=4``: four trees below one root, each on a thread of
+    #: its own), or None: `engine_deepen.SM_TREES` (1).
+    sm_trees: int | None = None
     #: How M-SM's root menus are ranked (``sm_root=q|vp``), or None: `engine_deepen.sm_root`'s
     #: default (vp on M-SM's vp prior, else q, the Q's ``q-nocover``). ``vp`` ranks them by the
     #: vp prior's VPQ arm, so a condition of
@@ -214,11 +217,13 @@ class Condition:
             + (f", M-SM oracle every {self.sm_oracle_ms:g} ms" if self.sm_oracle_ms is not None else "")
             + (f", M-SM skip done {'on' if self.sm_skip_done else 'off'}"
                if self.sm_skip_done is not None else "")
+            + (f", M-SM trees {self.sm_trees}" if self.sm_trees is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
-        for key in ("sm_root", "sm_pipe", "sm_oracle_free_ms", "sm_oracle_ms", "sm_skip_done"):
+        for key in ("sm_root", "sm_pipe", "sm_oracle_free_ms", "sm_oracle_ms", "sm_skip_done",
+                    "sm_trees"):
             if out[key] is None:
                 # Written only when named, so a run's settings from before it read the same.
                 del out[key]
@@ -233,7 +238,7 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "selection_seconds", "batch", "discount", "replace", "knockouts", "iterative",
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
                   "sm_prior", "vp_temp", "sm_is", "sm_root", "sm_pipe", "sm_oracle_free_ms",
-                  "sm_oracle_ms", "sm_skip_done")
+                  "sm_oracle_ms", "sm_skip_done", "sm_trees")
 
 
 def _oracle(spec: str) -> int | None:
@@ -318,6 +323,10 @@ def parse_condition(spec: str) -> Condition:
             if not (np.isfinite(float(value)) and float(value) >= 0.0):
                 raise ValueError(f"{key} is a count of milliseconds, 0 or more, not {value!r}")
             got[key] = float(value)
+        elif key == "sm_trees":
+            if not value.isdigit() or not 1 <= int(value) <= engine_deepen.SM_MAX_TREES:
+                raise ValueError(f"sm_trees is 1 to {engine_deepen.SM_MAX_TREES}, not {value!r}")
+            got[key] = int(value)
         elif key == "sm_pipe":
             if not value.isdigit() or int(value) not in engine_deepen.SM_PIPES:
                 raise ValueError(f"sm_pipe is one of {engine_deepen.SM_PIPES}, not {value!r}")
@@ -762,6 +771,7 @@ class Match:
             sm_info_set=condition.sm_info_set, sm_root=condition.sm_root,
             sm_pipe=condition.sm_pipe, sm_oracle_free_ms=condition.sm_oracle_free_ms,
             sm_oracle_ms=condition.sm_oracle_ms, sm_skip_done=condition.sm_skip_done,
+            sm_trees=condition.sm_trees,
         )
 
 

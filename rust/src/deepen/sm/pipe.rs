@@ -19,7 +19,7 @@ use super::*;
 /// What a pipelined run holds between its steps: the batch in flight, its leaves' request and
 /// its expansions' (the vp prior's, started early).
 #[derive(Default)]
-struct InFlight {
+pub(super) struct InFlight {
     flight: Option<smnode::Flight>,
     leaf: Option<LeafFlight>,
     early: Option<EarlyVp>,
@@ -71,23 +71,25 @@ impl Read {
         limits: (Option<u64>, Option<u64>, Option<f64>, Option<u64>),
     ) -> Result<&'static str, Value> {
         let started = Instant::now();
-        let mut held = InFlight::default();
+        // A root-parallel tree's run keeps its batch in flight between rounds (`rootpar.rs`);
+        // one tree's read starts and ends with none.
+        let mut held = sm.kept.take().unwrap_or_default();
+        let keep = sm.keep_flight;
         let got = self.sm_pipe_loop(reg, encoder, sm, limits, started, &mut held).and_then(|why| {
-            if let Some(flight) = held.flight.take() {
-                let busy = self.sm_land(reg, encoder, sm, &mut held, flight)?;
-                self.sm_idle(sm, busy);
+            if !keep {
+                if let Some(flight) = held.flight.take() {
+                    let busy = self.sm_land(reg, encoder, sm, &mut held, flight)?;
+                    self.sm_idle(sm, busy);
+                }
             }
             Ok(why)
         });
         if got.is_err() {
-            if held.leaf.take().is_some() {
-                crate::served::abandon_pipe(&sm.leaf_server);
-            }
-            if let (Some(early), Some(vp)) = (held.early.take(), sm.vp.as_ref()) {
-                let mut stats = early.stats;
-                let _ = crate::qmenus::vp_receive(&vp.server, &early.preps, early.pending, &mut stats);
-            }
+            abandon(sm, held);
             return got;
+        }
+        if keep {
+            sm.kept = Some(held);
         }
         self.sm_sync(sm);
         self.elapsed += started.elapsed();
@@ -140,7 +142,7 @@ impl Read {
                         let busy = self.sm_land(reg, encoder, sm, held, flight)?;
                         self.sm_idle(sm, busy);
                     }
-                    self.sm_remap(sm, &own, &other);
+                    self.sm_remap(reg, sm, &own, &other)?;
                 }
                 sm.phases.oracle += clock.elapsed().as_secs_f64() * 1e6;
             }
@@ -178,6 +180,24 @@ impl Read {
         got
     }
 
+    /// Root-parallel M-SM: the batch a tree kept in flight between rounds landed (none: nothing
+    /// to do). A fault leaves nothing in flight.
+    pub(super) fn sm_land_kept(&mut self, reg: &Reg, encoder: &crate::encode::Encoder, sm: &mut Sm) -> Result<(), Value> {
+        let Some(mut held) = sm.kept.take() else {
+            return Ok(());
+        };
+        if let Some(flight) = held.flight.take() {
+            match self.sm_land(reg, encoder, sm, &mut held, flight) {
+                Ok(busy) => self.sm_idle(sm, busy),
+                Err(fault) => {
+                    abandon(sm, held);
+                    return Err(fault);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A landed batch's work counted: 32 idle batches in a row exhaust the tree.
     fn sm_idle(&mut self, sm: &mut Sm, busy: bool) {
         if busy {
@@ -188,5 +208,24 @@ impl Read {
                 self.exhausted = true;
             }
         }
+    }
+}
+
+/// What a run left in flight let go: the leaves' connection closed (its answer is never read)
+/// and the vp request's answer read off, so the next request starts clean.
+pub(super) fn abandon(sm: &mut Sm, mut held: InFlight) {
+    if held.leaf.take().is_some() {
+        crate::served::abandon_pipe(&sm.leaf_server);
+    }
+    if let (Some(early), Some(vp)) = (held.early.take(), sm.vp.as_ref()) {
+        let mut stats = early.stats;
+        let _ = crate::qmenus::vp_receive(&vp.server, &early.preps, early.pending, &mut stats);
+    }
+}
+
+impl Sm {
+    /// The simulations of the batch a root-parallel tree keeps in flight between rounds.
+    pub(super) fn kept_sims(&self) -> u64 {
+        self.kept.as_ref().and_then(|h| h.flight.as_ref()).map_or(0, |f| f.sims())
     }
 }
