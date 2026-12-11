@@ -342,6 +342,22 @@ def test_fresh_only_skips_a_fixed_step_right_after_a_hit() -> None:
     assert not math.isnan(full[0]) and math.isnan(fresh[0]) and not math.isnan(fresh[1])
 
 
+def test_dry_skin_absorbing_a_water_move_is_not_its_rain_heal(md) -> None:  # noqa: ANN001
+    # Dry Skin heals 1/4 when a Water move hits it (the port's cause is ``dryskin`` there
+    # too); only its end-of-turn heal in rain is 1/8.
+    pos = _pos(md, [TRAN, INCINEROAR], [RILLA, CHOMP], weather="raindance")
+    for mon in pos["sides"][1]["pokemon"]:
+        if mon["species"] == "rillaboom":
+            mon["ability"] = "dryskin"
+    turn = [{"kind": "action", "side": "ally", "actor": "heatran", "move": "flashcannon",
+             "effects": [_hp("rillaboom", 40)]},
+            {"kind": "action", "side": "ally", "actor": "incineroar", "move": "surf",
+             "effects": [_caused("rillaboom", 65, "dryskin")]},
+            {"kind": "residual", "effects": [_caused("rillaboom", 77, "dryskin")]}]
+    got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1)
+    assert _kinds(got["rillaboom"])[-2:] == [("set", 65, None), ("fixed", 77, (1, 1, 8))]
+
+
 def test_rough_skin_comes_before_rocky_helmet(md) -> None:  # noqa: ANN001
     # Our Garchomp has Rough Skin and holds a Rocky Helmet; their Rillaboom's contact move hits
     # it: Rough Skin (1/8) fires first, then the helmet (1/6).

@@ -22,8 +22,11 @@ What names the fraction (`_classify`):
 
 * the effect's own ``cause`` (what the game announced: ``leftovers``, ``sandstorm``, ``brn``,
   ``lifeorb``, ...; `ctsmatch.turn_seen` records it since this module, `kifu_v2` timelines
-  always did): fixed only when the cause is one of `cause_fraction`'s and its sign fits;
-  any other cause (``wish``, ``futuresight``, ``leechseed``, ``drain``, ...) is a ``set``;
+  always did): fixed only when the cause is one of `cause_fraction`'s, its sign fits and it
+  is in the kind of node its fraction holds in (Dry Skin is 1/8 only at the end of the turn);
+  any other cause (``wish``, ``futuresight``, ``leechseed``, ``drain``, ...) is a ``set``.
+  Causes are the Rust port's engine ids as its trace writes them (``p2a +12 (leftovers)``); a
+  Showdown protocol ``[from] item: Leftovers`` would need its prefix stripped to match;
 * without a cause: a heal berry the record shows eaten just before the change; an attacker's
   own losses in its action (Rough Skin / Iron Barbs 1/8 then Rocky Helmet 1/6 per contact hit
   on one of ours, then Life Orb 1/10); an end-of-turn change only with ``infer`` (a record
@@ -199,11 +202,26 @@ def _grounded(reg: Regulation, mon: dict[str, Any], item: str | None) -> bool:
             and item != "airballoon" and "magnetrise" not in _volatiles(mon))
 
 
-def cause_fraction(reg: Regulation, cause: str, sign: int, mon: dict[str, Any] | None) -> Fraction | None:
+#: Causes whose fraction holds only at the end of the turn: in an action the same id may mean
+#: another amount (Dry Skin absorbing a Water move heals 1/4, its rain heal 1/8).
+RESIDUAL_CAUSES = frozenset({
+    "leftovers", "grassyterrain", "aquaring", "ingrain", "raindish", "icebody", "dryskin",
+    "poisonheal", "sandstorm", "psn", "brn", "stickybarb", "solarpower", "blacksludge",
+})
+#: Causes whose fraction holds only inside an action.
+ACTION_CAUSES = frozenset({"lifeorb", "rockyhelmet", "roughskin", "ironbarbs"})
+
+
+def cause_fraction(
+    reg: Regulation, cause: str, sign: int, mon: dict[str, Any] | None, *, residual: bool = True,
+) -> Fraction | None:
     """The fraction an announced ``cause`` changes HP by in the direction ``sign`` (+1 a heal,
-    -1 a loss), or None when it is not a fixed fraction of max HP (Wish, Future Sight, Leech
-    Seed, a drain, ...) or the direction does not fit it."""
+    -1 a loss), in an end-of-turn node (``residual``) or an action, or None when it is not a
+    fixed fraction of max HP there (Wish, Future Sight, Leech Seed, a drain, Dry Skin absorbing
+    a move, ...) or the direction does not fit it."""
     cause = to_id(cause)
+    if (cause in RESIDUAL_CAUSES and not residual) or (cause in ACTION_CAUSES and residual):
+        return None
     ability = to_id(str((mon or {}).get("ability") or ""))
     poison = mon is not None and "Poison" in _types(reg, mon)
     heals = {"leftovers": (1, 16), "grassyterrain": (1, 16), "aquaring": (1, 16), "ingrain": (1, 16),
@@ -443,7 +461,8 @@ def extract_hp_evidence(  # noqa: C901, PLR0912, PLR0915
                 elif cause:
                     if cause == "berry" and berry is not None:
                         cause = berry
-                    fraction = cause_fraction(reg, cause, 1 if pct > prev else -1, mon)
+                    fraction = cause_fraction(reg, cause, 1 if pct > prev else -1, mon,
+                                              residual=kind == "residual")
                     if fraction is not None and (cause in HEAL_BERRIES or cause == "lifeorb") \
                             and sid in moved_items:
                         fraction = None
