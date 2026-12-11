@@ -751,14 +751,16 @@ def _team_spread_key(team: Sequence[dict[str, Any]]) -> tuple[Any, ...]:
 
 def spread_sets_from_teams(
     reg: Regulation, teams: Sequence[Sequence[dict[str, Any]]], seen: set[tuple[Any, ...]] | None = None,
-) -> tuple[list[tuple[str, str, tuple[int, ...]]], int]:
+    *, with_items: bool = False,
+) -> tuple[list[Any], int]:
     """``(species, nature, spread)`` of every pasted set of ``teams`` (each a list of pool
     set dicts: ``species``, ``nature``, ``sp``, maybe ``spSource``), and how many teams were
-    read. A team already in ``seen`` (the same six spreads: one paste in two pools) is read
-    once. A set carrying ``spSource`` had its spread filled in by rule (a copy of another
-    pool's commonest one, or a neutral one), not pasted, so it is no evidence and is
-    skipped."""
-    out: list[tuple[str, str, tuple[int, ...]]] = []
+    read (``with_items``: ``(species, nature, spread, item_id)``, the item as ``to_id`` reads
+    it, ``""`` when the paste has none). A team already in ``seen`` (the same six spreads: one
+    paste in two pools) is read once. A set carrying ``spSource`` had its spread filled in by
+    rule (a copy of another pool's commonest one, or a neutral one), not pasted, so it is no
+    evidence and is skipped."""
+    out: list[Any] = []
     seen = set() if seen is None else seen
     read = 0
     for team in teams:
@@ -774,17 +776,17 @@ def spread_sets_from_teams(
             if species_id not in reg.species:
                 continue
             sp = mon.get("sp") or {}
-            out.append((species_id, str(mon.get("nature") or ""),
-                        tuple(int(sp.get(stat, 0)) for stat in STAT_IDS)))
+            row = (species_id, str(mon.get("nature") or ""), tuple(int(sp.get(stat, 0)) for stat in STAT_IDS))
+            out.append((*row, to_id(str(mon.get("item") or ""))) if with_items else row)
     return out, read
 
 
 def _spread_sets_from_pool_files(
-    reg: Regulation, paths: Sequence[Path]
-) -> tuple[list[tuple[str, str, tuple[int, ...]]], list[str], int]:
+    reg: Regulation, paths: Sequence[Path], *, with_items: bool = False,
+) -> tuple[list[Any], list[str], int]:
     """``(species, nature, spread)`` of every pasted set in the pool files that exist
-    (`spread_sets_from_teams`; a team two pools share is read once)."""
-    out: list[tuple[str, str, tuple[int, ...]]] = []
+    (`spread_sets_from_teams`, ``with_items`` as there; a team two pools share is read once)."""
+    out: list[Any] = []
     used: list[str] = []
     teams = 0
     seen: set[tuple[Any, ...]] = set()
@@ -794,7 +796,8 @@ def _spread_sets_from_pool_files(
         data = json.loads(path.read_bytes().decode("utf-8"))
         used.append(path.stem)
         got, read = spread_sets_from_teams(
-            reg, [team.get("team") or () for team in data.get("teams") or ()], seen)
+            reg, [team.get("team") or () for team in data.get("teams") or ()], seen,
+            with_items=with_items)
         out += got
         teams += read
     return out, used, teams
@@ -840,7 +843,7 @@ class FieldPrior:
 
     def __init__(self, reg: Regulation, standings: Standings, pool: Pool | None,
                  *, event_file: str = EVENT_FILE,
-                 spread_sets: Sequence[tuple[str, str, tuple[int, ...]]] = (),
+                 spread_sets: Sequence[tuple[Any, ...]] = (),
                  pool_label: str | None = None, pool_teams: int | None = None,
                  smoothing: Smoothing | None = None) -> None:
         self.reg = reg
@@ -857,6 +860,9 @@ class FieldPrior:
                 self.members.setdefault(member.species, []).append(member)
                 self.entries.setdefault(member.species, []).append((index, member))
         self.spreads: dict[str, list[tuple[str, tuple[int, ...]]]] = {}
+        #: The item id behind each ``spreads`` row (same species, same order; ``""`` unknown):
+        #: only the opt-in ``(species, item, nature)`` tier reads it (`ots_belief.sp_distribution`).
+        self.spread_items: dict[str, list[str]] = {}
         self.pool_id = pool.id if pool is not None else pool_label
         self.pool_teams = len(pool.teams) if pool is not None else 0
         for roster in (pool.teams if pool is not None else ()):
@@ -864,10 +870,27 @@ class FieldPrior:
                 self.spreads.setdefault(one.species, []).append(
                     (one.nature, tuple(int(one.sp.get(s, 0)) for s in STAT_IDS))
                 )
-        for species_id, nature, sp in spread_sets:
+                self.spread_items.setdefault(one.species, []).append(to_id(str(one.item or "")))
+        for row in spread_sets:
+            species_id, nature, sp = row[0], row[1], row[2]
             self.spreads.setdefault(species_id, []).append((nature, tuple(sp)))
+            self.spread_items.setdefault(species_id, []).append(str(row[3]) if len(row) > 3 else "")
         if pool_teams is not None:
             self.pool_teams += pool_teams
+
+    def spread_set_rows(self) -> list[tuple[str, str, tuple[int, ...], str]]:
+        """Every pasted spread as ``(species, nature, spread, item_id)``: what `__init__`'s
+        ``spread_sets`` takes, so a filtered copy of the prior keeps the items."""
+        return [(sid, nature, sp, item)
+                for sid, have in self.spreads.items()
+                for (nature, sp), item in zip(have, self.spread_item_ids(sid), strict=True)]
+
+    def spread_item_ids(self, species_id: str) -> list[str]:
+        """The item id of each of the species' ``spreads`` rows (``""``: unknown), padded to
+        their number (a view that dropped the items keeps the rows)."""
+        have = self.spreads.get(species_id, ())
+        items = list(self.spread_items.get(species_id, ()))[: len(have)]
+        return items + [""] * (len(have) - len(items))
 
     @classmethod
     def load(cls, reg: Regulation, root: Path | None = None, *,
@@ -915,9 +938,9 @@ class FieldPrior:
                 raise ValueError(f"unknown field source kind {kind!r} for {format_id}")
             event_file = rel
         sets, used, teams = _spread_sets_from_pool_files(
-            reg, spread_pool_paths(root, format_id, spread_pools))
+            reg, spread_pool_paths(root, format_id, spread_pools), with_items=True)
         if spread_teams:
-            got, read = spread_sets_from_teams(reg, spread_teams)
+            got, read = spread_sets_from_teams(reg, spread_teams, with_items=True)
             sets, teams = sets + got, teams + read
             used.append("teams")
         return cls(reg, standings, None, event_file=event_file, spread_sets=sets,

@@ -178,7 +178,7 @@ def _oracle_prior(base: Any, sheet: Sequence[Any]) -> Any:  # noqa: ANN401
     teams = [TournamentTeam(player=f"o{k}", place=k, country="", wins=0, losses=0, made_cut=False,
                             phase_two=False, members=members) for k in range(5)]
     standings = Standings(event="oracle", event_format="M-D", player_count=5, teams=teams)
-    spreads = [(sid, nature, sp) for sid, have in base.spreads.items() for nature, sp in have]
+    spreads = base.spread_set_rows()
     return FieldPrior(base.reg, standings, None, spread_sets=spreads)
 
 

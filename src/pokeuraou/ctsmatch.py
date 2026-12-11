@@ -196,7 +196,7 @@ def without_moves(prior: FieldPrior, moves: Collection[str]) -> FieldPrior:
             replace(m, moves=tuple(mv for mv in m.moves if mv not in banned)) for m in team.members))
         for team in prior.standings.teams
     ]
-    spreads = [(sid, nature, sp) for sid, have in prior.spreads.items() for nature, sp in have]
+    spreads = prior.spread_set_rows()
     return FieldPrior(
         prior.reg, replace(prior.standings, teams=teams), None, event_file=prior.event_file,
         spread_sets=spreads, pool_label=prior.pool_id, pool_teams=prior.pool_teams,
@@ -224,7 +224,7 @@ def without_teams(prior: FieldPrior, teams: Sequence[Any]) -> tuple[FieldPrior, 
     removed = len(prior.standings.teams) - len(kept)
     if not removed:
         return prior, 0
-    spreads = [(sid, nature, sp) for sid, have in prior.spreads.items() for nature, sp in have]
+    spreads = prior.spread_set_rows()
     out = FieldPrior(
         prior.reg, replace(prior.standings, teams=kept), None, event_file=prior.event_file,
         spread_sets=spreads, pool_label=prior.pool_id, pool_teams=prior.pool_teams,

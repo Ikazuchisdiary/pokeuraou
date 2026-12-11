@@ -15,7 +15,11 @@ nature too and reads it from the tournament field, for a format that shows less.
   split of the Match Up Web pastes (60 eval teams scored against the other 21 players' 60)
   it puts the exact SP first for 80.3% of the Pokemon (`FieldPrior.spread_archetypes` 79.4%),
   in its top 4 for 84.7% (83.3%) and the Speed stat right for 86.7% (85.6%). An extra
-  (species, nature, item) tier changed none of the three and was left out;
+  (species, nature, item) tier changed none of the three on that sparse pool (360 Pokemon)
+  and is off by default; the ``+item`` knob (`SpBeliefConfig.item`) turns it on for the wide
+  pools (VGCPastes): the sheet's item is public, so a (species, item, nature) tier sits above
+  (species, nature) in the backoff (`ITEM_PSEUDO`) and separates, say, an Assault Vest set from
+  a Choice Scarf one of the same species and nature;
 - in ``nature+sp`` mode the natures are the field's posterior given the sheet's item,
   ability and moves (`FieldPrior.belief` observed), the ``MAX_NATURES`` likeliest, each
   crossed with its own SP hypotheses.
@@ -41,6 +45,7 @@ species, candidates heaviest first), so a `ctsmatch.CtsSeat` builds its worlds w
 
 from __future__ import annotations
 
+import math
 import time
 from collections import Counter
 from collections.abc import Sequence
@@ -84,6 +89,8 @@ DEFAULT_HYPOTHESES = 8
 #: towards its neutral spread (measured on the player split, `ots_belief` docstring).
 NATURE_PSEUDO = 0.25
 SPECIES_PSEUDO = 0.5
+#: ``+item``: the (species, item, nature) tier's pseudo-count towards (species, nature) (``itemp<x>``).
+ITEM_PSEUDO = 0.5
 #: ``nature+sp``: the natures kept per species, and the least probability one needs.
 MAX_NATURES = 3
 MIN_NATURE_PROB = 0.02
@@ -124,6 +131,11 @@ class SpBeliefConfig:
     #: The mass of the basis spreads (`basis_spreads`) mixed into each nature's SP prior (0:
     #: none, the pasted spreads alone).
     basis: float = 0.0
+    #: Add the (species, item, nature) tier above (species, nature) in the SP prior's backoff
+    #: (``item``; `sp_distribution`'s ``item``). Off: the prior is exactly as before.
+    item: bool = False
+    #: Its pseudo-count towards the (species, nature) read (``itemp<x>``).
+    item_pseudo: float = ITEM_PSEUDO
 
 
 def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
@@ -132,8 +144,9 @@ def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
     hypotheses kept per nature), ``hp`` (score the fixed-fraction HP changes), ``hpinfer``
     (``hp``, and read an end-of-turn change without a recorded cause from the public state),
     ``hpfresh`` (``hp``, but not a change right after a hit), ``hpeps<x>`` (their floor, e.g.
-    ``hpeps0.02``) and ``basis<x>`` (the basis spreads' mass, e.g. ``basis0.05``). None is
-    `DEFAULT_SP_BELIEF`."""
+    ``hpeps0.02``), ``basis<x>`` (the basis spreads' mass, e.g. ``basis0.05``), ``item`` (an
+    extra (species, item, nature) tier in the SP prior) and ``itemp<x>`` (``item``, with
+    pseudo-count ``x`` > 0, e.g. ``itemp1``). None is `DEFAULT_SP_BELIEF`."""
     if isinstance(spec, SpBeliefConfig):
         return spec
     text = (spec or DEFAULT_SP_BELIEF).strip().lower()
@@ -159,9 +172,13 @@ def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
             cfg = replace(cfg, hp_eps=_fraction(token[5:]))
         elif token.startswith("basis") and _fraction(token[5:]) is not None:
             cfg = replace(cfg, basis=_fraction(token[5:]))
+        elif token == "item":
+            cfg = replace(cfg, item=True)
+        elif token.startswith("itemp") and _positive(token[5:]) is not None:
+            cfg = replace(cfg, item=True, item_pseudo=_positive(token[5:]))
         else:
             raise ValueError(f"unknown knob {token!r} in SP belief {spec!r} "
-                             "(ev_<reading>, h<N>, hp, hpinfer, hpfresh, hpeps<x>, basis<x>)")
+                             "(ev_<reading>, h<N>, hp, hpinfer, hpfresh, hpeps<x>, basis<x>, item, itemp<x>)")
     return cfg
 
 
@@ -174,6 +191,15 @@ def _fraction(text: str) -> float | None:
     return value if 0.0 <= value < 1.0 else None
 
 
+def _positive(text: str) -> float | None:
+    """A knob's value above 0, or None."""
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if value > 0.0 and math.isfinite(value) else None
+
+
 @dataclass(frozen=True, slots=True)
 class SpHypothesis:
     """One (nature, SP) an opposing Pokemon may hold, with its prior probability."""
@@ -183,8 +209,8 @@ class SpHypothesis:
     prior: float
     #: `rankedentry.spread_label` of the SP under the nature.
     label: str
-    #: Where the SP came from: ``pool-nature``, ``pool-species``, ``neutral``, ``basis`` or
-    #: ``oracle``.
+    #: Where the SP came from: ``pool-item``, ``pool-nature``, ``pool-species``, ``neutral``,
+    #: ``basis`` or ``oracle``.
     source: str
 
     def sp_dict(self) -> dict[str, int]:
@@ -209,17 +235,29 @@ def _legal(reg: Regulation, sp: tuple[int, ...]) -> bool:
 
 def sp_distribution(
     reg: Regulation, prior: FieldPrior | None, species_id: str, nature: str,
-    *, hypotheses: int = DEFAULT_HYPOTHESES,
+    *, hypotheses: int = DEFAULT_HYPOTHESES, item: str | None = None, item_pseudo: float = ITEM_PSEUDO,
 ) -> list[tuple[tuple[int, ...], float, str]]:
     """(SP, probability, source) of one (species, nature), heaviest first, summing to 1: the
     pasted spreads of the species with that nature, backed off to the species' and to its
     neutral spread (Dirichlet, `NATURE_PSEUDO` and `SPECIES_PSEUDO`); spreads outside the
-    regulation's bounds (`rankedentry.check_spread`) are never kept."""
+    regulation's bounds (`rankedentry.check_spread`) are never kept.
+
+    ``item`` (an item id; None: off, the read above exactly) adds a tier on top: the pasted
+    spreads with that nature *and* item, backed off to the (species, nature) read with
+    ``item_pseudo`` pseudo-counts, so an item with no paste leaves (species, nature) as is."""
     neutral = tuple(neutral_spread(reg, species_id)[k] for k in STAT_IDS)
     nature = canonical_nature(reg, nature)
     have = [(canonical_nature(reg, nat), tuple(int(v) for v in sp))
             for nat, sp in (prior.spreads.get(species_id, ()) if prior is not None else ())]
-    have = [(nat, sp) for nat, sp in have if _legal(reg, sp)]
+    items = prior.spread_item_ids(species_id) if prior is not None and item else []
+    if item:
+        rows = [(nat, sp, itm) for (nat, sp), itm in zip(
+            have, items or [""] * len(have), strict=True) if _legal(reg, sp)]
+        have = [(nat, sp) for nat, sp, _itm in rows]
+        item_sps = Counter(sp for nat, sp, itm in rows if nat == nature and itm == item)
+    else:
+        have = [(nat, sp) for nat, sp in have if _legal(reg, sp)]
+        item_sps = Counter()
     species = Counter(sp for _nat, sp in have)
     same = Counter(sp for nat, sp in have if nat == nature)
     n_species, n_same = sum(species.values()), sum(same.values())
@@ -227,11 +265,16 @@ def sp_distribution(
                  for sp in {*species, neutral}}
     p = {sp: (same.get(sp, 0) + NATURE_PSEUDO * p_species.get(sp, 0.0)) / (n_same + NATURE_PSEUDO)
          for sp in {*same, *p_species}}
+    if item_sps:
+        n_item = sum(item_sps.values())
+        p = {sp: (item_sps.get(sp, 0) + item_pseudo * p.get(sp, 0.0)) / (n_item + item_pseudo)
+             for sp in {*item_sps, *p}}
     ranked = sorted(p.items(), key=lambda kv: (-kv[1], kv[0]))[: max(1, hypotheses)]
     total = sum(v for _sp, v in ranked) or 1.0
     out = []
     for sp, v in ranked:
-        source = "pool-nature" if same.get(sp) else "pool-species" if species.get(sp) else "neutral"
+        source = ("pool-item" if item_sps.get(sp) else "pool-nature" if same.get(sp)
+                  else "pool-species" if species.get(sp) else "neutral")
         out.append((sp, v / total, source))
     return out
 
@@ -379,8 +422,10 @@ class OtsSeatBelief:
             else:
                 got = []
                 for nature, p_nature in natures:
+                    item = to_id(public.item) if cfg.item and public.item else None
                     rows = {sp: (p_sp, source) for sp, p_sp, source in sp_distribution(
-                        reg, self.prior, sid, nature, hypotheses=cfg.hypotheses)}
+                        reg, self.prior, sid, nature, hypotheses=cfg.hypotheses, item=item,
+                        item_pseudo=cfg.item_pseudo)}
                     if cfg.basis > 0.0:
                         mixed = {sp: ((1.0 - cfg.basis) * p, src) for sp, (p, src) in rows.items()}
                         for sp, w in basis_spreads(reg, nature):
@@ -587,6 +632,7 @@ __all__ = [
     "DEFAULT_HYPOTHESES",
     "DEFAULT_MODE",
     "DEFAULT_SP_BELIEF",
+    "ITEM_PSEUDO",
     "KNOWLEDGE",
     "OTS_MODES",
     "SP_BELIEFS",

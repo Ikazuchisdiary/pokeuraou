@@ -2263,6 +2263,7 @@ def prior_for(prior: FieldPrior, config: BeliefConfig) -> FieldPrior:
     view = copy.copy(prior)
     if not config.spreads:
         view.spreads = {}
+        view.spread_items = {}
         view.pool_teams = 0
     if mv is not None:
         view.smoothing = replace(prior.smoothing, marginal_variants=mv)

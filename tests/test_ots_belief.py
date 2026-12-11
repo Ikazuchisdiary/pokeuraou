@@ -36,7 +36,7 @@ from pokeuraou import ctsmatch, humanplay, kifu_v2, ots_belief, timematch
 from pokeuraou.cts_likelihood import DamageObservation, SpeedObservation
 from pokeuraou.ots_belief import OtsSeatBelief, sp_belief_config, sp_distribution
 from pokeuraou.priors import SampledSet
-from pokeuraou.rankedentry import REG_MD, FieldPrior, neutral_spread
+from pokeuraou.rankedentry import REG_MD, FieldPrior, neutral_spread, spread_sets_from_teams
 from pokeuraou.regulation import STAT_IDS, load_regulation, regulation_dir, to_id
 from pokeuraou.selfplay import _opening, position_from_sets
 from pokeuraou.standings import Standings
@@ -541,3 +541,151 @@ def test_the_analysis_reads_a_hidden_sp_record() -> None:
     source = (Path(__file__).resolve().parents[1] / "src" / "pokeuraou" / "analysis.py").read_text(
         encoding="utf-8")
     assert "build_match_ots_belief(" in source and '"ots-sp", "ots-nature-sp"' in source
+
+
+# ----------------------------------------------------------------------------- the +item tier
+
+AV_RILLA = _set("rillaboom", "assaultvest", "grassysurge", "Adamant", BULKY_RILLA,
+                ["woodhammer", "grassyglide", "fakeout", "protect"])
+SCARF_RILLA = _set("rillaboom", "choicescarf", "grassysurge", "Adamant", FAST_RILLA,
+                   ["woodhammer", "grassyglide", "fakeout", "protect"])
+LIFE_RILLA = replace(AV_RILLA, item="lifeorb")
+
+
+def _item_rows() -> list[tuple[str, str, tuple[int, ...], str]]:
+    """Rillaboom Adamant: bulky on Assault Vest x4, fast on Choice Scarf x4; Jolly fast on
+    Scarf x2 (a nature the Adamant rows must not leak into)."""
+    return ([("rillaboom", "Adamant", BULKY_RILLA, "assaultvest")] * 4
+            + [("rillaboom", "Adamant", FAST_RILLA, "choicescarf")] * 4
+            + [("rillaboom", "Jolly", FAST_RILLA, "choicescarf")] * 2)
+
+
+def _prior_of(md, rows) -> FieldPrior:  # noqa: ANN001
+    standings = Standings(event="Synthetic", event_format=REG_MD, player_count=0, teams=[])
+    return FieldPrior(md, standings, None, spread_sets=rows)
+
+
+def test_the_item_knob_parses() -> None:
+    assert (sp_belief_config("evidence").item, sp_belief_config("prior").item) == (False, False)
+    got = sp_belief_config("evidence+item")
+    assert (got.kind, got.item, got.item_pseudo, got.name) == (
+        "evidence", True, ots_belief.ITEM_PSEUDO, "evidence+item")
+    both = sp_belief_config("evidence+hp+item")
+    assert (both.kind, both.hp, both.item) == ("evidence", True, True)
+    assert sp_belief_config("prior+item").kind == "prior" and sp_belief_config("prior+item").item
+    tuned = sp_belief_config("prior+itemp2")
+    assert (tuned.item, tuned.item_pseudo) == (True, 2.0)
+    assert sp_belief_config("evidence+h3+item+basis0.1").item
+    for bad in ("evidence+itemp0", "evidence+itemp", "evidence+itemp-1", "evidence+items", "evidence+itemx"):
+        with pytest.raises(ValueError):
+            sp_belief_config(bad)
+
+
+def test_pool_items_are_kept_beside_the_spreads(md) -> None:  # noqa: ANN001
+    pasted = [{"species": "Rillaboom", "nature": "Adamant", "item": "Assault Vest",
+               "sp": {"hp": 32, "atk": 32}},
+              {"species": "Incineroar", "nature": "Careful", "sp": {"hp": 32}},
+              {"species": "Heatran", "nature": "Modest", "item": "Leftovers", "sp": {"spa": 32},
+               "spSource": "filled"}]
+    plain, read = spread_sets_from_teams(md, [pasted])
+    assert read == 1 and plain == [("rillaboom", "Adamant", (32, 32, 0, 0, 0, 0)),
+                                   ("incineroar", "Careful", (32, 0, 0, 0, 0, 0))]
+    rows, read = spread_sets_from_teams(md, [pasted], with_items=True)
+    assert read == 1 and rows == [("rillaboom", "Adamant", (32, 32, 0, 0, 0, 0), "assaultvest"),
+                                  ("incineroar", "Careful", (32, 0, 0, 0, 0, 0), "")]  # filled: skipped
+    prior = _prior_of(md, rows)
+    assert prior.spreads["rillaboom"] == [("Adamant", (32, 32, 0, 0, 0, 0))]
+    assert prior.spread_items == {"rillaboom": ["assaultvest"], "incineroar": [""]}
+    assert prior.spread_set_rows() == rows
+    # Three-field rows are still read: no item known.
+    bare = _prior_of(md, plain)
+    assert bare.spreads == prior.spreads and bare.spread_items == {"rillaboom": [""], "incineroar": [""]}
+    assert bare.spread_item_ids("heatran") == []
+
+
+def test_the_default_is_bit_for_bit_unchanged_by_items(md) -> None:  # noqa: ANN001
+    with_items = _prior_of(md, _item_rows())
+    without = _prior_of(md, [row[:3] for row in _item_rows()])
+    assert with_items.spreads == without.spreads
+    for nature in ("Adamant", "Jolly", "Brave"):
+        assert (sp_distribution(md, with_items, "rillaboom", nature)
+                == sp_distribution(md, without, "rillaboom", nature)
+                == sp_distribution(md, with_items, "rillaboom", nature, item=None))
+    for belief in ("evidence", "prior"):
+        for mode in ("sp", "nature+sp"):
+            for sheet in ([AV_RILLA, SCARF_RILLA], [LIFE_RILLA]):
+                a = OtsSeatBelief(md, with_items, sheet, mode=mode, config=belief).hypotheses("rillaboom")
+                b = OtsSeatBelief(md, without, sheet, mode=mode, config=belief).hypotheses("rillaboom")
+                assert a == b
+    # +item on a sheet without an item (or a prior that never saw the item) changes nothing.
+    noitem = replace(AV_RILLA, item=None)
+    for sheet, prior in (([noitem], with_items), ([LIFE_RILLA], with_items), ([AV_RILLA], without)):
+        assert (OtsSeatBelief(md, prior, sheet, config="prior+item").hypotheses("rillaboom")
+                == OtsSeatBelief(md, prior, sheet, config="prior").hypotheses("rillaboom"))
+
+
+def test_the_item_tier_separates_spreads_by_item(md) -> None:  # noqa: ANN001
+    prior = _prior_of(md, _item_rows())
+    base = {sp: p for sp, p, _s in sp_distribution(md, prior, "rillaboom", "Adamant")}
+    # Without the item, 4 and 4 (and the neutral = FAST backoff): near even, FAST a hair ahead.
+    assert abs(base[BULKY_RILLA] - base[FAST_RILLA]) < 0.1
+    vest = sp_distribution(md, prior, "rillaboom", "Adamant", item="assaultvest")
+    scarf = sp_distribution(md, prior, "rillaboom", "Adamant", item="choicescarf")
+    for got in (vest, scarf):
+        assert abs(sum(p for _sp, p, _s in got) - 1.0) < 1e-9
+    assert vest[0][0] == BULKY_RILLA and vest[0][1] > 0.85 and vest[0][2] == "pool-item"
+    assert scarf[0][0] == FAST_RILLA and scarf[0][1] > 0.85 and scarf[0][2] == "pool-item"
+    # Through the seat: the same species and nature, the other item, the other top spread.
+    for sheet, top in (([AV_RILLA], BULKY_RILLA), ([SCARF_RILLA], FAST_RILLA)):
+        plain = OtsSeatBelief(md, prior, sheet, config="prior").hypotheses("rillaboom")
+        itemed = OtsSeatBelief(md, prior, sheet, config="prior+item").hypotheses("rillaboom")
+        assert itemed[0].sp == top and itemed[0].prior > 0.85 > plain[0].prior
+        assert abs(sum(h.prior for h in itemed) - 1.0) < 1e-9
+    # `itemp<x>`: a heavier pseudo-count leans back to (species, nature).
+    light = OtsSeatBelief(md, prior, [AV_RILLA], config="prior+itemp0.1").hypotheses("rillaboom")
+    heavy = OtsSeatBelief(md, prior, [AV_RILLA], config="prior+itemp8").hypotheses("rillaboom")
+    assert light[0].prior > heavy[0].prior > 0.5
+    # Another nature's pastes do not count: Jolly + Assault Vest has none, so it is (species, Jolly).
+    jolly = sp_distribution(md, prior, "rillaboom", "Jolly", item="assaultvest")
+    assert jolly == sp_distribution(md, prior, "rillaboom", "Jolly")
+
+
+def test_the_item_tier_backs_off_to_the_nature_smoothly(md) -> None:  # noqa: ANN001
+    prior = _prior_of(md, _item_rows() + [("rillaboom", "Adamant", (2, 32, 0, 0, 0, 32), "lifeorb")])
+    nat = {sp: p for sp, p, _s in sp_distribution(md, prior, "rillaboom", "Adamant")}
+    # 0 observations of (rillaboom, sitrusberry, Adamant): exactly the (species, nature) read.
+    assert (sp_distribution(md, prior, "rillaboom", "Adamant", item="sitrusberry")
+            == sp_distribution(md, prior, "rillaboom", "Adamant"))
+    # 1 observation moves the read towards it by 1 / (1 + pseudo), no further.
+    odd = (2, 32, 0, 0, 0, 32)
+    one = {sp: p for sp, p, _s in sp_distribution(md, prior, "rillaboom", "Adamant", item="lifeorb")}
+    pseudo = ots_belief.ITEM_PSEUDO
+    assert one[odd] == pytest.approx((1 + pseudo * nat[odd]) / (1 + pseudo))
+    assert one[BULKY_RILLA] == pytest.approx(pseudo * nat[BULKY_RILLA] / (1 + pseudo))
+    assert nat[odd] < one[odd] < 1.0 and abs(sum(one.values()) - 1.0) < 1e-9
+    # 4 observations: closer to the item's spread than 1 observation was.
+    four = {sp: p for sp, p, _s in sp_distribution(md, prior, "rillaboom", "Adamant", item="assaultvest")}
+    assert four[BULKY_RILLA] == pytest.approx((4 + pseudo * nat[BULKY_RILLA]) / (4 + pseudo))
+    assert four[BULKY_RILLA] > one[odd] > nat[odd]
+
+
+def test_the_item_tier_works_when_the_nature_is_hidden_too(md) -> None:  # noqa: ANN001
+    prior = _prior_of(md, _item_rows())
+    scarf = replace(SCARF_RILLA, nature="Serious")  # masked by the mode anyway
+    seat = OtsSeatBelief(md, prior, [scarf], mode="nature+sp", config="prior+item")
+    hyps = seat.hypotheses("rillaboom")
+    assert {h.nature for h in hyps} == {"Adamant", "Jolly"}
+    assert abs(sum(h.prior for h in hyps) - 1.0) < 1e-9
+    # Each nature hypothesis conditions on (species, item, nature): Scarf is fast under both.
+    for nature in ("Adamant", "Jolly"):
+        top = max((h for h in hyps if h.nature == nature), key=lambda h: h.prior)
+        assert top.sp == FAST_RILLA and top.source == "pool-item"
+    vest = replace(AV_RILLA, nature="Serious")
+    by_item = OtsSeatBelief(md, prior, [vest], mode="nature+sp", config="prior+item").hypotheses("rillaboom")
+    adamant = max((h for h in by_item if h.nature == "Adamant"), key=lambda h: h.prior)
+    assert adamant.sp == BULKY_RILLA and adamant.source == "pool-item"
+    # The natures' own weights are the item-blind field's, not touched by the tier.
+    plain = OtsSeatBelief(md, prior, [vest], mode="nature+sp", config="prior").hypotheses("rillaboom")
+    for nature in ("Adamant", "Jolly"):
+        assert (sum(h.prior for h in by_item if h.nature == nature)
+                == pytest.approx(sum(h.prior for h in plain if h.nature == nature)))
