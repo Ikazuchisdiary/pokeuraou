@@ -784,7 +784,7 @@ class CtsSeat:
         self.settings = settings
         self.node = node
         #: How the seat reads the other side's sets (`cts_belief.belief_config`; the
-        #: condition's ``cts_belief``, None: v1).
+        #: condition's ``cts_belief``, None: `cts_belief.DEFAULT_BELIEF` = v2).
         self.belief = cts_belief.belief_config(belief)
         self.log = log
         #: The seat's state for a v2 belief (`cts_belief.SeatBelief`): the six's field teams

@@ -1973,6 +1973,9 @@ class BeliefConfig:
 V2_JOINT = 0.5
 V2_CHOICE = 1.0
 V2_NEGATIVE = frozenset(NEGATIVE_RULES)
+#: Default CTS belief when a condition leaves ``cts_belief`` unset (promoted after the 600-pair
+#: held-out CTS 4 s AIVAT SPRT + 100-pair shipped-prior check, 2026-12-11).
+DEFAULT_BELIEF = "v2"
 
 
 def belief_config(spec: str | None) -> BeliefConfig:
@@ -1980,8 +1983,8 @@ def belief_config(spec: str | None) -> BeliefConfig:
     ``joint0.3``: its prior mass), ``shared3`` (the least species a pasted team shares),
     ``decay0.5``, ``neg`` (every rule) or ``neg_<rule>`` (one of `NEGATIVE_RULES`), ``floor0.05``,
     ``choice`` (or ``choice2.5``: its ratio), ``clause``, and ``nojoint`` / ``noneg`` /
-    ``nochoice`` / ``noclause`` to turn a part of v2 off. None is v1."""
-    text = (spec or "v1").strip().lower()
+    ``nochoice`` / ``noclause`` to turn a part of v2 off. None is `DEFAULT_BELIEF` (``v2``)."""
+    text = (spec or DEFAULT_BELIEF).strip().lower()
     tokens = [t for t in text.split("+") if t]
     if not tokens or tokens[0] not in ("v1", "v2"):
         raise ValueError(f"a CTS belief is v1 or v2 with +knobs, not {spec!r}")

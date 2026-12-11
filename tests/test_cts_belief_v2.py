@@ -4,7 +4,8 @@ What these hold (a synthetic field and synthetic records; no ``data/``, no GPU):
 
 - **the held-out prior** drops every field team whose six (species, item, ability) copies a
   pool team's, and keeps a team that differs in one item;
-- **the belief spec** (`cts_belief.belief_config`): v1 is the default, v2 turns every part on,
+- **the belief spec** (`cts_belief.belief_config`): v2 is the default (explicit ``v1`` stays
+  available), v2 turns every part on,
   each knob turns one part on or off, a spec it cannot read is refused;
 - **the team-paste mixture** (`JointRead`): its marginals, joint probabilities and the worlds
   it hands the search are one distribution, worked by hand; the Item Clause zeroes a world
@@ -14,7 +15,7 @@ What these hold (a synthetic field and synthetic records; no ``data/``, no GPU):
 - **every soft rule fires on its case and keeps quiet on each guard** (synthetic records);
 - **Choice**: the same move on the next turn of one stay scales the Choice items, and a
   different move, a switch, Encore or a skipped turn does not;
-- **the time_match wiring**: ``cts_belief=`` parses, v1 is the default, an open-sheet
+- **the time_match wiring**: ``cts_belief=`` parses, v2 is the default, an open-sheet
   condition's JSON is unchanged, and the flags are ``--cts``'s.
 """
 
@@ -63,8 +64,10 @@ def test_the_held_out_prior_drops_every_copy_of_a_pool_team(pool) -> None:  # no
 
 
 def test_the_belief_spec() -> None:
-    v1 = cts_belief.belief_config(None)
-    assert v1.is_v1 and v1.name == "v1" and cts_belief.belief_config("v1").is_v1
+    default = cts_belief.belief_config(None)
+    assert not default.is_v1 and default.name == "v2"
+    v1 = cts_belief.belief_config("v1")
+    assert v1.is_v1 and v1.name == "v1"
     v2 = cts_belief.belief_config("v2")
     assert not v2.is_v1 and v2.clause
     assert v2.joint == cts_belief.V2_JOINT and v2.negative == cts_belief.V2_NEGATIVE
@@ -432,9 +435,13 @@ def test_the_belief_is_a_cts_conditions_and_v1_by_default(pool) -> None:  # noqa
     with pytest.raises(ValueError):
         timematch.parse_condition("a:seconds=1,cts_belief=v9")
     seat = _seat(pool, None)
-    assert seat.belief.is_v1 and seat.diagnostics()["belief"] == "v1"
+    assert not seat.belief.is_v1 and seat.diagnostics()["belief"] == "v2"
+    v1_seat = _seat(pool, "v1")
+    assert v1_seat.belief.is_v1 and v1_seat.diagnostics()["belief"] == "v1"
     seat.beliefs()
-    assert seat.joint is None
+    assert seat.joint is not None
+    v1_seat.beliefs()
+    assert v1_seat.joint is None
     time_match = load_tool("time_match")
     base = ["--arm", "a:seconds=1", "--arm", "b:seconds=1", "--out", "x", "--pairs", "1"]
     for bad in (["--cts-exclude-pool"], ["--cts-log"], ["--arm", "c:seconds=1,cts_belief=v2"]):

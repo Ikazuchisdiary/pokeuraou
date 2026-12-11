@@ -168,7 +168,7 @@ class Condition:
     #: ``search=sm,sm_prior=vp,sm_root=vp`` asks no Q (needs both).
     sm_root: str | None = None
     #: Closed team sheet only (``time_match --cts``): how the seat reads the other side's sets
-    #: (``cts_belief=v2``; `cts_belief.belief_config`), or None: ``v1``.
+    #: (``cts_belief=v1`` / ``v2``; `cts_belief.belief_config`), or None: ``v2``.
     cts_belief: str | None = None
 
     def __post_init__(self) -> None:
