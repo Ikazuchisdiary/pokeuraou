@@ -1256,21 +1256,96 @@ def set_combos(
     certainty_threshold: float = 0.85,
     min_candidate_prob: float = 0.05,
     joint: Any = None,  # noqa: ANN401 - a JointRead
+    bench: Sequence[tuple[str, float]] = (),
+    bench_dims: int = 0,
+    bench_extra: int = 0,
 ) -> list[tuple[float, dict[str, CtsCandidateSet]]]:
     """`build_cts_worlds`'s choice of worlds without a position: up to ``max_worlds`` (weight,
     species -> set) over the uncertain ``active`` species, heaviest first; the species not
     named take their likeliest set. Nothing uncertain is one empty choice of weight 1.
 
     ``joint`` (a v2 belief's `JointRead`) weighs each choice by the team-paste mixture
-    instead of the product of the species' probabilities."""
+    instead of the product of the species' probabilities.
+
+    ``bench`` (species, P(it stands on the bench)) and ``bench_dims`` > 0: the choice also
+    branches over up to ``bench_dims`` uncertain bench species (the same rule as an active
+    one's), those whose likeliest set is wrong most often first (P(on the bench) times one
+    less its likeliest set's probability). 0 is the bench at its likeliest set, as before.
+
+    With ``bench_extra`` > 0 the bench does not compete with the active Pokemon for the
+    ``max_worlds``: those stay the active-only choice, each at its own weight, holding the
+    bench sets likeliest with it, and up to ``bench_extra`` more worlds hold the heaviest
+    other bench sets with one of them; an active choice's weight is shared among its worlds
+    by their joint probabilities (`_bench_extra`)."""
     dims = _branch_dims(active, beliefs, max_worlds, certainty_threshold, min_candidate_prob)
+    bench_dims_got: list[tuple[str, list[CtsCandidateSet]]] = []
+    if bench_dims > 0 and bench:
+        p_in = {sid: p for sid, p in bench if sid not in active and p > 0.0}
+        extra = _branch_dims(list(p_in), beliefs, max_worlds, certainty_threshold, min_candidate_prob)
+        extra.sort(key=lambda d: -p_in[d[0]] * (1.0 - beliefs[d[0]].candidates[0].prob))
+        bench_dims_got = extra[:bench_dims]
+    if bench_extra > 0 and bench_dims_got:
+        return _bench_extra(dims, bench_dims_got, max_worlds, bench_extra, joint)
+    dims = dims + bench_dims_got
     if not dims:
         return [(1.0, {})]
+    return _combos(dims, max_worlds, joint)
+
+
+def _combos(
+    dims: Sequence[tuple[str, list[CtsCandidateSet]]], max_worlds: int, joint: Any,  # noqa: ANN401
+) -> list[tuple[float, dict[str, CtsCandidateSet]]]:
+    """The heaviest ``max_worlds`` choices over ``dims`` (the mixture's where it reads them)."""
     if joint is not None:
         got = joint.combos(dims, max_worlds)
         if got:
             return got
     return _joint_combos(dims, max_worlds)
+
+
+def _bench_extra(  # noqa: PLR0913
+    active_dims: Sequence[tuple[str, list[CtsCandidateSet]]],
+    bench_dims: Sequence[tuple[str, list[CtsCandidateSet]]],
+    max_worlds: int, extra: int, joint: Any,  # noqa: ANN401
+) -> list[tuple[float, dict[str, CtsCandidateSet]]]:
+    """`set_combos` with ``bench_extra``: the active-only choices A (as without the bench,
+    weights ``w_a``), each with its likeliest bench choice, then the ``extra`` heaviest other
+    (active in A, bench) pairs by joint probability. A pair (a, b) weighs
+    ``w_a * P(a, b) / sum of P(a, b') over a's kept b'``: the active choices keep their
+    weights and the bench is read from the joint within each."""
+    act = _combos(active_dims, max_worlds, joint) if active_dims else [(1.0, {})]
+    dims = [*active_dims, *bench_dims]
+    size = 1
+    for _sid, live in dims:
+        size *= len(live)
+    whole = _combos(dims, size, joint)
+    active_sids = [sid for sid, _ in active_dims]
+
+    def key_of(mapping: dict[str, CtsCandidateSet]) -> tuple[int, ...]:
+        return tuple(mapping[sid].index for sid in active_sids)
+
+    index = {key_of(m): k for k, (_w, m) in enumerate(act)}
+    # Per kept active choice, its pairs heaviest first (`whole` is sorted heaviest first).
+    pairs: dict[int, list[tuple[float, dict[str, CtsCandidateSet]]]] = {k: [] for k in range(len(act))}
+    for w, mapping in whole:
+        k = index.get(key_of(mapping))
+        if k is not None:
+            pairs[k].append((w, mapping))
+    kept = {k: got[:1] for k, got in pairs.items()}
+    rest = sorted(((w, k, m) for k, got in pairs.items() for w, m in got[1:] if w > 0.0),
+                  key=lambda t: -t[0])
+    for w, k, m in rest[:extra]:
+        kept[k].append((w, m))
+    out: list[tuple[float, dict[str, CtsCandidateSet]]] = []
+    for k, (w_a, m_a) in enumerate(act):
+        got = kept[k]
+        total = sum(w for w, _m in got)
+        if not got or total <= 0.0:
+            out.append((w_a, m_a))
+            continue
+        out += [(w_a * w / total, m) for w, m in got]
+    out.sort(key=lambda t: -t[0])
+    return out
 
 
 def build_cts_worlds(
@@ -2002,7 +2077,16 @@ class BeliefConfig:
     - ``spreads``: False reads every set's spread as the neutral one (``nosp``: the prior's
       pool spreads unused, as when the M-D pools held none);
     - ``marginal_variants``: the item variants of the marginal sets (`Smoothing`; None:
-      the prior's)."""
+      the prior's).
+
+    The worlds a move read is given (`ctsmatch.CtsSeat.set_worlds`), off by default:
+
+    - ``bench``: the most bench species the worlds branch over besides the active ones
+      (0: the bench at its likeliest set); ``bench_unseen`` lets a species not yet seen
+      (brought or not) be one of them, weighed by its chance of being brought;
+      ``bench_extra`` > 0 keeps the active-only worlds and adds that many bench worlds
+      (`set_combos`) instead of letting the bench compete for them;
+    - ``worlds``: the most worlds of a move read (None: the run's ``--cts-sheets``)."""
 
     name: str = "v1"
     joint: float = 0.0
@@ -2015,6 +2099,10 @@ class BeliefConfig:
     evidence: str = "guard"
     spreads: bool = True
     marginal_variants: int | None = None
+    bench: int = 0
+    bench_unseen: bool = False
+    bench_extra: int = 0
+    worlds: int | None = None
 
     @property
     def is_v1(self) -> bool:
@@ -2036,6 +2124,8 @@ V2_NEGATIVE = frozenset(NEGATIVE_RULES)
 #: the disjoint-player real-SP 4 s AIVAT SPRT accepted H1 at pair 215, +34.0 Elo [+12.9, +55.3],
 #: calibration 5.0%/4.9%, 2026-12-11).
 DEFAULT_BELIEF = "v3"
+#: The bench species ``bx<N>`` branches over when no ``bench<N>`` names how many.
+BENCH_EXTRA_DIMS = 2
 #: The evidence readings (`BeliefConfig.evidence`).
 EVIDENCE_MODES = ("legacy", "guard", "midturn", "none")
 #: v3: v2 with the mid-turn snapshots (S3) and 8 item variants of the marginal sets.
@@ -2056,7 +2146,10 @@ def belief_config(spec: str | None) -> BeliefConfig:
     (one of `NEGATIVE_RULES`), ``floor0.05``, ``choice`` (or ``choice2.5``: its ratio),
     ``clause``, and ``nojoint`` / ``noneg`` / ``nochoice`` / ``noclause`` to turn a part of v2
     off; ``ev_<mode>`` (one of `EVIDENCE_MODES`) or ``noevid``, ``nosp`` / ``sp``, ``mv8``
-    (the marginal item variants). None is `DEFAULT_BELIEF` (``v3``).
+    (the marginal item variants); ``bench2`` (the seen bench species the worlds may branch
+    over), ``benchu2`` (and the unseen ones), ``bx2`` (the bench worlds added beside the
+    active ones; alone it branches over `BENCH_EXTRA_DIMS` seen bench species), ``worlds6``
+    (the move read's most worlds). None is `DEFAULT_BELIEF` (``v3``).
 
     v1 and v2 read the evidence with the guards (``ev_guard``) and the prior's spreads; v3
     is v2 with ``ev_midturn`` and ``mv8``."""
@@ -2127,6 +2220,14 @@ def belief_config(spec: str | None) -> BeliefConfig:
             cfg = replace(cfg, spreads=True)
         elif token.startswith("mv"):
             cfg = replace(cfg, marginal_variants=int(number(token, "mv")))
+        elif token.startswith("benchu"):
+            cfg = replace(cfg, bench=int(number(token, "benchu")), bench_unseen=True)
+        elif token.startswith("bench"):
+            cfg = replace(cfg, bench=int(number(token, "bench")), bench_unseen=False)
+        elif token.startswith("worlds"):
+            cfg = replace(cfg, worlds=int(number(token, "worlds")))
+        elif token.startswith("bx"):
+            cfg = replace(cfg, bench_extra=int(number(token, "bx")))
         else:
             raise ValueError(f"unknown knob {token!r} in CTS belief {spec!r}")
     if not 0.0 <= cfg.joint < 1.0 or not 0.0 < cfg.negative_floor <= 1.0 or cfg.choice <= 0.0:
@@ -2135,6 +2236,10 @@ def belief_config(spec: str | None) -> BeliefConfig:
         raise ValueError(f"CTS belief {spec!r}: shared is 2 or more, decay in (0, 1]")
     if cfg.marginal_variants is not None and cfg.marginal_variants < 1:
         raise ValueError(f"CTS belief {spec!r}: mv is 1 or more")
+    if cfg.bench < 0 or cfg.bench_extra < 0 or (cfg.worlds is not None and cfg.worlds < 1):
+        raise ValueError(f"CTS belief {spec!r}: bench and bx are 0 or more, worlds 1 or more")
+    if cfg.bench_extra > 0 and cfg.bench == 0:
+        cfg = replace(cfg, bench=BENCH_EXTRA_DIMS)
     return cfg
 
 

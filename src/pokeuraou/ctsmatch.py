@@ -883,6 +883,24 @@ class CtsLog:
         return {"version": 1, "positions": self.positions, "events": self.events}
 
 
+def merge_same_positions(items: Sequence[Determinization]) -> list[Determinization]:
+    """``items`` with the ones whose positions are the same merged into the first of them,
+    weights summed (the order of first appearance kept)."""
+    merged: dict[str, int] = {}
+    out: list[Determinization] = []
+    for item in items:
+        key = json.dumps(item.position.to_json(), sort_keys=True)
+        k = merged.get(key)
+        if k is None:
+            merged[key] = len(out)
+            out.append(item)
+        else:
+            one = out[k]
+            out[k] = Determinization(one.position, one.species, one.slots, one.weight + item.weight,
+                                     exact=one.exact)
+    return out
+
+
 class CtsSeat:
     """One seat's knowledge of the other side across a game."""
 
@@ -968,18 +986,58 @@ class CtsSeat:
         )
 
     # -- the worlds
-    def worlds(self, pos: Position, bench_drop: str = "none") -> list[Determinization]:
-        """The positions this seat cannot tell apart, heaviest first, weights summing to 1:
-        the set worlds (up to ``sheets``, branching over the uncertain active Pokemon) times
-        every way of filling the unseen slots of each."""
-        if self.log is not None:
-            self.log.worlds(self.side, pos, bench_drop)
-        self.seen = seen_identities(pos, self.opp, self.seen)
+    def bench_species(self, pos: Position, unseen: bool = False) -> list[tuple[str, float]]:
+        """The other side's species that may stand on its bench, each with P(it does), from
+        what is public: a seen Pokemon not on the field and not fainted is there for sure;
+        with ``unseen`` an unseen one is there by its share of the unseen slots (the bench
+        prior's selections where the seat has one, else even)."""
+        side = pos.sides[self.opp]
+        active = {identity(m) for m in side.active_pokemon() if m is not None}
+        fainted = {identity(m) for m in side.pokemon if m.fainted}
+        out = [(sid, 1.0) for sid in self.six
+               if sid in self.seen and sid not in active and sid not in fainted]
+        if not unseen:
+            return out
+        unseen = [sid for sid in self.six if sid not in self.seen]
+        open_slots = max(0, len(side.pokemon) - len(self.seen & set(self.six)))
+        if not unseen or open_slots == 0:
+            return out
+        share = {sid: min(1.0, open_slots / len(unseen)) for sid in unseen}
+        if self.bench_prior is not None:
+            shown = shown_species(pos, self.opp, seen_slots(pos, self.opp, self.seen))
+            weights = self.bench_prior.weights(shown, self.leads)
+            total = sum(weights.values())
+            if total > 0.0:
+                share = {sid: sum(w for key, w in weights.items() if sid in key) / total
+                         for sid in unseen}
+        return out + [(sid, share[sid]) for sid in unseen]
+
+    def set_worlds(self, pos: Position, config: Any = None) -> list[tuple[float, dict[str, Any]]]:  # noqa: ANN401
+        """The set worlds of a move read (`cts_belief.set_combos`): up to ``sheets`` (the
+        belief's ``worlds`` where it names one) over the uncertain active Pokemon, and with
+        the belief's ``bench`` over that many uncertain bench Pokemon too (``bench_unseen``:
+        unseen ones among them). ``config`` (a `cts_belief.BeliefConfig`) stands in for the
+        seat's own for those three knobs only (the replay's world variants)."""
+        knobs = config if config is not None else self.belief
         beliefs = self.beliefs()
         active = [identity(m) for m in pos.sides[self.opp].active_pokemon()
                   if m is not None and not m.fainted]
-        combos = cts_belief.set_combos(active, beliefs, max_worlds=self.settings.sheets,
-                                       joint=self._seat_belief.joint)
+        dims = int(getattr(knobs, "bench", 0) or 0)
+        bench = self.bench_species(pos, bool(getattr(knobs, "bench_unseen", False))) if dims else ()
+        return cts_belief.set_combos(
+            active, beliefs, max_worlds=getattr(knobs, "worlds", None) or self.settings.sheets,
+            joint=self._seat_belief.joint, bench=bench, bench_dims=dims,
+            bench_extra=int(getattr(knobs, "bench_extra", 0) or 0))
+
+    def worlds(self, pos: Position, bench_drop: str = "none", config: Any = None) -> list[Determinization]:  # noqa: ANN401
+        """The positions this seat cannot tell apart, heaviest first, weights summing to 1:
+        the set worlds (`set_worlds`: up to ``sheets``, branching over the uncertain active
+        Pokemon) times every way of filling the unseen slots of each. ``config`` is
+        `set_worlds`'s (the replay's world variants)."""
+        if self.log is not None:
+            self.log.worlds(self.side, pos, bench_drop)
+        self.seen = seen_identities(pos, self.opp, self.seen)
+        combos = self.set_worlds(pos, config)
         best = self.best_sets()
         items: list[Determinization] = []
         for weight, chosen in combos:
@@ -997,6 +1055,10 @@ class CtsSeat:
                     item.position, item.species, (), float(weight) * item.weight, exact=True))
         total = sum(i.weight for i in items) or 1.0
         items = [Determinization(i.position, i.species, (), i.weight / total, exact=True) for i in items]
+        if getattr(config if config is not None else self.belief, "bench", 0):
+            # Worlds that differ only in a bench set give the same position in every
+            # completion that leaves that Pokemon out: one type each, their weights summed.
+            items = merge_same_positions(items)
         items = drop_light(items, bench_drop)
         items = sorted(items, key=lambda i: -i.weight)
         self.diag["worlds"].append(len(combos))

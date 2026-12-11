@@ -19,6 +19,16 @@ scores what the seat believes about the sets the other side brought:
   their likeliest set): whether one of them is true for every active Pokemon, and their mass;
 - the milliseconds a world read spends on the belief (``beliefs`` and ``set_combos``).
 
+- by role (on the field, on the bench, fainted: the true position) of the Pokemon brought:
+  P(true full set), its share of the full-set log-loss, the top-1 rates, how often its
+  likeliest set is wrong by a kind that matters around a switch (`_wrong_kinds`: a Mega
+  Stone, a Choice item or Focus Sash, an entry ability, a key move of `KEY_MOVES`, the Speed
+  stat) and how often one of the worlds holds its true set; ``worldsFullAB`` is a world true
+  for every active AND benched Pokemon;
+- ``--world-variants``: other world choices (`ctsmatch.CtsSeat.set_worlds` under the knobs
+  ``worlds<N>``, ``bench<N>``, ``benchu<N>``, ``bx<N>``) scored on the same reads, and with
+  ``--types`` the types each hands the search (`CtsSeat.worlds`) and the distinct ones.
+
 All of it by turn (1, 2-3, 4+). With ``--audit`` every soft factor a v2 rule fires
 (`cts_soft`) is checked against the true set: a factor that speaks against the truth is a
 false positive. ``--choice-pairs`` counts, for the Choice-lock factor's ratio, how often a
@@ -107,6 +117,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                     help="count same-move-next-turn pairs by whether the truth holds a Choice item")
     ap.add_argument("--check-determinism", action="store_true",
                     help="replay the first --games (20) games twice and compare every number")
+    ap.add_argument("--data-dir", type=Path, default=None,
+                    help="the data directory the prior is read from (default: the checkout's data/)")
+    ap.add_argument("--types", action="store_true",
+                    help="also build each read's worlds (CtsSeat.worlds) and count its types "
+                    "(set worlds x bench completions: what the search is given) and the distinct ones")
+    ap.add_argument("--world-variants", nargs="+", default=None,
+                    help="world-choice knobs scored on the same reads besides the belief's own "
+                    "(each a +joined cts_belief knob set, e.g. worlds6 benchu2 worlds8+benchu2): "
+                    "coverage of the true sets by role, against the same belief read")
     ap.add_argument("--out", type=Path, default=None, help="write the summary JSON here")
     ap.add_argument("--rows", type=Path, default=None, help="write every scored read here (JSONL)")
     return ap.parse_args(argv)
@@ -128,7 +147,8 @@ def read_games(paths: Sequence[Path], limit: int | None) -> list[dict[str, Any]]
     return games[:limit] if limit else games
 
 
-def _setup(prior_spec: str, pool_name: str, spread_pools: Sequence[str] | None = None) -> None:
+def _setup(prior_spec: str, pool_name: str, spread_pools: Sequence[str] | None = None,
+           data_dir: Path | None = None) -> None:
     from pokeuraou import ctsmatch
     from pokeuraou.damage import register_mega_stones
     from pokeuraou.pool import find_pool, load_pool
@@ -138,12 +158,13 @@ def _setup(prior_spec: str, pool_name: str, spread_pools: Sequence[str] | None =
     register_mega_stones(reg)
     if prior_spec in ("heldout", "oracle"):
         prior, info = ctsmatch.load_prior(reg, pool_file=find_pool(pool_name), exclude=pool.teams,
-                                          spread_pools=spread_pools)
+                                          spread_pools=spread_pools, data_dir=data_dir)
     elif prior_spec == "shipped":
-        prior, info = ctsmatch.load_prior(reg, pool_file=find_pool(pool_name), spread_pools=spread_pools)
+        prior, info = ctsmatch.load_prior(reg, pool_file=find_pool(pool_name), spread_pools=spread_pools,
+                                          data_dir=data_dir)
     else:
         prior, info = ctsmatch.load_prior(reg, Path(prior_spec), pool_file=find_pool(pool_name),
-                                          spread_pools=spread_pools)
+                                          spread_pools=spread_pools, data_dir=data_dir)
     _STATE.update(reg=reg, prior=prior, info=info, oracle=prior_spec == "oracle")
 
 
@@ -301,15 +322,154 @@ def _score(  # noqa: PLR0913, PLR0915
             covered_full, hit_full = True, hit_full + weight
     row.update(worldsIA=covered_ia, worldsFull=covered_full, worldsMassIA=hit_ia,
                worldsMassFull=hit_full, worlds=len(combos))
+    _score_bench(seat, pos, truth, brought, combos, row)
     return row
 
 
-def replay_game(game: dict[str, Any], belief: str, audit: bool, choice_pairs: bool) -> dict[str, Any]:
+#: Items whose holder a switch or a Speed / KO decision reads differently: the Choice items,
+#: Focus Sash (and every Mega Stone, `_wrong_kinds`).
+KEY_ITEMS = CHOICE_ITEMS | frozenset({"focussash"})
+#: Moves that change what the other side should do around a switch: speed control, redirection,
+#: Fake Out, Wide Guard, pivots and the like.
+KEY_MOVES = frozenset({
+    "trickroom", "tailwind", "fakeout", "followme", "ragepowder", "wideguard", "quickguard",
+    "icywind", "electroweb", "spore", "sleeppowder", "encore", "taunt", "partingshot", "uturn",
+    "voltswitch", "perishsong", "helpinghand", "thunderwave", "snarl", "haze", "imprison",
+})
+#: The kinds of `_wrong_kinds`; ``anyKey`` is any of the first five, ``anyKeyNoSpeed`` any of
+#: the first four.
+WRONG_KINDS = ("mega", "keyItem", "entryAbility", "keyMove", "speed", "item", "ability", "full")
+
+
+def _entry_abilities() -> frozenset[str]:
+    from pokeuraou import ctsmatch
+
+    return (ctsmatch._ENTRY_ANNOUNCED | frozenset(ctsmatch._ENTRY_WEATHER)  # noqa: SLF001
+            | frozenset(ctsmatch._ENTRY_TERRAIN))  # noqa: SLF001
+
+
+def _wrong_kinds(reg: Any, sid: str, have: Any, truth: Any) -> dict[str, bool]:  # noqa: ANN401
+    """How a set ``have`` differs from the true one, by kind (`WRONG_KINDS`): a Mega Stone on
+    one side or different stones; a key item (`KEY_ITEMS`) on one side; an entry ability
+    (announced, weather or terrain) on one side; a key move (`KEY_MOVES`) one has and the
+    other lacks; another Speed stat (nature and SP, base form); any item; any ability; the
+    full set (item, ability, nature and 3 of 4 moves, as ``top1Full``)."""
+    from pokeuraou.ots_belief import stat_line
+
+    def stone(item: str | None) -> bool:
+        one = reg.items.get(item) if item else None
+        return bool(one is not None and one.mega_stone)
+
+    hi, ti = have.item or None, truth.item or None
+    entry = _entry_abilities()
+    speed = (int(stat_line(reg, sid, have.nature, have.sp)[5])
+             != int(stat_line(reg, sid, truth.nature, truth.sp)[5])) if sid in reg.species else False
+    out = {
+        "mega": hi != ti and (stone(hi) or stone(ti)),
+        "keyItem": hi != ti and (hi in KEY_ITEMS or ti in KEY_ITEMS),
+        "entryAbility": have.ability != truth.ability and (have.ability in entry or truth.ability in entry),
+        "keyMove": bool((set(have.moves) ^ set(truth.moves)) & KEY_MOVES),
+        "speed": speed,
+        "item": hi != ti,
+        "ability": have.ability != truth.ability,
+        "full": not (hi == ti and have.ability == truth.ability and have.nature == truth.nature
+                     and len(set(have.moves) & set(truth.moves)) >= 3),
+    }
+    out["anyKey"] = any(out[k] for k in WRONG_KINDS[:5])
+    out["anyKeyNoSpeed"] = any(out[k] for k in WRONG_KINDS[:4])
+    return out
+
+
+def _score_bench(  # noqa: PLR0913
+    seat: Any, pos: Any, truth: dict[str, Any], brought: list[str], combos: Any,  # noqa: ANN401
+    row: dict[str, Any],
+) -> None:
+    """Per Pokemon brought: its role (on the field, on the bench, fainted: the true position),
+    how its likeliest set is wrong (`_wrong_kinds`), and whether one of the read's worlds
+    holds its true set (``inWorlds``: full; ``inWorldsKey``: no key kind wrong); per read:
+    whether one world is true for every active AND every benched Pokemon (``worldsFullAB``)
+    and that world's mass, and the bench Pokemon the worlds branch over."""
+    from pokeuraou.hidden import identity
+
+    reg = seat.reg
+    beliefs = seat.beliefs()
+    side = pos.sides[seat.opp]
+    active = {identity(m) for m in side.active_pokemon() if m is not None and not m.fainted}
+    alive = {identity(m) for m in side.pokemon if not m.fainted}
+    for sid in brought:
+        mon = row["mons"][sid]
+        mon["role"] = "active" if sid in active else "bench" if sid in alive else "fainted"
+        top = beliefs[sid].candidates[0].sampled if beliefs[sid].candidates else None
+        mon["wrong"] = _wrong_kinds(reg, sid, top, truth[sid]) if top is not None else None
+    cover = world_cover(seat, pos, truth, brought, combos)
+    for sid, one in cover.pop("mons").items():
+        row["mons"][sid].update(one)
+    row.update(cover)
+
+
+def world_cover(  # noqa: PLR0913
+    seat: Any, pos: Any, truth: dict[str, Any], brought: list[str], combos: Any,  # noqa: ANN401
+) -> dict[str, Any]:
+    """What a read's worlds ``combos`` (`ctsmatch.CtsSeat.set_worlds`) hold of the truth: per
+    Pokemon brought, whether a world holds its true full set (``inWorlds``), one with no key
+    kind wrong (``inWorldsKey``, `_wrong_kinds`) and whether the worlds branch over it; per
+    read, whether one world is true for every active Pokemon (``worldsFull``, as `_score`) and
+    for every active AND benched one (``worldsFullAB``), those worlds' mass, the number of
+    worlds and of bench species branched over."""
+    from pokeuraou.hidden import identity
+
+    reg = seat.reg
+    beliefs = seat.beliefs()
+    side = pos.sides[seat.opp]
+    active = {identity(m) for m in side.active_pokemon() if m is not None and not m.fainted}
+    alive = {identity(m) for m in side.pokemon if not m.fainted}
+    bench = [sid for sid in brought if sid in alive and sid not in active]
+
+    def world_set(mapping: dict[str, Any], sid: str) -> Any:  # noqa: ANN401
+        if sid in mapping:
+            return mapping[sid].sampled
+        return beliefs[sid].candidates[0].sampled if beliefs[sid].candidates else None
+
+    full_ok: dict[tuple[int, str], bool] = {}
+    mons: dict[str, Any] = {}
+    for sid in brought:
+        kinds = []
+        for k, (_w, mapping) in enumerate(combos):
+            s = world_set(mapping, sid)
+            one = _wrong_kinds(reg, sid, s, truth[sid]) if s is not None else None
+            full_ok[(k, sid)] = one is not None and not one["full"]
+            if one is not None:
+                kinds.append(one)
+        mons[sid] = {"inWorlds": any(not k["full"] for k in kinds),
+                     "inWorldsKey": any(not k["anyKey"] for k in kinds),
+                     "inWorldsKeyNoSpeed": any(not k["anyKeyNoSpeed"] for k in kinds),
+                     "branched": any(sid in m for _w, m in combos)}
+    out: dict[str, Any] = {"worlds": len(combos)}
+    for name, group in (("worldsFull", sorted(active)), ("worldsFullAB", [*sorted(active), *bench])):
+        hit = [w for k, (w, _m) in enumerate(combos) if all(full_ok[(k, sid)] for sid in group)]
+        out[name] = bool(hit)
+        out[name.replace("worlds", "worldsMass")] = float(sum(hit))
+    out["benchBranched"] = sum(1 for sid in set(seat.six) - active if any(sid in m for _w, m in combos))
+    out["mons"] = mons
+    return out
+
+
+def _types(seat: Any, pos: Any, config: Any) -> dict[str, int]:  # noqa: ANN401
+    """The types the search would be given (`ctsmatch.CtsSeat.worlds`: set worlds x bench
+    completions) and how many distinct positions they are."""
+    items = seat.worlds(pos, config=config)
+    return {"types": len(items),
+            "typesDistinct": len({json.dumps(i.position.to_json(), sort_keys=True) for i in items})}
+
+
+def replay_game(game: dict[str, Any], belief: str, audit: bool, choice_pairs: bool,  # noqa: PLR0913
+                types: bool = False, world_variants: Sequence[str] = ()) -> dict[str, Any]:
     from pokeuraou import cts_belief, ctsmatch
-    from pokeuraou.hidden import identity, seen_identities
+    from pokeuraou.hidden import seen_identities
     from pokeuraou.position import Position
     from pokeuraou.priors import SampledSet
 
+    variants = {name: cts_belief.belief_config(f"{belief}+{name}") for name in world_variants}
     reg = _STATE["reg"]
     log = game["ctsLog"]
     sheets = [[SampledSet(**{**s, "moves": list(s["moves"])}) for s in side] for side in log["sheets"]]
@@ -334,12 +494,21 @@ def replay_game(game: dict[str, Any], belief: str, audit: bool, choice_pairs: bo
                 continue
             seat.seen = seen_identities(pos, seat.opp, seat.seen)
             started = time.perf_counter()
-            beliefs = seat.beliefs()
-            active = [identity(m) for m in pos.sides[seat.opp].active_pokemon()
-                      if m is not None and not m.fainted]
-            combos = cts_belief.set_combos(active, beliefs, max_worlds=settings.sheets, joint=seat.joint)
+            combos = seat.set_worlds(pos)  # the move read's own choice (`CtsSeat.worlds`)
             ms = (time.perf_counter() - started) * 1000.0
             row = _score(seat, pos, truth, brought, ms, combos)
+            if types:
+                row.update(_types(seat, pos, None))
+            if variants:
+                row["variants"] = {}
+                for name, cfg in variants.items():
+                    started = time.perf_counter()
+                    got = seat.set_worlds(pos, cfg)
+                    one = world_cover(seat, pos, truth, brought, got)
+                    one["ms"] = (time.perf_counter() - started) * 1000.0
+                    if types:
+                        one.update(_types(seat, pos, cfg))
+                    row["variants"][name] = one
             row.update(pair=game["pair"], game=game["game"], side=side,
                        decision=len(seat.record["decisions"]))
             rows.append(row)
@@ -572,8 +741,9 @@ def _work(args: tuple[Any, ...]) -> dict[str, Any]:
     return replay_game(*args[1:])
 
 
-def _init(prior_spec: str, pool_name: str, spread_pools: Sequence[str] | None = None) -> None:
-    _setup(prior_spec, pool_name, spread_pools)
+def _init(prior_spec: str, pool_name: str, spread_pools: Sequence[str] | None = None,
+          data_dir: Path | None = None) -> None:
+    _setup(prior_spec, pool_name, spread_pools, data_dir)
 
 
 # ----------------------------------------------------------------------------- the summary
@@ -622,14 +792,114 @@ def summarise(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "worldsFull": mean([float(r["worldsFull"]) for r in sel]),
             "worldsMassFull": mean([r["worldsMassFull"] for r in sel]),
             "worlds": mean([r["worlds"] for r in sel]),
+            "worldsFullAB": mean([float(r["worldsFullAB"]) for r in sel if "worldsFullAB" in r]),
+            "worldsMassFullAB": mean([r["worldsMassFullAB"] for r in sel if "worldsMassFullAB" in r]),
+            "benchBranched": mean([r["benchBranched"] for r in sel if "benchBranched" in r]),
+            "types": mean([r["types"] for r in sel if "types" in r]),
+            "typesDistinct": mean([r["typesDistinct"] for r in sel if "typesDistinct" in r]),
             "msMean": mean([r["ms"] for r in sel]),
             "msP90": sorted(r["ms"] for r in sel)[int(0.9 * (len(sel) - 1))],
+            "roles": summarise_roles(sel),
         }
 
     out = {"all": agg(rows)}
     for name, lo, hi in TURN_BUCKETS:
         out[name] = agg([r for r in rows if lo <= r["turn"] <= hi])
+    names = sorted({n for r in rows for n in r.get("variants", {})})
+    if names:
+        out["variants"] = {}
+        for bucket, lo, hi in (("all", 0, 10_000), *TURN_BUCKETS):
+            sel = [r for r in rows if lo <= r["turn"] <= hi]
+            out["variants"][bucket] = {"(own)": _cover_summary(sel)}
+            for n in names:
+                out["variants"][bucket][n] = _cover_summary(
+                    [{**r["variants"][n], "mons": {sid: {**m, **r["variants"][n]["mons"][sid]}
+                                                   for sid, m in r["mons"].items()}} for r in sel])
     return out
+
+
+#: `world_cover`'s read-level numbers.
+COVER_READ = ("worldsFull", "worldsMassFull", "worldsFullAB", "worldsMassFullAB", "worlds",
+              "benchBranched", "types", "typesDistinct", "ms")
+#: `world_cover`'s per-Pokemon numbers.
+COVER_MON = ("inWorlds", "inWorldsKey", "inWorldsKeyNoSpeed", "branched")
+
+
+def _cover_summary(sel: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    mean = lambda xs: sum(xs) / len(xs) if xs else float("nan")  # noqa: E731
+    out: dict[str, Any] = {"reads": len(sel)}
+    for k in COVER_READ:
+        out[k] = mean([float(r[k]) for r in sel if k in r])
+    for role in ("active", "bench"):
+        mons = [m for r in sel for m in r["mons"].values() if m.get("role") == role]
+        out[f"{role}Mons"] = len(mons)
+        for k in COVER_MON:
+            out[f"{role}_{k}"] = mean([float(m[k]) for m in mons if k in m])
+    return out
+
+
+def _table_variants(results: Sequence[dict[str, Any]]) -> str:
+    cols = ("reads", "worlds", "benchBranched", "types", "typesDistinct", "worldsFull", "worldsMassFull",
+            "worldsFullAB", "worldsMassFullAB", "active_inWorlds", "bench_inWorlds", "bench_inWorldsKey",
+            "bench_inWorldsKeyNoSpeed", "ms")
+    lines = ["belief | bucket | variant | " + " | ".join(cols), "|".join(["---"] * (len(cols) + 3))]
+    for res in results:
+        got = res["summary"].get("variants") or {}
+        for bucket, table in got.items():
+            for name, s in table.items():
+                vals = [str(s.get(c)) if c == "reads" else f"{s.get(c, float('nan')):.4f}" for c in cols]
+                lines.append(f"{res['belief']} | {bucket} | {name} | " + " | ".join(vals))
+    return "\n".join(lines)
+
+
+def summarise_roles(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Per role (active, bench, fainted) of the Pokemon brought: how many, P(true full set)
+    and its share of the read's total, the top-1 rates, how often a world holds the true set,
+    and how often the likeliest set is wrong by each kind (`_wrong_kinds`)."""
+    out: dict[str, Any] = {}
+    mean = lambda xs: sum(xs) / len(xs) if xs else float("nan")  # noqa: E731
+    for role in ("active", "bench", "fainted"):
+        mons = [m for r in rows for m in r["mons"].values() if m.get("role") == role]
+        wrong = [m["wrong"] for m in mons if m.get("wrong") is not None]
+        out[role] = {
+            "mons": len(mons),
+            "pFull": mean([m["pFull"] for m in mons]),
+            "pIA": mean([m["pIA"] for m in mons]),
+            "monLogLossFull": mean([-math.log(max(m["pFull"], MON_FLOOR)) for m in mons]),
+            "top1IA": mean([float(m["top1IA"]) for m in mons]),
+            "top1Full": mean([float(m["top1Full"]) for m in mons]),
+            "inWorlds": mean([float(m["inWorlds"]) for m in mons]),
+            "inWorldsKey": mean([float(m["inWorldsKey"]) for m in mons]),
+            "inWorldsKeyNoSpeed": mean([float(m["inWorldsKeyNoSpeed"]) for m in mons]),
+            "branched": mean([float(m["branched"]) for m in mons]),
+            **{f"wrong_{k}": mean([float(w[k]) for w in wrong])
+               for k in (*WRONG_KINDS, "anyKey", "anyKeyNoSpeed")},
+        }
+    # The read's full-set log-loss (per Pokemon, summed) split by role.
+    total = {role: 0.0 for role in out}
+    for r in rows:
+        for m in r["mons"].values():
+            if m.get("role") in total:
+                total[m["role"]] += -math.log(max(m["pFull"], MON_FLOOR))
+    whole = sum(total.values()) or 1.0
+    for role in out:
+        out[role]["lossShare"] = total[role] / whole
+    return out
+
+
+def _table_roles(results: Sequence[dict[str, Any]]) -> str:
+    cols = ("mons", "pFull", "top1IA", "top1Full", "lossShare", "inWorlds", "inWorldsKey", "branched",
+            "wrong_full", "wrong_anyKey", "wrong_mega", "wrong_keyItem", "wrong_entryAbility",
+            "wrong_keyMove", "wrong_speed")
+    lines = ["belief | bucket | role | " + " | ".join(cols), "|".join(["---"] * (len(cols) + 3))]
+    for res in results:
+        for bucket in ("all", "t1", "t2-3", "t4+"):
+            roles = res["summary"][bucket].get("roles") or {}
+            for role in ("active", "bench"):
+                s = roles.get(role) or {}
+                vals = [str(s.get(c)) if c == "mons" else f"{s.get(c, float('nan')):.4f}" for c in cols]
+                lines.append(f"{res['belief']} | {bucket} | {role} | " + " | ".join(vals))
+    return "\n".join(lines)
 
 
 def summarise_audit(audits: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -661,15 +931,18 @@ def summarise_pairs(pairs: Sequence[dict[str, Any]]) -> dict[str, Any]:
 def run(games: Sequence[dict[str, Any]], belief: str, args: argparse.Namespace) -> dict[str, Any]:
     ots = getattr(args, "mode", "cts") == "ots"
     tasks = ([("ots", g, belief, args.ots_hidden) for g in games] if ots
-             else [("cts", g, belief, bool(args.audit), bool(args.choice_pairs)) for g in games])
+             else [("cts", g, belief, bool(args.audit), bool(args.choice_pairs),
+                    bool(getattr(args, "types", False)), tuple(getattr(args, "world_variants", None) or ()))
+                   for g in games])
     started = time.perf_counter()
+    data_dir = getattr(args, "data_dir", None)
     if args.jobs <= 1:
-        _setup(args.prior, args.pool, args.spread_pools)
+        _setup(args.prior, args.pool, args.spread_pools, data_dir)
         results = [_work(t) for t in tasks]
     else:
         ctx = multiprocessing.get_context("spawn")
         with ctx.Pool(args.jobs, initializer=_init,
-                      initargs=(args.prior, args.pool, args.spread_pools)) as pool:
+                      initargs=(args.prior, args.pool, args.spread_pools, data_dir)) as pool:
             results = pool.map(_work, tasks, chunksize=1)
     rows = [r for res in results for r in res["rows"]]
     audits = [a for res in results for a in res["audit"]]
@@ -690,7 +963,8 @@ def run(games: Sequence[dict[str, Any]], belief: str, args: argparse.Namespace) 
 def _table(results: Sequence[dict[str, Any]]) -> str:
     cols = ("reads", "pIA", "pFull", "top1IA", "top1Full", "monLogLossIA", "jointLogLossIA",
             "jointLogLossFull", "flooredIA", "eceIA", "brierChoice", "top4IA", "top4Mass", "worldsIA",
-            "worldsMassIA", "worldsFull", "msMean")
+            "worldsMassIA", "worldsFull", "worldsFullAB", "worldsMassFullAB", "worlds", "benchBranched",
+            "types", "msMean")
     lines = ["belief | bucket | " + " | ".join(cols), "|".join(["---"] * (len(cols) + 2))]
     for res in results:
         for bucket in ("all", "t1", "t2-3", "t4+"):
@@ -762,7 +1036,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  audit {rule}: fired {a['fired']}, false positives {a['fp']} ({a['fpRate']:.2%})")
         if args.choice_pairs:
             print(f"  choice pairs: {res['choicePairs']}")
-    print(_table_ots(results) if args.mode == "ots" else _table(results))
+    print(_table_ots(results) if args.mode == "ots"
+          else "\n\n".join([_table(results), _table_roles(results), _table_variants(results)]))
     if args.out is not None:
         text = json.dumps({"prior": args.prior, "results": results}, indent=1) + "\n"
         args.out.write_bytes(text.encode("utf-8"))
