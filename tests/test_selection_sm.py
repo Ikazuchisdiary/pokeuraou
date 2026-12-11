@@ -242,11 +242,32 @@ def test_the_anytime_keys_are_written_and_refused_as_written() -> None:
             parse_reading(bad)
 
 
-def test_the_play_and_condition_defaults_are_untouched() -> None:
+def test_the_play_defaults_are_m_sm_512_with_a_depth_one_fallback() -> None:
+    """Pillar 1-a: a person's default reads each cell by M-SM (512 sims, width 16, the 8 then 11
+    rectangle, no widening) where a VPQ arm is served, and at depth 1 without one."""
     from pokeuraou import humanplay
 
-    assert humanplay.PLAY_SELECTION_READING == "rects=8-11,confirm=2,shift=add"
-    assert parse_reading(humanplay.PLAY_SELECTION_READING) == Reading()
+    sm = parse_reading(humanplay.PLAY_SELECTION_READING_SM)
+    assert humanplay.PLAY_SELECTION_READING == humanplay.PLAY_SELECTION_READING_SM
+    assert (sm.stage, sm.sims, sm.width, sm.rects, sm.confirm, sm.shift, sm.fill, sm.refine_sims) == (
+        "sm", 512, 16, (8, 11), 2, "add", False, ())
+    assert humanplay.PLAY_SELECTION_READING_D1 == "rects=8-11,confirm=2,shift=add"
+    assert parse_reading(humanplay.PLAY_SELECTION_READING_D1) == Reading()
+    pick = humanplay.play_selection_reading
+    assert pick(vpq=True) == pick("default", vpq=True) == humanplay.PLAY_SELECTION_READING_SM
+    assert pick(vpq=False) == pick("default", vpq=False) == humanplay.PLAY_SELECTION_READING_D1
+    # named readings are kept whatever is served
+    for served in (True, False):
+        assert pick("d1", vpq=served) == humanplay.PLAY_SELECTION_READING_D1
+        assert pick("sm", vpq=served) == humanplay.PLAY_SELECTION_READING_SM
+        assert pick("stage=sm;sims=64", vpq=served) == "stage=sm;sims=64"
+
+
+def test_the_condition_defaults_are_untouched() -> None:
+    """A time match condition's ``selection=default`` is still the depth-1 reading."""
+    assert parse_reading("default") == Reading() and Reading().stage == "d1"
+    got = parse_condition("x:seconds=1,selection=stage=sm;sims=8-16;step=2;max_rect=6")
+    assert parse_reading(got.selection).refine_sims == (16,)
     got = parse_condition("x:seconds=1,selection=stage=sm;sims=8-16;step=2;max_rect=6")
     assert parse_reading(got.selection).refine_sims == (16,)
 
@@ -695,7 +716,39 @@ def test_play_human_reads_an_sm_selection_only_with_a_vpq_model(tmp_path) -> Non
         spec, humanplay.PLAY_SELECTION_SECONDS)
     with pytest.raises(SystemExit, match="vpq-model"):
         tool.resolve_selection(args(selection_reading=spec), "leaf")
-    # the default is the same with or without a VPQ, and the flag is off unless named
-    assert tool.resolve_selection(args(), "leaf") == tool.resolve_selection(
-        args(vpq_model=tmp_path / "v.pt"), "leaf") == (humanplay.PLAY_SELECTION_READING,
-                                                       humanplay.PLAY_SELECTION_SECONDS)
+    # Pillar 1-a: the default is M-SM 512 with a VPQ arm, the depth-1 reading without one
+    vpq_file = tmp_path / "v.pt"
+    seconds = humanplay.PLAY_SELECTION_SECONDS
+    assert tool.resolve_selection(args(vpq_model=vpq_file), "leaf") == (
+        humanplay.PLAY_SELECTION_READING_SM, seconds)
+    assert tool.resolve_selection(args(selection_reading="default", vpq_model=vpq_file), "leaf") == (
+        humanplay.PLAY_SELECTION_READING_SM, seconds)
+    assert tool.resolve_selection(args(), "leaf") == (humanplay.PLAY_SELECTION_READING_D1, seconds)
+    # explicit overrides win over the VPQ arm being there
+    assert tool.resolve_selection(args(selection_reading="d1", vpq_model=vpq_file), "leaf") == (
+        humanplay.PLAY_SELECTION_READING_D1, seconds)
+    assert tool.resolve_selection(args(selection_reading="sm", vpq_model=vpq_file), "leaf") == (
+        humanplay.PLAY_SELECTION_READING_SM, seconds)
+    assert tool.resolve_selection(args(selection_reading="none", vpq_model=vpq_file), "leaf") == (None, None)
+    assert tool.resolve_selection(args(vpq_model=vpq_file, clock="count"), "leaf") == (None, None)
+    assert tool.resolve_selection(args(vpq_model=vpq_file), None) == (None, None)
+    with pytest.raises(SystemExit, match="vpq-model"):
+        tool.resolve_selection(args(selection_reading="sm"), "leaf")
+
+
+def test_ranked_entry_reads_m_sm_with_a_vpq_and_depth_one_without() -> None:
+    from pokeuraou import humanplay
+
+    from ._harness import load_tool
+
+    tool = load_tool("ranked_entry")
+    assert tool.resolve_reading(None, vpq=True) == humanplay.PLAY_SELECTION_READING_SM
+    assert tool.resolve_reading("default", vpq=True) == humanplay.PLAY_SELECTION_READING_SM
+    assert tool.resolve_reading(None, vpq=False) == humanplay.PLAY_SELECTION_READING_D1
+    assert tool.resolve_reading("d1", vpq=True) == humanplay.PLAY_SELECTION_READING_D1
+    assert tool.resolve_reading("none", vpq=True) is None
+    assert tool.resolve_reading("none", vpq=False) is None
+    with pytest.raises(SystemExit, match="vpq-model"):
+        tool.resolve_reading("sm", vpq=False)
+    with pytest.raises(ValueError):
+        tool.resolve_reading("shift=bad", vpq=True)

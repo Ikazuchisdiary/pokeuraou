@@ -50,13 +50,16 @@ Q_OPTIONS = ("--q-model",)
 #: Where a person's game (`tools/play_human.py`) differs from generation and the time match on
 #: purpose, and why. Not a drift: the check names it so that it is read as a decision.
 PLAY_ONLY_DEFAULTS = (
-    "the selection is read deeper than the leaf's one estimate of each cell, 90 s of wall time on "
-    "every core, when the game is on the wall clock with a leaf (`--selection-reading none` "
-    "turns it off; IKA-392: the reading beat the leaf's selection by +23.2 Elo [+8.0, +38.6] on "
-    "the time match's board). Each cell is read at depth 1 (`humanplay.PLAY_SELECTION_READING`, "
-    "IKA-440: +12.7 Elo [-0.1, +25.6] over the depth-2 cells at equal cost; IKA-464 removed "
-    "the depth-2 cells with the ladder). Generation (`poolplay`, "
-    "`selfplay`), the time match's conditions and the move's reading do not read it",
+    "the selection is read deeper than the leaf's one estimate of each cell, at most 90 s of wall "
+    "time on every core, when the game is on the wall clock with a leaf (`--selection-reading "
+    "none` turns it off; IKA-392: the depth-1 reading beat the leaf's selection by +23.2 Elo "
+    "[+8.0, +38.6] on the time match's board). Where a VPQ arm is served each cell is read by "
+    "M-SM (`humanplay.PLAY_SELECTION_READING_SM`, 512 sims, width 16: 0.8 s a pair against "
+    "d1's 5.8 s and +1.5 Elo over it, Pillar 1-a); without one, at depth 1 "
+    "(`humanplay.PLAY_SELECTION_READING_D1`, IKA-440: +12.7 Elo [-0.1, +25.6] over the "
+    "depth-2 cells at equal cost; IKA-464 removed the depth-2 cells with the ladder). "
+    "Generation (`poolplay`, `selfplay`), the time match's conditions and the move's reading "
+    "do not read it",
 )
 #: Tools that resolve an unnamed fill or Q their own way on purpose, and why.
 OWN_RESOLUTION = {
@@ -69,7 +72,8 @@ OWN_RESOLUTION = {
     "match stops without it as a board does (IKA-333)",
     "ranked_entry.py": "reads a ranked match's selection with a person's game's set-up "
     "(agent_config.install_menus: q-nocover by the Q it names, the default Q; its leaf, its "
-    "90 s default reading); plays no game (IKA-407)",
+    "default reading, M-SM where a VPQ arm is served, else depth 1, at most 90 s); plays no "
+    "game (IKA-407)",
     "show_game.py": "--reread re-solves a recorded generation game with the Q the record names "
     "(its qModel, checked against qModelSha256), not the default; plays no game",
 }

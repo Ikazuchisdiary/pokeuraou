@@ -5,8 +5,9 @@
 A ranked match shows only the opponent's species. The screen takes your team as a Showdown
 paste, the opponent's six species, fills the opponent's sets from the Baltimore Regional's most
 common ones (every part labelled, every part overwritable), and reads the selection with the
-same leaf, menus and reading as a person's game (`tools/play_human.py`: 90 s of the default
-reading). It is for the review and practice after a match, not for use during one.
+same leaf, menus and reading as a person's game (`tools/play_human.py`'s default: M-SM at 512
+sims where a VPQ arm is served, else the depth-1 reading, at most 90 s; ``--selection-reading``
+names another). It is for the review and practice after a match, not for use during one.
 
 The page's second step (``/position``, IKA-408) takes the match turn by turn -- the four you
 brought, who is out, HP (yours exactly, the opponent's as a per cent), what was seen -- and reads
@@ -88,6 +89,20 @@ def stub_solver(reg):  # noqa: ANN001, ANN201
     return solve
 
 
+def resolve_reading(given: str | None, *, vpq: bool) -> str | None:
+    """The single-estimate selection's reading: ``none`` the leaf's solve (None), else a person's
+    game's (`humanplay.play_selection_reading`: unset or ``default`` M-SM with a VPQ arm, the
+    depth-1 reading without one; ``d1`` / ``sm`` / a spec as named). An M-SM reading without a
+    VPQ arm stops the tool."""
+    if given == "none":
+        return None
+    reading = humanplay.play_selection_reading(given, vpq=vpq)
+    if selection_deep.parse_reading(reading).stage == selection_deep.SM_STAGE and not vpq:
+        raise SystemExit("--selection-reading stage=sm reads its cells by M-SM on a VPQ arm: "
+                         "it needs --vpq-model (or the regulation's shipped VPQ)")
+    return reading
+
+
 def real_solver(reg, args):  # noqa: ANN001, ANN201
     """The leaf, the menus and the reading a person's game reads its selection with
     (`pokeuraou.agent_config`, as `tools/play_human.py` sets them up)."""
@@ -113,19 +128,19 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
         search=config.search, sm=config.analysis_sm())
     analyzer = analysis.Analyzer(reg, evaluate, name, loc=args.loc, settings=settings)
     reader = make_reader(analyzer, analysis.Limits())
-    reading, seconds = humanplay.PLAY_SELECTION_READING, humanplay.PLAY_SELECTION_SECONDS
-    selection_deep.parse_reading(reading)
+    reading = resolve_reading(getattr(args, "selection_reading", None), vpq=vpq_models is not None)
+    seconds = humanplay.PLAY_SELECTION_SECONDS
     readers = args.selection_workers or (os.cpu_count() or 2)
-    if readers > 1:
+    if readers > 1 and reading is not None:
         selection_deep.use_reader(selection_deep.LazyPoolReader(
             reg, readers,
             humanplay.worker_spec(address=address,
                                   q_path=q_path if fill != NO_Q_FILL else None,
                                   vp_address=address if vpq_models is not None else None),
             rank_fill=fill))
-    say(f"leaf {name} / menus {fill} {q_files} / {config.describe_search(root=False)} / "
-        f"selection read {reading} for {seconds:g} s "
-        f"on {max(readers, 1)} process(es)")
+    selection = ("the leaf's one estimate of each cell" if reading is None else
+                 f"selection read {reading} for at most {seconds:g} s on {max(readers, 1)} process(es)")
+    say(f"leaf {name} / menus {fill} {q_files} / {config.describe_search(root=False)} / {selection}")
 
     def solve(mine, opponent, report, sheets=None):  # noqa: ANN001, ANN202
         report({"seconds": seconds})
@@ -151,6 +166,9 @@ def real_solver(reg, args):  # noqa: ANN001, ANN201
                     f"K-sheet selection failed ({type(exc).__name__}: {exc}); "
                     "falling back to single estimate"
                 )
+        if reading is None:
+            entry = humanplay.solve_entry(reg, (mine, opponent), evaluate, name)
+            return entry, entry.model
         reader = selection_deep.READER or selection_deep.SerialReader(
             reg, evaluate, rank_fill=fill, rank_by_leaf=True)
         deep: list = []
@@ -176,6 +194,11 @@ def main(argv: list[str] | None = None) -> None:
     # The typed-in position's read has its fill's root menus: no --sm-root.
     add_search_args(ap, include_root=False)
     ap.add_argument("--selection-workers", type=int, default=None)
+    ap.add_argument("--selection-reading", default=None,
+                    help="how the single-estimate selection is read (`--cts-sheets 0`): `none` "
+                    "(the leaf's one estimate of each cell), `sm` (M-SM, 512 sims, on the VPQ "
+                    "arm), `d1` (the depth-1 node of each cell), `default` or unset (sm when a "
+                    "VPQ arm is served, else d1; as tools/play_human.py), or a spec")
     ap.add_argument("--cts-sheets", type=int, default=0,
                     help="Phase C-1: read the selection over this many weighted opposing sheets "
                     "(FieldPrior.worlds), Bayesian, in the port (an M-SM rectangle on the VPQ arm). "

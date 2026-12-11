@@ -189,8 +189,9 @@ class Reading:
 
 
 def parse_reading(spec: str) -> Reading:
-    """`Reading` from its spec; ``default`` is the reading a person's game plays
-    (`humanplay.PLAY_SELECTION_READING`)."""
+    """`Reading` from its spec; ``default`` is the depth-1 reading
+    (`humanplay.PLAY_SELECTION_READING_D1`). A person's tool resolves its own ``default``
+    first (`humanplay.play_selection_reading`: M-SM where a VPQ arm is served)."""
     base = Reading()
     if spec in ("", "default"):
         return base

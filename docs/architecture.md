@@ -51,10 +51,10 @@
 - **M-SM（`rust/src/deepen/sm/`, `rust/src/smnode/`）:** VPQ モデル（Value＋Policy 統合ネットワーク）を事前分布・価値評価に用いる同時手番 MCTS。VP 要求をターン解決と重ねて実行し（`overlap=true`）、バッチ内の中間交代評価は GPU バケット単位でまとめて 1 要求にパックする（`POKEURAOU_REPLACEMENT_PACK`、固定シードで完全一致）。
 - **メモリ共有とノード上限:** 子局面は未変更のポケモン・リストを親と `Rc` 共有し（`Position::share_from`、約 10.7 KB/node）、カウント時計は既定 400k 上限、実時間読みは `clamp(seconds × 30k, 400k, 2M)` で自動拡張する。
 - **ルート候補手の `vp` 事前ランキング（`sm_root=vp`）:** M-SM＋`sm_prior=vp` では既定で `sm_root=vp` を用い、Q モデルなしで VPQ の Policy ロジットから直接ルート候補手を組む（2026-12-07 4 秒カウント時計 `SPRT(-10, 0)` H1 採択・AIVAT +3.2 Elo・VRAM −144 MB。明示指定で `sm_root=q` も選択可）。
-- **CTS 信念推定と単一 Bayesian M-SM ルート（`cts_belief.py`, `cts_likelihood.py`, `rust/src/ctslike.rs`）:**
-  - `FieldPrior`（平滑化＋大会データ由来）と決定的ルール、さらに Rust エンジン単一基準の素早さ順・ダメージ尤度（`ctsLikelihood` RPC）で相手持ち物・努力値配分の事後分布を更新する。
+- **CTS 信念推定と単一 Bayesian M-SM ルート（`cts_belief.py`, `cts_soft.py`, `cts_likelihood.py`, `rust/src/ctslike.rs`）:**
+  - `FieldPrior`（平滑化＋大会データ由来）と決定的ルール、Rust エンジン単一基準の素早さ順・ダメージ尤度（`ctsLikelihood` RPC）に加え、既定の `v2` 信念（`cts_belief.DEFAULT_BELIEF = "v2"`）はチーム結合事前分布（`joint=0.5`）・有界な否定証拠 5 規則（`cts_soft.py`、下限 `0.02`）・もちもの重複ルール（`clause=True`）を組み合わせて事後分布を更新する（旧挙動は `cts_belief=v1`）。
   - CTS の 1 手番読みは `theirsByWorld` により単一の Rust Bayesian M-SM ルートで解く（世界別候補手ユニオン＋未公開持ち物・`choicelock` 秘匿）。`tools/analyze.py --search sm --sm-prior vp` も同経路を使用する。
-  - **CTS 対戦評価（`tools/time_match.py --cts` / `src/pokeuraou/ctsmatch.py`）:** 両席が相手 6 体の種族プレビューのみから独立した `CtsBelief` を保持し、毎ターンの公開観測（技・持ち物・特性・メガシンカ・素早さ順・ダメージ）で事後分布を更新しながら K-シート選出（`--cts-sheets`・`--cts-selection sm|d1`）と Bayesian M-SM で対局する（`--aivat`・`sprt_replay.py` 対応）。
+  - **CTS 対戦評価（`tools/time_match.py --cts` / `src/pokeuraou/ctsmatch.py`）:** 両席が相手 6 体の種族プレビューのみから独立した `CtsSeat` 信念を保持し、毎ターンの公開観測で事後分布を更新しながら K-シート選出（`--cts-sheets`・`--cts-selection sm|d1`）と Bayesian M-SM で対局する（`--cts-exclude-pool` で評価プール重複除外、`--cts-log`＋`tools/belief_replay.py` でオフライン信念検証、`--aivat`・`sprt_replay.py` 対応）。
 
 ---
 
@@ -63,7 +63,7 @@
 - 順序付き 90×90 のベイズ型ゼロ和ゲームとして解く（`selection.py`、`selection_cache.py`）。
 - **Value モデルで解く選出（`selection.solve_selection`）:** Rust エンジンの `selectionSolve` 1 要求で処理し、Rust ワーカーが選出キャッシュ（`selection-solved/`）へ書き出す処理と同一の計算を行う（`rust/src/selection.rs`）。テスト時のスタブ評価器は `stubs.RowStub`。
 - **K-シート 2 段階 M-SM 選出（`rust/src/selsm.rs`, `ctsSelectionSolve`、オプトイン `--cts-sheets K`）:** `FieldPrior.worlds` で重み付き K 枚の相手シートを生成し、Stage 1 で全シートを評価、Stage 2 で残り実時間予算に応じてコア深化と矩形拡大を交互に行う。失敗時や予算不足時は Stage 1 へ安全にフォールバックする。
-- **対人戦の選出追探索（`selection_deep.py`）:** 90 秒・全コアで答えに関わるセルを深さ 1 で読み直す（`humanplay.PLAY_SELECTION_READING`、`--selection-reading default`）。
+- **対人戦・ランクマ入力の選出追探索（`selection_deep.py`, `humanplay.py`）:** VPQ モデルが有効なときは `M-SM 512`（`stage=sm, sims=512, width=16, rects=8-11, confirm=2, shift=add, fill=off`、約 1.5 秒）を既定とし、VPQ 不在時は `d1`（90 秒上限・全コア）へ安全にフォールバックする（`humanplay.play_selection_reading`、`--selection-reading default|sm|d1|none`）。
 - 自己対戦データ生成と対戦評価の選出は、事前に解いたキャッシュ（`selection-solved/`）を使う。
 - **内容ハッシュ選択キャッシュ（`selection_cache.py`, `poolplay.py`）:** Rust ワーカー共有の `{lo:03d}-{hi:03d}.json` 形式を保ったまま、6 体の編成内容（種族・特性・持ち物・性格・努力値・技・パーティ順・レギュレーション・レベル）から 16 桁 SHA-256 を算出する `team_content_hash` / `pair_cache_key` と、オプトインの `SolvedSelections(content_store=..., leaf_tag=...)` を備える。`selfplay.py`・`generate_queue.py`・`pool_match.py`・`match_queue.py` は共通フラグ `--selection-content-store <dir>` に対応し、モデル別のサブディレクトリ（`content_store_for_leaf`）へ自動分離しつつワーカー起動前の事前展開（`seed_index_from_content`）と完了後の還元（`backfill_content_from_index`）を行う。`BookEntry` は対称な `row_*` / `col_*` 読み取りプロパティを提供する。
 

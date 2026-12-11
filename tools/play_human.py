@@ -124,8 +124,10 @@ def resolve_selection(args: argparse.Namespace, evaluate: Any) -> tuple[str | No
     """The reading a person's selection gets and its wall-clock seconds (IKA-392). Unset: the
     default reading for `humanplay.PLAY_SELECTION_SECONDS` on the wall clock with a leaf, else
     the leaf's solve (a count-clock game replays, a game without a leaf has nothing to read
-    with). ``none``: the leaf's solve. A reading named alone on the count clock reads its
-    stages, not seconds."""
+    with). The default (unset or ``default``) is M-SM when a VPQ arm is served and the depth-1
+    reading without one (`humanplay.play_selection_reading`); ``d1`` / ``sm`` name either.
+    ``none``: the leaf's solve. A reading named alone on the count clock reads its stages, not
+    seconds."""
     from pokeuraou import selection_deep
 
     given = args.selection_reading
@@ -133,7 +135,8 @@ def resolve_selection(args: argparse.Namespace, evaluate: Any) -> tuple[str | No
         return None, None
     if given is not None and evaluate is None:
         raise SystemExit("--selection-reading reads cells by a leaf: it needs one")
-    reading = humanplay.PLAY_SELECTION_READING if given is None else given
+    reading = humanplay.play_selection_reading(
+        given, vpq=getattr(args, "vpq_model", None) is not None)
     if (selection_deep.parse_reading(reading).stage == selection_deep.SM_STAGE
             and getattr(args, "vpq_model", None) is None):
         raise SystemExit("--selection-reading stage=sm reads its cells by M-SM on a VPQ arm: "
@@ -205,16 +208,19 @@ def main(argv: list[str] | None = None) -> None:
                     "default: IKA-307's allocation), s<W> (the rest of a width-W menu) or none")
     ap.add_argument("--selection-reading", default=None,
                     help="how the AI reads the selection (IKA-392, selection_deep): `none` (the "
-                    "value function's one estimate of each cell), `default` (the spec below), "
-                    f"or a spec such as `{humanplay.PLAY_SELECTION_READING}`. Unset: that spec, "
-                    "each cell the depth-1 node of its turn-1 position, on the wall clock with a "
-                    "leaf (IKA-440: +12.7 Elo over the depth-2 cells at equal cost, which IKA-464 "
-                    "removed with the ladder; the reading was +23.2 over `none`, IKA-392), else "
-                    "`none`. With --selection-seconds S the reading runs S seconds of wall time "
-                    "(the rectangle widens while time is left), else exactly the stages it names")
+                    "value function's one estimate of each cell), `sm` "
+                    f"(`{humanplay.PLAY_SELECTION_READING_SM}`: each cell read by M-SM on the "
+                    "VPQ arm, 512 sims), `d1` "
+                    f"(`{humanplay.PLAY_SELECTION_READING_D1}`: each cell the depth-1 node of "
+                    "its turn-1 position), `default` (sm when a VPQ arm is served, else d1), or "
+                    "a spec. Unset: `default` on the wall clock with a leaf (sm was 7x faster "
+                    "than d1 and +1.5 Elo over it, Pillar 1-a; d1 was +23.2 over `none`, "
+                    "IKA-392), else `none`. With --selection-seconds S the reading runs at most "
+                    "S seconds of wall time (a reading with fill on widens the rectangle while "
+                    "time is left), else exactly the stages it names")
     ap.add_argument("--selection-seconds", type=float, default=None,
-                    help="the wall-clock time of the deeper selection (unset: "
-                    f"{humanplay.PLAY_SELECTION_SECONDS:g} s for the default reading)")
+                    help="the wall-clock cap of the deeper selection (unset: "
+                    f"{humanplay.PLAY_SELECTION_SECONDS:g} s on the wall clock)")
     ap.add_argument("--selection-workers", type=int, default=None,
                     help="worker processes reading the selection's cells (default: every logical "
                     "core)")
@@ -335,7 +341,7 @@ def main(argv: list[str] | None = None) -> None:
                     vp_address=address if args.vpq_model is not None else None),
                 rank_fill=fill))
         say(f"selection read {selection_reading} on {max(readers, 1)} process(es)"
-            + (f" for {selection_seconds:g} s" if selection_seconds else " (its stages)"))
+            + (f" for at most {selection_seconds:g} s" if selection_seconds else " (its stages)"))
     else:
         say("selection: the leaf's one estimate of each cell")
     halt = humanplay.MemoryBrake()

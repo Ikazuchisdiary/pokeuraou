@@ -432,8 +432,30 @@ PLAY_PONDER_SECONDS = 600.0
 #: cost (148.8 cells against 71.0, 82.7 s against 93.5 s a pair) this beat the depth-2
 #: reading of 65 cells by +12.7 Elo [-0.1, +25.6] over 900 pairs. IKA-464 removed the ladder
 #: and with it the depth-2 reading; a cell is the depth-1 node (`selection_deep.read_cell`).
-PLAY_SELECTION_READING = "rects=8-11,confirm=2,shift=add"
+#:
+#: Pillar 1-a (2026-12-11): where a VPQ arm is served, each cell is read by M-SM instead
+#: (``stage=sm``, 512 sims, width 16, the 8 then 11 rectangle, no widening): on 25 regmd-eval
+#: pairs (md4 x2) it took 0.8 s a pair against d1's 5.8 s (14 workers) and was +1.5 Elo over
+#: d1 inside a 16,384-sim M-SM reference (`records/2026-12-11-gamechanger-3pillar-diagnosis.md`).
+#: Both were read without widening; the 90 s stays as the reading's cap. Without a VPQ arm the
+#: default falls back to the d1 reading (`play_selection_reading`), which widens for the 90 s.
+PLAY_SELECTION_READING_D1 = "rects=8-11,confirm=2,shift=add"
+PLAY_SELECTION_READING_SM = "rects=8-11,confirm=2,shift=add,stage=sm,sims=512,width=16,fill=off"
+#: The default reading when a VPQ arm is served (`play_selection_reading` picks per set-up).
+PLAY_SELECTION_READING = PLAY_SELECTION_READING_SM
 PLAY_SELECTION_SECONDS = 90.0
+#: Short names a person's tool takes for a reading (``--selection-reading d1`` / ``sm``).
+PLAY_SELECTION_ALIASES = {"d1": PLAY_SELECTION_READING_D1, "sm": PLAY_SELECTION_READING_SM}
+
+
+def play_selection_reading(given: str | None = None, *, vpq: bool) -> str:
+    """The selection reading a person's tool plays: ``given`` unset or ``default``, the M-SM
+    reading (`PLAY_SELECTION_READING_SM`) when a VPQ arm is served, else the depth-1 reading
+    (`PLAY_SELECTION_READING_D1`); ``d1`` / ``sm`` name those two; any other spec as written.
+    ``none`` is the caller's to handle (the leaf's solve, no reading)."""
+    if given is None or given == "default":
+        return PLAY_SELECTION_READING_SM if vpq else PLAY_SELECTION_READING_D1
+    return PLAY_SELECTION_ALIASES.get(given, given)
 
 
 def physical_cores() -> int:

@@ -107,7 +107,7 @@ SEEDS = range(8)
 
 
 def test_a_reading_is_written_and_refused_as_written() -> None:
-    assert parse_reading("default") == Reading() == parse_reading(humanplay.PLAY_SELECTION_READING)
+    assert parse_reading("default") == Reading() == parse_reading(humanplay.PLAY_SELECTION_READING_D1)
     got = parse_reading("stage=L6@0;rects=4-8-12,confirm=1,shift=const,width=24,fill=off")
     assert (got.rects, got.confirm, got.shift, got.width, got.fill) == (
         (4, 8, 12), 1, "const", 24, False)
@@ -426,12 +426,17 @@ def _args(**kwargs):  # noqa: ANN003, ANN202
 def test_a_persons_game_reads_the_selection_deeper_unless_told_not_to() -> None:
     tool = _play_human_tool()
     leaf = _stub
-    assert tool.resolve_selection(_args(), leaf) == (humanplay.PLAY_SELECTION_READING,
+    # no VPQ arm here (`_args` has no vpq_model): the default falls back to the depth-1 reading
+    assert tool.resolve_selection(_args(), leaf) == (humanplay.PLAY_SELECTION_READING_D1,
                                                      humanplay.PLAY_SELECTION_SECONDS)
     assert humanplay.PLAY_SELECTION_SECONDS == 90.0
-    # the reading the tool played before IKA-440, by its name
+    # `default` and `d1` by name: the same depth-1 reading
     assert tool.resolve_selection(_args(selection_reading="default"), leaf) == (
-        "default", humanplay.PLAY_SELECTION_SECONDS)
+        humanplay.PLAY_SELECTION_READING_D1, humanplay.PLAY_SELECTION_SECONDS)
+    assert tool.resolve_selection(_args(selection_reading="d1"), leaf) == (
+        humanplay.PLAY_SELECTION_READING_D1, humanplay.PLAY_SELECTION_SECONDS)
+    with pytest.raises(SystemExit, match="vpq-model"):
+        tool.resolve_selection(_args(selection_reading="sm"), leaf)
     # the leaf's solve: told so, on the count clock (a replay), and without a leaf
     assert tool.resolve_selection(_args(selection_reading="none"), leaf) == (None, None)
     assert tool.resolve_selection(_args(clock="count"), leaf) == (None, None)
@@ -448,9 +453,10 @@ def test_a_persons_game_reads_the_selection_deeper_unless_told_not_to() -> None:
 
 
 def test_a_persons_selection_reads_each_cell_at_depth_one() -> None:
-    """IKA-440: the default reads each cell at depth 1 over the 8 then 11 rectangle. IKA-464:
-    the ladder's name for that reading (``stage=L6@0``) still reads as it."""
-    new = parse_reading(humanplay.PLAY_SELECTION_READING)
+    """IKA-440: the depth-1 reading (the default without a VPQ arm) reads each cell at depth 1
+    over the 8 then 11 rectangle. IKA-464: the ladder's name for that reading (``stage=L6@0``)
+    still reads as it."""
+    new = parse_reading(humanplay.PLAY_SELECTION_READING_D1)
     assert (new.rects, new.confirm, new.shift) == ((8, 11), 2, "add")
     assert new.fill, "with seconds the rectangle keeps widening while time is left"
     assert parse_reading("stage=L6@0,rects=8-11,confirm=2,shift=add") == new
