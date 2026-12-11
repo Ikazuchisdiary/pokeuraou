@@ -99,7 +99,11 @@ def backfill_selection_content(config: Path, pool_name: str, root: Path) -> int:
         print(f"  selection content store: {pool_name} changed since the run's config; "
               "nothing copied", file=sys.stderr)
         return 0
-    return backfill_content_store(pool.reg, pool.teams, Path(store), tag, root, pool.pairs)
+    # The pairs the games were drawn from (`--pair-list`, `--pairs-with`): the rest were never
+    # solved, and a wide pool's every pair is millions of files to look for.
+    drawn = data.get("pairs")
+    pairs = pool.pairs if drawn is None else [(int(a), int(b)) for a, b in drawn]
+    return backfill_content_store(pool.reg, pool.teams, Path(store), tag, root, pairs)
 
 
 def main() -> None:

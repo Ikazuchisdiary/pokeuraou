@@ -333,11 +333,17 @@ def build_config(  # noqa: PLR0913 - the run's settings
     pairs: list[tuple[int, int]] | None,
     store: Path,
     vp: Any = None,  # noqa: ANN401 - vpq.RemoteVP, M-SM self-play's (``--sm``)
+    pool_pairs: list[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """The worker's config for these flags (`unsupported` empty), with the leaf and the Q this
     process connected to; their blocks' names are the worker's own (`worker.rs` writes them).
     With ``--sm`` (Milestone 2B-1) the node is M-SM self-play's (`sm_agent_node`): its menus and
-    priors by the VPQ arm ``vp``, no Q (``q`` null)."""
+    priors by the VPQ arm ``vp``, no Q (``q`` null).
+
+    ``pool_pairs`` replaces the pool block's pair list, which is every ``n(n+1)/2`` pair of the
+    pool by default -- millions for a wide pool (``--pair-list``, `pair_sample`). A record's
+    ``pool.pair`` is then an index into this list, not into ``pool.pairs``; ``pairs`` (the
+    games' own subset) must lie inside it."""
     from . import qrank
     from .beliefnode import _stack_leaf
     from .encode import rules_of
@@ -399,7 +405,7 @@ def build_config(  # noqa: PLR0913 - the run's settings
                 }
                 for team in pool.teams
             ],
-            "pairs": [[a, b] for a, b in pool.pairs],
+            "pairs": [[a, b] for a, b in (pool.pairs if pool_pairs is None else pool_pairs)],
         },
         "pairs": None if pairs is None else [[a, b] for a, b in pairs],
         "value": {"model": leaf.model, "bytes": int(BUFFER_BYTES)},

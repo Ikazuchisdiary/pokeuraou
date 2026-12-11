@@ -66,9 +66,15 @@ class Pool:
     def pairs(self) -> tuple[tuple[int, int], ...]:
         return unordered_pairs(len(self.teams))
 
+    @property
+    def pair_count(self) -> int:
+        """``n(n+1)/2``, without building the pairs (a wide pool's are millions)."""
+        n = len(self.teams)
+        return n * (n + 1) // 2
+
     def summary(self) -> str:
         n = len(self.teams)
-        count = len(self.pairs)
+        count = self.pair_count
         return (
             f"pool {self.id}: {n} teams, {count} pairs of which {n} mirrors "
             f"({n / count * 100:.2f}%), sha256 {self.sha256[:12]}"

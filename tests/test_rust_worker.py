@@ -100,7 +100,7 @@ def _args(address: str | None, **changed) -> Namespace:  # noqa: ANN003
     return Namespace(**base)
 
 
-def _config(pool, address: str, tmp: Path, store: Path, *, pairs=None, **changed) -> Path:  # noqa: ANN001, ANN003
+def _config(pool, address: str, tmp: Path, store: Path, *, pairs=None, pool_pairs=None, **changed) -> Path:  # noqa: ANN001, ANN003
     encoder = Encoder(pool.reg)
     leaf = RemoteValue(address, "value", encoder)
     q = qrank.RemoteQ(address, "q", encoder)
@@ -108,6 +108,7 @@ def _config(pool, address: str, tmp: Path, store: Path, *, pairs=None, **changed
     try:
         config = rustworker.build_config(
             _args(address, **changed), pool, leaf, LEAF, qrank.record_fields({"": q}), pairs, store,
+            pool_pairs=pool_pairs,
         )
     finally:
         qrank._INSTALLED.pop("", None)  # noqa: SLF001
@@ -192,6 +193,37 @@ def test_the_record_says_solved_and_carries_the_pair(pool, served, tmp_path) -> 
         assert len(record["ownSelectionPolicy"]) == 90
         assert sum(record["foeSelectionMixture"]) == pytest.approx(1.0)
         assert record["qModel"] == ["stub-q.pt"]
+
+
+def test_a_pair_list_is_the_pool_the_worker_draws_and_stores(pool, served, tmp_path) -> None:  # noqa: ANN001
+    """`--pair-list` (`pair_sample`): the worker's pool is the listed pairs alone. It meets only
+    them in both seat orders, a record's ``pool.pair`` indexes the list, it solves and stores
+    only them, and a second run over the same store solves nothing (a presolve of the list is
+    all the games ever need)."""
+    listed = [(0, 1), (1, 2), (2, 2)]
+    store = tmp_path / "store"
+    config = _config(pool, served, tmp_path / "a", store, pairs=listed, pool_pairs=listed)
+    assert json.loads(config.read_bytes())["pool"]["pairs"] == [list(p) for p in listed]
+    solved, read = _solves(_play(config, served, tmp_path / "a" / "g.jsonl", 0, 24))
+    records = _records(tmp_path / "a" / "g.jsonl")
+    assert len(records) == 24 and read == 0
+    ids = [t.id for t in pool.teams]
+    orders = set()
+    for record in records.values():
+        a, b = (ids.index(t) for t in record["pool"]["teams"])
+        assert (min(a, b), max(a, b)) in listed
+        assert listed[record["pool"]["pair"]] == (min(a, b), max(a, b))
+        orders.add((a, b))
+    assert {(0, 1), (1, 0), (1, 2), (2, 1)} <= orders, orders  # both seat orders
+    names = sorted(p.name for p in store.glob("*.json"))
+    assert names == [f"{lo:03d}-{hi:03d}.json" for lo, hi in sorted(set(
+        (min(a, b), max(a, b)) for a, b in orders))]
+    assert solved == len(names) and set(names) <= {"000-001.json", "001-002.json", "002-002.json"}
+    # Presolved: another run reads every pair and solves none.
+    config = _config(pool, served, tmp_path / "b", store, pairs=listed, pool_pairs=listed)
+    again, read_again = _solves(_play(config, served, tmp_path / "b" / "g.jsonl", 0, 24))
+    assert again == 0 and read_again == solved
+    assert _records(tmp_path / "a" / "g.jsonl") == _records(tmp_path / "b" / "g.jsonl")
 
 
 def test_mirror_games_draw_both_seats_from_one_mixture(mirror_pool, tmp_path) -> None:  # noqa: ANN001

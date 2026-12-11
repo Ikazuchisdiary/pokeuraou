@@ -94,15 +94,30 @@ def add_pool_flags(ap: argparse.ArgumentParser) -> None:
         action="store_true",
         help="leave out the pairs of a team with itself (IKA-444)",
     )
+    ap.add_argument(
+        "--pair-list",
+        type=Path,
+        default=None,
+        metavar="MANIFEST",
+        help="draw only the pairs of this manifest (tools/sample_pairs.py), for a pool too wide "
+        "to presolve every pair. The pool's own pair list is replaced by it, so a record's "
+        "pool.pair indexes the manifest; --pairs-with / --pairs-no-mirror narrow it further. "
+        "Default: every pair.",
+    )
 
 
 def pool_pairs(
-    pool: Any, species: list[str] | None, no_mirror: bool, error: Any
+    pool: Any,
+    species: list[str] | None,
+    no_mirror: bool,
+    error: Any,
+    base: list[tuple[int, int]] | None = None,
 ) -> list[tuple[int, int]] | None:
-    """The pairs `--pairs-with` / `--pairs-no-mirror` leave, or None for every pair."""
+    """The pairs `--pairs-with` / `--pairs-no-mirror` leave of ``base`` (`--pair-list`; default
+    every pair of the pool), or None for every pair of the pool."""
     if not species and not no_mirror:
-        return None
-    pairs = list(pool.pairs)
+        return None if base is None else list(base)
+    pairs = list(pool.pairs if base is None else base)
     if species:
         unknown = [s for s in species if s not in pool.reg.species]
         if unknown:
@@ -201,11 +216,23 @@ def write_config(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
     sm = rustworker.sm_on(args)
     q_record = {} if sm else _install_q(args, reg, ap)
     vp = connect_vp(args, reg) if sm else None
-    pairs = pool_pairs(pool, args.pairs_with, args.pairs_no_mirror, ap.error)
+    listed = None
+    pair_list = getattr(args, "pair_list", None)
+    if pair_list is not None:
+        from pokeuraou.pair_sample import PairManifestError, load_pairs_for_pool
+
+        try:
+            listed = load_pairs_for_pool(pair_list, pool)
+        except PairManifestError as problem:
+            ap.error(f"--pair-list: {problem}")
+    pairs = pool_pairs(pool, args.pairs_with, args.pairs_no_mirror, ap.error, listed)
     print(pool.summary(), file=sys.stderr)
     if pairs is not None:
-        print(f"  pairs: {len(pairs)} of {len(pool.pairs)} (--pairs-with {args.pairs_with}"
-              f"{', no mirror' if args.pairs_no_mirror else ''})", file=sys.stderr)
+        narrowed = (f" (--pairs-with {args.pairs_with}"
+                    f"{', no mirror' if args.pairs_no_mirror else ''})"
+                    if args.pairs_with or args.pairs_no_mirror else "")
+        listing = f" (--pair-list {pair_list.name}: {len(listed)})" if listed is not None else ""
+        print(f"  pairs: {len(pairs)} of {pool.pair_count}{listing}{narrowed}", file=sys.stderr)
     print(
         f"pool vs pool / {reg.meta.format_id} / search {args.limit}x{args.limit} / "
         f"leaf {leaf_label} / selection solved "
@@ -222,8 +249,12 @@ def write_config(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
         )
         print(f"  selection content store {content_root}: {seeded} pair(s) seeded into {store}",
               file=sys.stderr)
+    # Only a manifest shrinks the config's pool block; without one the call is as it was.
+    listed_kwargs = {} if listed is None else {"pool_pairs": listed}
     rustworker.write_config(
-        rustworker.build_config(args, pool, evaluate, leaf_label, q_record, pairs, store, vp=vp),
+        rustworker.build_config(
+            args, pool, evaluate, leaf_label, q_record, pairs, store, vp=vp, **listed_kwargs
+        ),
         args.rust_config,
     )
     print(f"  rust worker config -> {args.rust_config}", file=sys.stderr)
