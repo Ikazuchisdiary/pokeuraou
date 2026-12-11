@@ -31,6 +31,18 @@ together (`value.alive_counts`; default 4): `--endgame-search-weight w'` is thos
 ``g`` against 1 (a batch's value loss is its weighted mean, `value.endgame_row_weights`; the
 auxiliary and policy losses and the held-out scores are not weighted).
 
+Windowing and weighting by game id (every flag optional; unused, the run is the run it was, to
+the bit): `--min-game N` trains on games ``>= N`` only; `--game-weight START:END:W` (repeatable;
+START or END may be empty, END exclusive, the last range holding a game wins, 1 for the rest, 0
+drops the games) weighs the value rows' and the policy views' losses of those games, each batch
+loss being a weighted mean (`value._batch_loss`, `policy_loss`) with the weights also scaled to
+mean 1 over the training rows; `--search-value-weight-range START:END:W` (repeatable) is
+`--search-value-weight`'s ``w`` on those games. A row's ``w`` is, in order of precedence,
+`--endgame-search-weight` (endgame rows), the last `--search-value-weight-range` holding its
+game, `--search-value-weight`. The split into train and held-out games is made first, on every
+game, and none of these flags touch it: the held-out games and their (unweighted) scores are
+those of a run without them, and only training shrinks.
+
 Both are split by game, with the same `--holdout` and `--split-seed` (0.15 and 0 by default):
 no game gives rows to both sides of a split. `--split-method hash` (the default,
 `value.stable_hash_holdout`) holds out the same game ids in both and keeps them as games are
@@ -69,7 +81,7 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -257,6 +269,118 @@ class PolicyData:
         return split_views_by_game(self.meta["game"], holdout, seed, method=method)
 
 
+# --------------------------------------------------------------------------------------
+# game ranges: --min-game, --game-weight, --search-value-weight-range
+
+
+class GameRange(NamedTuple):
+    """Games ``start <= game < end`` (``None``: unbounded on that side) and a value for them."""
+
+    start: int | None
+    end: int | None
+    value: float
+
+    def mask(self, game: np.ndarray) -> np.ndarray:
+        out = np.ones(len(game), bool)
+        if self.start is not None:
+            out &= game >= self.start
+        if self.end is not None:
+            out &= game < self.end
+        return out
+
+    def __str__(self) -> str:
+        lo = "-inf" if self.start is None else self.start
+        hi = "inf" if self.end is None else self.end
+        return f"[{lo},{hi}) -> {self.value:g}"
+
+
+def parse_game_range(text: str, *, lo: float = 0.0, hi: float | None = None) -> GameRange:
+    """``START:END:VALUE`` with START or END empty for no bound (``949999::4.0``: every game
+    from 949999 on), END exclusive, VALUE finite in [lo, hi]. Raises `ValueError`."""
+    parts = text.split(":")
+    if len(parts) != 3:
+        raise ValueError(f"{text!r}: want START:END:VALUE (START or END may be empty)")
+    try:
+        start = int(parts[0]) if parts[0].strip() else None
+        end = int(parts[1]) if parts[1].strip() else None
+        value = float(parts[2])
+    except ValueError:
+        raise ValueError(f"{text!r}: START and END are integers, VALUE a number") from None
+    if not math.isfinite(value) or value < lo or (hi is not None and value > hi):
+        raise ValueError(f"{text!r}: VALUE {parts[2]} outside [{lo:g}, {'inf' if hi is None else f'{hi:g}'}]")
+    if start is not None and end is not None and start >= end:
+        raise ValueError(f"{text!r}: START {start} is not below END {end}")
+    return GameRange(start, end, value)
+
+
+def _game_weight_arg(text: str) -> GameRange:
+    try:
+        return parse_game_range(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _search_range_arg(text: str) -> GameRange:
+    try:
+        return parse_game_range(text, hi=1.0)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def range_values(game: np.ndarray, ranges: list[GameRange], default: float) -> np.ndarray:
+    """(rows,) float64: `default`, then each range's value on its games, in the order given
+    (a later range wins where two overlap)."""
+    out = np.full(len(game), default, np.float64)
+    for r in ranges:
+        out[r.mask(game)] = r.value
+    return out
+
+
+def training_rows(
+    game: np.ndarray,
+    train: np.ndarray,
+    min_game: int | None,
+    ranges: list[GameRange],
+    unit: str,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """The training rows left by ``--min-game`` and weight 0, and per-row loss weights.
+
+    `game` is every row's game id and `train` the split's training indices. The split itself
+    (`stable_hash_holdout` on the whole file) is made first and never sees these flags, so
+    the held-out games are the ones a run without them holds out: only training shrinks.
+    Weights are ``None`` (the unweighted loss, computed as it was) unless some range makes
+    the training rows differ; otherwise a float32 array over all rows, scaled to mean 1 over
+    the rows trained on (the batch loss is a weighted mean, so the scale is cosmetic: it makes
+    the logged weights the effective ones). Logs one line per flag that did anything."""
+    before = len(train)
+    if min_game is not None:
+        train = train[game[train] >= min_game]
+        log(f"--min-game {min_game}: {unit} train {before} -> {len(train)} (held-out {unit} untouched)")
+    if not ranges:
+        return train, None
+    raw = range_values(game, ranges, 1.0)
+    kept = len(train)
+    train = train[raw[train] > 0.0]
+    if len(train) != kept:
+        log(f"--game-weight 0: {unit} train {kept} -> {len(train)}")
+    if len(train) == 0:
+        raise SystemExit(f"--min-game / --game-weight leave no training {unit}")
+    scale = float(raw[train].mean())
+    for r in ranges:
+        n = int(r.mask(game[train]).sum())
+        log(f"--game-weight {r}: {n} of {len(train)} train {unit} in range")
+    if float(raw[train].min()) == float(raw[train].max()):
+        log(f"game weights: every train {unit[:-1]} weighs the same; the loss stays unweighted")
+        return train, None
+    weight = (raw / scale).astype(np.float32)
+    log(
+        f"game weights ({unit}): mean {float(weight[train].mean()):.3f} "
+        f"min {float(weight[train].min()):.3f} max {float(weight[train].max()):.3f} over train "
+        f"(raw ones divided by their mean {scale:.4f})"
+    )
+    return train, weight
+
+
 def blend_dataset(
     dataset: Any,  # noqa: ANN401
     weight: float,
@@ -267,6 +391,7 @@ def blend_dataset(
     endgame_max_alive: int = 4,
     endgame_search_weight: float | None = None,
     endgame_loss_weight: float = 1.0,
+    row_search_weight: np.ndarray | None = None,
 ) -> tuple[Any, str]:
     """`value.blend_search_targets` on a dataset's columns, and which rows it could mix."""
     from pokeuraou.value import blend_search_targets
@@ -285,6 +410,7 @@ def blend_dataset(
         endgame_max_alive=endgame_max_alive,
         endgame_search_weight=endgame_search_weight,
         endgame_loss_weight=endgame_loss_weight,
+        row_search_weight=row_search_weight,
     )
     which = "every row with a search value"
     if full_only:
@@ -319,7 +445,8 @@ def value_targets(
     the log are over the training rows `train`."""
     from pokeuraou.value import alive_counts, endgame_row_weights
 
-    mixing = args.search_value_weight > 0.0 or args.endgame_search_weight is not None
+    ranges = args.search_value_weight_range or []
+    mixing = args.search_value_weight > 0.0 or args.endgame_search_weight is not None or bool(ranges)
     endgame_on = args.endgame_search_weight is not None or args.endgame_loss_weight != 1.0
     alive = alive_counts(dataset) if endgame_on else None
     fitted, weight, endgame = outcome_or_file, None, None
@@ -333,6 +460,7 @@ def value_targets(
         )
     if not mixing:
         return fitted, weight
+    per_row = range_values(dataset.game, ranges, args.search_value_weight) if ranges else None
     blended, which = blend_dataset(
         dataset,
         args.search_value_weight,
@@ -342,6 +470,7 @@ def value_targets(
         endgame_max_alive=args.endgame_max_alive,
         endgame_search_weight=args.endgame_search_weight,
         endgame_loss_weight=args.endgame_loss_weight,
+        row_search_weight=per_row,
     )
     fitted = blended.target
     log(
@@ -355,17 +484,30 @@ def value_targets(
         f"the two seats' mean (sym {'on' if args.search_value_sym else 'off'}); "
         f"mean |target - outcome| {float(moved.mean()) if len(train) else 0.0:.4f} over train rows"
     )
+    for r in ranges:
+        in_range = train[r.mask(dataset.game[train])]
+        log(
+            f"--search-value-weight-range {r}: {len(in_range)} train rows, "
+            f"{int(blended.searched[in_range].sum())} mixed"
+        )
+    if ranges:
+        log(
+            "search weight precedence per row: --endgame-search-weight (endgame rows) > "
+            "the last --search-value-weight-range holding the game > --search-value-weight "
+            f"{args.search_value_weight}"
+        )
     if args.endgame_search_weight is not None:
         rows = train[endgame[train]]
         plain, _which = blend_dataset(
             dataset, args.search_value_weight, args.search_value_full_only,
-            sym_search=args.search_value_sym,
+            sym_search=args.search_value_sym, row_search_weight=per_row,
         )
         diff = np.abs(fitted[rows] - plain.target[rows])
         log(
             f"endgame search weight {args.endgame_search_weight}: {int(blended.searched[rows].sum())} "
             f"of {len(rows)} endgame train rows mixed; mean |target - target at w "
-            f"{args.search_value_weight}| {float(diff.mean()) if len(rows) else 0.0:.4f} over them"
+            f"{'(per row)' if ranges else args.search_value_weight}| "
+            f"{float(diff.mean()) if len(rows) else 0.0:.4f} over them"
         )
     return fitted, blended.weight
 
@@ -388,15 +530,24 @@ def _ragged_rows(starts: np.ndarray, counts: np.ndarray, index: np.ndarray) -> t
     return slot, place, flat, k
 
 
-def policy_arrays(views: Any, targets: dict, index: np.ndarray, properties: bool) -> dict[str, Any]:  # noqa: ANN401
+def policy_arrays(
+    views: Any,  # noqa: ANN401
+    targets: dict,
+    index: np.ndarray,
+    properties: bool,
+    weight: np.ndarray | None = None,
+) -> dict[str, Any]:
     """`policy_batch`'s arrays in numpy, before the device: the same values whichever road.
 
     A `PolicyData` (flat arrays and their ``starts``) is gathered with one fancy index per
-    array, reading only the batch's rows of a memory map; `q_train.Views` per view, as it was."""
+    array, reading only the batch's rows of a memory map; `q_train.Views` per view, as it was.
+    `weight` (per view, ``--game-weight``) adds the batch's ``weight``; without it the key is absent."""
     index = np.asarray(index)
     out: dict[str, Any] = {
         "batch": {name: np.ascontiguousarray(views.encoded[name][index]) for name in ENCODED}
     }
+    if weight is not None:
+        out["weight"] = np.ascontiguousarray(weight[index], dtype=np.float32)
     ragged = getattr(views, "starts", None) is not None and isinstance(targets.get("x"), Ragged)
     for side, (acts, strat, regret) in enumerate(
         ((views.acts0, targets["x"], targets["r0"]), (views.acts1, targets["y"], targets["r1"]))
@@ -466,10 +617,12 @@ class Prefetch:
     the batch asked for last time, by identity) and starts `upcoming`'s. The arrays are the
     ones `policy_arrays` makes on the main thread; only when they are made changes."""
 
-    def __init__(self, views: Any, targets: dict, properties: bool) -> None:  # noqa: ANN401
+    def __init__(
+        self, views: Any, targets: dict, properties: bool, weight: np.ndarray | None = None  # noqa: ANN401
+    ) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
-        self.make = lambda index: policy_arrays(views, targets, index, properties)
+        self.make = lambda index: policy_arrays(views, targets, index, properties, weight)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-prefetch")
         self.pending: tuple[Any, Any] | None = None
 
@@ -489,7 +642,10 @@ class Prefetch:
 
 
 def policy_loss(net: Any, pb: dict[str, Any], lam: float, beta: float) -> tuple[Any, Any, Any]:  # noqa: ANN401
-    """The mean of both sides' cross entropies to the dense target, and the two sides' logits."""
+    """The mean of both sides' cross entropies to the dense target, and the two sides' logits.
+
+    With ``pb["weight"]`` (per view) each side's mean is the weighted one, the weights divided
+    by their batch sum as `value._batch_loss` does, so the loss keeps a mean's scale."""
     import torch
 
     _v, l0, l1 = net.forward_vp(pb["batch"], pb["acts0"], pb["acts1"], pb["feats0"], pb["feats1"])
@@ -498,7 +654,11 @@ def policy_loss(net: Any, pb: dict[str, Any], lam: float, beta: float) -> tuple[
         valid = pb[f"valid{side}"]
         wanted = dense_target(pb[f"strat{side}"], pb[f"regret{side}"], valid, lam, beta)
         logp = torch.log_softmax(logits.masked_fill(~valid, -1e9), dim=-1)
-        loss = loss + (-(wanted * logp).sum(-1)).mean()
+        each = -(wanted * logp).sum(-1)
+        weight = pb.get("weight")
+        loss = loss + (
+            each.mean() if weight is None else (each * weight).sum() / weight.sum().clamp(min=1e-6)
+        )
     return loss / 2, l0, l1
 
 
@@ -692,6 +852,35 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         help="the endgame rows' weight in the value cross entropy (others 1; the batch's "
         "weighted mean)",
     )
+    ap.add_argument(
+        "--search-value-weight-range",
+        type=_search_range_arg,
+        action="append",
+        default=None,
+        metavar="START:END:W",
+        help="w for the games START <= game < END (either may be empty: 949999::0.75) in place "
+        "of --search-value-weight; repeatable, the last range holding a game wins. "
+        "--endgame-search-weight still wins on endgame rows",
+    )
+    ap.add_argument(
+        "--game-weight",
+        type=_game_weight_arg,
+        action="append",
+        default=None,
+        metavar="START:END:WEIGHT",
+        help="loss weight (value rows and policy views alike) for the games START <= game < END "
+        "(either may be empty: 949999::4.0); 1 for the rest, 0 drops the games from training; "
+        "repeatable, the last range holding a game wins. Batch losses are weighted means, and "
+        "the weights are scaled to mean 1 over the training rows; held-out scores are unweighted",
+    )
+    ap.add_argument(
+        "--min-game",
+        type=int,
+        default=None,
+        metavar="N",
+        help="train on games with id >= N only. The held-out games are the same as without it "
+        "(the split is made first on every game), so held-out scores stay comparable",
+    )
     ap.add_argument("--holdout", type=float, default=0.15)
     ap.add_argument("--split-seed", type=int, default=0)
     ap.add_argument(
@@ -764,6 +953,13 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         ap.error("--search-value-weight and --target-file both set the value's target: one of them")
     if args.search_value_weight > 0.0 and args.data is None:
         ap.error("--search-value-weight mixes the value's rows: it needs --data")
+    if args.search_value_weight_range:
+        if args.target_file is not None:
+            ap.error("--search-value-weight-range and --target-file both set the value's target: one of them")
+        if args.data is None:
+            ap.error("--search-value-weight-range mixes the value's rows: it needs --data")
+    if args.min_game is not None and args.min_game < 0:
+        ap.error(f"--min-game {args.min_game}: at least 0")
     if args.endgame_search_weight is not None:
         if not 0.0 <= args.endgame_search_weight <= 1.0:
             ap.error(f"--endgame-search-weight {args.endgame_search_weight}: in [0, 1]")
@@ -792,6 +988,18 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     if args.head_layers is not None and args.head_layers < 2:
         ap.error(f"--head-layers {args.head_layers}: the value head has at least 2")
     return args
+
+
+def _plain(value: Any) -> Any:  # noqa: ANN401
+    """A parsed argument as the file's meta keeps it: a path as text, a `GameRange` as a plain list
+    (a pickled NamedTuple would name this script's module and not load elsewhere)."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, GameRange):
+        return list(value)
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    return value
 
 
 def dims_given(args: argparse.Namespace, names: tuple[str, ...]) -> dict[str, int]:
@@ -947,11 +1155,15 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         f"policy: {len(views)} views, train {len(p_train)} held {len(p_val)} ({how}); "
         f"duplicates dropped {views.duplicates}"
     )
+    game_ranges = args.game_weight or []
+    p_weight = None
+    if args.min_game is not None or game_ranges:
+        p_train, p_weight = training_rows(views.meta["game"], p_train, args.min_game, game_ranges, "views")
 
     # ---- the value's rows, split by game
     dataset = None
     v_train = v_val = np.zeros(0, np.int64)
-    fitted = aux = row_weight = None
+    fitted = aux = row_weight = game_weight = None
     heads: dict[str, np.ndarray] = {}
     head_weights = dict(parse_aux_targets(args.aux_targets)) if args.aux_targets else {}
     if args.data is not None and not args.freeze_trunk:
@@ -962,10 +1174,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
             )
         else:
             v_train, v_val = team_split(dataset.game, dataset.encoded.species, "value", "rows")
+        if args.min_game is not None or game_ranges:
+            v_train, game_weight = training_rows(dataset.game, v_train, args.min_game, game_ranges, "rows")
         fitted = (np.load(args.target_file) if args.target_file else dataset.outcome).astype(np.float32)
         if len(fitted) != len(dataset):
             raise SystemExit(f"--target-file has {len(fitted)} rows, the dataset {len(dataset)}")
         fitted, row_weight = value_targets(dataset, fitted, v_train, args)
+        if game_weight is not None:
+            row_weight = game_weight if row_weight is None else row_weight * game_weight
         if args.aux_weight > 0:
             aux = final_material_targets(dataset)
         if head_weights:
@@ -996,7 +1212,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         else WeightAverage(net, args.average, args.ema_decay, args.swa_from, args.epochs)
     )
 
-    prefetch = Prefetch(views, targets, args.properties)
+    prefetch = Prefetch(views, targets, args.properties, p_weight)
 
     def policy_step() -> None:
         """One policy batch: its weighted loss's gradients added to those the step holds."""
@@ -1141,7 +1357,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     if args.aux_weight > 0 or args.aux_targets:
         net.value_config.aux_weight, net.value_config.aux_targets = 0.0, ""
     meta = {
-        "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        "args": {k: _plain(v) for k, v in vars(args).items()},
         "history": history,
     }
     if averaged is not None:

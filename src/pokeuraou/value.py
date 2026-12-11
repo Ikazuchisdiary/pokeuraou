@@ -1625,6 +1625,7 @@ def blend_search_targets(
     endgame_max_alive: int = 4,
     endgame_search_weight: float | None = None,
     endgame_loss_weight: float = 1.0,
+    row_search_weight: np.ndarray | None = None,
 ) -> BlendedTargets:
     """``(1 - w) outcome + w v_s`` per row, with its own ``w`` and loss weight in the endgame.
 
@@ -1634,9 +1635,11 @@ def blend_search_targets(
     ``search_value`` alone where the foe's is NaN, outside [0, 1] or not stored
     (zero-length); without it ``v_s`` is ``search_value``.
 
-    ``w`` is `search_weight`, or `endgame_search_weight` (when given) on the rows with
-    ``alive <= endgame_max_alive``. With `full_only`, only full searches' rows mix, in the
-    endgame too; a zero-length `full_search` (a pool that records none) restricts nothing.
+    ``w`` is `search_weight` (or, per row, `row_search_weight`: an array that replaces the
+    scalar), or `endgame_search_weight` (when given) on the rows with
+    ``alive <= endgame_max_alive``: the endgame weight wins over the per-row one. With
+    `full_only`, only full searches' rows mix, in the endgame too; a zero-length
+    `full_search` (a pool that records none) restricts nothing.
     """
     n = len(outcome)
     for name, w in (("search_weight", search_weight), ("endgame_search_weight", endgame_search_weight)):
@@ -1660,8 +1663,12 @@ def blend_search_targets(
         searched &= np.asarray(full_search, bool)
     endgame = np.zeros(n, bool) if alive is None else np.asarray(alive) <= endgame_max_alive
     w = search_weight
+    if row_search_weight is not None:
+        w = np.asarray(row_search_weight, np.float64)
+        if w.shape != (n,) or not ((w >= 0.0) & (w <= 1.0)).all():
+            raise ValueError("row_search_weight must be (rows,) values in [0, 1]")
     if endgame_search_weight is not None:
-        w = np.where(endgame, endgame_search_weight, search_weight)
+        w = np.where(endgame, endgame_search_weight, w)
     mixed = (1.0 - w) * outcome.astype(np.float64) + w * np.where(searched, v_s, 0.0)
     return BlendedTargets(
         target=np.where(searched, mixed, outcome).astype(np.float32),
