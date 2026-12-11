@@ -75,10 +75,12 @@ rust/                      Rust エンジン pokeuraou-engine（1 ターン解�
 src/pokeuraou/             Python（局面・信念・対人戦進行・検討 UI・Studio API・学習モデル・エンジン IPC）
 tools/                     生成・学習・対戦評価・SPRT 昇格・差分検証・分析ツール群
 configs/                   本番レジストリ（shipped.json）・レギュレーションダンプ・実チーム・語彙・日本語名表
-records/                   課題ごとの検証・作業記録（IKA-NNN.md）
+records/                   実験・検証の一次記録（YYYY-MM-DD-<名前>.md、過去分は IKA-NNN.md）
 ```
 
 詳細は以下を参照する：
+- 進行中・次手・検証済み No-Go・最近の節目: [ROADMAP.md](ROADMAP.md)
+- モデル・探索・速度・選出・型推定の現行数値まとめ: [docs/current-state.md](docs/current-state.md)
 - 探索・追探索・選出・Rust エンジン境界・動画/ライブ取り込み: [docs/architecture.md](docs/architecture.md)
 - 本番モデル管理・自己対戦・学習レシピ・SPRT ゲート・昇格: [docs/training-pipeline.md](docs/training-pipeline.md)
 - Rust 移植の設計・検証記録: [rust/README.md](rust/README.md)

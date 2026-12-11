@@ -6,10 +6,10 @@ description: >-
   Notion issues or documents for this project.
 ---
 
-# Notion 運用手順（pokeuraou）
+# Notion 運用手順（pokeuraou・2026-11-30 時点で凍結）
 
-Notion ページ「pokeuraou」配下のデータベースを参照・更新するときだけ使用する。
-日本語本文の作成・更新は原則 **Gemini** が担当する。書き込み前の別サブエージェントレビューや外部ハッシュ検証は不要（用語は `writing-and-records` の標準用語ガイドラインと `tools/check_terms.py --stdin` で確認する）。
+> **凍結（参照専用）:** 2026-12-11 にタスク管理と現行まとめの正本を Git リポジトリ（`ROADMAP.md`・`docs/current-state.md`・`records/YYYY-MM-DD-<名前>.md`）へ一本化した。
+> 新規の課題起票・ステータス更新・ドキュメント更新は Notion へ行わず、過去の課題（`IKA-1`〜`IKA-479`）や旧まとめを参照するときだけ本スキルを使う。
 
 ---
 

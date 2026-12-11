@@ -4,10 +4,10 @@
 
 ## 置き方
 
-- **1 課題 1 ファイル:** `records/IKA-NNN.md`。見出しは `# IKA-NNN: <何をして何が分かったか>`、日付は本文の先頭に書く。続きは末尾に `## M/D — 続き: …` で追記する。
-- **課題をまたぐ記録:** `records/YYYY-MM-DD-<名前>.md`（調整・統合記録など）。
-- **内容と体裁:** 日本語・LF 改行。執筆・清書は原則 Gemini が担当し、測った数値・対照条件・実時間・派生課題を残す。標準用語と自動チェックは `.claude/skills/writing-and-records/SKILL.md` と `uv run python tools/check_terms.py` に従う。
-- **課題管理との分担:** 課題の管理（何をやるか・ステータス）は Notion「Issues」（`.claude/skills/notion-workflow/SKILL.md`）。ここは「やったことと分かったこと」の一次記録とする。
+- **標準形式（2026-12 以降）:** `records/YYYY-MM-DD-<名前>.md`。1 つの実験・調査・統合ごとに 1 ファイル作り、測った数値・対照条件・実時間・コミット・結論を残す。
+- **過去形式（凍結）:** `records/IKA-NNN.md`（9/24〜11/30 の Notion 連携時代）は参照専用として残す。新規の `IKA-NNN` 採番は行わない。
+- **内容と体裁:** 日本語・LF 改行。執筆・清書は原則 Gemini が担当する。標準用語と自動チェックは `.claude/skills/writing-and-records/SKILL.md` と `uv run python tools/check_terms.py` に従う。
+- **タスク管理・現行まとめとの分担:** 進行中・次手・No-Go の管理は [ROADMAP.md](../ROADMAP.md)（上書き更新専用）、テーマ別の現行数値まとめは [docs/current-state.md](../docs/current-state.md) とする。ここは「いつ何をして何が分かったか」の一次記録とする。
 
 ## 探し方
 

@@ -1,27 +1,29 @@
 ---
 name: writing-and-records
 description: >-
-  Follow repository conventions for Japanese prose, terminology, and work
-  records (records/IKA-NNN.md, GENERATIONS.md). Use when writing or editing
-  documentation, records, or user-facing reports in this repository.
+  Follow repository conventions for Japanese prose, terminology, ROADMAP.md,
+  docs/current-state.md, and work records (records/YYYY-MM-DD-*.md). Use when
+  writing or editing documentation, roadmap, records, or user-facing reports in
+  this repository.
 ---
 
 # 記録と日本語執筆ルール
 
 リポジトリ内の説明・作業記録・ユーザー向け報告を書くときに従う基準。
 
-> **担当分担:** 日本語の文章執筆・清書（ドキュメント、`records/`、`GENERATIONS.md`、報告、日本語コミットメッセージ）は原則 **Gemini** が担当する。Claude 実装者は実測値・条件・コマンド・変更要約などの一次事実を返し、直接清書しない。
+> **担当分担:** 日本語の文章執筆・清書（`ROADMAP.md`・`docs/`・`records/`・報告・日本語コミットメッセージ）は原則 **Gemini** が担当する。Claude 実装者は実測値・条件・コマンド・変更要約などの一次事実を返し、直接清書しない。
 
 ---
 
-## 1. 記録ファイルの置き方
+## 1. タスク管理・現行まとめ・記録ファイルの置き方
 
-| ファイル | 役割 |
-|---|---|
-| `records/IKA-NNN.md` | 1 課題 1 ファイルの作業記録（日本語）。検証した数値・対照条件・機械時間・派生課題を残す |
-| `records/YYYY-MM-DD-<名前>.md` | 複数課題をまたぐ調整・統合記録 |
-| `GENERATIONS.md` | 世代ごとの生成・学習・レーティング台帳（M-B と M-C は別尺度。M-C 原点は `hp-share/w12/hidden-bench`） |
-| `TODO.md` | 9/24 で凍結。参照専用とし編集しない |
+| ファイル | 役割 | 更新ルール |
+|---|---|---|
+| `ROADMAP.md` | 進行中・優先度付き次手・No-Go・直近マイルストーン（タスク管理の正本） | **上書き更新専用（追記禁止）。** 完了項目は消し、常に 150〜250 行程度に保つ |
+| `docs/current-state.md` | 評価モデル・探索・速度・選出・型推定の現行まとめ | 大きな節目（モデル昇格・既定変更）で現行数値を先頭に上書き更新する |
+| `records/YYYY-MM-DD-<名前>.md` | 実験・調査・変更の一次記録（標準形式） | 条件・実測値・コミットを残し、事後に書き換えない |
+| `records/IKA-NNN.md` | 9/24〜11/30 の過去記録（Notion 連携時代） | 凍結・参照専用。新規の `IKA-NNN` 採番はしない |
+| `GENERATIONS.md` / `TODO.md` | 過去の世代台帳・9/24 以前の記録 | 凍結・参照専用とし編集しない |
 
 過去記録を調べるときは `rg '<語>' records/ TODO.md GENERATIONS.md` を使う。
 

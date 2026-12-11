@@ -72,7 +72,8 @@ uv run python tools/run_job.py --out <dir> -- <command...>
 ### ファイル・環境
 - **改行コードはすべて LF**（`tests/test_line_endings.py`）。Windows 上の Python `write_text` は CRLF を出すため、`newline="\n"` または `pokeuraou.atomicfile` / bytes で書く。
 - **機械固有の絶対パス禁止:** `src/`・`tools/` などにホームディレクトリの絶対パスを書かない（`tests/test_no_machine_specific_paths.py`）。
-- **`scratchpad/` は当時の調査記録として不変**（lint しない・書き換えない）。`TODO.md` も凍結済みで参照専用。
+- **タスク管理・記録の正本は Git 内に一本化する（Notion は 2026-11-30 で凍結）。** 進行中・次手・No-Go は `ROADMAP.md`（上書き更新専用）、実験の一次記録は `records/YYYY-MM-DD-<名前>.md`、テーマ別の現行数値まとめは `docs/current-state.md` に置く。作業完了時は一次記録を残して `ROADMAP.md` を更新し、大きな節目で結論が変わったら `docs/current-state.md` を更新する。
+- **`scratchpad/` は当時の調査記録として不変**（lint しない・書き換えない）。`TODO.md`・`GENERATIONS.md`・旧 `records/IKA-*.md` も参照専用。
 - **`data/` は git 管理外。** 生成データ・モデル・大会データ（standings）・使用率（priors）を置く。
 - **Windows worktree の安全削除:** worktree 内にメインツリーの `data/`・`vendor/` 等へのシンボリックリンク／NTFS ジャンクションがある場合、`git worktree remove` を直接実行するとリンク先の実体まで削除される。削除には必ず `tools/worktree.py remove` / `prune-merged` を使い、リンクのみ先に外してから削除する。
 - **実行環境:** Windows（PowerShell / Git Bash。Git Bash の MSYS パス変換に注意）。重い並列ジョブ（1 コア超・30 秒超）を走らせるときは機械資源（8 物理 / 16 論理コア、RAM 94 GB、RTX 5070）の競合を避ける。
@@ -83,7 +84,7 @@ uv run python tools/run_job.py --out <dir> -- <command...>
 
 - **単一情報源:** ルールは本ファイル（Claude は `CLAUDE.md` の `@AGENTS.md` 経由）、手順は `.claude/skills/`（Antigravity は `.agents/skills.json` 経由）を共有する。
 - **役割分担（調査・実装は Claude CLI、統括・日本語執筆は Gemini）:**
-  - **Gemini（オーケストレータ）:** 方針決定・タスク分割・最終判断に加え、**日本語の文章作成・清書全般**（`README.md`・`docs/`・`records/IKA-NNN.md`・`GENERATIONS.md`・Notion・ユーザー報告・日本語コミットメッセージ）を担当する。クォータ温存のため、広いコードベース調査やログ分析は Gemini サブエージェントではなく Claude CLI へ委譲する。
+  - **Gemini（オーケストレータ）:** 方針決定・タスク分割・最終判断に加え、**日本語の文章作成・清書全般**（`README.md`・`ROADMAP.md`・`docs/`・`records/`・ユーザー報告・日本語コミットメッセージ）を担当する。クォータ温存のため、広いコードベース調査やログ分析は Gemini サブエージェントではなく Claude CLI へ委譲する。
   - **Claude CLI（調査・実装担当）:** コードベース調査・ログ/記録の分析・コード実装・テスト・実測・差分レビューを担当し、結果の一次事実（変更点・数値・コマンド・検証ログ）をオーケストレータへ返す。タスクの重さに応じて Sonnet / Opus（middle / high）を使い分ける。日本語ドキュメントや作業記録は直接清書せず、コード内コメントや docstring も英語で簡潔に書いてよい。
 - **受け渡しゲート:** 実装担当は完了時に `uv run python tools/check.py`（コード変更時は関連テスト／`--full`）を通し、オーケストレータまたは別エージェントが差分を確認してから `master` へ統合する。
 
@@ -95,9 +96,11 @@ uv run python tools/run_job.py --out <dir> -- <command...>
 
 | 目的 | 参照先 |
 |---|---|
+| 進行中・次手・No-Go・直近マイルストーン（タスク管理正本） | `ROADMAP.md` |
+| モデル・探索・速度・選出・型推定の現行数値まとめ | `docs/current-state.md` |
 | 探索・追探索・選出・Rust エンジン・動画/ライブ取り込みの現行仕様 | `docs/architecture.md` |
 | 本番モデル管理（`shipped.json`）・自己対戦・学習・SPRT 採用ゲート・昇格 | `docs/training-pipeline.md` |
 | `master` 統合前のチェック・コードレビュー手順 | `.claude/skills/pre-merge-review/SKILL.md` |
-| 記録（`records/IKA-NNN.md`）・標準用語ガイド・読みやすい日本語ルール | `.claude/skills/writing-and-records/SKILL.md` |
-| Notion（Issues / Documents / 用語集）の参照・更新手順 | `.claude/skills/notion-workflow/SKILL.md` |
+| 記録（`records/`）・`ROADMAP.md`・標準用語ガイド・読みやすい日本語ルール | `.claude/skills/writing-and-records/SKILL.md` |
+| 旧 Notion（`IKA-1`〜`IKA-479`・2026-11-30 凍結）の参照手順 | `.claude/skills/notion-workflow/SKILL.md` |
 | 過去記録の検索 | `rg '<語>' records/ TODO.md GENERATIONS.md` |
