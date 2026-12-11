@@ -409,10 +409,14 @@ def _score_ots(  # noqa: PLR0913, PLR0915
         p_true = sum(p for h, p in rows if h.nature == t.nature and h.sp == true_sp[sid])
         p_nature = sum(p for h, p in rows if h.nature == t.nature)
         p_speed = bulk_err = 0.0
+        p_stat = [0.0] * len(t_st)
         hit = []
         for h, p in rows:
             st = _stats(reg, sid, h.nature, h.sp)
             hit.append((h, st))
+            for k, v in enumerate(st):
+                if v == t_st[k]:
+                    p_stat[k] += p
             if st[5] == t_st[5]:
                 p_speed += p
             b = _bulk(st)
@@ -425,6 +429,11 @@ def _score_ots(  # noqa: PLR0913, PLR0915
             "top1Speed": bool(top and top[1][5] == t_st[5]),
             "top1Bulk": bool(top and (top[1][0], top[1][2], top[1][4]) == (t_st[0], t_st[2], t_st[4])),
             "hyps": len(rows),
+            # P(the true stat) per stat (`STAT_IDS` order) and whether the true SP is a
+            # hypothesis at all (a read cannot reach a truth outside its support).
+            "pStat": p_stat,
+            "inSupport": any(h.nature == t.nature and h.sp == true_sp[sid] for h, _p in rows),
+            "hpFixed": int(getattr(belief, "last_hp", {}).get(sid, 0)),
         }
     # P(theirs faster) on raw Speed stats, per (their active, our active) pair.
     foes = [m for m in pos.sides[seat.opp].active_pokemon() if m is not None and not m.fainted]
@@ -500,6 +509,8 @@ def replay_game_ots(game: dict[str, Any], belief: str, mode: str) -> dict[str, A
 
 
 def summarise_ots(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    from pokeuraou.regulation import STAT_IDS
+
     def agg(sel: Sequence[dict[str, Any]]) -> dict[str, Any]:
         if not sel:
             return {"reads": 0}
@@ -521,6 +532,11 @@ def summarise_ots(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "top1Bulk": mean([float(m["top1Bulk"]) for m in mons]),
             "bulkErr": mean([m["bulkErr"] for m in mons]),
             "pNature": mean([m["pNature"] for m in mons]),
+            "inSupport": mean([float(m.get("inSupport", True)) for m in mons]),
+            **{f"p_{stat}": mean([m["pStat"][k] for m in mons if "pStat" in m])
+               for k, stat in enumerate(STAT_IDS)},
+            **{f"ll_{stat}": mean([-math.log(max(m["pStat"][k], SP_FLOOR)) for m in mons if "pStat" in m])
+               for k, stat in enumerate(STAT_IDS)},
             "fasterPairs": len(pairs),
             "brierFaster": mean([(p["p"] - p["truth"]) ** 2 for p in pairs]),
             "eceFaster": _ece(cal),
@@ -539,8 +555,8 @@ def summarise_ots(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 def _table_ots(results: Sequence[dict[str, Any]]) -> str:
     cols = ("reads", "pSP", "spLogLoss", "top1SP", "top4SP", "pSpeed", "top1Speed", "top1Bulk",
-            "bulkErr", "pNature", "brierFaster", "eceFaster", "worldsSP", "worldsMassSP", "worlds",
-            "msMean")
+            "bulkErr", "pNature", "inSupport", "p_hp", "ll_hp", "brierFaster", "eceFaster", "worldsSP",
+            "worldsMassSP", "worlds", "msMean")
     lines = ["sp_belief | bucket | " + " | ".join(cols), "|".join(["---"] * (len(cols) + 2))]
     for res in results:
         for bucket in ("all", "t1", "t2-3", "t4+"):

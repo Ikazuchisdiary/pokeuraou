@@ -87,6 +87,9 @@ SPECIES_PSEUDO = 0.5
 #: ``nature+sp``: the natures kept per species, and the least probability one needs.
 MAX_NATURES = 3
 MIN_NATURE_PROB = 0.02
+#: ``hp``'s noise floor per fixed-fraction HP change (`hp_evidence`): a change put down to the
+#: wrong cause costs a hypothesis at most a factor of 1/eps.
+DEFAULT_HP_EPS = 0.02
 
 
 def parse_mode(text: str | None) -> str:
@@ -109,12 +112,21 @@ class SpBeliefConfig:
     kind: str = DEFAULT_SP_BELIEF
     evidence: str = "midturn"
     hypotheses: int = DEFAULT_HYPOTHESES
+    #: Also score the fixed-fraction HP changes the per cent display showed (`hp_evidence`).
+    hp: bool = False
+    #: Their noise floor (`rankedentry.joint_posterior`'s ``eps``, noise 1).
+    hp_eps: float = DEFAULT_HP_EPS
+    #: The mass of the basis spreads (`basis_spreads`) mixed into each nature's SP prior (0:
+    #: none, the pasted spreads alone).
+    basis: float = 0.0
 
 
 def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
     """A ``sp_belief=`` spec: ``evidence``, ``prior``, ``oracle`` or ``neutral``, then
-    ``+``-joined knobs: ``ev_<reading>`` (``guard`` / ``midturn`` / ``legacy``) and ``h<N>``
-    (the hypotheses kept per nature). None is `DEFAULT_SP_BELIEF`."""
+    ``+``-joined knobs: ``ev_<reading>`` (``guard`` / ``midturn`` / ``legacy``), ``h<N>`` (the
+    hypotheses kept per nature), ``hp`` (score the fixed-fraction HP changes), ``hpeps<x>``
+    (their floor, e.g. ``hpeps0.02``) and ``basis<x>`` (the basis spreads' mass, e.g.
+    ``basis0.05``). None is `DEFAULT_SP_BELIEF`."""
     if isinstance(spec, SpBeliefConfig):
         return spec
     text = (spec or DEFAULT_SP_BELIEF).strip().lower()
@@ -130,9 +142,25 @@ def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
             cfg = replace(cfg, evidence=mode)
         elif token.startswith("h") and token[1:].isdigit() and int(token[1:]) >= 1:
             cfg = replace(cfg, hypotheses=int(token[1:]))
+        elif token == "hp":
+            cfg = replace(cfg, hp=True)
+        elif token.startswith("hpeps") and _fraction(token[5:]) is not None:
+            cfg = replace(cfg, hp_eps=_fraction(token[5:]))
+        elif token.startswith("basis") and _fraction(token[5:]) is not None:
+            cfg = replace(cfg, basis=_fraction(token[5:]))
         else:
-            raise ValueError(f"unknown knob {token!r} in SP belief {spec!r} (ev_<reading>, h<N>)")
+            raise ValueError(f"unknown knob {token!r} in SP belief {spec!r} "
+                             "(ev_<reading>, h<N>, hp, hpeps<x>, basis<x>)")
     return cfg
+
+
+def _fraction(text: str) -> float | None:
+    """A knob's value in [0, 1), or None."""
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if 0.0 <= value < 1.0 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +172,8 @@ class SpHypothesis:
     prior: float
     #: `rankedentry.spread_label` of the SP under the nature.
     label: str
-    #: Where the SP came from: ``pool-nature``, ``pool-species``, ``neutral`` or ``oracle``.
+    #: Where the SP came from: ``pool-nature``, ``pool-species``, ``neutral``, ``basis`` or
+    #: ``oracle``.
     source: str
 
     def sp_dict(self) -> dict[str, int]:
@@ -194,6 +223,50 @@ def sp_distribution(
         source = "pool-nature" if same.get(sp) else "pool-species" if species.get(sp) else "neutral"
         out.append((sp, v / total, source))
     return out
+
+
+#: The basis spreads kept per nature (`basis_spreads`).
+BASIS_KEEP = 12
+
+
+def basis_spreads(
+    reg: Regulation, nature: str, *, keep: int = BASIS_KEEP,
+) -> list[tuple[tuple[int, ...], float]]:
+    """Standard spreads a player may paste that no pool shows (``basis<x>``): two stats at the
+    per-stat cap and the rest in a third (32/32/2 in Reg M-D), each weighted by how well it
+    suits the nature (its raised stat capped x4; HP or Speed capped x2 each; the rest in HP,
+    Defense or Sp. Def x2; nothing in its lowered stat, never both attacks capped), the
+    ``keep`` heaviest, summing to 1."""
+    cap, total = reg.meta.sp_per_stat_max, reg.meta.sp_limit
+    rest = total - 2 * cap
+    nat = reg.natures.get(canonical_nature(reg, nature))
+    plus = nat.plus if nat is not None else None
+    minus = nat.minus if nat is not None else None
+    if rest < 0 or rest > cap:
+        return []
+    out: dict[tuple[int, ...], float] = {}
+    for a in range(len(STAT_IDS)):
+        for b in range(a + 1, len(STAT_IDS)):
+            pair = {STAT_IDS[a], STAT_IDS[b]}
+            if minus in pair or pair == {"atk", "spa"}:
+                continue
+            for c in range(len(STAT_IDS)):
+                if c in (a, b) or (rest and STAT_IDS[c] == minus):
+                    continue
+                sp = [0] * len(STAT_IDS)
+                sp[a] = sp[b] = cap
+                sp[c] = rest
+                w = 1.0
+                w *= 4.0 if plus in pair else 1.0
+                w *= 2.0 if "hp" in pair else 1.0
+                w *= 2.0 if "spe" in pair else 1.0
+                w *= 2.0 if STAT_IDS[c] in ("hp", "def", "spd") else 1.0
+                key = tuple(sp)
+                if _legal(reg, key):
+                    out[key] = max(out.get(key, 0.0), w)
+    ranked = sorted(out.items(), key=lambda kv: (-kv[1], kv[0]))[: max(0, keep)]
+    norm = sum(w for _sp, w in ranked) or 1.0
+    return [(sp, w / norm) for sp, w in ranked]
 
 
 def nature_distribution(
@@ -271,6 +344,9 @@ class OtsSeatBelief:
         self.last_rows: dict[str, list[tuple[SpHypothesis, float]]] = {}
         self.last_ms = 0.0
         self.evidence_applied = 0
+        #: Of those, the fixed-fraction HP changes (`hp_evidence`), in all and per species.
+        self.hp_applied = 0
+        self.last_hp: dict[str, int] = {}
 
     # -- the prior
     def hypotheses(self, sid: str) -> list[SpHypothesis]:
@@ -292,8 +368,15 @@ class OtsSeatBelief:
             else:
                 got = []
                 for nature, p_nature in natures:
-                    for sp, p_sp, source in sp_distribution(reg, self.prior, sid, nature,
-                                                            hypotheses=cfg.hypotheses):
+                    rows = {sp: (p_sp, source) for sp, p_sp, source in sp_distribution(
+                        reg, self.prior, sid, nature, hypotheses=cfg.hypotheses)}
+                    if cfg.basis > 0.0:
+                        mixed = {sp: ((1.0 - cfg.basis) * p, src) for sp, (p, src) in rows.items()}
+                        for sp, w in basis_spreads(reg, nature):
+                            p, src = mixed.get(sp, (0.0, "basis"))
+                            mixed[sp] = (p + cfg.basis * w, src)
+                        rows = mixed
+                    for sp, (p_sp, source) in rows.items():
                         got.append(SpHypothesis(nature, sp, p_nature * p_sp,
                                                 spread_label(reg, sp, nature), source))
                 got.sort(key=lambda h: (-h.prior, h.nature, h.sp))
@@ -307,11 +390,14 @@ class OtsSeatBelief:
     # -- the update
     def posterior(
         self, sid: str, evidence: Sequence[Any] | None, node: Any = None,  # noqa: ANN401
+        hp_steps: Sequence[Any] | None = None,
     ) -> tuple[list[tuple[SpHypothesis, float]], Any, Any]:
         """``sid``'s hypotheses with their posterior probabilities (heaviest first, summing to
-        1), the `rankedentry.JointPosterior` and the engine's scores (None without evidence)."""
+        1), the `rankedentry.JointPosterior` and the engine's scores (None without evidence).
+        ``hp_steps`` (`hp_evidence.HpStep`) add a row per fixed-fraction HP change."""
         hyps = self.hypotheses(sid)
-        if not evidence or len(hyps) < 2 or self.config.kind != "evidence":
+        hp_fixed = any(s.kind == "fixed" for s in hp_steps or ())
+        if (not evidence and not hp_fixed) or len(hyps) < 2 or self.config.kind != "evidence":
             return [(h, h.prior) for h in hyps], None, None
         from .cts_likelihood import score
 
@@ -327,8 +413,17 @@ class OtsSeatBelief:
         posterior = SetPosterior(sid, sets, 1.0, 0.0, len(sets))
         cands = [JointCandidate(item, ability, h.nature, h.sp, h.label, h.prior / by_nature[h.nature],
                                 eval_ability=ability) for h in hyps]
-        scored = score(self.reg, list(evidence), cands, node)
-        joint = joint_posterior(posterior, cands, scored.raw, scored.eps, scored.noise)
+        scored = score(self.reg, list(evidence or ()), cands, node)
+        raw, eps, noise = scored.raw, list(scored.eps), list(scored.noise)
+        if hp_fixed:
+            from .hp_evidence import hp_rows
+
+            maxhps = [int(stat_line(self.reg, sid, h.nature, h.sp)[0]) for h in hyps]
+            rows, fixed = hp_rows(self.reg, list(hp_steps or ()), maxhps)
+            raw = np.vstack([raw.reshape(-1, len(cands)), rows])
+            eps += [self.config.hp_eps] * len(fixed)
+            noise += [1.0] * len(fixed)
+        joint = joint_posterior(posterior, cands, raw, eps, noise)
         prob = {(c.nature, c.sp): p for c, p in joint.joint}
         out = [(h, float(prob.get((h.nature, h.sp), 0.0))) for h in hyps]
         total = sum(p for _h, p in out) or 1.0
@@ -354,16 +449,25 @@ class OtsSeatBelief:
 
             evidence, skipped = extract_match_evidence(
                 record, self.reg, len(record["decisions"]), mode=self.config.evidence)
+        hp: dict[str, list[Any]] = {}
+        if self.config.kind == "evidence" and self.config.hp and record.get("decisions"):
+            from .hp_evidence import extract_hp_evidence
+
+            hp = extract_hp_evidence(record, self.reg, len(record["decisions"]))
         out: dict[str, SpeciesCtsBelief] = {}
         applied = 0
+        self.hp_applied = 0
         for sid in six:
             if sid not in self.public:
                 continue
             ev = evidence.get(sid)
-            rows, joint, scored = self.posterior(sid, ev, node)
+            rows, joint, scored = self.posterior(sid, ev, node, hp.get(sid))
             self.last_rows[sid] = rows
+            self.last_hp[sid] = 0
             if joint is not None:
                 applied += sum(1 for r in joint.ranges if r is not None)
+                self.last_hp[sid] = sum(1 for r in joint.ranges[len(ev or ()):] if r is not None)
+                self.hp_applied += self.last_hp[sid]
             out[sid] = self._species(sid, rows, particles, ev, joint, scored,
                                      [s for s in skipped if s.get("species") == sid])
         self.evidence_applied = applied
