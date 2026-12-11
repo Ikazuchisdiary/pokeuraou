@@ -279,11 +279,15 @@ jobs:
       #              CUDA Graph training (test_value_graph), distill targets (test_make_distill_targets),
       #              VPQ/server (test_vpq, test_vpq_server), and M-SM self-play/policy (test_sm_selfplay,
       #              test_sm_policy_pipeline) each skip as a module for torch here: torch 28 -> 34.
+      #              Checkpoint manifest (test_ckpt_manifest, test_grow_mon_inputs), 1-pass VPQ
+      #              encoding (test_encode_vpq), hash holdout (test_holdout) and endgame
+      #              distillation (test_endgame_distill), added 12/7-12/8 while npm ci kept the
+      #              suite from running, each skip as a module for torch: 34 -> 39.
       - name: what the suite skipped, and whether it was allowed to
         if: always()
         run: >
           uv run python tools/ci_skip_audit.py --junit reports/pytest.xml
-          --absent standings=9 --absent torch=34 --absent cuda=0
+          --absent standings=9 --absent torch=39 --absent cuda=0
 
       # `learn` runs only the files that name torch (IKA-465). This is what makes that
       # enough: every test that skipped here for torch has to be in one of them.
