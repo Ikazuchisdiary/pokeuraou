@@ -721,7 +721,10 @@ def turn_seen(  # noqa: C901, PLR0912, PLR0915 - one pass over the turn's trace
                 if mon is not None:
                     amount = int(m.group(3)) * (1 if m.group(2) == "+" else -1)
                     hp[key] = max(0, min(mon.maxhp, hp[key] + amount))
-                    effect = {"kind": "hp", **target, "hp": hp[key], "maxhp": mon.maxhp}
+                    # The cause is what the game announces with the change (a move, an item,
+                    # the weather): `hp_evidence` reads fixed-fraction changes by it.
+                    effect = {"kind": "hp", **target, "hp": hp[key], "maxhp": mon.maxhp,
+                              "cause": to_id(m.group(4))}
                     effects.append(effect)
                     hp_effects.setdefault(key, []).append(effect)
             elif _FAINT.match(line):

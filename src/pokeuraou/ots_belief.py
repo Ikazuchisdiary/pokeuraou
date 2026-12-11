@@ -116,6 +116,11 @@ class SpBeliefConfig:
     hp: bool = False
     #: Their noise floor (`rankedentry.joint_posterior`'s ``eps``, noise 1).
     hp_eps: float = DEFAULT_HP_EPS
+    #: Read an end-of-turn change without a recorded cause from the public state (records
+    #: from before `ctsmatch.turn_seen` kept causes; `hp_evidence.extract_hp_evidence`).
+    hp_infer: bool = False
+    #: Leave unscored a fixed change right after a hit (`hp_evidence` docstring).
+    hp_fresh: bool = False
     #: The mass of the basis spreads (`basis_spreads`) mixed into each nature's SP prior (0:
     #: none, the pasted spreads alone).
     basis: float = 0.0
@@ -124,9 +129,11 @@ class SpBeliefConfig:
 def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
     """A ``sp_belief=`` spec: ``evidence``, ``prior``, ``oracle`` or ``neutral``, then
     ``+``-joined knobs: ``ev_<reading>`` (``guard`` / ``midturn`` / ``legacy``), ``h<N>`` (the
-    hypotheses kept per nature), ``hp`` (score the fixed-fraction HP changes), ``hpeps<x>``
-    (their floor, e.g. ``hpeps0.02``) and ``basis<x>`` (the basis spreads' mass, e.g.
-    ``basis0.05``). None is `DEFAULT_SP_BELIEF`."""
+    hypotheses kept per nature), ``hp`` (score the fixed-fraction HP changes), ``hpinfer``
+    (``hp``, and read an end-of-turn change without a recorded cause from the public state),
+    ``hpfresh`` (``hp``, but not a change right after a hit), ``hpeps<x>`` (their floor, e.g.
+    ``hpeps0.02``) and ``basis<x>`` (the basis spreads' mass, e.g. ``basis0.05``). None is
+    `DEFAULT_SP_BELIEF`."""
     if isinstance(spec, SpBeliefConfig):
         return spec
     text = (spec or DEFAULT_SP_BELIEF).strip().lower()
@@ -144,13 +151,17 @@ def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
             cfg = replace(cfg, hypotheses=int(token[1:]))
         elif token == "hp":
             cfg = replace(cfg, hp=True)
+        elif token == "hpinfer":
+            cfg = replace(cfg, hp=True, hp_infer=True)
+        elif token == "hpfresh":
+            cfg = replace(cfg, hp=True, hp_fresh=True)
         elif token.startswith("hpeps") and _fraction(token[5:]) is not None:
             cfg = replace(cfg, hp_eps=_fraction(token[5:]))
         elif token.startswith("basis") and _fraction(token[5:]) is not None:
             cfg = replace(cfg, basis=_fraction(token[5:]))
         else:
             raise ValueError(f"unknown knob {token!r} in SP belief {spec!r} "
-                             "(ev_<reading>, h<N>, hp, hpeps<x>, basis<x>)")
+                             "(ev_<reading>, h<N>, hp, hpinfer, hpfresh, hpeps<x>, basis<x>)")
     return cfg
 
 
@@ -419,7 +430,7 @@ class OtsSeatBelief:
             from .hp_evidence import hp_rows
 
             maxhps = [int(stat_line(self.reg, sid, h.nature, h.sp)[0]) for h in hyps]
-            rows, fixed = hp_rows(self.reg, list(hp_steps or ()), maxhps)
+            rows, fixed = hp_rows(self.reg, list(hp_steps or ()), maxhps, fresh_only=self.config.hp_fresh)
             raw = np.vstack([raw.reshape(-1, len(cands)), rows])
             eps += [self.config.hp_eps] * len(fixed)
             noise += [1.0] * len(fixed)
@@ -453,7 +464,7 @@ class OtsSeatBelief:
         if self.config.kind == "evidence" and self.config.hp and record.get("decisions"):
             from .hp_evidence import extract_hp_evidence
 
-            hp = extract_hp_evidence(record, self.reg, len(record["decisions"]))
+            hp = extract_hp_evidence(record, self.reg, len(record["decisions"]), infer=self.config.hp_infer)
         out: dict[str, SpeciesCtsBelief] = {}
         applied = 0
         self.hp_applied = 0

@@ -196,18 +196,23 @@ def test_the_record_is_read_by_cause(md) -> None:  # noqa: ANN001
          "effects": [{"kind": "hp", "side": "ally", "target": "incineroar", "hp": 150},
                      _hp("rillaboom", 41), _hp("garchomp", 90)]},
         # Sandstorm: Rillaboom takes 1/16; Garchomp is immune and takes nothing.
-        {"kind": "residual", "effects": [_hp("rillaboom", 35)]},
+        {"kind": "residual", "effects": [_caused("rillaboom", 35, "sandstorm")]},
     ]
     record = {"decisions": [_decision(pos, turn, {"rillaboom": 100, "garchomp": 100}),
                             _decision(pos, [], {"rillaboom": 35, "garchomp": 90})]}
     got = extract_hp_evidence(record, md, 2)
     assert _kinds(got["rillaboom"]) == [("sync", 100, None), ("set", 60, None), ("set", 41, None),
                                         ("fixed", 35, SAND), ("sync", 35, None)]
+    assert [s.hit for s in got["rillaboom"]] == [False, True, True, False, False]
     assert _kinds(got["garchomp"]) == [("sync", 100, None), ("fixed", 90, LIFE_ORB), ("sync", 90, None)]
     # Strictly before the decision: the first decision alone shows only the board.
     assert _kinds(extract_hp_evidence(record, md, 1)["rillaboom"]) == [("sync", 100, None), ("set", 60, None),
                                                                       ("set", 41, None), ("fixed", 35, SAND)]
     assert extract_hp_evidence(record, md, 0) == {}
+    # Without its cause the tick is read only by inference from the public state.
+    turn[-1] = {"kind": "residual", "effects": [_hp("rillaboom", 35)]}
+    assert _kinds(extract_hp_evidence(record, md, 1)["rillaboom"])[-1] == ("set", 35, None)
+    assert _kinds(extract_hp_evidence(record, md, 1, infer=True)["rillaboom"])[-1] == ("fixed", 35, SAND)
 
 
 def test_two_causes_of_one_size_are_read_and_two_sizes_are_not(md) -> None:  # noqa: ANN001
@@ -220,24 +225,135 @@ def test_two_causes_of_one_size_are_read_and_two_sizes_are_not(md) -> None:  # n
                      {"kind": "item", "side": "opponent", "target": "incineroar", "item": "sitrusberry",
                       "consumed": True}, _hp("incineroar", 70)]},
         # Grassy Terrain and Leftovers: two heals of 1/16 each.
-        {"kind": "residual", "effects": [_hp("rillaboom", 56), _hp("rillaboom", 62)]},
+        {"kind": "residual", "effects": [_caused("rillaboom", 56, "grassyterrain"),
+                                         _caused("rillaboom", 62, "leftovers")]},
     ]
     record = {"decisions": [_decision(pos, turn, {"rillaboom": 100, "incineroar": 100})]}
-    got = extract_hp_evidence(record, md, 1)
-    assert _kinds(got["rillaboom"])[-2:] == [("fixed", 56, LEFTOVERS), ("fixed", 62, LEFTOVERS)]
-    assert _kinds(got["incineroar"])[-2:] == [("set", 45, None), ("fixed", 70, SITRUS)]
-    # Sandstorm (1/16) and poison (1/8) on one Pokemon: which tick is which is not known.
+    for infer in (False, True):
+        got = extract_hp_evidence(record, md, 1, infer=infer)
+        assert _kinds(got["rillaboom"])[-2:] == [("fixed", 56, LEFTOVERS), ("fixed", 62, LEFTOVERS)]
+        assert _kinds(got["incineroar"])[-2:] == [("set", 45, None), ("fixed", 70, SITRUS)]
+    # The same heals without their causes: inferred (both causes are 1/16), else not read.
+    turn[-1] = {"kind": "residual", "effects": [_hp("rillaboom", 56), _hp("rillaboom", 62)]}
+    assert _kinds(extract_hp_evidence(record, md, 1, infer=True)["rillaboom"])[-2:] == [
+        ("fixed", 56, LEFTOVERS), ("fixed", 62, LEFTOVERS)]
+    assert [k for k, _p, _f in _kinds(extract_hp_evidence(record, md, 1)["rillaboom"])][-2:] == ["set", "set"]
+    # Sandstorm (1/16) and poison (1/8) on one Pokemon: by cause each is read; inferred,
+    # which tick is which is not known.
     pos = _pos(md, ours, [RILLA, INCINEROAR], weather="sandstorm", status={"rillaboom": "psn"})
-    turn = [{"kind": "residual", "effects": [_hp("rillaboom", 93), _hp("rillaboom", 81)]}]
+    turn = [{"kind": "residual", "effects": [_caused("rillaboom", 93, "sandstorm"),
+                                             _caused("rillaboom", 81, "psn")]}]
     got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1)
+    assert _kinds(got["rillaboom"]) == [("sync", 100, None), ("fixed", 93, SAND), ("fixed", 81, (-1, 1, 8))]
+    turn = [{"kind": "residual", "effects": [_hp("rillaboom", 93), _hp("rillaboom", 81)]}]
+    got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1, infer=True)
     assert [k for k, _p, _f in _kinds(got["rillaboom"])] == ["sync", "set", "set"]
-    # A Pokemon whose item may have been moved is not read by its item.
+    # A Pokemon whose item may have been moved is not read by its item when inferred.
     pos = _pos(md, ours, [lefties, INCINEROAR])
     turn = [{"kind": "action", "side": "ally", "actor": "incineroar", "move": "knockoff",
              "target": "rillaboom", "targetSide": "opponent", "effects": [_hp("rillaboom", 70)]},
             {"kind": "residual", "effects": [_hp("rillaboom", 76)]}]
-    got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1)
+    got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1, infer=True)
     assert _kinds(got["rillaboom"])[-1] == ("set", 76, None)
+
+
+# ----------------------------------------------------------------------------- what is not a fixed fraction
+
+
+def _caused(target: str, pct: int, cause: str) -> dict[str, Any]:
+    return {**_hp(target, pct), "cause": cause}
+
+
+LEFTIES_RILLA = _set("rillaboom", "leftovers", "grassysurge", "Adamant", FAST_RILLA, RILLA.moves)
+
+
+def test_a_wish_on_a_leftovers_holder_is_not_read_as_leftovers(md) -> None:  # noqa: ANN001
+    pos = _pos(md, [TRAN, INCINEROAR], [LEFTIES_RILLA, CHOMP])
+    turn = [{"kind": "action", "side": "ally", "actor": "heatran", "move": "flashcannon",
+             "effects": [_hp("rillaboom", 40)]},
+            {"kind": "residual", "effects": [_caused("rillaboom", 90, "wish"),
+                                             _caused("rillaboom", 96, "leftovers")]}]
+    got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1)
+    assert _kinds(got["rillaboom"])[-2:] == [("set", 90, None), ("fixed", 96, LEFTOVERS)]
+
+
+def test_future_sight_on_a_burned_pokemon_is_not_read_as_the_burn(md) -> None:  # noqa: ANN001
+    pos = _pos(md, [TRAN, INCINEROAR], [RILLA, CHOMP], status={"rillaboom": "brn"})
+    turn = [{"kind": "residual", "effects": [_caused("rillaboom", 60, "futuresight"),
+                                             _caused("rillaboom", 54, "brn")]}]
+    got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1)
+    assert _kinds(got["rillaboom"]) == [("sync", 100, None), ("set", 60, None), ("fixed", 54, (-1, 1, 16))]
+
+
+def test_an_hp_change_without_its_percent_forgets_the_hp(md) -> None:  # noqa: ANN001
+    pos = _pos(md, [TRAN, INCINEROAR], [RILLA, CHOMP], weather="sandstorm")
+    turn = [{"kind": "action", "side": "ally", "actor": "heatran", "move": "flashcannon",
+             "effects": [{"kind": "hp", "side": "opponent", "target": "rillaboom"}]},
+            {"kind": "residual", "effects": [_caused("rillaboom", 55, "sandstorm")]}]
+    got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1)
+    assert [k for k, _p, _f in _kinds(got["rillaboom"])] == ["sync", "lost", "set"]
+    # The filter forgets the HP at a lost step: a fixed step after it is not scored.
+    steps = [HpStep("sync", 100, 0), HpStep("lost", 0, 0), HpStep("fixed", 94, 0, SAND)]
+    assert math.isnan(hp_step_likelihoods(steps, 207)[0])
+
+
+def test_leech_seed_drain_to_their_pokemon_is_not_read_as_leftovers(md) -> None:  # noqa: ANN001
+    pos = _pos(md, [TRAN, INCINEROAR], [LEFTIES_RILLA, CHOMP])
+    turn = [{"kind": "action", "side": "ally", "actor": "heatran", "move": "flashcannon",
+             "effects": [_hp("rillaboom", 40)]},
+            {"kind": "residual", "effects": [{"kind": "hp", "side": "ally", "target": "heatran", "hp": 150,
+                                              "cause": "leechseed"},
+                                             _caused("rillaboom", 52, "leechseed")]}]
+    got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1)
+    assert _kinds(got["rillaboom"])[-1] == ("set", 52, None)
+
+
+def test_inference_without_a_cause_steps_aside_for_what_it_cannot_size(md) -> None:  # noqa: ANN001
+    turn = [{"kind": "action", "side": "ally", "actor": "heatran", "move": "flashcannon",
+             "effects": [_hp("rillaboom", 40)]},
+            {"kind": "residual", "effects": [_hp("rillaboom", 46)]}]
+
+    def last(pos: dict[str, Any]) -> tuple[str, int, Any]:
+        record = {"decisions": [_decision(pos, turn, {"rillaboom": 100})]}
+        return _kinds(extract_hp_evidence(record, md, 1, infer=True)["rillaboom"])[-1]
+
+    pos = _pos(md, [TRAN, INCINEROAR], [LEFTIES_RILLA, CHOMP])
+    assert last(pos) == ("fixed", 46, LEFTOVERS)  # the control: the inference does fire
+    seeded = _pos(md, [TRAN, INCINEROAR], [LEFTIES_RILLA, CHOMP])
+    seeded["sides"][0]["pokemon"][seeded["sides"][0]["active"][0]]["volatiles"].append({"id": "leechseed"})
+    assert last(seeded) == ("set", 46, None)  # Leech Seed on ours heals theirs
+    wished = _pos(md, [TRAN, INCINEROAR], [LEFTIES_RILLA, CHOMP])
+    wished["sides"][1]["slotConditions"] = [[{"id": "wish", "duration": 1}], []]
+    assert last(wished) == ("set", 46, None)
+    hosted = _pos(md, [TRAN, INCINEROAR], [LEFTIES_RILLA, CHOMP])
+    hosted["sides"][1]["pokemon"][hosted["sides"][1]["active"][1]]["ability"] = "hospitality"
+    assert last(hosted) == ("set", 46, None)  # a partner's Hospitality heals by its own amount
+    foreseen = _pos(md, [TRAN, INCINEROAR], [RILLA, CHOMP], status={"rillaboom": "brn"})
+    foreseen["sides"][1]["slotConditions"] = [[{"id": "futuremove", "duration": 1}], []]
+    turn[-1] = {"kind": "residual", "effects": [_hp("rillaboom", 34)]}
+    assert last(foreseen) == ("set", 34, None)
+
+
+def test_fresh_only_skips_a_fixed_step_right_after_a_hit() -> None:
+    steps = [HpStep("set", 60, 0, hit=True), HpStep("fixed", 66, 0, LEFTOVERS),
+             HpStep("fixed", 72, 1, LEFTOVERS)]
+    full = hp_step_likelihoods(steps, 207)
+    fresh = hp_step_likelihoods(steps, 207, fresh_only=True)
+    assert not math.isnan(full[0]) and math.isnan(fresh[0]) and not math.isnan(fresh[1])
+
+
+def test_rough_skin_comes_before_rocky_helmet(md) -> None:  # noqa: ANN001
+    # Our Garchomp has Rough Skin and holds a Rocky Helmet; their Rillaboom's contact move hits
+    # it: Rough Skin (1/8) fires first, then the helmet (1/6).
+    helmet_chomp = _set("garchomp", "rockyhelmet", "roughskin", "Jolly", (2, 32, 0, 0, 0, 32),
+                        ["earthquake", "dragonclaw", "protect", "rockslide"])
+    pos = _pos(md, [helmet_chomp, TRAN], [RILLA, CHOMP])
+    turn = [{"kind": "action", "side": "opponent", "actor": "rillaboom", "move": "grassyglide",
+             "effects": [{"kind": "hp", "side": "ally", "target": "garchomp", "hp": 120},
+                         _hp("rillaboom", 87), _hp("rillaboom", 70)]}]
+    got = extract_hp_evidence({"decisions": [_decision(pos, turn, {"rillaboom": 100})]}, md, 1)
+    assert _kinds(got["rillaboom"]) == [("sync", 100, None), ("fixed", 87, (-1, 1, 8)),
+                                        ("fixed", 70, (-1, 1, 6))]
 
 
 # ----------------------------------------------------------------------------- the seat
@@ -245,7 +361,7 @@ def test_two_causes_of_one_size_are_read_and_two_sizes_are_not(md) -> None:  # n
 
 def _sand_record(md, pct_after: int) -> dict[str, Any]:  # noqa: ANN001
     pos = _pos(md, [TRAN, INCINEROAR], [RILLA, CHOMP], weather="sandstorm")
-    turn = [{"kind": "residual", "effects": [_hp("rillaboom", pct_after)]}]
+    turn = [{"kind": "residual", "effects": [_caused("rillaboom", pct_after, "sandstorm")]}]
     return {"decisions": [_decision(pos, turn, {"rillaboom": 100, "garchomp": 100}),
                           _decision(pos, [], {"rillaboom": pct_after, "garchomp": 100})]}
 
@@ -285,6 +401,8 @@ def test_the_knobs_parse() -> None:
     assert (got.hp, got.hp_eps, got.basis) == (True, 0.005, 0.05)
     default = sp_belief_config("evidence")
     assert (default.hp, default.basis) == (False, 0.0)
+    got = sp_belief_config("evidence+hpinfer+hpfresh")
+    assert (got.hp, got.hp_infer, got.hp_fresh) == (True, True, True)
     for bad in ("evidence+hpeps2", "evidence+basis1", "evidence+basisx", "evidence+hpx"):
         with pytest.raises(ValueError):
             sp_belief_config(bad)
