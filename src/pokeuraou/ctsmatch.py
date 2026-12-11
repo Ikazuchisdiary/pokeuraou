@@ -80,6 +80,7 @@ from .rankedentry import (
     CHOICE_ITEMS,
     FIELD_SOURCES,
     FieldPrior,
+    RankedError,
     neutral_spread,
     solve_ranked_cts,
     spread_pool_paths,
@@ -1557,12 +1558,38 @@ def solve_selection_seat(  # noqa: PLR0913 - the team, the six, the leaf and the
     (`FieldPrior.worlds`), or over ``sheets`` where given (an open sheet with the SP hidden:
     `ots_belief.OtsSeatBelief.sheets`). A sheet the port declines is left out (counted)."""
     species = [to_id(s) for s in six]
+    fallbacks: list[str] = []
     if sheets is None:
         fixed = {i: blank_set(reg, s) for i, s in enumerate(species) if s not in settings.prior.entries}
-        sheets = settings.prior.worlds(species, k=settings.sheets, fixed=fixed)
+        try:
+            sheets = settings.prior.worlds(species, k=settings.sheets, fixed=fixed)
+        except RankedError:
+            try:
+                sheets = settings.prior.worlds(species, k=settings.sheets, per_species=6, fixed=fixed)
+            except RankedError as error:
+                fallbacks.append(f"worlds: {error}"[:300])
+                taken: set[str] = set()
+                fallback_sets: list[SampledSet] = []
+                clause = reg.meta.item_clause is not None
+                for i, s in enumerate(species):
+                    if i in fixed:
+                        chosen_set = fixed[i]
+                    else:
+                        one = settings.prior.fill(s, species)
+                        chosen_set = one.set
+                        if clause and chosen_set.item and chosen_set.item in taken:
+                            for idx, alt in enumerate(one.alternatives):
+                                if alt.item is None or alt.item not in taken:
+                                    chosen_set = settings.prior.choose(one, idx).set
+                                    break
+                            else:
+                                chosen_set = replace(chosen_set, item=None)
+                    if chosen_set.item:
+                        taken.add(chosen_set.item)
+                    fallback_sets.append(chosen_set)
+                sheets = [(1.0, fallback_sets)]
     sheets = [(float(w), list(sets)) for w, sets in sheets]
     stage = settings.selection
-    fallbacks: list[str] = []
 
     def solve(chosen: list, how: str) -> Any:  # noqa: ANN401
         total = sum(w for w, _ in chosen)
