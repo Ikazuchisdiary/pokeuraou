@@ -5,13 +5,18 @@ takes it from here, so a promotion (`tools/promote.py`) changes one file instead
 in each tool. Model paths are relative to the repository root (`data/models/...`).
 
 Schema 2: every regulation is one entry under ``regulations[<format id>]`` with the same keys
-(``value``, ``q``, ``pool``, ``expandedPool``; optional ``vpq`` and ``inherits``), and
+(``value``, ``q``, ``pool``, ``expandedPool``; optional ``vpq``, ``inherits`` and
+``spreadPools``), and
 ``defaultRegulation`` names the one a tool uses when it has no regulation of its own. There
 is no top-level model: a regulation the registry does not list has no shipped models
 (`for_regulation` raises) rather than silently taking another regulation's.
 
 ``inherits`` records provenance only: ``{"q": "<format id>"}`` says the entry's Q was taken
 from that regulation (a vocabulary the entry's extends). The entry still names the file.
+
+``spreadPools`` lists pools read only for their pasted spreads (SP and nature), as a
+reference for a regulation whose own pools carry filled-in spreads (`spSource`): the CTS
+prior's spreads (`rankedentry.spread_pool_names`).
 
 `gates` holds the SPRT each kind of model must pass to be promoted:
 `(elo0, elo1, alpha, beta)` for `tools/match_queue.py --gate` and `tools/promote.py`.
@@ -36,7 +41,7 @@ GATE_KEYS = ("elo0", "elo1", "alpha", "beta")
 GATE_NAMES = ("value", "q", "vpq")
 #: The keys every regulation entry carries, and the optional ones.
 ENTRY_KEYS = ("value", "q", "pool", "expandedPool")
-OPTIONAL_ENTRY_KEYS = ("vpq", "inherits", "notes")
+OPTIONAL_ENTRY_KEYS = ("vpq", "inherits", "notes", "spreadPools")
 #: Schema 1's top-level model keys: refused, so a half-migrated file cannot load.
 V1_TOP_LEVEL_KEYS = ("regulation", "value", "q", "vpq", "pool", "expandedPool")
 #: Model kinds kept as an ensemble list; `q` is one path.
@@ -75,6 +80,10 @@ def _check_entry(fmt: str, entry: Any, regs: dict[str, Any]) -> None:  # noqa: A
     for key in ("pool", "expandedPool"):
         if not isinstance(entry[key], str) or not entry[key]:
             raise ValueError(f"{where}[{key!r}] must be a pool name")
+    if "spreadPools" in entry:
+        pools = entry["spreadPools"]
+        if not isinstance(pools, list) or not all(isinstance(p, str) and p for p in pools):
+            raise ValueError(f"{where}['spreadPools'] must be a list of pool names")
     if "inherits" in entry:
         inherits = entry["inherits"]
         if not isinstance(inherits, dict) or not inherits:

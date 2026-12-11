@@ -78,7 +78,7 @@ def test_the_belief_spec() -> None:
     off = cts_belief.belief_config("v2+nojoint+noneg+nochoice+noclause")
     assert off.joint == 0.0 and not off.negative and off.choice == 1.0 and not off.clause
     assert cts_belief.belief_config("v1+neg").negative == frozenset(cts_belief.NEGATIVE_RULES)
-    for bad in ("v3", "v1+joint1.5", "v1+neg_bogus", "v1+floor0", "v1+choice0", "v1+shared1",
+    for bad in ("v4", "v1+joint1.5", "v1+neg_bogus", "v1+floor0", "v1+choice0", "v1+shared1",
                 "v1+decay0", "v1+what", "v1+jointx"):
         with pytest.raises(ValueError):
             cts_belief.belief_config(bad)

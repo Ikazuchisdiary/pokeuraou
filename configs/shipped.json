@@ -43,6 +43,10 @@
       "q": "data/models/q-mc6.pt",
       "pool": "regmd-eval",
       "expandedPool": "regmd-limitless",
+      "spreadPools": [
+        "regmc-matchupweb",
+        "pool120"
+      ],
       "inherits": {
         "q": "gen9championsvgc2026regmc"
       }

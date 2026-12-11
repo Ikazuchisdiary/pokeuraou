@@ -57,7 +57,7 @@ def test_the_shipped_models_are_the_pre_schema_2_ones() -> None:
         "value": ["data/models/value-md4.pt", "data/models/value-md4-s1.pt"],
         "vpq": ["data/models/vpq-md4.pt", "data/models/vpq-md4-s1.pt"],
         "q": "data/models/q-mc6.pt", "pool": "regmd-eval", "expandedPool": "regmd-limitless",
-        "inherits": {"q": MC}}
+        "inherits": {"q": MC}, "spreadPools": ["regmc-matchupweb", "pool120"]}
 
 
 def test_a_save_of_the_registry_is_byte_identical(tmp_path: Path) -> None:

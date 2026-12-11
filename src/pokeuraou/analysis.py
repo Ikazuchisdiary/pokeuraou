@@ -1422,9 +1422,10 @@ class Service:
         cts_worlds: list[Any] = []
         if is_cts and game.teams is not None:
             try:
-                from .cts_belief import build_cts_worlds, build_match_cts_belief
+                from .cts_belief import build_cts_worlds, build_match_seat_belief
 
-                beliefs = build_match_cts_belief(match, self.analyzer.reg, dec_idx)
+                # The seat's read (v2: the team paste, the soft rules, the guarded evidence).
+                beliefs = build_match_seat_belief(match, self.analyzer.reg, dec_idx)
                 cts_belief_json = {k: v.to_json() for k, v in beliefs.items()}
                 cts_worlds = build_cts_worlds(
                     self.analyzer.reg,

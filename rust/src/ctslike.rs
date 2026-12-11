@@ -88,7 +88,9 @@ fn item_override(value: &Value) -> ItemOverride {
 
 /// The position with the hidden Pokemon (`side`, party index `party`) given the candidate's
 /// set. A Mega keeps its forme's ability and its stone. Its HP keeps the same share of the
-/// new max HP (full stays full).
+/// new max HP (full stays full). A candidate with Unburden whose item the record says is
+/// gone (`ItemOverride::Known(None)`) carries Unburden's boost (`moves::take_item`), and one
+/// without Unburden none (the position's volatile is the world's guess's).
 pub fn with_candidate(
     reg: &Reg,
     pos: &Position,
@@ -125,6 +127,14 @@ pub fn with_candidate(
         }
     } else if let ItemOverride::Known(held) = item {
         mon.item = held;
+    }
+    let lost = matches!(item, ItemOverride::Known(None));
+    if mon.ability == "unburden" && mon.item.is_none() && lost {
+        if !mon.has_volatile("unburden") {
+            mon.volatiles.push(crate::position::Effect::new(Id::new("unburden")));
+        }
+    } else if mon.ability != "unburden" && mon.has_volatile("unburden") {
+        mon.volatiles.retain(|v| v.id.as_str() != "unburden");
     }
     let new_max = stats[0];
     if !mon.fainted {
@@ -598,6 +608,44 @@ mod tests {
         let fainted = row(&answer, "damage", 1);
         assert!(survived[0] > 0.9 && survived[1] == 0.0, "{answer}");
         assert!(fainted[0] == 0.0 && fainted[1] > 0.9, "{answer}");
+    }
+
+    /// Unburden doubles Speed once the record says the item is gone: the order an Unburden
+    /// Sneasler that lost its White Herb won is explained by the Unburden candidate alone,
+    /// and with its item still held (the candidate's own) by neither.
+    #[test]
+    fn unburden_reads_an_item_the_record_says_is_gone() {
+        let reg = reg();
+        let pos = position(
+            &reg,
+            vec![
+                mon("garchomp", "roughskin", Some("choicescarf"), "Jolly", [2, 32, 0, 0, 0, 32], &["earthquake"]),
+                mon("incineroar", "intimidate", Some("sitrusberry"), "Careful", [32, 0, 2, 0, 32, 0], &["fakeout"]),
+            ],
+            vec![
+                mon("sneasler", "poisontouch", Some("whiteherb"), "Adamant", [2, 32, 0, 0, 0, 32], &["direclaw"]),
+                mon("rillaboom", "grassysurge", Some("miracleseed"), "Adamant", [32, 32, 0, 0, 2, 0], &["woodhammer"]),
+            ],
+            &[],
+        );
+        let request = |over: Option<Value>| {
+            let mut r = json!({
+                "position": pos, "unknown": [1, 0],
+                "candidates": [
+                    cand(Some("whiteherb"), "unburden", "Adamant", [2, 32, 0, 0, 0, 32]),
+                    cand(Some("whiteherb"), "poisontouch", "Adamant", [2, 32, 0, 0, 0, 32]),
+                ],
+                "speed": [{"first": [1, 0], "second": [0, 0], "firstMove": "direclaw", "secondMove": "earthquake"}],
+            });
+            if let Some(v) = over {
+                r["itemOverride"] = v;
+            }
+            r
+        };
+        let gone = cts_likelihood(&reg, &request(Some(Value::Null)));
+        assert_eq!(row(&gone, "speed", 0), vec![1.0, 0.0], "{gone}");
+        let held = cts_likelihood(&reg, &request(None));
+        assert_eq!(row(&held, "speed", 0), vec![0.0, 0.0], "{held}");
     }
 
     #[test]

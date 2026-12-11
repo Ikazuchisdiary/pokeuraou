@@ -82,7 +82,7 @@ from .rankedentry import (
     FieldPrior,
     neutral_spread,
     solve_ranked_cts,
-    spread_pool_names,
+    spread_pool_paths,
 )
 from .regulation import STAT_IDS, Regulation, repo_root, to_id
 from .selection_cache import BenchPrior
@@ -222,22 +222,28 @@ def without_teams(prior: FieldPrior, teams: Sequence[Any]) -> tuple[FieldPrior, 
 def load_prior(
     reg: Regulation, given: Path | None = None, *, data_dir: Path | None = None,
     pool_file: Path | None = None, exclude: Sequence[Any] | None = None,  # noqa: ANN401
+    spread_pools: Sequence[str | Path] | None = None,
+    spread_teams: Sequence[Sequence[dict[str, Any]]] | None = None,
 ) -> tuple[FieldPrior, dict[str, Any]]:
     """The run's `FieldPrior` and what ``settings.json`` records of it: the field source and
     the pool files its spreads come from, each with its sha256, and the moves left off it
     (those pools' ``excludedMoves``, ``pool_file``'s among them).
 
     ``exclude`` (``--cts-exclude-pool``: the match pool's rosters) leaves out every field
-    team that copies one of them (`without_teams`); ``excludedTeams`` says how many."""
+    team that copies one of them (`without_teams`); ``excludedTeams`` says how many.
+    ``spread_pools`` (``--cts-spread-pools``) names the pools read for spreads in place of
+    the regulation's (`rankedentry.spread_pool_names`; empty: every spread neutral), and
+    ``spread_teams`` adds teams' pasted spreads (a player split's prior half)."""
     root = Path(data_dir or repo_root() / "data")
     path = prior_path(reg, given, data_dir=root)
     try:
-        prior = FieldPrior.load(reg, data_dir=root, field_path=path)
+        prior = FieldPrior.load(reg, data_dir=root, field_path=path, spread_pools=spread_pools,
+                                spread_teams=spread_teams)
     except (OSError, ValueError, KeyError, gzip.BadGzipFile) as problem:
         raise ValueError(f"--cts-prior {path} is not a field this regulation reads: {problem}") from problem
     if not prior.standings.teams:
         raise ValueError(f"{path} holds no team legal in {reg.meta.format_id}")
-    files = {name: root / "pool" / f"{name}.json" for name in spread_pool_names(reg.meta.format_id)}
+    files = {p.stem: p for p in spread_pool_paths(root, reg.meta.format_id, spread_pools)}
     files = {name: path_ for name, path_ in files.items() if path_.exists()}
     excluded: set[str] = set()
     for one in [*files.values(), *([pool_file] if pool_file is not None else [])]:
@@ -251,6 +257,7 @@ def load_prior(
     return without_moves(prior, excluded), {
         "path": str(path), "sha256": _digest(path), "teams": len(prior.standings.teams),
         "spreadPools": {name: _digest(path_) for name, path_ in files.items()},
+        **({"spreadTeams": len(spread_teams)} if spread_teams else {}),
         "excludedMoves": sorted(excluded), **about,
     }
 
@@ -462,8 +469,20 @@ _SUBJECT = re.compile(r"^(p[12][ab])\b")
 _ENTERS = re.compile(r"^(p[12][ab]) <- (\S+)$")
 _FAINT = re.compile(r"^(p[12][ab]) fainted$")
 _STATUS = re.compile(r"^(p[12][ab]) -> (brn|psn|tox|par|slp|frz)(?: \(.+\))?$")
-_BOOST = re.compile(r"^(p[12][ab]) (\w+) ([+-]\d+) -> [+-]?\d+(?: \(.+\))?$")
+_BOOST = re.compile(r"^(p[12][ab]) (\w+) ([+-]\d+) -> ([+-]?\d+)(?: \(.+\))?$")
 _PROTECTED = re.compile(r"^(p[12][ab]) .*protected")
+#: The port's field lines (S2): weather and terrain coming up (``weather -> x``, ``terrain ->
+#: x``, ``p1a set x``), a side condition starting or ending (``p1 side +x`` / ``-x``), a
+#: field-wide condition, weather or terrain starting or ending (``x started`` / ``x ended``).
+_WEATHER_TO = re.compile(r"^weather -> (\w+)$")
+_TERRAIN_TO = re.compile(r"^terrain -> (\w+)$")
+_SET = re.compile(r"^p[12][ab] set (\w+)$")
+_SIDE = re.compile(r"^p([12]) side ([+-])(\w+)$")
+_STARTED = re.compile(r"^(\w+) (started|ended)$")
+#: The version of what `turn_seen` records, in each decision of a seat's record
+#: (``seenVersion``): 2 has structured field effects, the slot of a switch-in, every item
+#: loss and switch nodes after the action that caused them.
+SEEN_VERSION = 2
 _NAMED = (
     re.compile(r"\(([^()]+)\)"),
     re.compile(r"blocked by (\S+)"),
@@ -500,6 +519,8 @@ class Seen:
     unordered: list[dict[str, Any]] = field(default_factory=list)
     #: (side, identity) that came onto the field.
     entered: set[tuple[int, str]] = field(default_factory=set)
+    #: What the nodes carry (`SEEN_VERSION`); 1: a log written before S2.
+    version: int = 1
 
 
 class _Reveals:
@@ -513,9 +534,19 @@ class _Reveals:
                ) -> dict[str, Any] | None:
         original = self.originals[side][who]
         want = original.item if kind == "item" else original.ability
-        if not want or to_id(want) != value or (side, who, kind) in self.done:
+        if not want or to_id(want) != value:
             return None
+        if (side, who, kind) in self.done:
+            # A reveal is recorded once; the loss of an item shown before is recorded too
+            # (``again``: a record before S2 missed it, `cts_evidence_legacy` passes over it).
+            if kind != "item" or not consumed or (side, who, "lost") in self.done:
+                return None
+            self.done.add((side, who, "lost"))
+            return {"kind": kind, "side": side, "target": who, kind: value, "consumed": True,
+                    "again": True}
         self.done.add((side, who, kind))
+        if consumed:
+            self.done.add((side, who, "lost"))
         return {"kind": kind, "side": side, "target": who, kind: value,
                 **({"consumed": True} if consumed else {})}
 
@@ -544,7 +575,53 @@ def entry_reveals(
             got = reveals.effect(side, who, "ability", ability)
             if got is not None:
                 out.append(got)
+        # An item used up on entry (a Seed under its terrain, a White Herb after an
+        # Intimidate, ...) is gone from the position it came into; the game showed it (S2).
+        original_item = reveals.originals[side][who].item
+        if original_item and not mon.item:
+            got = reveals.effect(side, who, "item", to_id(original_item), consumed=True)
+            if got is not None:
+                out.append({**got, "entry": True})
     return out
+
+
+def _field_effect(reg: Regulation, line: str) -> dict[str, Any] | None:
+    """The structured ``field`` effect of one trace line (S2), or None. A weather or terrain
+    coming up keeps the effect the records before S2 had (`cts_likelihood.legacy_field_change`);
+    a side condition, a field-wide condition and an ending carry a ``scope`` those records
+    never had."""
+    if m := _WEATHER_TO.match(line):
+        return {"kind": "field", "scope": "weather", "effect": to_id(m.group(1)), "active": True}
+    if m := _TERRAIN_TO.match(line):
+        return {"kind": "field", "scope": "terrain", "effect": to_id(m.group(1)), "active": True}
+    if m := _SET.match(line):
+        effect = to_id(m.group(1))
+        scope = "terrain" if effect.endswith("terrain") else "weather"
+        return {"kind": "field", "scope": scope, "effect": effect, "active": True}
+    if m := _SIDE.match(line):
+        return {"kind": "field", "scope": "side", "side": int(m.group(1)) - 1,
+                "effect": to_id(m.group(3)), "active": m.group(2) == "+"}
+    if m := _STARTED.match(line):
+        effect = to_id(m.group(1))
+        on = m.group(2) == "started"
+        if effect == "none":
+            return None
+        move = reg.moves.get(effect)
+        if effect.endswith("terrain"):
+            scope = "terrain"
+        elif move is not None and move.raw.get("pseudoWeather"):
+            scope = "pseudo"
+        elif effect in _WEATHERS:
+            scope = "weather"
+        else:
+            return None
+        return {"kind": "field", "scope": scope, "effect": effect, "active": on}
+    return None
+
+
+#: The weathers a ``x ended`` line names.
+_WEATHERS = frozenset({"sunnyday", "raindance", "sandstorm", "snowscape", "hail", "desolateland",
+                       "primordialsea", "deltastream"})
 
 
 def _named_in(line: str) -> list[str]:
@@ -570,7 +647,7 @@ def turn_seen(  # noqa: C901, PLR0912, PLR0915 - one pass over the turn's trace
     that holds it, or its item changed. HP is followed line by line, and dropped for a
     Pokemon whose total does not come to its HP at the end (the trace does not carry every
     change), so no damage is read off a wrong number."""
-    seen = Seen()
+    seen = Seen(version=SEEN_VERSION)
     reveals = _Reveals(originals)
     start, end = _party(before), _party(after)
     at = _active(before)
@@ -615,7 +692,9 @@ def turn_seen(  # noqa: C901, PLR0912, PLR0915 - one pass over the turn's trace
                 return
             at[code] = who
             seen.entered.add((code[0], who))
-            seen.nodes.append({"kind": "switch", "side": code[0], "actor": who})
+            # Inside an action (U-turn, an Eject Button) the switch follows its hit: it is
+            # placed after the action's node.
+            pending.append({"kind": "switch", "side": code[0], "actor": who, "slot": code[1]})
             effects.extend(entry_reveals(after, before, [(code[0], who)], reveals))
             return
         subject = _code(m.group(1)) if (m := _SUBJECT.match(line)) else None
@@ -636,10 +715,13 @@ def turn_seen(  # noqa: C901, PLR0912, PLR0915 - one pass over the turn's trace
             elif m := _STATUS.match(line):
                 effects.append({"kind": "status", **target, "status": m.group(2)})
             elif m := _BOOST.match(line):
-                effects.append({"kind": "stat-change", **target, "changes": {m.group(2): int(m.group(3))}})
+                effects.append({"kind": "stat-change", **target, "changes": {m.group(2): int(m.group(3))},
+                                "to": int(m.group(4))})
             elif _PROTECTED.match(line):
                 effects.append({"kind": "protected", **target})
-        if line.startswith(("weather ->", "terrain ->")) or " set " in line:
+        if (field_effect := _field_effect(reg, line)) is not None:
+            effects.append(field_effect)
+        elif line.startswith(("weather ->", "terrain ->")) or " set " in line:
             effects.append({"kind": "field"})
         for name in _named_in(line):
             if name in reg.moves or name in _SILENT:
@@ -659,8 +741,15 @@ def turn_seen(  # noqa: C901, PLR0912, PLR0915 - one pass over the turn's trace
     bounds = [int(a[0]) for a in acts] + [len(lines)]
     first = bounds[0] if acts else len(lines)
     pre: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        seen.nodes.extend(pending)
+        pending.clear()
+
     for line in lines[:first]:
         read(line, pre)
+        flush()
     if pre:
         seen.nodes.append({"kind": "residual", "effects": pre})
     for k, (begin, label) in enumerate(acts):
@@ -683,11 +772,16 @@ def turn_seen(  # noqa: C901, PLR0912, PLR0915 - one pass over the turn's trace
                     shown_moves.add((code[0], who, move))
         for line in lines[int(begin):bounds[k + 1]]:
             read(line, effects)
+            if node is None:
+                flush()
         if node is not None:
             node["effects"] = effects
             seen.nodes.append(node)
+            for moved in pending:
+                moved["within"] = True
         elif effects:
             seen.nodes.append({"kind": "residual", "effects": effects})
+        flush()
 
     final = {key: mon.hp for key, mon in end.items()}
     for key, effects_of in hp_effects.items():
@@ -730,12 +824,14 @@ def _side_name(side: int, viewer: int) -> str:
 
 def seen_to_json(seen: Seen) -> dict[str, Any]:
     return {"nodes": seen.nodes, "unordered": seen.unordered,
-            "entered": sorted([int(s), str(w)] for s, w in seen.entered)}
+            "entered": sorted([int(s), str(w)] for s, w in seen.entered),
+            **({"version": seen.version} if seen.version != 1 else {})}
 
 
 def seen_from_json(data: dict[str, Any]) -> Seen:
     return Seen(nodes=list(data.get("nodes") or []), unordered=list(data.get("unordered") or []),
-                entered={(int(s), str(w)) for s, w in data.get("entered") or []})
+                entered={(int(s), str(w)) for s, w in data.get("entered") or []},
+                version=int(data.get("version") or 1))
 
 
 class CtsLog:
@@ -873,7 +969,7 @@ class CtsSeat:
         return items
 
     # -- observations
-    def _append(self, pos: Position | None, nodes: Sequence[dict[str, Any]]) -> None:
+    def _append(self, pos: Position | None, nodes: Sequence[dict[str, Any]], version: int = 1) -> None:
         timeline = []
         for node in nodes:
             out = dict(node)
@@ -899,6 +995,8 @@ class CtsSeat:
                 out["effects"] = effects
             timeline.append(out)
         decision: dict[str, Any] = {"timeline": timeline}
+        if version >= 2:
+            decision["seenVersion"] = version
         if pos is not None:
             view = self.view(pos, self.best_sets()).to_json()
             if self.side == 1:
@@ -922,9 +1020,9 @@ class CtsSeat:
             self.log.observe(before, seen)
         self.seen = seen_identities(before, self.opp, self.seen) | {
             who for side, who in seen.entered if side == self.opp}
-        self._append(before, seen.nodes)
+        self._append(before, seen.nodes, seen.version)
         if seen.unordered:
-            self._append(None, seen.unordered)
+            self._append(None, seen.unordered, seen.version)
         self.diag["updates"] += 1
 
     def diagnostics(self) -> dict[str, Any]:
@@ -1031,7 +1129,7 @@ class CtsGame(timematch.TimedGame):
         self._led = True
         originals = self._originals_by_side()
         entered = {(s, who) for (s, _slot), who in _active(pos).items()}
-        seen = Seen(entered=entered)
+        seen = Seen(entered=entered, version=SEEN_VERSION)
         seen.nodes.append({"kind": "residual", "effects": entry_reveals(
             pos, None, entered, _Reveals(originals))})
         for seat in self.cts_seats:
@@ -1252,9 +1350,11 @@ class CtsGame(timematch.TimedGame):
         after = super()._replacement(pos, owed, seen, shown, leads, recorded_shown)
         reveals = _Reveals(self._originals_by_side())
         before = _active(pos)
-        entered = {(s, who) for (s, slot), who in _active(after).items() if before.get((s, slot)) != who}
-        got = Seen(entered=entered)
-        got.nodes = [{"kind": "switch", "side": s, "actor": who} for s, who in sorted(entered)]
+        came = {(s, slot): who for (s, slot), who in _active(after).items() if before.get((s, slot)) != who}
+        entered = {(s, who) for (s, _slot), who in came.items()}
+        got = Seen(entered=entered, version=SEEN_VERSION)
+        got.nodes = [{"kind": "switch", "side": s, "actor": who, "slot": slot}
+                     for (s, slot), who in sorted(came.items())]
         got.nodes.append({"kind": "residual", "effects": entry_reveals(after, pos, entered, reveals)})
         for seat in self.cts_seats:
             seat.observe(pos, got)
@@ -1419,18 +1519,27 @@ def play_pair(
     six = (list(teams[0].sets), list(teams[1].sets))
     species = tuple([to_id(s.species) for s in side] for side in six)
     started = time.perf_counter()
-    # One solve a (condition's leaf, side): the side's own team against the other's species.
-    solved: dict[tuple[Any, int], SeatSelection] = {}
+    # One solve a (condition's leaf, side, prior as its belief reads it): the side's own team
+    # against the other's species.
+    solved: dict[tuple[Any, ...], SeatSelection] = {}
+
+    def solve_key(condition: Any) -> tuple[Any, ...]:  # noqa: ANN401
+        cfg = cts_belief.belief_config(getattr(condition, "cts_belief", None))
+        return (match.solve_key(condition), cfg.spreads, cfg.marginal_variants)
+
     for condition in (match.tested, match.other):
         evaluate, leaf_name = match.leaf_of(condition)
         vp_model = match.vpq_of(condition)
+        cfg = cts_belief.belief_config(getattr(condition, "cts_belief", None))
+        seat_prior = cts_belief.prior_for(settings.prior, cfg)
+        seat_settings = settings if seat_prior is settings.prior else replace(settings, prior=seat_prior)
         for side in (0, 1):
-            key = (match.solve_key(condition), side)
+            key = (*solve_key(condition), side)
             if key in solved:
                 continue
             with vpq.using(vp_model) if vp_model is not None else contextlib.nullcontext():
                 solved[key] = solve_selection_seat(
-                    reg, teams[side], species[1 - side], settings, evaluate, leaf_name,
+                    reg, teams[side], species[1 - side], seat_settings, evaluate, leaf_name,
                     seconds=condition.selection_seconds,
                 )
     selection_seconds = time.perf_counter() - started
@@ -1441,7 +1550,7 @@ def play_pair(
         tested_side = game
         conditions = (match.tested, match.other) if tested_side == 0 else (match.other, match.tested)
         seats = (match.agent(conditions[0]), match.agent(conditions[1]))
-        mine = [solved[(match.solve_key(conditions[side]), side)] for side in (0, 1)]
+        mine = [solved[(*solve_key(conditions[side]), side)] for side in (0, 1)]
         picks = tuple(
             humanplay.agent_pick(mine[side].entry, 0, six[side], size,
                                  np.random.default_rng([match.seed, pair, 1, side]))

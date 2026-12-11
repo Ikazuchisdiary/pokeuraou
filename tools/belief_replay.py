@@ -72,6 +72,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                     "shipped (the full field), oracle (each seat's field is the other side's true "
                     "team: a positive control) or a --cts-prior path")
     ap.add_argument("--pool", default="regmd-eval", help="the pool the games were drawn from")
+    ap.add_argument("--spread-pools", nargs="*", default=None,
+                    help="the pools the prior's spreads are read from (names under data/pool, or "
+                    "paths), in place of the regulation's; none: every spread neutral")
     ap.add_argument("--belief", action="append", default=None,
                     help="a cts_belief spec (repeatable; default v1)")
     ap.add_argument("--games", type=int, default=None, help="replay only the first N games")
@@ -102,7 +105,7 @@ def read_games(paths: Sequence[Path], limit: int | None) -> list[dict[str, Any]]
     return games[:limit] if limit else games
 
 
-def _setup(prior_spec: str, pool_name: str) -> None:
+def _setup(prior_spec: str, pool_name: str, spread_pools: Sequence[str] | None = None) -> None:
     from pokeuraou import ctsmatch
     from pokeuraou.damage import register_mega_stones
     from pokeuraou.pool import find_pool, load_pool
@@ -111,11 +114,13 @@ def _setup(prior_spec: str, pool_name: str) -> None:
     reg = pool.reg
     register_mega_stones(reg)
     if prior_spec in ("heldout", "oracle"):
-        prior, info = ctsmatch.load_prior(reg, pool_file=find_pool(pool_name), exclude=pool.teams)
+        prior, info = ctsmatch.load_prior(reg, pool_file=find_pool(pool_name), exclude=pool.teams,
+                                          spread_pools=spread_pools)
     elif prior_spec == "shipped":
-        prior, info = ctsmatch.load_prior(reg, pool_file=find_pool(pool_name))
+        prior, info = ctsmatch.load_prior(reg, pool_file=find_pool(pool_name), spread_pools=spread_pools)
     else:
-        prior, info = ctsmatch.load_prior(reg, Path(prior_spec), pool_file=find_pool(pool_name))
+        prior, info = ctsmatch.load_prior(reg, Path(prior_spec), pool_file=find_pool(pool_name),
+                                          spread_pools=spread_pools)
     _STATE.update(reg=reg, prior=prior, info=info, oracle=prior_spec == "oracle")
 
 
@@ -348,8 +353,8 @@ def _work(args: tuple[dict[str, Any], str, bool, bool]) -> dict[str, Any]:
     return replay_game(*args)
 
 
-def _init(prior_spec: str, pool_name: str) -> None:
-    _setup(prior_spec, pool_name)
+def _init(prior_spec: str, pool_name: str, spread_pools: Sequence[str] | None = None) -> None:
+    _setup(prior_spec, pool_name, spread_pools)
 
 
 # ----------------------------------------------------------------------------- the summary
@@ -437,11 +442,12 @@ def run(games: Sequence[dict[str, Any]], belief: str, args: argparse.Namespace) 
     tasks = [(g, belief, bool(args.audit), bool(args.choice_pairs)) for g in games]
     started = time.perf_counter()
     if args.jobs <= 1:
-        _setup(args.prior, args.pool)
+        _setup(args.prior, args.pool, args.spread_pools)
         results = [_work(t) for t in tasks]
     else:
         ctx = multiprocessing.get_context("spawn")
-        with ctx.Pool(args.jobs, initializer=_init, initargs=(args.prior, args.pool)) as pool:
+        with ctx.Pool(args.jobs, initializer=_init,
+                      initargs=(args.prior, args.pool, args.spread_pools)) as pool:
             results = pool.map(_work, tasks, chunksize=1)
     rows = [r for res in results for r in res["rows"]]
     audits = [a for res in results for a in res["audit"]]

@@ -255,6 +255,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cts-particles", type=int, default=None,
                     help=f"with --cts: candidate sets kept per opposing species "
                     f"(default {ctsmatch.DEFAULT_PARTICLES})")
+    ap.add_argument("--cts-spread-pools", nargs="*", default=None,
+                    help="with --cts: the pools (names under data/pool, or paths) the prior's "
+                    "spreads are read from, in place of the regulation's (configs/shipped.json "
+                    "pool, expandedPool, spreadPools); none: every spread neutral. Per arm, the "
+                    "cts_belief knob nosp does the same. Default: the regulation's")
     ap.add_argument("--cts-exclude-pool", action="store_true",
                     help="with --cts: leave out of the prior every field team whose six (species, "
                     "item, ability) copy a team of the match pool (ctsmatch.without_teams): an "
@@ -294,9 +299,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if args.cts_sheets < 1 or args.cts_particles < 1:
             ap.error("--cts-sheets and --cts-particles are 1 or more")
     elif any(v is not None for v in (args.cts_prior, args.cts_sheets, args.cts_particles,
-                                     args.cts_selection)) or args.cts_exclude_pool or args.cts_log:
+                                     args.cts_selection, args.cts_spread_pools)) \
+            or args.cts_exclude_pool or args.cts_log:
         ap.error("--cts-prior / --cts-sheets / --cts-particles / --cts-selection / "
-                 "--cts-exclude-pool / --cts-log are --cts's")
+                 "--cts-spread-pools / --cts-exclude-pool / --cts-log are --cts's")
     elif any("cts_belief=" in spec.replace("-", "_") for spec in args.arm):
         ap.error("cts_belief= is a --cts condition's")
     args.parallel = resolve_parallel(args.parallel, args.arm)
@@ -335,7 +341,8 @@ def cts_settings(args: argparse.Namespace) -> tuple[ctsmatch.CtsSettings, dict]:
         exclude = load_pool(find_pool(args.pool)).teams
     try:
         prior, about = ctsmatch.load_prior(load_regulation(pool_regulation(args.pool)), args.cts_prior,
-                                           pool_file=find_pool(args.pool), exclude=exclude)
+                                           pool_file=find_pool(args.pool), exclude=exclude,
+                                           spread_pools=getattr(args, "cts_spread_pools", None))
     except (FileNotFoundError, ValueError) as problem:
         raise SystemExit(f"--cts: {problem}") from problem
     log = bool(getattr(args, "cts_log", False))

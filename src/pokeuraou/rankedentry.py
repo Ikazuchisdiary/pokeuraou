@@ -724,48 +724,93 @@ def spread_label(reg: Regulation, sp: Sequence[int], nature: str) -> str:
 
 def spread_pool_names(format_id: str) -> list[str]:
     """The pools the spreads are read from: the regulation's own (``pool``, then
-    ``expandedPool`` in ``configs/shipped.json``), then the shipped default ones as a
-    reference (spreads do not depend on the regulation; a newer one's pools mostly fill
-    theirs from the older pools by rule). A regulation the registry does not list reads the
-    default ones only."""
+    ``expandedPool`` in ``configs/shipped.json``), its reference pools (``spreadPools``),
+    then the shipped default ones' (spreads do not depend on the regulation; a newer one's
+    pools mostly fill theirs from the older pools by rule, and carry ``spSource``, so its
+    pasted spreads are in the reference pools). A regulation the registry does not list
+    reads the default ones only."""
     from .shipped import for_regulation, has_regulation
 
     names: list[str] = []
     own = for_regulation(format_id) if has_regulation(format_id) else {}
     base = for_regulation()
-    for name in (own.get("pool"), own.get("expandedPool"), base.get("pool"), base.get("expandedPool")):
+    for name in (own.get("pool"), own.get("expandedPool"), *(own.get("spreadPools") or ()),
+                 base.get("pool"), base.get("expandedPool"), *(base.get("spreadPools") or ())):
         if name and str(name) not in names:
             names.append(str(name))
     return names
 
 
+def _team_spread_key(team: Sequence[dict[str, Any]]) -> tuple[Any, ...]:
+    """A pasted team's identity for spreads: its six (species, nature, spread)."""
+    return tuple(sorted(
+        (to_id(str(m.get("species") or "")), str(m.get("nature") or ""),
+         tuple(int((m.get("sp") or {}).get(stat, 0)) for stat in STAT_IDS))
+        for m in team))
+
+
+def spread_sets_from_teams(
+    reg: Regulation, teams: Sequence[Sequence[dict[str, Any]]], seen: set[tuple[Any, ...]] | None = None,
+) -> tuple[list[tuple[str, str, tuple[int, ...]]], int]:
+    """``(species, nature, spread)`` of every pasted set of ``teams`` (each a list of pool
+    set dicts: ``species``, ``nature``, ``sp``, maybe ``spSource``), and how many teams were
+    read. A team already in ``seen`` (the same six spreads: one paste in two pools) is read
+    once. A set carrying ``spSource`` had its spread filled in by rule (a copy of another
+    pool's commonest one, or a neutral one), not pasted, so it is no evidence and is
+    skipped."""
+    out: list[tuple[str, str, tuple[int, ...]]] = []
+    seen = set() if seen is None else seen
+    read = 0
+    for team in teams:
+        key = _team_spread_key(team)
+        if key in seen:
+            continue
+        seen.add(key)
+        read += 1
+        for mon in team:
+            if mon.get("spSource"):
+                continue
+            species_id = to_id(str(mon.get("species") or ""))
+            if species_id not in reg.species:
+                continue
+            sp = mon.get("sp") or {}
+            out.append((species_id, str(mon.get("nature") or ""),
+                        tuple(int(sp.get(stat, 0)) for stat in STAT_IDS)))
+    return out, read
+
+
 def _spread_sets_from_pool_files(
     reg: Regulation, paths: Sequence[Path]
 ) -> tuple[list[tuple[str, str, tuple[int, ...]]], list[str], int]:
-    """``(species, nature, spread)`` of every pasted set in the pool files that exist.
-
-    A set carrying ``spSource`` had its spread filled in by rule (a copy of another pool's
-    commonest one, or a neutral one), not pasted, so it is no evidence and is skipped."""
+    """``(species, nature, spread)`` of every pasted set in the pool files that exist
+    (`spread_sets_from_teams`; a team two pools share is read once)."""
     out: list[tuple[str, str, tuple[int, ...]]] = []
     used: list[str] = []
     teams = 0
+    seen: set[tuple[Any, ...]] = set()
     for path in paths:
         if not path.exists():
             continue
         data = json.loads(path.read_bytes().decode("utf-8"))
         used.append(path.stem)
-        for team in data.get("teams") or ():
-            teams += 1
-            for mon in team.get("team") or ():
-                if mon.get("spSource"):
-                    continue
-                species_id = to_id(str(mon.get("species") or ""))
-                if species_id not in reg.species:
-                    continue
-                sp = mon.get("sp") or {}
-                out.append((species_id, str(mon.get("nature") or ""),
-                            tuple(int(sp.get(stat, 0)) for stat in STAT_IDS)))
+        got, read = spread_sets_from_teams(
+            reg, [team.get("team") or () for team in data.get("teams") or ()], seen)
+        out += got
+        teams += read
     return out, used, teams
+
+
+def spread_pool_paths(root: Path, format_id: str,
+                      spread_pools: Sequence[str | Path] | None = None) -> list[Path]:
+    """The files the spreads are read from: ``spread_pools`` (a pool name is
+    ``<root>/pool/<name>.json``, a path is itself), else `spread_pool_names`."""
+    names = spread_pool_names(format_id) if spread_pools is None else list(spread_pools)
+    out = []
+    for name in names:
+        text = str(name)
+        is_path = isinstance(name, Path) or text.endswith(".json") or "/" in text or "\\" in text
+        out.append(Path(name) if is_path else root / "pool" / f"{text}.json")
+    return out
 
 
 def _pool_tournament_ids(root: Path, format_id: str) -> list[str] | None:
@@ -826,9 +871,15 @@ class FieldPrior:
 
     @classmethod
     def load(cls, reg: Regulation, root: Path | None = None, *,
-             data_dir: Path | None = None, field_path: Path | None = None) -> FieldPrior:
+             data_dir: Path | None = None, field_path: Path | None = None,
+             spread_pools: Sequence[str | Path] | None = None,
+             spread_teams: Sequence[Sequence[dict[str, Any]]] | None = None) -> FieldPrior:
         """The field of ``reg``'s own regulation (`FIELD_SOURCES`, or a compact
         ``<format_id>-field.json.gz``) with the spreads of its pools (`spread_pool_names`).
+
+        ``spread_pools`` names the pools (names under ``<data>/pool``, or paths) read for
+        spreads instead (an empty list: none, every spread neutral); ``spread_teams`` (pool
+        set dicts per team) are read on top, e.g. one half of the players of a split.
 
         A regulation with no field file raises `FileNotFoundError` (the caller reports "no
         tournament data"); it never reads another regulation's field. ``field_path`` names
@@ -863,10 +914,12 @@ class FieldPrior:
             else:
                 raise ValueError(f"unknown field source kind {kind!r} for {format_id}")
             event_file = rel
-        names = spread_pool_names(format_id)
         sets, used, teams = _spread_sets_from_pool_files(
-            reg, [root / "pool" / f"{name}.json" for name in names]
-        )
+            reg, spread_pool_paths(root, format_id, spread_pools))
+        if spread_teams:
+            got, read = spread_sets_from_teams(reg, spread_teams)
+            sets, teams = sets + got, teams + read
+            used.append("teams")
         return cls(reg, standings, None, event_file=event_file, spread_sets=sets,
                    pool_label="+".join(used) or None, pool_teams=teams)
 

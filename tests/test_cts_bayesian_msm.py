@@ -716,7 +716,7 @@ def test_a_match_turn_is_read_once_on_m_sm_and_world_by_world_otherwise(
 
     monkeypatch.setattr(analysis.Analyzer, "run", run)
     monkeypatch.setattr(analysis, "game_from_record", lambda match, index, pools, reg=None: game)
-    monkeypatch.setattr(cts_belief, "build_match_cts_belief", lambda match, reg, index: {})
+    monkeypatch.setattr(cts_belief, "build_match_seat_belief", lambda match, reg, index: {})
     monkeypatch.setattr(cts_belief, "build_cts_worlds", lambda *a, **k: worlds)
     monkeypatch.setattr(cts_belief, "combine_world_results", lambda *a, **k: {"notes": ["combined"]})
     monkeypatch.setattr(match_store, "format_analysis_summary", lambda *a, **k: {"notes": ["one read"]})

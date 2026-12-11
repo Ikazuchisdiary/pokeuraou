@@ -24,6 +24,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -49,27 +50,32 @@ from .selfplay import _set_json
 from .stats import nature_multipliers, stats_from_sp
 from .teams import Roster
 
-#: Loaded field priors by format id. Only successful loads are kept: a missing file is
-#: asked again next time (the data may have been fetched since).
-_FIELD_PRIORS: dict[str, FieldPrior] = {}
+#: Loaded field priors by (format id, spread pools). Only successful loads are kept: a
+#: missing file is asked again next time (the data may have been fetched since).
+_FIELD_PRIORS: dict[tuple[str, tuple[str, ...] | None], FieldPrior] = {}
 
 
-def load_field_prior(format_id: str) -> tuple[FieldPrior | None, str | None]:
+def load_field_prior(
+    format_id: str, spread_pools: Sequence[str | Path] | None = None,
+) -> tuple[FieldPrior | None, str | None]:
     """`FieldPrior` for a regulation and, when there is none, why (for the notes).
 
-    Only a missing data file gives ``(None, reason)``; any other failure (a broken file, a
-    bug) is raised rather than read as "no tournament data"."""
-    cached = _FIELD_PRIORS.get(format_id)
+    ``spread_pools`` names the pools read for spreads in place of the regulation's
+    (`rankedentry.spread_pool_names`; empty: every spread neutral). Only a missing data
+    file gives ``(None, reason)``; any other failure (a broken file, a bug) is raised
+    rather than read as "no tournament data"."""
+    key = (format_id, None if spread_pools is None else tuple(str(p) for p in spread_pools))
+    cached = _FIELD_PRIORS.get(key)
     if cached is not None:
         return cached, None
     from .regulation import load_regulation
 
     reg = load_regulation(format_id)
     try:
-        prior = FieldPrior.load(reg)
+        prior = FieldPrior.load(reg, spread_pools=spread_pools)
     except FileNotFoundError as exc:
         return None, f"大会データのファイルが無い（{exc.filename or exc}）"
-    _FIELD_PRIORS[format_id] = prior
+    _FIELD_PRIORS[key] = prior
     return prior, None
 
 
@@ -1092,6 +1098,44 @@ def build_match_cts_belief(
     return out
 
 
+def build_match_seat_belief(
+    match: dict[str, Any],
+    reg: Regulation,
+    dec_idx: int,
+    *,
+    belief: str | None = None,
+    prior: FieldPrior | None = None,
+    particles: int = 4,
+    node: Any = None,  # noqa: ANN401
+) -> dict[str, SpeciesCtsBelief]:
+    """`build_match_cts_belief` read the way a CTS seat reads (`SeatBelief` under ``belief``,
+    None: `DEFAULT_BELIEF`): the kifu analysis's read. Only what was seen before ``dec_idx``
+    is used; the record's own sheet of a species the field lacks (cut to what was seen by
+    then, `_sheet_as_of`) stands in for it, and ``ctsOverrides`` are kept. Without a field
+    prior it is `build_match_cts_belief`'s (which says why)."""
+    fp = prior if prior is not None else load_field_prior(reg.meta.format_id)[0]
+    if fp is None:
+        return build_match_cts_belief(match, reg, dec_idx, node=node)
+    foe_six = [to_id(s) for s in (match.get("foeSix") or [])]
+    six = [sid for sid in foe_six if sid in reg.species]
+    record = {**match, "decisions": list((match.get("decisions") or [])[: max(0, dec_idx)])}
+    obs_map = extract_turn_observations(match, reg, dec_idx)
+    obs_end = _match_observations(match, reg)
+    sheet_by_sp = {
+        _base_species(reg, to_id(str(m.get("species") or ""))): m
+        for m in ((match.get("teamSheets") or [{}, {}])[1].get("sheet") or [])
+    }
+    sheets = {
+        sid: _sheet_as_of(reg, sheet_by_sp[sid], obs_map.get(sid), obs_end.get(sid))
+        for sid in six if sid in sheet_by_sp
+    }
+    from .ctsmatch import blank_set
+
+    seat = SeatBelief(reg, fp, belief_config(belief))
+    return seat.read(record, six, {sid: blank_set(reg, sid) for sid in six}, particles=particles,
+                     node=node, overrides=match.get("ctsOverrides") or {}, fallback_sheets=sheets)
+
+
 def _apply_set_to_mon(reg: Regulation, mon: Any, sset: SampledSet) -> None:
     """Update an opponent `Pokemon` inside a copied `Position` to match a CTS candidate set."""
     prev_frac = (mon.hp / max(mon.maxhp, 1)) if not mon.fainted else 0.0
@@ -1948,7 +1992,17 @@ class BeliefConfig:
       (`cts_soft`; 1 is off);
     - ``clause``: an item another of the six has shown is scaled by ``negative_floor`` (the
       Item Clause), and a world whose two branching sets share an item is dropped from the
-      product part."""
+      product part.
+
+    The shared parts, each its own knob so a match can pit them against each other:
+
+    - ``evidence``: how the speed and damage evidence is read (`cts_likelihood`):
+      ``legacy`` (as shipped on 2026-12-11, `cts_evidence_legacy`), ``guard`` (the guards
+      against false evidence, S1), ``midturn`` (and the mid-turn snapshots, S3) or ``none``;
+    - ``spreads``: False reads every set's spread as the neutral one (``nosp``: the prior's
+      pool spreads unused, as when the M-D pools held none);
+    - ``marginal_variants``: the item variants of the marginal sets (`Smoothing`; None:
+      the prior's)."""
 
     name: str = "v1"
     joint: float = 0.0
@@ -1958,6 +2012,9 @@ class BeliefConfig:
     negative_floor: float = 0.02
     choice: float = 1.0
     clause: bool = False
+    evidence: str = "guard"
+    spreads: bool = True
+    marginal_variants: int | None = None
 
     @property
     def is_v1(self) -> bool:
@@ -1976,23 +2033,45 @@ V2_NEGATIVE = frozenset(NEGATIVE_RULES)
 #: Default CTS belief when a condition leaves ``cts_belief`` unset (promoted after the 600-pair
 #: held-out CTS 4 s AIVAT SPRT + 100-pair shipped-prior check, 2026-12-11).
 DEFAULT_BELIEF = "v2"
+#: The evidence readings (`BeliefConfig.evidence`).
+EVIDENCE_MODES = ("legacy", "guard", "midturn", "none")
+#: v3: v2 with the mid-turn snapshots (S3) and 8 item variants of the marginal sets.
+V3_MARGINAL_VARIANTS = 8
+#: Named specs: the arms of the S0-S3 matches. ``v2_old`` is v2 as shipped at a0a41d08 (the
+#: neutral spreads the empty M-D pools gave, the evidence before the guards); ``v2_s0`` adds
+#: the pool spreads (S0) only.
+BELIEF_ALIASES = {
+    "v2_old": "v2+nosp+ev_legacy",
+    "v2_s0": "v2+ev_legacy",
+}
 
 
 def belief_config(spec: str | None) -> BeliefConfig:
-    """A ``cts_belief=`` spec: ``v1`` or ``v2``, then ``+``-joined knobs: ``joint`` (or
-    ``joint0.3``: its prior mass), ``shared3`` (the least species a pasted team shares),
-    ``decay0.5``, ``neg`` (every rule) or ``neg_<rule>`` (one of `NEGATIVE_RULES`), ``floor0.05``,
-    ``choice`` (or ``choice2.5``: its ratio), ``clause``, and ``nojoint`` / ``noneg`` /
-    ``nochoice`` / ``noclause`` to turn a part of v2 off. None is `DEFAULT_BELIEF` (``v2``)."""
+    """A ``cts_belief=`` spec: ``v1``, ``v2`` or ``v3`` (or an alias of `BELIEF_ALIASES`),
+    then ``+``-joined knobs: ``joint`` (or ``joint0.3``: its prior mass), ``shared3`` (the
+    least species a pasted team shares), ``decay0.5``, ``neg`` (every rule) or ``neg_<rule>``
+    (one of `NEGATIVE_RULES`), ``floor0.05``, ``choice`` (or ``choice2.5``: its ratio),
+    ``clause``, and ``nojoint`` / ``noneg`` / ``nochoice`` / ``noclause`` to turn a part of v2
+    off; ``ev_<mode>`` (one of `EVIDENCE_MODES`) or ``noevid``, ``nosp`` / ``sp``, ``mv8``
+    (the marginal item variants). None is `DEFAULT_BELIEF` (``v2``).
+
+    v1 and v2 read the evidence with the guards (``ev_guard``) and the prior's spreads; v3
+    is v2 with ``ev_midturn`` and ``mv8``."""
     text = (spec or DEFAULT_BELIEF).strip().lower()
+    head, plus, rest = text.partition("+")
+    if head in BELIEF_ALIASES:
+        text = BELIEF_ALIASES[head] + (plus + rest if rest else "")
     tokens = [t for t in text.split("+") if t]
-    if not tokens or tokens[0] not in ("v1", "v2"):
-        raise ValueError(f"a CTS belief is v1 or v2 with +knobs, not {spec!r}")
-    if tokens[0] == "v2":
-        cfg = BeliefConfig(name=text, joint=V2_JOINT, negative=V2_NEGATIVE, choice=V2_CHOICE,
+    if not tokens or tokens[0] not in ("v1", "v2", "v3"):
+        raise ValueError(f"a CTS belief is v1, v2 or v3 with +knobs, not {spec!r}")
+    name = (spec or DEFAULT_BELIEF).strip().lower()
+    if tokens[0] in ("v2", "v3"):
+        cfg = BeliefConfig(name=name, joint=V2_JOINT, negative=V2_NEGATIVE, choice=V2_CHOICE,
                            clause=True)
+        if tokens[0] == "v3":
+            cfg = replace(cfg, evidence="midturn", marginal_variants=V3_MARGINAL_VARIANTS)
     else:
-        cfg = BeliefConfig(name=text)
+        cfg = BeliefConfig(name=name)
 
     def number(token: str, head: str) -> float:
         try:
@@ -2032,13 +2111,55 @@ def belief_config(spec: str | None) -> BeliefConfig:
             cfg = replace(cfg, choice=1.0)
         elif token == "noclause":
             cfg = replace(cfg, clause=False)
+        elif token.startswith("ev_"):
+            mode = token[3:]
+            if mode not in EVIDENCE_MODES:
+                raise ValueError(f"{token!r} in CTS belief {spec!r}: evidence is one of {EVIDENCE_MODES}")
+            cfg = replace(cfg, evidence=mode)
+        elif token == "noevid":
+            cfg = replace(cfg, evidence="none")
+        elif token == "nosp":
+            cfg = replace(cfg, spreads=False)
+        elif token == "sp":
+            cfg = replace(cfg, spreads=True)
+        elif token.startswith("mv"):
+            cfg = replace(cfg, marginal_variants=int(number(token, "mv")))
         else:
             raise ValueError(f"unknown knob {token!r} in CTS belief {spec!r}")
     if not 0.0 <= cfg.joint < 1.0 or not 0.0 < cfg.negative_floor <= 1.0 or cfg.choice <= 0.0:
         raise ValueError(f"CTS belief {spec!r}: joint is in [0, 1), floor in (0, 1], choice > 0")
     if cfg.joint_min_shared < 2 or not 0.0 < cfg.joint_decay <= 1.0:
         raise ValueError(f"CTS belief {spec!r}: shared is 2 or more, decay in (0, 1]")
+    if cfg.marginal_variants is not None and cfg.marginal_variants < 1:
+        raise ValueError(f"CTS belief {spec!r}: mv is 1 or more")
     return cfg
+
+
+#: `prior_for`'s copies: (id of the prior, spreads, marginal variants) -> (prior, copy).
+_PRIOR_VIEWS: dict[tuple[int, bool, int | None], tuple[FieldPrior, FieldPrior]] = {}
+
+
+def prior_for(prior: FieldPrior, config: BeliefConfig) -> FieldPrior:
+    """``prior`` as ``config`` reads it: without its pool spreads (``nosp``: every spread
+    neutral) and with its marginal item variants (``mv8``). The same prior when neither
+    applies; a copy kept per prior otherwise (the field itself is shared, not copied)."""
+    import copy
+
+    mv = config.marginal_variants
+    if config.spreads and (mv is None or mv == prior.smoothing.marginal_variants):
+        return prior
+    key = (id(prior), config.spreads, mv)
+    got = _PRIOR_VIEWS.get(key)
+    if got is not None and got[0] is prior:
+        return got[1]
+    view = copy.copy(prior)
+    if not config.spreads:
+        view.spreads = {}
+        view.pool_teams = 0
+    if mv is not None:
+        view.smoothing = replace(prior.smoothing, marginal_variants=mv)
+    _PRIOR_VIEWS[key] = (prior, view)
+    return view
 
 
 def apply_factors(posterior: Any, factors: Sequence[Any]) -> Any:  # noqa: ANN401
@@ -2224,7 +2345,8 @@ class SeatBelief:
 
     def __init__(self, reg: Regulation, prior: FieldPrior, config: BeliefConfig) -> None:
         self.reg = reg
-        self.prior = prior
+        #: The prior as the config reads it (`prior_for`: ``nosp``, ``mv8``).
+        self.prior = prior_for(prior, config)
         self.config = config
         #: The last read's mixture (v2 with ``joint``), else None.
         self.joint: JointRead | None = None
@@ -2232,20 +2354,29 @@ class SeatBelief:
         self.factors: dict[str, list[Any]] = {}
         self._paste: PasteIndex | None = None
 
-    def read(
+    def read(  # noqa: PLR0913 - the record, the six, and what stands in for the field
         self, record: dict[str, Any], six: Sequence[str], fallbacks: dict[str, SampledSet],
         *, particles: int, node: Any = None,  # noqa: ANN401
+        overrides: dict[str, dict[str, Any]] | None = None,
+        fallback_sheets: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, SpeciesCtsBelief]:
         """Each of ``six``'s `SpeciesCtsBelief` from ``record`` (a seat's record: everything
-        before its last decision). ``fallbacks`` stand in for a species the field lacks."""
+        before its last decision). ``fallbacks`` stand in for a species the field lacks
+        (``fallback_sheets``: a record's own sheet of it, in their place); ``overrides`` are
+        the sets given by hand (a kifu's ``ctsOverrides``)."""
         from .cts_likelihood import extract_match_evidence
 
         reg, prior, cfg = self.reg, self.prior, self.config
         n = len(record["decisions"])
         observed = extract_turn_observations(record, reg, n)
-        evidence, skipped = extract_match_evidence(record, reg, n)
+        evidence, skipped = ({}, []) if cfg.evidence == "none" else extract_match_evidence(
+            record, reg, n, mode=cfg.evidence)
+
+        overrides = overrides or {}
 
         def sheet(sid: str) -> dict[str, Any]:
+            if fallback_sheets and fallback_sheets.get(sid) is not None:
+                return fallback_sheets[sid]
             fb = fallbacks[sid]
             return {"species": sid, "ability": fb.ability, "item": None, "nature": fb.nature,
                     "sp": dict(fb.sp), "moves": []}
@@ -2254,8 +2385,8 @@ class SeatBelief:
             self.joint = None
             return {
                 sid: build_species_belief(
-                    reg, prior, sid, six, obs_dict=observed.get(sid), fallback_sheet_mon=sheet(sid),
-                    max_candidates=particles, evidence=evidence.get(sid),
+                    reg, prior, sid, six, obs_dict=observed.get(sid), override=overrides.get(sid),
+                    fallback_sheet_mon=sheet(sid), max_candidates=particles, evidence=evidence.get(sid),
                     evidence_skipped=[s for s in skipped if s["species"] == sid], node=node,
                 )
                 for sid in six
@@ -2272,7 +2403,7 @@ class SeatBelief:
         joint = self._joint(six, stages) if cfg.joint > 0.0 else None
         out = {
             sid: _finish_species_belief(
-                reg, prior, stage, override=None, fallback_sheet_mon=sheet(sid),
+                reg, prior, stage, override=overrides.get(sid), fallback_sheet_mon=sheet(sid),
                 max_candidates=particles, evidence=evidence.get(sid),
                 evidence_skipped=[s for s in skipped if s["species"] == sid],
             )
@@ -2369,6 +2500,7 @@ __all__ = [
     "cts_belief_summary",
     "extract_turn_observations",
     "get_field_prior",
+    "build_match_seat_belief",
     "load_field_prior",
     "set_combos",
     "solve_world_game",
