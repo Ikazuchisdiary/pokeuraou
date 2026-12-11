@@ -446,20 +446,24 @@ def test_the_tiers_run_on_the_vpq_stand_in(pool, served) -> None:  # noqa: ANN00
     reg = pool.reg
     ours, theirs = pool.teams[0].sets, pool.teams[1 % len(pool.teams)].sets
     base = solve_selection(reg, ours, [SpreadClass(weight=1.0, sets=tuple(theirs), label="sheet")], served)
-    spec = "stage=sm;width=4;sims=8-16;sm_batch=4;sm_k0=2;seed=5;rects=2;confirm=1;fill=off;refine_rect=2"
+    # The tiers are 16 and 256, not 8 and 16: with the default lanes (`SM_LANES=4`) a read's
+    # first batches overrun a budget this small (8 sims run 15, 16 run 31) and expand no
+    # child, so the root is still the bare leaf matrix and both tiers read the same value.
+    # 256 sims is a tier whose tree is clearly deeper than that (at 64 the deep cells here still read alike).
+    spec = "stage=sm;width=4;sims=16-256;sm_batch=4;sm_k0=2;seed=5;rects=2;confirm=1;fill=off;refine_rect=2"
     reading = parse_reading(spec)
     reader = selection_deep.SerialReader(reg, served)
     _a, report = solve_selection_deep(reg, ours, theirs, served, reader, reading, base=base)
-    assert report.completed.startswith("refine sims=16")
-    deep = sorted(c for c, s in report.read_sims.items() if s == 16)
+    assert report.completed.startswith("refine sims=256")
+    deep = sorted(c for c, s in report.read_sims.items() if s == 256)
     assert len(deep) >= 4
     # each deeper cell holds the tier's own read of it (the same seed: the same tree)
     alone = read_cells_sm(reg, [([ours[k] for k in base.ours[i]], [theirs[k] for k in base.ours[j]], (i, j))
-                                for i, j in deep], served, reading.tier(16))
+                                for i, j in deep], served, reading.tier(256))
     assert [v for v, _ in alone] == [report.read[c] for c in deep]
     # the control: the first tier read them otherwise (a deeper tree moves some cell)
     shallow = read_cells_sm(reg, [([ours[k] for k in base.ours[i]], [theirs[k] for k in base.ours[j]],
-                                   (i, j)) for i, j in deep], served, reading.tier(8))
+                                   (i, j)) for i, j in deep], served, reading.tier(16))
     assert [v for v, _ in shallow] != [v for v, _ in alone]
     # a deeper cell was read twice, unless the tier was the first to read it
     assert len(report.read) < reader.cells <= len(report.read) + len(deep)
