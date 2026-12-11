@@ -145,9 +145,12 @@ def test_the_principal_variation_marks_the_pairs_read_deeper(pool) -> None:  # n
 
 
 def _move(reg, pos, me, rows, cols, cells, progress=None):  # noqa: ANN001, ANN202
+    # pipe=1: one batch at a time, the path on which a callback leaves the tree alone. Under the
+    # default pipe=2 a stepped read lands the batch in flight at every step (deepen/sm/pipe.rs),
+    # so a watched read is a (slightly) different tree than an unwatched one.
     return humanplay.solve_move(reg, pos, me, list(rows), list(cols), None, HP_SHARE.batch,
                                 budget=ChanceConfig.matrix(), exact=True, cells=cells, levels=4,
-                                progress=progress)
+                                progress=progress, sm={"pipe": 1})
 
 
 def test_a_deepened_move_is_the_same_with_a_callback(pool) -> None:  # noqa: ANN001

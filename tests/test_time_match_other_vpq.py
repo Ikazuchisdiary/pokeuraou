@@ -151,7 +151,10 @@ def _vpq_vs_vpq_argv(tmp_path: Path, *extra: str) -> list[str]:
         "--arm", f"cand:{ARM_SPEC}", "--arm", f"base:{ARM_SPEC}",
         "--value", str(value), "--other-value", str(other), "--q-model", str(q),
         "--vpq-model", str(vp_a), "--other-vpq-model", str(vp_b),
-        "--served", "--pairs", "1", "--out", str(tmp_path / "out"), *extra,
+        "--served", "--pairs", "1", "--out", str(tmp_path / "out"),
+        # The tests ask for --parallel 7 whatever the machine; unpinned, the driver splits the
+        # logical cores evenly and refuses 7 processes on a 4-core CI runner.
+        "--cpu-sets", "none", *extra,
     ]
 
 
@@ -280,7 +283,8 @@ def test_one_leaf_is_dealt_over_two_servers_of_the_same_arms(tmp_path: Path, mon
     value, vp, q = _files(tmp_path, "v.pt", "a.pt", "q.pt")
     argv = ["--arm", f"cand:{ARM_SPEC},sm_root=q", "--arm", f"base:{ARM_SPEC},sm_root=q",
             "--value", str(value), "--vpq-model", str(vp), "--q-model", str(q), "--served",
-            "--pairs", "2", "--parallel", "7", "--pool", str(pool), "--out", str(tmp_path / "out")]
+            "--pairs", "2", "--parallel", "7", "--cpu-sets", "none", "--pool", str(pool),
+            "--out", str(tmp_path / "out")]
     started, commands, ended = _drive(tm, tmp_path, monkeypatch, argv)
     assert len(started) == 2 and ended
     assert started[0]["arms"] == started[1]["arms"] == {"value": [value]}

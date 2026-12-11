@@ -365,12 +365,14 @@ jobs:
       # install did not take, which is the one thing this job is for. None of the nine
       # standings skips is in a file that names torch, so their budget here is 0. cuda: the
       # card-only tests (test_rust_inference_server 31, test_vpq_server 22, test_value_graph 5,
-      # test_vpq 1): 31 -> 58, 59 with the M-C VPQ served for M-D in test_vpq_server.
+      # test_vpq 1): 31 -> 58, 59 with the M-C VPQ served for M-D in test_vpq_server, 63 with
+      # the three head-layer tests there (22 -> 25) and test_endgame_distill's one (it takes
+      # `cuda` from test_vpq, so a count by file of the skipif lines misses it).
       - name: what the suite skipped, and whether it was allowed to
         if: always()
         run: >
           uv run --no-sync python tools/ci_skip_audit.py --junit reports/pytest-learn.xml
-          --absent standings=0 --absent cuda=59
+          --absent standings=0 --absent cuda=63
 
       - uses: actions/upload-artifact@v4
         if: always()
