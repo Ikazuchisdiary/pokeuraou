@@ -170,7 +170,7 @@ class Condition:
     #: ``search=sm,sm_prior=vp,sm_root=vp`` asks no Q (needs both).
     sm_root: str | None = None
     #: Closed team sheet only (``time_match --cts``): how the seat reads the other side's sets
-    #: (``cts_belief=v1`` / ``v2``; `cts_belief.belief_config`), or None: ``v2``.
+    #: (``cts_belief=v1`` / ``v2`` / ``v3``; `cts_belief.belief_config`), or None: ``v3``.
     cts_belief: str | None = None
     #: Open sheet with the SP hidden only (``time_match --ots-hidden``): how the seat reads the
     #: other side's SP (``sp_belief=evidence`` / ``prior`` / ``oracle`` / ``neutral``,

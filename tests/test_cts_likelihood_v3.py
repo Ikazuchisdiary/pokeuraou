@@ -143,7 +143,7 @@ def test_v3_and_aliases_parse() -> None:
     assert (knobs.evidence, knobs.spreads, knobs.marginal_variants) == ("legacy", False, 4)
     assert cts_belief.belief_config("v3+ev_guard+nosp").evidence == "guard"
     assert cts_belief.belief_config("v2+noevid").evidence == "none"
-    assert cts_belief.DEFAULT_BELIEF == "v2"
+    assert cts_belief.DEFAULT_BELIEF == "v3"
     for bad in ("v4", "v3+ev_bogus", "v2+mv0"):
         with pytest.raises(ValueError):
             cts_belief.belief_config(bad)

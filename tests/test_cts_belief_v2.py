@@ -65,7 +65,7 @@ def test_the_held_out_prior_drops_every_copy_of_a_pool_team(pool) -> None:  # no
 
 def test_the_belief_spec() -> None:
     default = cts_belief.belief_config(None)
-    assert not default.is_v1 and default.name == "v2"
+    assert not default.is_v1 and default.name == "v3"
     v1 = cts_belief.belief_config("v1")
     assert v1.is_v1 and v1.name == "v1"
     v2 = cts_belief.belief_config("v2")
@@ -435,7 +435,7 @@ def test_the_belief_is_a_cts_conditions_and_v1_by_default(pool) -> None:  # noqa
     with pytest.raises(ValueError):
         timematch.parse_condition("a:seconds=1,cts_belief=v9")
     seat = _seat(pool, None)
-    assert not seat.belief.is_v1 and seat.diagnostics()["belief"] == "v2"
+    assert not seat.belief.is_v1 and seat.diagnostics()["belief"] == "v3"
     v1_seat = _seat(pool, "v1")
     assert v1_seat.belief.is_v1 and v1_seat.diagnostics()["belief"] == "v1"
     seat.beliefs()

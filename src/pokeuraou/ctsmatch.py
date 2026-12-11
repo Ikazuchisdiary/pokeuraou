@@ -899,7 +899,7 @@ class CtsSeat:
         self.knowledge = settings.knowledge
         if settings.ots is None:
             #: How the seat reads the other side's sets (`cts_belief.belief_config`; the
-            #: condition's ``cts_belief``, None: `cts_belief.DEFAULT_BELIEF` = v2).
+            #: condition's ``cts_belief``, None: `cts_belief.DEFAULT_BELIEF` = v3).
             self.belief: Any = cts_belief.belief_config(belief)
             #: The seat's state for a v2 belief (`cts_belief.SeatBelief`): the six's field
             #: teams indexed once, the joint read of the last decision.

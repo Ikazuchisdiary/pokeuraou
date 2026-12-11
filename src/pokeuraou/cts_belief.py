@@ -2032,7 +2032,10 @@ V2_CHOICE = 1.0
 V2_NEGATIVE = frozenset(NEGATIVE_RULES)
 #: Default CTS belief when a condition leaves ``cts_belief`` unset (promoted after the 600-pair
 #: held-out CTS 4 s AIVAT SPRT + 100-pair shipped-prior check, 2026-12-11).
-DEFAULT_BELIEF = "v2"
+#: Default CTS belief when a condition leaves ``cts_belief`` unset (promoted to ``v3`` after
+#: the disjoint-player real-SP 4 s AIVAT SPRT accepted H1 at pair 215, +34.0 Elo [+12.9, +55.3],
+#: calibration 5.0%/4.9%, 2026-12-11).
+DEFAULT_BELIEF = "v3"
 #: The evidence readings (`BeliefConfig.evidence`).
 EVIDENCE_MODES = ("legacy", "guard", "midturn", "none")
 #: v3: v2 with the mid-turn snapshots (S3) and 8 item variants of the marginal sets.
@@ -2053,7 +2056,7 @@ def belief_config(spec: str | None) -> BeliefConfig:
     (one of `NEGATIVE_RULES`), ``floor0.05``, ``choice`` (or ``choice2.5``: its ratio),
     ``clause``, and ``nojoint`` / ``noneg`` / ``nochoice`` / ``noclause`` to turn a part of v2
     off; ``ev_<mode>`` (one of `EVIDENCE_MODES`) or ``noevid``, ``nosp`` / ``sp``, ``mv8``
-    (the marginal item variants). None is `DEFAULT_BELIEF` (``v2``).
+    (the marginal item variants). None is `DEFAULT_BELIEF` (``v3``).
 
     v1 and v2 read the evidence with the guards (``ev_guard``) and the prior's spreads; v3
     is v2 with ``ev_midturn`` and ``mv8``."""
