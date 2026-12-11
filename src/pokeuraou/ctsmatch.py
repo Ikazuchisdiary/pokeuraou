@@ -136,6 +136,19 @@ class CtsSettings:
     #: ``--cts-log``: each game line carries its seats' `CtsLog` (``ctsLog``), which
     #: ``tools/belief_replay.py`` replays offline. The games are the same with it on.
     log: bool = False
+    #: ``--ots-hidden`` (`ots_belief.OTS_MODES`): an open team sheet with the SP hidden
+    #: (``sp``) or the nature and SP hidden (``nature+sp``); each seat reads the other side's
+    #: through `ots_belief.OtsSeatBelief`. None: a closed team sheet (CTS).
+    ots: str | None = None
+
+    @property
+    def knowledge(self) -> str:
+        """What a seat knows of the other side: ``cts``, ``ots-sp`` or ``ots-nature-sp``."""
+        if self.ots is None:
+            return "cts"
+        from .ots_belief import KNOWLEDGE, parse_mode
+
+        return KNOWLEDGE[parse_mode(self.ots)]
 
 
 def _digest(path: Path) -> str:
@@ -872,20 +885,32 @@ class CtsSeat:
     def __init__(  # noqa: PLR0913 - the seat, the prior and its selection belief
         self, reg: Regulation, side: int, opponent_sheet: Sequence[SampledSet], settings: CtsSettings,
         *, bench_prior: BenchPrior | None = None, node: Any = None,  # noqa: ANN401
-        belief: str | None = None, log: CtsLog | None = None,
+        belief: str | None = None, log: CtsLog | None = None, sp_belief: str | None = None,
     ) -> None:
         self.reg = reg
         self.side = side
         self.opp = 1 - side
         self.settings = settings
         self.node = node
-        #: How the seat reads the other side's sets (`cts_belief.belief_config`; the
-        #: condition's ``cts_belief``, None: `cts_belief.DEFAULT_BELIEF` = v2).
-        self.belief = cts_belief.belief_config(belief)
         self.log = log
-        #: The seat's state for a v2 belief (`cts_belief.SeatBelief`): the six's field teams
-        #: indexed once, the joint read of the last decision.
-        self._seat_belief = cts_belief.SeatBelief(reg, settings.prior, self.belief)
+        #: ``cts``, or under an open sheet with hidden SP ``ots-sp`` / ``ots-nature-sp``
+        #: (`CtsSettings.knowledge`).
+        self.knowledge = settings.knowledge
+        if settings.ots is None:
+            #: How the seat reads the other side's sets (`cts_belief.belief_config`; the
+            #: condition's ``cts_belief``, None: `cts_belief.DEFAULT_BELIEF` = v2).
+            self.belief: Any = cts_belief.belief_config(belief)
+            #: The seat's state for a v2 belief (`cts_belief.SeatBelief`): the six's field
+            #: teams indexed once, the joint read of the last decision.
+            self._seat_belief: Any = cts_belief.SeatBelief(reg, settings.prior, self.belief)
+        else:
+            from .ots_belief import OtsSeatBelief
+
+            # The sheet is masked inside (only ``sp_belief=oracle`` keeps the true SP).
+            self._seat_belief = OtsSeatBelief(reg, settings.prior, opponent_sheet, mode=settings.ots,
+                                              config=sp_belief)
+            #: `ots_belief.SpBeliefConfig` (the condition's ``sp_belief``, None: evidence).
+            self.belief = self._seat_belief.config
         #: The six species of team preview, in the sheet's order: all that is known at start.
         self.six = [to_id(s.species) for s in opponent_sheet]
         # The true sets: read only to tell that an item or ability changed (`public_mon`),
@@ -897,9 +922,13 @@ class CtsSeat:
         self.leads: frozenset[str] | None = None
         self.timers = TimerBook()
         self._beliefs: tuple[int, dict[str, Any]] | None = None
+        # A CTS seat cannot read a species the field lacks; a hidden-SP seat one no pool
+        # pasted a spread of (its SP is the neutral one).
+        unknown = ([s for s in self.six if s not in settings.prior.entries] if settings.ots is None
+                   else [s for s in self.six if not settings.prior.spreads.get(s)])
         self.diag: dict[str, Any] = {
-            "updates": 0, "unknownSpecies": [s for s in self.six if s not in settings.prior.entries],
-            "worlds": [], "types": [], "droppedWorlds": 0,
+            "updates": 0, "unknownSpecies": unknown, "worlds": [], "types": [], "droppedWorlds": 0,
+            "beliefMs": [],
         }
 
     # -- the belief
@@ -909,8 +938,10 @@ class CtsSeat:
         if self._beliefs is not None and self._beliefs[0] == len(decisions):
             return self._beliefs[1]
         fallbacks = {sid: blank_set(self.reg, sid) for sid in self.six}
+        started = time.perf_counter()
         out = self._seat_belief.read(
             self.record, self.six, fallbacks, particles=self.settings.particles, node=self.node)
+        self.diag["beliefMs"].append((time.perf_counter() - started) * 1000.0)
         self._beliefs = (len(decisions), out)
         return out
 
@@ -1029,9 +1060,12 @@ class CtsSeat:
         beliefs = self.beliefs()
         worlds, types = self.diag["worlds"], self.diag["types"]
         evidence = [e for b in beliefs.values() for e in b.evidence]
+        ms = self.diag["beliefMs"]
         return {
             "side": self.side,
             "belief": self.belief.name,
+            **({"knowledge": self.knowledge} if self.knowledge != "cts" else {}),
+            **({"beliefMsMean": round(float(np.mean(ms)), 3)} if ms and self.knowledge != "cts" else {}),
             "updates": self.diag["updates"],
             "seenSpecies": len(self.seen),
             "revealedMoves": sum(len(b.observed_moves) for b in beliefs.values()),
@@ -1113,15 +1147,23 @@ def cts_root_q(solved: Any) -> np.ndarray | None:  # noqa: ANN401 - humanplay.So
     return mean if me == 0 else -mean.T
 
 
-class CtsGame(timematch.TimedGame):
-    """`TimedGame` where each seat reads the other side through its own `CtsSeat`."""
+class SeatReads:
+    """What a game whose seats read the other side through a `CtsSeat` shares: the leads and
+    every stretch observed by each seat, a move read over the seat's worlds (`_seat_move`), a
+    replacement and a mid-turn switch over them. ``cts_seats`` holds a seat per side, None for
+    a side that reads otherwise (a person's, `HiddenSpHumanGame`)."""
 
-    def __init__(self, *args: Any, cts_seats: tuple[CtsSeat, CtsSeat], **kwargs: Any) -> None:  # noqa: ANN401
-        super().__init__(*args, **kwargs)
+    cts_seats: tuple[CtsSeat | None, CtsSeat | None]
+
+    def _init_seats(self, cts_seats: tuple[CtsSeat | None, CtsSeat | None]) -> None:
         self.cts_seats = cts_seats
         self._led = False
         #: The last resumed turn of the current turn, with its trace (`_self_switch`).
         self._resumed: Any = None
+
+    def _live_seats(self) -> list[CtsSeat]:
+        return [seat for seat in self.cts_seats if seat is not None]
+
 
     def _observe_leads(self, pos: Position) -> None:
         if self._led:
@@ -1132,7 +1174,7 @@ class CtsGame(timematch.TimedGame):
         seen = Seen(entered=entered, version=SEEN_VERSION)
         seen.nodes.append({"kind": "residual", "effects": entry_reveals(
             pos, None, entered, _Reveals(originals))})
-        for seat in self.cts_seats:
+        for seat in self._live_seats():
             seat.leads = frozenset(who for s, who in entered if s == seat.opp)
             seat.observe(pos, seen)
 
@@ -1140,10 +1182,6 @@ class CtsGame(timematch.TimedGame):
         return [{to_id(s.species): s for s in self.sheets[side]} for side in (0, 1)]
 
     # -- moves
-    def _agent_move(self, pos, spreads, recorded_shown, **ponder):  # noqa: ANN001, ANN003, ANN202
-        self._observe_leads(pos)
-        return super()._agent_move(pos, spreads, recorded_shown, **ponder)
-
     def _seat_move(self, pos, spreads, recorded_shown):  # noqa: ANN001, ANN202, ARG002
         """`humanplay.HumanGame._agent_move` for a seat under a closed sheet. ``spreads`` (the
         true sheets' completions) is not read."""
@@ -1269,64 +1307,20 @@ class CtsGame(timematch.TimedGame):
         )
         return action, decision, extra
 
-    # -- AIVAT
-    def _aivat_read(self, got: Any) -> dict[str, Any]:  # noqa: ANN401
-        """The seat's menu and mixture (its own actions, exact), and its root matrix with the
-        actions as `engine_deepen.world_key` names them: the other side's columns are actions
-        of guessed sets, whose choice text does not name the same move as in the game."""
-        solved = self.last_solved
-        assert self.last_read is not None and solved is not None
-        mine, strategy = self.last_read[1], self.last_read[3]
-        q = cts_root_q(solved)
-        return {
-            "menu": [a.to_choice() for a in mine],
-            "keys": _keys(mine),
-            "p": np.asarray(strategy, dtype=np.float64),
-            "drawn": got[0].to_choice(),
-            "matrix": None if q is None else (_keys(solved.ours), _keys(solved.theirs), q),
-        }
-
-    def _saw_mixtures(self, pos: Position) -> None:
-        """`TimedGame._saw_mixtures`, each matrix's rows and columns renamed to the choices of
-        the two seats' real menus. Q is fixed by the two reads before any draw it corrects,
-        so the term stays a martingale difference; what it cannot name it leaves out."""
-        decision = len(self.record.decisions)
-        reads = [self._aivat_reads.get(0), self._aivat_reads.get(1)]
-        if reads[0] is None or reads[1] is None:
-            luck.saw_mixtures(decision, pos.turn, [], [], [], [], ("", ""), [], status="fallback")
-            return
-        names = [dict(zip(r["keys"], r["menu"], strict=True)) for r in reads]
-        matrices = []
-        for read in reads:
-            if read["matrix"] is None:
-                continue
-            rows, cols, q = read["matrix"]
-            at_rows = [i for i, key in enumerate(rows) if key in names[0]]
-            at_cols = [j for j, key in enumerate(cols) if key in names[1]]
-            # A column or row no world of that read plays has no value (NaN): it goes.
-            at_rows = [i for i in at_rows if not np.isnan(q[i, at_cols]).all()] if at_cols else []
-            at_cols = [j for j in at_cols if not np.isnan(q[at_rows, j]).any()] if at_rows else []
-            if at_rows and at_cols:
-                matrices.append(([names[0][rows[i]] for i in at_rows],
-                                 [names[1][cols[j]] for j in at_cols],
-                                 q[np.ix_(at_rows, at_cols)]))
-        luck.saw_mixtures(
-            decision, pos.turn, reads[0]["menu"], reads[0]["p"], reads[1]["menu"], reads[1]["p"],
-            (reads[0]["drawn"], reads[1]["drawn"]), matrices,
-        )
-
     # -- replacements
     def _replacement_mixture(self, pos, options, side, shown, leads):  # noqa: ANN001, ANN202, ARG002
         """`HumanGame._replacement_mixture` over the seat's worlds, on the seat's own leaf."""
         seat = self.cts_seats[side]
+        if seat is None:
+            return super()._replacement_mixture(pos, options, side, shown, leads)
         other = 1 - side
         mine = options[side]
         policy = [1.0]
         model = [1.0 / len(options[other])] * len(options[other])
         value = 0.5
         if len(mine) > 1 or len(options[other]) > 1:
-            leaf = self.seats[side].leaf
-            items = seat.worlds(pos, self.seats[side].bench_drop)
+            leaf = self._leaf_agent(side).leaf
+            items = seat.worlds(pos, self._leaf_agent(side).bench_drop)
 
             def solve(chosen: list[Determinization]) -> Any:  # noqa: ANN401
                 return replacenode.solve(self.reg, options, {other: chosen}, (leaf, leaf), sides=(side,))
@@ -1356,7 +1350,7 @@ class CtsGame(timematch.TimedGame):
         got.nodes = [{"kind": "switch", "side": s, "actor": who, "slot": slot}
                      for (s, slot), who in sorted(came.items())]
         got.nodes.append({"kind": "residual", "effects": entry_reveals(after, pos, entered, reveals)})
-        for seat in self.cts_seats:
+        for seat in self._live_seats():
             seat.observe(pos, got)
         return after
 
@@ -1373,7 +1367,9 @@ class CtsGame(timematch.TimedGame):
         started = time.perf_counter()
         other = 1 - chooser
         seat = self.cts_seats[chooser]
-        leaf = self.seats[chooser].leaf
+        if seat is None:
+            raise AssertionError(f"side {chooser} has no seat to choose its mid-turn switch")
+        leaf = self._leaf_agent(chooser).leaf
         state = pause.raw["state"]
         blind = engine_client.PortPause(
             probability=pause.probability, position=pause.position,
@@ -1381,7 +1377,7 @@ class CtsGame(timematch.TimedGame):
                 **state, "remaining": [q for q in state["remaining"] if q["side"] != other]}},
         )
         options = [o.to_choice() for o, _resumed in real]
-        items = seat.worlds(pause.position, self.seats[chooser].bench_drop)
+        items = seat.worlds(pause.position, self._leaf_agent(chooser).bench_drop)
         scored: list[tuple[float, list[float]]] = []
 
         def score(item: Determinization) -> None:
@@ -1438,8 +1434,101 @@ class CtsGame(timematch.TimedGame):
                     acts += [(start + len(lines), label) for start, label in landed.acts]
                     lines += list(landed.events)
         seen = turn_seen(self.reg, self._originals_by_side(), pos, after, lines, acts)
-        for seat in self.cts_seats:
+        for seat in self._live_seats():
             seat.observe(pos, seen)
+
+
+
+
+class CtsGame(SeatReads, timematch.TimedGame):
+    """`TimedGame` where each seat reads the other side through its own `CtsSeat` (a closed
+    sheet, or an open one with the SP hidden)."""
+
+    def __init__(self, *args: Any, cts_seats: tuple[CtsSeat, CtsSeat], **kwargs: Any) -> None:  # noqa: ANN401
+        super().__init__(*args, **kwargs)
+        self._init_seats(cts_seats)
+
+    # -- moves
+    def _agent_move(self, pos, spreads, recorded_shown, **ponder):  # noqa: ANN001, ANN003, ANN202
+        self._observe_leads(pos)
+        return super()._agent_move(pos, spreads, recorded_shown, **ponder)
+
+
+    # -- AIVAT
+    def _aivat_read(self, got: Any) -> dict[str, Any]:  # noqa: ANN401
+        """The seat's menu and mixture (its own actions, exact), and its root matrix with the
+        actions as `engine_deepen.world_key` names them: the other side's columns are actions
+        of guessed sets, whose choice text does not name the same move as in the game."""
+        solved = self.last_solved
+        assert self.last_read is not None and solved is not None
+        mine, strategy = self.last_read[1], self.last_read[3]
+        q = cts_root_q(solved)
+        return {
+            "menu": [a.to_choice() for a in mine],
+            "keys": _keys(mine),
+            "p": np.asarray(strategy, dtype=np.float64),
+            "drawn": got[0].to_choice(),
+            "matrix": None if q is None else (_keys(solved.ours), _keys(solved.theirs), q),
+        }
+
+    def _saw_mixtures(self, pos: Position) -> None:
+        """`TimedGame._saw_mixtures`, each matrix's rows and columns renamed to the choices of
+        the two seats' real menus. Q is fixed by the two reads before any draw it corrects,
+        so the term stays a martingale difference; what it cannot name it leaves out."""
+        decision = len(self.record.decisions)
+        reads = [self._aivat_reads.get(0), self._aivat_reads.get(1)]
+        if reads[0] is None or reads[1] is None:
+            luck.saw_mixtures(decision, pos.turn, [], [], [], [], ("", ""), [], status="fallback")
+            return
+        names = [dict(zip(r["keys"], r["menu"], strict=True)) for r in reads]
+        matrices = []
+        for read in reads:
+            if read["matrix"] is None:
+                continue
+            rows, cols, q = read["matrix"]
+            at_rows = [i for i, key in enumerate(rows) if key in names[0]]
+            at_cols = [j for j, key in enumerate(cols) if key in names[1]]
+            # A column or row no world of that read plays has no value (NaN): it goes.
+            at_rows = [i for i in at_rows if not np.isnan(q[i, at_cols]).all()] if at_cols else []
+            at_cols = [j for j in at_cols if not np.isnan(q[at_rows, j]).any()] if at_rows else []
+            if at_rows and at_cols:
+                matrices.append(([names[0][rows[i]] for i in at_rows],
+                                 [names[1][cols[j]] for j in at_cols],
+                                 q[np.ix_(at_rows, at_cols)]))
+        luck.saw_mixtures(
+            decision, pos.turn, reads[0]["menu"], reads[0]["p"], reads[1]["menu"], reads[1]["p"],
+            (reads[0]["drawn"], reads[1]["drawn"]), matrices,
+        )
+
+
+class HiddenSpHumanGame(SeatReads, humanplay.HumanGame):
+    """A person's game (`humanplay.HumanGame`) under an open sheet with the SP hidden
+    (``tools/play_human.py --hidden-sp``): the agent reads the person's side through its
+    `CtsSeat` (`ots_belief.OtsSeatBelief`), never their true SP or exact HP; the person's
+    side is the person's own. The agent's move is one Bayesian M-SM root over the seat's
+    worlds; pondering is not modelled (the person is asked as the read starts)."""
+
+    def __init__(self, *args: Any, cts_seat: CtsSeat, **kwargs: Any) -> None:  # noqa: ANN401
+        super().__init__(*args, **kwargs)
+        seats: list[CtsSeat | None] = [None, None]
+        seats[self.me] = cts_seat
+        self._init_seats((seats[0], seats[1]))
+
+    def _agent_move(self, pos, spreads, recorded_shown, *, asker=None, ready=None,  # noqa: ANN001, ANN202
+                    replay=False, stop_at=None):  # noqa: ANN001, ARG002
+        self._observe_leads(pos)
+        if asker is not None:
+            asker.start()
+        return self._seat_move(pos, spreads, recorded_shown)
+
+    def _self_switch(self, pause, hidden):  # noqa: ANN001, ANN202
+        probe = engine.alternatives_encoded(self.reg, pause, want=[])
+        if probe.chooser is None or not probe.options:
+            return None
+        if probe.chooser != self.me:
+            return humanplay.HumanGame._self_switch(self, pause, hidden)
+        return SeatReads._self_switch(self, pause, hidden)
+
 
 
 # ----------------------------------------------------------------------------- selection
@@ -1462,12 +1551,16 @@ def solve_selection_seat(  # noqa: PLR0913 - the team, the six, the leaf and the
     leaf_name: str,
     *,
     seconds: float | None = None,
+    sheets: Sequence[tuple[float, Sequence[SampledSet]]] | None = None,
 ) -> SeatSelection:
     """``team``'s selection against the ``six`` species it sees, over the prior's sheets
-    (`FieldPrior.worlds`). A sheet the port declines is left out (counted)."""
+    (`FieldPrior.worlds`), or over ``sheets`` where given (an open sheet with the SP hidden:
+    `ots_belief.OtsSeatBelief.sheets`). A sheet the port declines is left out (counted)."""
     species = [to_id(s) for s in six]
-    fixed = {i: blank_set(reg, s) for i, s in enumerate(species) if s not in settings.prior.entries}
-    sheets = settings.prior.worlds(species, k=settings.sheets, fixed=fixed)
+    if sheets is None:
+        fixed = {i: blank_set(reg, s) for i, s in enumerate(species) if s not in settings.prior.entries}
+        sheets = settings.prior.worlds(species, k=settings.sheets, fixed=fixed)
+    sheets = [(float(w), list(sets)) for w, sets in sheets]
     stage = settings.selection
     fallbacks: list[str] = []
 
@@ -1510,6 +1603,14 @@ def _set_log(one: SampledSet) -> dict[str, Any]:
             "nature": one.nature, "sp": dict(one.sp), "moves": list(one.moves)}
 
 
+def sp_belief_of(condition: Any) -> str:  # noqa: ANN401
+    """A hidden-SP condition's ``sp_belief`` (`ots_belief.sp_belief_config`'s name; None:
+    `ots_belief.DEFAULT_SP_BELIEF`)."""
+    from .ots_belief import sp_belief_config
+
+    return sp_belief_config(getattr(condition, "sp_belief", None)).name
+
+
 def play_pair(
     match: timematch.Match, pair: int, teams: tuple[Any, Any], games: tuple[int, ...] = (0, 1),
 ) -> list[dict[str, Any]]:
@@ -1523,24 +1624,39 @@ def play_pair(
     # against the other's species.
     solved: dict[tuple[Any, ...], SeatSelection] = {}
 
+    ots = settings.ots is not None
+
     def solve_key(condition: Any) -> tuple[Any, ...]:  # noqa: ANN401
+        if ots:
+            return (match.solve_key(condition), sp_belief_of(condition))
         cfg = cts_belief.belief_config(getattr(condition, "cts_belief", None))
         return (match.solve_key(condition), cfg.spreads, cfg.marginal_variants)
 
     for condition in (match.tested, match.other):
         evaluate, leaf_name = match.leaf_of(condition)
         vp_model = match.vpq_of(condition)
-        cfg = cts_belief.belief_config(getattr(condition, "cts_belief", None))
-        seat_prior = cts_belief.prior_for(settings.prior, cfg)
-        seat_settings = settings if seat_prior is settings.prior else replace(settings, prior=seat_prior)
+        if ots:
+            seat_settings = settings
+        else:
+            cfg = cts_belief.belief_config(getattr(condition, "cts_belief", None))
+            seat_prior = cts_belief.prior_for(settings.prior, cfg)
+            seat_settings = settings if seat_prior is settings.prior else replace(settings, prior=seat_prior)
         for side in (0, 1):
             key = (*solve_key(condition), side)
             if key in solved:
                 continue
+            sheets = None
+            if ots:
+                from .ots_belief import OtsSeatBelief
+
+                # The other side's open sheet, its SP masked (`OtsSeatBelief`): K weighted sheets.
+                sheets = OtsSeatBelief(reg, settings.prior, six[1 - side], mode=settings.ots,
+                                       config=sp_belief_of(condition)).sheets(
+                    settings.sheets, particles=settings.particles)
             with vpq.using(vp_model) if vp_model is not None else contextlib.nullcontext():
                 solved[key] = solve_selection_seat(
                     reg, teams[side], species[1 - side], seat_settings, evaluate, leaf_name,
-                    seconds=condition.selection_seconds,
+                    seconds=condition.selection_seconds, sheets=sheets,
                 )
     selection_seconds = time.perf_counter() - started
     agent_side = pair % 2
@@ -1560,7 +1676,8 @@ def play_pair(
         cts_seats = tuple(
             CtsSeat(reg, side, six[1 - side], settings, bench_prior=BenchPrior.of(
                 mine[side].entry, 1, species[1 - side], epsilon=humanplay.BELIEF_EPSILON, temperature=1.0),
-                belief=getattr(conditions[side], "cts_belief", None), log=log)
+                belief=getattr(conditions[side], "cts_belief", None), log=log,
+                sp_belief=sp_belief_of(conditions[side]) if ots else None)
             for side in (0, 1)
         )
         seat_vpqs = (match.vpq_of(conditions[0]), match.vpq_of(conditions[1]))
@@ -1592,6 +1709,8 @@ def play_pair(
              "selectionFallbacks": mine[seat.side].info["fallbacks"]}
             for seat in cts_seats
         ]}
+        if ots:
+            line["cts"]["knowledge"] = settings.knowledge
         if log is not None:
             line["ctsLog"] = {
                 "sheets": [[_set_log(s) for s in side] for side in six],
@@ -1632,6 +1751,8 @@ __all__ = [
     "DEFAULT_SHEETS",
     "SELECTION_STAGES",
     "CtsGame",
+    "HiddenSpHumanGame",
+    "SeatReads",
     "CtsLog",
     "CtsSeat",
     "CtsSettings",
@@ -1646,6 +1767,7 @@ __all__ = [
     "seen_from_json",
     "seen_to_json",
     "solve_selection_seat",
+    "sp_belief_of",
     "summarise",
     "team_key",
     "turn_seen",

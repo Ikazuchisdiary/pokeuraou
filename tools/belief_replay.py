@@ -32,6 +32,23 @@ seeds (string-set iteration order in the per-species read, v1's as much as v2's)
 
     uv run python tools/belief_replay.py --logs C:/tmp/run --prior heldout --belief v1 --belief v2
     uv run python tools/belief_replay.py --logs C:/tmp/run --prior shipped --belief v2 --audit
+
+**``--mode ots``** replays the same logs (a ``--ots-hidden`` run's or a ``--cts`` one's: the
+observations are the game's own) through hidden-SP seats (`ots_belief.OtsSeatBelief`, the
+sheet open but its SP, ``--ots-hidden nature+sp``: and its natures), one per ``--belief``
+(here an ``sp_belief`` spec: ``oracle``, ``evidence``, ``prior``, ``neutral``; all four by
+default), and scores at every world read, per Pokemon brought: P(the true SP) and its log-loss
+(floor 1e-3), whether the top hypothesis is the true SP (top-1) or among the top 4, P(the
+true Speed stat) and whether the top hypothesis has it, the expected relative error of the
+two bulks (HP x Def, HP x SpD), and in ``nature+sp`` mode P(the true nature); per pair of
+active Pokemon (theirs, ours) P(theirs is faster), on the raw Speed stats (no boosts, field or
+status; a tie counts a half), with its Brier score and calibration (ECE of the predicted
+order); the worlds the search is given and whether one holds every active Pokemon's true SP;
+the milliseconds a read spends on the belief. ``oracle`` is the positive control (log-loss 0,
+top-1 100%). An honest run reads its SP prior from players the eval pool does not hold:
+
+    uv run python tools/belief_replay.py --mode ots --logs C:/tmp/ots --pool C:/tmp/split/eval_pool.json \
+        --spread-pools C:/tmp/split/prior_pool.json
 """
 
 from __future__ import annotations
@@ -76,7 +93,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                     help="the pools the prior's spreads are read from (names under data/pool, or "
                     "paths), in place of the regulation's; none: every spread neutral")
     ap.add_argument("--belief", action="append", default=None,
-                    help="a cts_belief spec (repeatable; default v1)")
+                    help="a cts_belief spec (repeatable; default v1); with --mode ots an sp_belief "
+                    "spec (default oracle, evidence, prior and neutral)")
+    ap.add_argument("--mode", choices=("cts", "ots"), default="cts",
+                    help="cts: closed-sheet set beliefs (default); ots: hidden-SP beliefs under an "
+                    "open sheet (pokeuraou.ots_belief)")
+    ap.add_argument("--ots-hidden", choices=("sp", "nature+sp"), default="sp",
+                    help="with --mode ots: what the sheet hides (default sp: the nature shown)")
     ap.add_argument("--games", type=int, default=None, help="replay only the first N games")
     ap.add_argument("--jobs", type=int, default=8, help="processes (default 8)")
     ap.add_argument("--audit", action="store_true", help="check every soft factor against the truth")
@@ -349,8 +372,188 @@ def replay_game(game: dict[str, Any], belief: str, audit: bool, choice_pairs: bo
     return {"rows": rows, "audit": audits, "pairs": pairs}
 
 
-def _work(args: tuple[dict[str, Any], str, bool, bool]) -> dict[str, Any]:
-    return replay_game(*args)
+# ----------------------------------------------------------------------------- hidden SP
+
+
+#: The per-Pokemon SP log-loss floor (as `MON_FLOOR`).
+SP_FLOOR = 1e-3
+
+
+def _stats(reg: Any, species: str, nature: str, sp: Any) -> tuple[int, ...]:  # noqa: ANN401
+    from pokeuraou.ots_belief import stat_line
+
+    return tuple(int(v) for v in stat_line(reg, species, nature, sp))
+
+
+def _bulk(st: Sequence[int]) -> tuple[int, int]:
+    return st[0] * st[2], st[0] * st[4]
+
+
+def _score_ots(  # noqa: PLR0913, PLR0915
+    seat: Any, pos: Any, truth: dict[str, Any], brought: list[str], ms: float, combos: Any,  # noqa: ANN401
+    mode: str,
+) -> dict[str, Any]:
+    from pokeuraou.hidden import identity
+    from pokeuraou.regulation import STAT_IDS
+
+    reg = seat.reg
+    belief = seat._seat_belief  # noqa: SLF001
+    rows_of = belief.last_rows
+    row: dict[str, Any] = {"turn": int(pos.turn), "ms": ms, "mons": {}, "pairs": []}
+    true_sp = {sid: tuple(int(truth[sid].sp.get(k, 0)) for k in STAT_IDS) for sid in brought}
+    for sid in brought:
+        t = truth[sid]
+        rows = rows_of.get(sid) or []
+        t_st = _stats(reg, sid, t.nature, t.sp)
+        t_bulk = _bulk(t_st)
+        p_true = sum(p for h, p in rows if h.nature == t.nature and h.sp == true_sp[sid])
+        p_nature = sum(p for h, p in rows if h.nature == t.nature)
+        p_speed = bulk_err = 0.0
+        hit = []
+        for h, p in rows:
+            st = _stats(reg, sid, h.nature, h.sp)
+            hit.append((h, st))
+            if st[5] == t_st[5]:
+                p_speed += p
+            b = _bulk(st)
+            bulk_err += p * 0.5 * (abs(b[0] - t_bulk[0]) / t_bulk[0] + abs(b[1] - t_bulk[1]) / t_bulk[1])
+        top = hit[0] if hit else None
+        row["mons"][sid] = {
+            "pSP": p_true, "pNature": p_nature, "pSpeed": p_speed, "bulkErr": bulk_err,
+            "top1": bool(rows and rows[0][0].nature == t.nature and rows[0][0].sp == true_sp[sid]),
+            "top4": any(h.nature == t.nature and h.sp == true_sp[sid] for h, _p in rows[:4]),
+            "top1Speed": bool(top and top[1][5] == t_st[5]),
+            "top1Bulk": bool(top and (top[1][0], top[1][2], top[1][4]) == (t_st[0], t_st[2], t_st[4])),
+            "hyps": len(rows),
+        }
+    # P(theirs faster) on raw Speed stats, per (their active, our active) pair.
+    foes = [m for m in pos.sides[seat.opp].active_pokemon() if m is not None and not m.fainted]
+    ours = [m for m in pos.sides[seat.side].active_pokemon() if m is not None and not m.fainted]
+    for f in foes:
+        sid = identity(f)
+        if sid not in truth:
+            continue
+        t = truth[sid]
+        form = f.species if f.species in reg.species else sid
+        t_spe = _stats(reg, form, t.nature, t.sp)[5]
+        rows = rows_of.get(sid) or []
+        for m in ours:
+            mine = _stats(reg, m.species, m.nature, m.sp)[5]
+            p = sum(pp * (1.0 if s > mine else 0.5 if s == mine else 0.0)
+                    for s, pp in ((_stats(reg, form, h.nature, h.sp)[5], pp) for h, pp in rows))
+            actual = 1.0 if t_spe > mine else 0.5 if t_spe == mine else 0.0
+            row["pairs"].append({"p": p, "truth": actual})
+    # The worlds the search reads: one with every active Pokemon's true SP?
+    active = [identity(m) for m in foes]
+    covered, mass = False, 0.0
+    for weight, mapping in combos:
+        ok = True
+        for sid in active:
+            b = seat.beliefs()[sid]
+            s = mapping[sid].sampled if sid in mapping else (
+                b.candidates[0].sampled if b.candidates else None)
+            t = truth[sid]
+            ok &= s is not None and s.nature == t.nature and all(
+                int(s.sp.get(k, 0)) == int(t.sp.get(k, 0)) for k in STAT_IDS)
+        if ok:
+            covered, mass = True, mass + weight
+    row.update(worldsSP=covered, worldsMassSP=mass, worlds=len(combos), mode=mode)
+    return row
+
+
+def replay_game_ots(game: dict[str, Any], belief: str, mode: str) -> dict[str, Any]:
+    from pokeuraou import cts_belief, ctsmatch
+    from pokeuraou.hidden import identity, seen_identities
+    from pokeuraou.position import Position
+    from pokeuraou.priors import SampledSet
+
+    reg = _STATE["reg"]
+    log = game["ctsLog"]
+    sheets = [[SampledSet(**{**s, "moves": list(s["moves"])}) for s in side] for side in log["sheets"]]
+    positions = [Position.from_json(p) for p in log["positions"]]
+    rows: list[dict[str, Any]] = []
+    for side in (0, 1):
+        opp_sheet = sheets[1 - side]
+        settings = ctsmatch.CtsSettings(prior=_STATE["prior"], ots=mode)
+        seat = ctsmatch.CtsSeat(reg, side, opp_sheet, settings, sp_belief=belief)
+        truth = {s.species: s for s in opp_sheet}
+        brought = [opp_sheet[i].species for i in log["picks"][1 - side]]
+        for ev in log["events"]:
+            pos = positions[ev["pos"]]
+            if ev["kind"] == "observe":
+                seat.observe(pos, ctsmatch.seen_from_json(ev["seen"]))
+                continue
+            if ev["side"] != side:
+                continue
+            seat.seen = seen_identities(pos, seat.opp, seat.seen)
+            started = time.perf_counter()
+            beliefs = seat.beliefs()
+            active = [identity(m) for m in pos.sides[seat.opp].active_pokemon()
+                      if m is not None and not m.fainted]
+            combos = cts_belief.set_combos(active, beliefs, max_worlds=settings.sheets, joint=None)
+            ms = (time.perf_counter() - started) * 1000.0
+            row = _score_ots(seat, pos, truth, brought, ms, combos, mode)
+            row.update(pair=game["pair"], game=game["game"], side=side,
+                       decision=len(seat.record["decisions"]))
+            rows.append(row)
+    return {"rows": rows, "audit": [], "pairs": []}
+
+
+def summarise_ots(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    def agg(sel: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        if not sel:
+            return {"reads": 0}
+        mons = [m for r in sel for m in r["mons"].values()]
+        pairs = [p for r in sel for p in r["pairs"]]
+        mean = lambda xs: sum(xs) / len(xs) if xs else float("nan")  # noqa: E731
+        # Calibration of the predicted order: the confidence in the likelier order and how
+        # far it held (a Speed tie in truth is half of either, as in the Brier score).
+        cal = [((p["p"] if p["p"] >= 0.5 else 1.0 - p["p"]),
+                p["truth"] if p["p"] >= 0.5 else 1.0 - p["truth"]) for p in pairs]
+        return {
+            "reads": len(sel), "mons": len(mons),
+            "pSP": mean([m["pSP"] for m in mons]),
+            "spLogLoss": mean([-math.log(max(m["pSP"], SP_FLOOR)) for m in mons]),
+            "top1SP": mean([float(m["top1"]) for m in mons]),
+            "top4SP": mean([float(m["top4"]) for m in mons]),
+            "pSpeed": mean([m["pSpeed"] for m in mons]),
+            "top1Speed": mean([float(m["top1Speed"]) for m in mons]),
+            "top1Bulk": mean([float(m["top1Bulk"]) for m in mons]),
+            "bulkErr": mean([m["bulkErr"] for m in mons]),
+            "pNature": mean([m["pNature"] for m in mons]),
+            "fasterPairs": len(pairs),
+            "brierFaster": mean([(p["p"] - p["truth"]) ** 2 for p in pairs]),
+            "eceFaster": _ece(cal),
+            "worldsSP": mean([float(r["worldsSP"]) for r in sel]),
+            "worldsMassSP": mean([r["worldsMassSP"] for r in sel]),
+            "worlds": mean([r["worlds"] for r in sel]),
+            "msMean": mean([r["ms"] for r in sel]),
+            "msP90": sorted(r["ms"] for r in sel)[int(0.9 * (len(sel) - 1))],
+        }
+
+    out = {"all": agg(rows)}
+    for name, lo, hi in TURN_BUCKETS:
+        out[name] = agg([r for r in rows if lo <= r["turn"] <= hi])
+    return out
+
+
+def _table_ots(results: Sequence[dict[str, Any]]) -> str:
+    cols = ("reads", "pSP", "spLogLoss", "top1SP", "top4SP", "pSpeed", "top1Speed", "top1Bulk",
+            "bulkErr", "pNature", "brierFaster", "eceFaster", "worldsSP", "worldsMassSP", "worlds",
+            "msMean")
+    lines = ["sp_belief | bucket | " + " | ".join(cols), "|".join(["---"] * (len(cols) + 2))]
+    for res in results:
+        for bucket in ("all", "t1", "t2-3", "t4+"):
+            s = res["summary"][bucket]
+            vals = [str(s.get(c)) if c == "reads" else f"{s.get(c, float('nan')):.4f}" for c in cols]
+            lines.append(f"{res['belief']} | {bucket} | " + " | ".join(vals))
+    return "\n".join(lines)
+
+
+def _work(args: tuple[Any, ...]) -> dict[str, Any]:
+    if args[0] == "ots":
+        return replay_game_ots(*args[1:])
+    return replay_game(*args[1:])
 
 
 def _init(prior_spec: str, pool_name: str, spread_pools: Sequence[str] | None = None) -> None:
@@ -360,8 +563,9 @@ def _init(prior_spec: str, pool_name: str, spread_pools: Sequence[str] | None = 
 # ----------------------------------------------------------------------------- the summary
 
 
-def _ece(pairs: Sequence[tuple[float, bool]], bins: int = 10) -> float:
-    """The expected calibration error of (confidence, hit) pairs over ``bins`` equal bins."""
+def _ece(pairs: Sequence[tuple[float, float]], bins: int = 10) -> float:
+    """The expected calibration error of (confidence, hit) pairs over ``bins`` equal bins
+    (a hit is 0..1: a CTS pair's bool, a hidden-SP pair's share of the order that held)."""
     if not pairs:
         return float("nan")
     gap = 0.0
@@ -439,7 +643,9 @@ def summarise_pairs(pairs: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 
 def run(games: Sequence[dict[str, Any]], belief: str, args: argparse.Namespace) -> dict[str, Any]:
-    tasks = [(g, belief, bool(args.audit), bool(args.choice_pairs)) for g in games]
+    ots = getattr(args, "mode", "cts") == "ots"
+    tasks = ([("ots", g, belief, args.ots_hidden) for g in games] if ots
+             else [("cts", g, belief, bool(args.audit), bool(args.choice_pairs)) for g in games])
     started = time.perf_counter()
     if args.jobs <= 1:
         _setup(args.prior, args.pool, args.spread_pools)
@@ -454,7 +660,9 @@ def run(games: Sequence[dict[str, Any]], belief: str, args: argparse.Namespace) 
     pairs = [p for res in results for p in res["pairs"]]
     out = {"belief": belief, "prior": args.prior, "games": len(games),
            "seconds": round(time.perf_counter() - started, 1),
-           "summary": summarise(rows)}
+           "summary": summarise_ots(rows) if ots else summarise(rows)}
+    if ots:
+        out.update(mode="ots", otsHidden=args.ots_hidden, spreadPools=args.spread_pools)
     if args.audit:
         out["audit"] = summarise_audit(audits)
     if args.choice_pairs:
@@ -504,7 +712,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     games = read_games(args.logs, args.games)
     if not games:
         raise SystemExit(f"no ctslog lines under {args.logs}")
-    beliefs = args.belief or ["v1"]
+    if args.mode == "ots":
+        from pokeuraou.ots_belief import sp_belief_config
+
+        beliefs = args.belief or ["oracle", "evidence", "prior", "neutral"]
+        for spec in beliefs:
+            sp_belief_config(spec)  # refuses a spec it cannot read, before a game is replayed
+        if args.audit or args.choice_pairs:
+            raise SystemExit("--audit / --choice-pairs are --mode cts's")
+    else:
+        beliefs = args.belief or ["v1"]
     results = []
     if args.check_determinism:
         first = games[: min(len(games), args.games or 20)]
@@ -529,7 +746,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  audit {rule}: fired {a['fired']}, false positives {a['fp']} ({a['fpRate']:.2%})")
         if args.choice_pairs:
             print(f"  choice pairs: {res['choicePairs']}")
-    print(_table(results))
+    print(_table_ots(results) if args.mode == "ots" else _table(results))
     if args.out is not None:
         text = json.dumps({"prior": args.prior, "results": results}, indent=1) + "\n"
         args.out.write_bytes(text.encode("utf-8"))

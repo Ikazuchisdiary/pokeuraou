@@ -68,6 +68,15 @@ M-SM root over (set world x hidden bench), so every condition reads
 refused). ``--aivat`` works as in the open game. ``settings.json`` records the prior's sha256,
 each game line its seats' belief diagnostics (``cts``), ``summary.json`` their means.
 
+**Open sheet, SP hidden** (``--ots-hidden sp``, `pokeuraou.ots_belief`). As in Pokemon
+Champions: each seat sees the other side's whole sheet but its SP (``--ots-hidden nature+sp``
+hides the natures too). Each seat reads the SP from the prior's pasted spreads and the game's
+Speed and damage evidence (the condition key ``sp_belief=evidence|prior|oracle|neutral``;
+``oracle`` is the null control through the same path), on the same seats, worlds, selection
+and forced M-SM settings as ``--cts``; the ``--cts-*`` options apply to it as well.
+``--spread-pools`` (``--cts-spread-pools``) names the pools the SP prior is read from, so an
+honest run plays one half of the paste players and reads its prior from the other half.
+
 **AIVAT** (Phase 2-B, `pokeuraou.luck`). ``--aivat`` plays every game inside the ledger: each
 move decision's chance term (the turn's exact weights, reopened once and scored by a reference
 leaf on a client of its own) and action term (both seats' mixtures, Q from their own root
@@ -245,6 +254,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cts", action="store_true",
                     help="closed team sheet: each seat sees only the other's six species and "
                     "reads it through its own belief (pokeuraou.ctsmatch). Default: open sheet")
+    ap.add_argument("--ots-hidden", choices=("sp", "nature+sp"), default=None,
+                    help="open team sheet with the SP hidden (sp: the nature shown, as in Pokemon "
+                    "Champions) or the nature and SP hidden (nature+sp): each seat reads the other "
+                    "side's through pokeuraou.ots_belief (the condition key sp_belief=). The "
+                    "--cts-* options apply to it too. Default: off (the open sheet, all shown)")
     ap.add_argument("--cts-prior", type=Path, default=None,
                     help="with --cts: the tournament field the beliefs are read from (a Limitless "
                     "cache directory or a Reportworm-shaped file). Default: the pool's "
@@ -255,18 +269,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cts-particles", type=int, default=None,
                     help=f"with --cts: candidate sets kept per opposing species "
                     f"(default {ctsmatch.DEFAULT_PARTICLES})")
-    ap.add_argument("--cts-spread-pools", nargs="*", default=None,
-                    help="with --cts: the pools (names under data/pool, or paths) the prior's "
-                    "spreads are read from, in place of the regulation's (configs/shipped.json "
-                    "pool, expandedPool, spreadPools); none: every spread neutral. Per arm, the "
+    ap.add_argument("--cts-spread-pools", "--spread-pools", dest="cts_spread_pools", nargs="*",
+                    default=None,
+                    help="with --cts or --ots-hidden: the pools (names under data/pool, or "
+                    "paths) the prior's spreads are read from, in place of the regulation's "
+                    "(configs/shipped.json pool, expandedPool, spreadPools); none: every spread "
+                    "neutral. Per arm, the "
                     "cts_belief knob nosp does the same. Default: the regulation's")
     ap.add_argument("--cts-exclude-pool", action="store_true",
                     help="with --cts: leave out of the prior every field team whose six (species, "
                     "item, ability) copy a team of the match pool (ctsmatch.without_teams): an "
                     "honest held-out prior for an evaluation pool drawn from the same field. Play "
                     "(play_human, ranked_entry) keeps the full prior. Default: off")
-    ap.add_argument("--cts-log", action="store_true",
-                    help="with --cts: also write each game's seat log (every observation and "
+    ap.add_argument("--cts-log", "--belief-log", dest="cts_log", action="store_true",
+                    help="with --cts or --ots-hidden: also write each game's seat log (every observation and "
                     "world read, ctsmatch.CtsLog) to ctslog-worker<k>.jsonl, which "
                     "tools/belief_replay.py replays under any belief. The games are the same")
     ap.add_argument("--cts-selection", choices=ctsmatch.SELECTION_STAGES, default=None,
@@ -281,13 +297,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--other-arm", default="value", help=argparse.SUPPRESS)
     ap.add_argument("--other-vpq-arm", default="vpq", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
-    if args.cts:
+    if args.cts and args.ots_hidden:
+        ap.error("--cts and --ots-hidden are two sheets: give one")
+    if args.ots_hidden and any("cts_belief=" in spec.replace("-", "_") for spec in args.arm):
+        ap.error("cts_belief= is a --cts condition's: --ots-hidden reads sp_belief=")
+    if not args.ots_hidden and any("sp_belief=" in spec.replace("-", "_") for spec in args.arm):
+        ap.error("sp_belief= is an --ots-hidden condition's")
+    if args.cts or args.ots_hidden:
+        flag = "--cts" if args.cts else "--ots-hidden"
         if args.starts is not None or args.probe:
-            ap.error("--cts begins at team preview: no --starts / --probe")
+            ap.error(f"{flag} begins at team preview: no --starts / --probe")
         if args.selection_pool:
-            ap.error("--cts solves its selection in the port: no --selection-pool")
+            ap.error(f"{flag} solves its selection in the port: no --selection-pool")
         try:
             args.arm = [ctsmatch.arm_spec(spec) for spec in args.arm]
+            for spec in args.arm:
+                timematch.parse_condition(spec)  # a bad sp_belief= / cts_belief= stops here
         except ValueError as problem:
             ap.error(str(problem))
         if args.cts_sheets is None:
@@ -302,7 +327,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                                      args.cts_selection, args.cts_spread_pools)) \
             or args.cts_exclude_pool or args.cts_log:
         ap.error("--cts-prior / --cts-sheets / --cts-particles / --cts-selection / "
-                 "--cts-spread-pools / --cts-exclude-pool / --cts-log are --cts's")
+                 "--cts-spread-pools / --cts-exclude-pool / --cts-log are --cts's or --ots-hidden's")
     elif any("cts_belief=" in spec.replace("-", "_") for spec in args.arm):
         ap.error("cts_belief= is a --cts condition's")
     args.parallel = resolve_parallel(args.parallel, args.arm)
@@ -329,8 +354,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def reads_seats(args: argparse.Namespace) -> bool:
+    """Whether each seat reads the other side through a `ctsmatch.CtsSeat`: a closed sheet
+    (``--cts``) or an open one with the SP hidden (``--ots-hidden``)."""
+    return bool(getattr(args, "cts", False) or getattr(args, "ots_hidden", None))
+
+
 def cts_settings(args: argparse.Namespace) -> tuple[ctsmatch.CtsSettings, dict]:
-    """The run's CTS settings (the prior loaded) and what ``settings.json`` says of them."""
+    """The run's CTS (or hidden-SP) settings, the prior loaded, and what ``settings.json``
+    says of them (``otsHidden`` in place of ``cts`` for an open sheet with the SP hidden)."""
     from pokeuraou.pool import find_pool
     from pokeuraou.regulation import load_regulation
 
@@ -346,10 +378,11 @@ def cts_settings(args: argparse.Namespace) -> tuple[ctsmatch.CtsSettings, dict]:
     except (FileNotFoundError, ValueError) as problem:
         raise SystemExit(f"--cts: {problem}") from problem
     log = bool(getattr(args, "cts_log", False))
+    ots = getattr(args, "ots_hidden", None)
     return (
         ctsmatch.CtsSettings(prior=prior, sheets=args.cts_sheets, particles=args.cts_particles,
-                             selection=args.cts_selection, log=log),
-        {"cts": True, "ctsPrior": about, "ctsSheets": args.cts_sheets,
+                             selection=args.cts_selection, log=log, ots=ots),
+        {**({"otsHidden": ots} if ots else {"cts": True}), "ctsPrior": about, "ctsSheets": args.cts_sheets,
          "ctsParticles": args.cts_particles, "ctsSelection": args.cts_selection,
          **({"ctsExcludePool": True} if exclude is not None else {}),
          **({"ctsLog": True} if log else {})},
@@ -758,7 +791,7 @@ def settings(args: argparse.Namespace, tested, other, values, q_path) -> dict:  
         # IKA-363: where the forward passes ran, and whether the server merged them.
         "served": bool(args.served or args.inference),
         # Closed team sheet: only when set, so an open run keeps its settings.
-        **(cts_settings(args)[1] if getattr(args, "cts", False) else {}),
+        **(cts_settings(args)[1] if reads_seats(args) else {}),
         # IKA-384: only when set, so a run without them keeps its settings.
         **({"adjudicate": [int(args.adjudicate[0]), args.adjudicate[1]]}
            if args.adjudicate is not None else {}),
@@ -874,13 +907,15 @@ def worker(args: argparse.Namespace) -> None:
         adjudication=None if args.adjudicate is None
         else (int(args.adjudicate[0]), float(args.adjudicate[1])),
         transcript=bool(args.transcript or args.save_match_dir),
-        cts=cts_settings(args)[0] if args.cts else None,
+        cts=cts_settings(args)[0] if reads_seats(args) else None,
     )
     cts_note = ""
-    if args.cts:
-        cts_note = (f"  closed team sheet: prior {match.cts.prior.event_file} "
+    if reads_seats(args):
+        sheet = "closed team sheet" if args.cts else f"open team sheet, {args.ots_hidden} hidden"
+        cts_note = (f"  {sheet}: prior {match.cts.prior.event_file} "
                     f"({len(match.cts.prior.standings.teams)} teams), {args.cts_sheets} sheets, "
-                    f"{args.cts_particles} sets a species, selection {args.cts_selection}\n")
+                    f"{args.cts_particles} sets a species, selection {args.cts_selection}, "
+                    f"spreads {match.cts.prior.pool_id} ({match.cts.prior.pool_teams} teams)\n")
     # The echo: what this process plays, as it resolved it (read this, not the command).
     print(
         f"worker {args.worker}: cpus {args.cpus or 'all'} "

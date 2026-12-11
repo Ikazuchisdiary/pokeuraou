@@ -47,6 +47,18 @@ as a tree) and takes the person's input with ``--person web``. ``--live-out`` ke
 page's frames (`liveview.FileSink`); ``tools/live_view.py`` shows such a file again.
 
     uv run python tools/play_human.py --seconds 15 --cores 8 --person web --view
+
+``--hidden-sp`` plays the game as Pokemon Champions' open team sheets do: each side sees the
+other's whole sheet but its SP (``--hidden-sp nature+sp``, or ``--hidden-nature``, hides the
+natures too). The person's screen shows the agent's sheet without them; the agent reads the
+person's SP through `pokeuraou.ots_belief.OtsSeatBelief` (``--sp-belief``, the pasted spreads
+of ``--spread-pools`` and the game's Speed and damage evidence), selects over the K sheets it
+believes in and reads every move as one Bayesian M-SM root over its worlds
+(`pokeuraou.ctsmatch.HiddenSpHumanGame`): never the person's true SP or exact HP. It needs a
+VPQ arm (the regulation's shipped one). Without the flag the game is the open sheet's,
+unchanged.
+
+    uv run python tools/play_human.py --seconds 45 --cores 8 --person web --view --hidden-sp
 """
 
 from __future__ import annotations
@@ -173,6 +185,55 @@ def save_human_match(payload: dict, reg: object, loc: object, target: Path, inde
     return save_match(match, target)
 
 
+def hidden_sp_setup(args: argparse.Namespace, reg: Any, config: Any, say: Any) -> dict[str, Any]:  # noqa: ANN401
+    """``--hidden-sp``: the field prior with the SP pools (`ctsmatch.load_prior`), and the
+    settings every game's agent seat reads with."""
+    from pokeuraou import ctsmatch
+
+    if config.vpq is None:
+        raise SystemExit("--hidden-sp reads every move by M-SM on a VPQ arm: give --vpq-model "
+                         "(the regulation has no shipped one)")
+    try:
+        prior, about = ctsmatch.load_prior(reg, spread_pools=args.spread_pools)
+    except (FileNotFoundError, ValueError) as problem:
+        raise SystemExit(f"--hidden-sp: {problem}") from problem
+    settings = ctsmatch.CtsSettings(prior=prior, ots=args.hidden_sp)
+    say(f"hidden {args.hidden_sp}: the person's SP read by {args.sp_belief or 'evidence'} "
+        f"from {prior.pool_id} ({prior.pool_teams} teams; field {about['teams']} teams), "
+        f"{settings.sheets} sheets, {settings.particles} SP a species")
+    return {"settings": settings, "mode": args.hidden_sp, "sp_belief": args.sp_belief}
+
+
+def hidden_sp_game(  # noqa: PLR0913 - the setup, the agent and the game's teams
+    hidden: dict[str, Any], agent: Any, mine: Any, human: Any, agent_side: int,  # noqa: ANN401
+    selection_seconds: float | None, say: Any,  # noqa: ANN401
+) -> dict[str, Any]:
+    """One ``--hidden-sp`` game's `humanplay.play` arguments: the agent's selection over the
+    sheets it believes in (`ctsmatch.solve_selection_seat`), its seat, and the game that reads
+    through it (`ctsmatch.HiddenSpHumanGame`)."""
+    from pokeuraou import ctsmatch
+    from pokeuraou.ots_belief import OtsSeatBelief
+    from pokeuraou.selection_cache import BenchPrior
+
+    reg, settings = agent.reg, hidden["settings"]
+    belief = OtsSeatBelief(reg, settings.prior, human.sets, mode=hidden["mode"], config=hidden["sp_belief"])
+    species = [s.species for s in human.sets]
+    chosen = ctsmatch.solve_selection_seat(
+        reg, mine, species, settings, agent.evaluate, agent.name, seconds=selection_seconds,
+        sheets=belief.sheets(settings.sheets, particles=settings.particles))
+    say(f"selection over {chosen.info['sheets']} SP sheets ({chosen.info['stage']}, "
+        f"{chosen.info['seconds']} s)")
+    seat = ctsmatch.CtsSeat(
+        reg, agent_side, human.sets, settings, sp_belief=hidden["sp_belief"],
+        bench_prior=BenchPrior.of(chosen.entry, 1, species, epsilon=humanplay.BELIEF_EPSILON,
+                                  temperature=1.0))
+
+    def make_game(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return ctsmatch.HiddenSpHumanGame(*args, cts_seat=seat, **kwargs)
+
+    return {"make_game": make_game, "agent_entry": chosen.entry, "hidden": hidden["mode"]}
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_regulation_args(ap)
@@ -290,6 +351,20 @@ def main(argv: list[str] | None = None) -> None:
                     "board, both choices, the agent's read and its value: the kifu viewer and "
                     "tools/analyze.py --record open it): a directory (one file a game) or a .json "
                     "file (with --games > 1, -<game index> is added to its name)")
+    ap.add_argument("--hidden-sp", nargs="?", const="sp", default=None, choices=("sp", "nature+sp"),
+                    help="open team sheets with the SP hidden (sp, the default with the flag: the "
+                    "nature shown, as in Pokemon Champions) or the nature and SP hidden "
+                    "(nature+sp): the agent reads the person's through pokeuraou.ots_belief. "
+                    "Default: off (every sheet shown whole)")
+    ap.add_argument("--hidden-nature", action="store_true",
+                    help="with --hidden-sp: hide the natures too (= --hidden-sp nature+sp)")
+    ap.add_argument("--sp-belief", default=None,
+                    help="with --hidden-sp: how the agent reads the person's SP "
+                    "(pokeuraou.ots_belief.sp_belief_config: evidence, prior, oracle, neutral; "
+                    "default evidence)")
+    ap.add_argument("--spread-pools", nargs="*", default=None,
+                    help="with --hidden-sp: the pools (names under data/pool, or paths) the SP "
+                    "prior is read from. Default: the regulation's (configs/shipped.json)")
     ap.add_argument("--current-out", type=Path, default=None,
                     help="before each move of the agent, write the position in hand here for the "
                     "analysis mode (tools/analyze.py --current, IKA-337)")
@@ -297,6 +372,19 @@ def main(argv: list[str] | None = None) -> None:
     if args.person == "web":
         args.view = True
     parse_bench_drop(args.bench_drop)
+    if args.hidden_nature:
+        if args.hidden_sp is None:
+            ap.error("--hidden-nature is --hidden-sp's")
+        args.hidden_sp = "nature+sp"
+    if args.hidden_sp is None and (args.sp_belief is not None or args.spread_pools is not None):
+        ap.error("--sp-belief / --spread-pools are --hidden-sp's")
+    if args.sp_belief is not None:
+        from pokeuraou.ots_belief import sp_belief_config
+
+        try:
+            sp_belief_config(args.sp_belief)
+        except ValueError as problem:
+            ap.error(str(problem))
 
     pool = load_pool(resolve_pool(args.pool, args.regulation))
     reg = pool.reg
@@ -389,6 +477,7 @@ def main(argv: list[str] | None = None) -> None:
         emit=None if server is None else server.listener,
     )
     person = _person(args.person, reg, loc, args.seed, server)
+    hidden = hidden_sp_setup(args, reg, config, say) if args.hidden_sp else None
     for n in range(args.games):
         index = args.game_index + n
         if server is not None:
@@ -419,12 +508,14 @@ def main(argv: list[str] | None = None) -> None:
                     reg, pos, you, seen, leads, teams,
                     label=f"進行中の局 {index}・ターン {pos.turn}",
                 ))
+        hidden_kwargs = {} if hidden is None else hidden_sp_game(
+            hidden, agent, mine, human, agent_side, selection_seconds, say)
         payload, clock, game = humanplay.play(
             agent, person, teams, agent_side=agent_side, seed=args.seed, game_index=index,
             max_turns=args.max_turns, loc=loc,
             out=None if args.quiet or args.person == "web" else sys.stdout,
             listener=None if server is None else server.listener, interval_ms=args.interval_ms,
-            on_move=on_move,
+            on_move=on_move, **hidden_kwargs,
         )
         payload["pool"] = {"id": pool.id, "sha256": pool.sha256}
         if q_files:

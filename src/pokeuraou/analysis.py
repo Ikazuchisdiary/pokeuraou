@@ -1417,9 +1417,28 @@ class Service:
         if "format" not in match:
             notes.append("記録に format が無いので、CTS の記録として読んだ")
         is_cts = match.get("format", "cts") == "cts" and game.teams is not None
+        #: An open sheet with the SP hidden (``ots-sp``; ``ots-nature-sp``: the nature too).
+        is_ots_sp = match.get("format") in ("ots-sp", "ots-nature-sp") and game.teams is not None
 
         cts_belief_json: dict[str, Any] | None = None
         cts_worlds: list[Any] = []
+        if is_ots_sp and game.teams is not None:
+            try:
+                from .cts_belief import build_cts_worlds
+                from .ots_belief import build_match_ots_belief
+
+                # The sheet's SP read from the pasted spreads and the evidence before the turn.
+                beliefs = build_match_ots_belief(match, self.analyzer.reg, dec_idx)
+                cts_belief_json = {k: v.to_json() for k, v in beliefs.items()}
+                cts_worlds = build_cts_worlds(
+                    self.analyzer.reg, pos, game.teams[1], beliefs, loc=self.analyzer.loc,
+                    max_worlds=3,
+                )
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                self.say(f"ots-sp belief fallback ({match_id}#{dec_idx}): {exc}")
+                notes.append(f"隠れた SP の推定を使わなかった（{type(exc).__name__}: {exc}）")
+                cts_belief_json = None
+                cts_worlds = []
         if is_cts and game.teams is not None:
             try:
                 from .cts_belief import build_cts_worlds, build_match_seat_belief

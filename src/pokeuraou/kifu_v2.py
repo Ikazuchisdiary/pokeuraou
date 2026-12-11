@@ -92,10 +92,16 @@ def source_of(match: dict[str, Any]) -> dict[str, Any]:
     return {"kind": "import"}
 
 
+#: A record's ``format``: an open sheet, a closed one, or an open one with the SP hidden
+#: (``ots-sp``: the nature shown, as in Pokemon Champions; ``ots-nature-sp``: both hidden;
+#: `ots_belief.KNOWLEDGE`).
+FORMATS = ("ots", "cts", "ots-sp", "ots-nature-sp")
+
+
 def match_format(match: dict[str, Any]) -> str:
-    """``ots`` or ``cts``: the record's own, else CTS for a ranked match and OTS otherwise."""
+    """One of `FORMATS`: the record's own, else CTS for a ranked match and OTS otherwise."""
     fmt = match.get("format")
-    if fmt in ("ots", "cts"):
+    if fmt in FORMATS:
         return str(fmt)
     return "cts" if source_of(match)["kind"] == "ranked_entry" else "ots"
 
@@ -594,7 +600,7 @@ def match_from_game_record(
         "label": label or record.get("label") or SOURCE_LABELS_JA.get(kind, kind),
         "recordedAt": stamp,
         "createdAt": stamp,
-        "format": record.get("format") if record.get("format") in ("ots", "cts") else "ots",
+        "format": record.get("format") if record.get("format") in FORMATS else "ots",
         "regulation": reg.meta.format_id,
         "information": str(record.get("information", "open")),
         "analysisStatus": "done" if decisions and all(d["analysis"] for d in decisions) else "pending",

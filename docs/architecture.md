@@ -51,10 +51,11 @@
 - **M-SM（`rust/src/deepen/sm/`, `rust/src/smnode/`）:** VPQ モデル（Value＋Policy 統合ネットワーク）を事前分布・価値評価に用いる同時手番 MCTS。VP 要求をターン解決と重ねて実行し（`overlap=true`）、バッチ内の中間交代評価は GPU バケット単位でまとめて 1 要求にパックする（`POKEURAOU_REPLACEMENT_PACK`、固定シードで完全一致）。
 - **メモリ共有とノード上限:** 子局面は未変更のポケモン・リストを親と `Rc` 共有し（`Position::share_from`、約 10.7 KB/node）、カウント時計は既定 400k 上限、実時間読みは `clamp(seconds × 30k, 400k, 2M)` で自動拡張する。
 - **ルート候補手の `vp` 事前ランキング（`sm_root=vp`）:** M-SM＋`sm_prior=vp` では既定で `sm_root=vp` を用い、Q モデルなしで VPQ の Policy ロジットから直接ルート候補手を組む（2026-12-07 4 秒カウント時計 `SPRT(-10, 0)` H1 採択・AIVAT +3.2 Elo・VRAM −144 MB。明示指定で `sm_root=q` も選択可）。
-- **CTS 信念推定と単一 Bayesian M-SM ルート（`cts_belief.py`, `cts_soft.py`, `cts_likelihood.py`, `rust/src/ctslike.rs`）:**
-  - `FieldPrior`（平滑化＋大会データ由来）と決定的ルール、Rust エンジン単一基準の素早さ順・ダメージ尤度（`ctsLikelihood` RPC）に加え、既定の `v2` 信念（`cts_belief.DEFAULT_BELIEF = "v2"`）はチーム結合事前分布（`joint=0.5`）・有界な否定証拠 5 規則（`cts_soft.py`、下限 `0.02`）・もちもの重複ルール（`clause=True`）を組み合わせて事後分布を更新する（旧挙動は `cts_belief=v1`）。
-  - CTS の 1 手番読みは `theirsByWorld` により単一の Rust Bayesian M-SM ルートで解く（世界別候補手ユニオン＋未公開持ち物・`choicelock` 秘匿）。`tools/analyze.py --search sm --sm-prior vp` も同経路を使用する。
-  - **CTS 対戦評価（`tools/time_match.py --cts` / `src/pokeuraou/ctsmatch.py`）:** 両席が相手 6 体の種族プレビューのみから独立した `CtsSeat` 信念を保持し、毎ターンの公開観測で事後分布を更新しながら K-シート選出（`--cts-sheets`・`--cts-selection sm|d1`）と Bayesian M-SM で対局する（`--cts-exclude-pool` で評価プール重複除外、`--cts-log`＋`tools/belief_replay.py` でオフライン信念検証、`--aivat`・`sprt_replay.py` 対応）。
+- **CTS 信念推定・真 OTS 非公開 SP 推定と単一 Bayesian M-SM ルート（`cts_belief.py`, `ots_belief.py`, `cts_soft.py`, `cts_likelihood.py`, `rust/src/ctslike.rs`）:**
+  - `FieldPrior`（平滑化＋大会データ＋`configs/shipped.json` の `spreadPools` 由来 SP 事前分布）と決定的ルール、Rust エンジン単一基準の素早さ順・ダメージ尤度（`ctsLikelihood` RPC、偽ゼロガード＋ターン途中局面再構成＋候補ごとのかるわざ判定、`tools/cts_likelihood_audit.py` で監査）に加え、チーム結合事前分布・有界な否定証拠 5 規則（`cts_soft.py`）・もちもの重複ルールを組み合わせて事後分布を更新する（`cts_belief=v1|v2|v3`、`v2_old` で旧挙動を再現可能）。
+  - **真 OTS 非公開 SP 推定（`ots_belief.py`, `OtsSeatBelief`）:** Pokémon Champions の OTS 仕様（種族・持ち物・特性・技 4 つ・性格は公開、能力ポイント SP のみ非公開：`--ots-hidden sp` 既定、`nature+sp` も選択可）に対応し、公開シート条件付きの SP 型事前分布を対局中の素早さ順・ダメージ観測でオンライン更新して Bayesian M-SM で解く（`tools/time_match.py --ots-hidden sp`、`tools/play_human.py --hidden-sp`、`analysis.py`、`tools/belief_replay.py --mode ots` 対応）。
+  - CTS / OTS 非公開 SP の 1 手番読みは `theirsByWorld` により単一の Rust Bayesian M-SM ルートで解く（世界別候補手ユニオン＋未公開持ち物・`choicelock` 秘匿）。`tools/analyze.py --search sm --sm-prior vp` も同経路を使用する。
+  - **CTS / OTS 非公開 SP 対戦評価（`tools/time_match.py --cts` / `--ots-hidden sp`、`src/pokeuraou/ctsmatch.py`）:** 両席が独立した `CtsSeat` 信念を保持し、毎ターンの構造化公開観測で事後分布を更新しながら K-シート選出（`--cts-sheets`・`--cts-selection sm|d1`）と Bayesian M-SM で対局する（`--cts-exclude-pool` で評価プール重複除外、`--spread-pools` でプレイヤー分割 SP 事前分布指定、`--cts-log`＋`tools/belief_replay.py` でオフライン検証、`--aivat`・`sprt_replay.py` 対応）。
 
 ---
 

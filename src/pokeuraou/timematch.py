@@ -43,7 +43,9 @@ game whose two clocks differ is rare in practice), so both seats play with it of
 `tools/play_human.py` does by default.
 
 **Closed team sheet** (``Match.cts``, ``time_match --cts``) is `ctsmatch`'s: the same
-game and pairs, with each seat reading the other side through its own belief.
+game and pairs, with each seat reading the other side through its own belief. So is an open
+sheet with the SP hidden (``time_match --ots-hidden``, `CtsSettings.ots`): each seat reads the
+other side's SP through `ots_belief.OtsSeatBelief`.
 
 **Records.** One line per game (`game_line`): the conditions by side, the outcome, and
 per move decision the clock row `HumanGame` writes (seconds against the budget, width,
@@ -170,6 +172,10 @@ class Condition:
     #: Closed team sheet only (``time_match --cts``): how the seat reads the other side's sets
     #: (``cts_belief=v1`` / ``v2``; `cts_belief.belief_config`), or None: ``v2``.
     cts_belief: str | None = None
+    #: Open sheet with the SP hidden only (``time_match --ots-hidden``): how the seat reads the
+    #: other side's SP (``sp_belief=evidence`` / ``prior`` / ``oracle`` / ``neutral``,
+    #: `ots_belief.sp_belief_config`), or None: ``evidence``.
+    sp_belief: str | None = None
 
     def __post_init__(self) -> None:
         engine_deepen.sm_root(self.search, self.sm_prior, self.sm_root)
@@ -241,13 +247,14 @@ class Condition:
             + (f", M-SM skip floors still {self.sm_skip_still:g}" if self.sm_skip_still is not None
                else "")
             + (f", CTS belief {self.cts_belief}" if self.cts_belief is not None else "")
+            + (f", SP belief {self.sp_belief}" if self.sp_belief is not None else "")
         )
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
         for key in ("sm_root", "sm_pipe", "sm_oracle_free_ms", "sm_oracle_ms", "sm_skip_done",
                     "sm_trees", "sm_async_oracle", "sm_lanes", "sm_vloss", "sm_skip_live",
-                    "sm_skip_still", "cts_belief"):
+                    "sm_skip_still", "cts_belief", "sp_belief"):
             if out[key] is None:
                 # Written only when named, so a run's settings from before it read the same.
                 del out[key]
@@ -263,7 +270,7 @@ CONDITION_KEYS = ("seconds", "threads", "cores", "clock", "oracle", "levels", "w
                   "decided", "coracle", "ccache", "search", "sm_batch", "sm_k0", "sm_anchor",
                   "sm_prior", "vp_temp", "sm_is", "sm_root", "sm_pipe", "sm_oracle_free_ms",
                   "sm_oracle_ms", "sm_skip_done", "sm_trees", "sm_async_oracle", "sm_lanes",
-                  "sm_vloss", "sm_skip_live", "sm_skip_still", "cts_belief")
+                  "sm_vloss", "sm_skip_live", "sm_skip_still", "cts_belief", "sp_belief")
 
 
 def _oracle(spec: str) -> int | None:
@@ -368,6 +375,10 @@ def parse_condition(spec: str) -> Condition:
             from .cts_belief import belief_config
 
             got[key] = belief_config(value).name  # refuses a belief it cannot read
+        elif key == "sp_belief":
+            from .ots_belief import sp_belief_config
+
+            got[key] = sp_belief_config(value).name  # refuses a belief it cannot read
         elif key == "sm_pipe":
             if not value.isdigit() or int(value) not in engine_deepen.SM_PIPES:
                 raise ValueError(f"sm_pipe is one of {engine_deepen.SM_PIPES}, not {value!r}")

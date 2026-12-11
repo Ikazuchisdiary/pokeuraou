@@ -884,15 +884,22 @@ def _name(loc: Any, kind: str, value: str | None) -> str:  # noqa: ANN401
     return getattr(loc, kind)(value)
 
 
-def render_sheet(reg: Regulation, six: Sequence[SampledSet], loc: Any = None) -> str:  # noqa: ANN401
-    """A team sheet: what M-C shows of both sides before the selection (spreads too)."""
+def render_sheet(
+    reg: Regulation, six: Sequence[SampledSet], loc: Any = None,  # noqa: ANN401
+    *, hidden: str | None = None,
+) -> str:
+    """A team sheet: what M-C shows of both sides before the selection (spreads too).
+    ``hidden`` (``sp`` / ``nature+sp``, `ots_belief.OTS_MODES`) shows an open sheet whose SP
+    (and nature) the other side does not see as ``?``."""
     lines = []
     for n, s in enumerate(six, 1):
         moves = " / ".join(_name(loc, "move", m) for m in s.moves)
-        sp = "-".join(str(s.sp.get(k, 0)) for k in ("hp", "atk", "def", "spa", "spd", "spe"))
+        sp = "?" if hidden else "-".join(
+            str(s.sp.get(k, 0)) for k in ("hp", "atk", "def", "spa", "spd", "spe"))
+        nature = "?" if hidden == "nature+sp" else _name(loc, "nature", s.nature)
         lines.append(
             f"  {n}. {_name(loc, 'species', s.species)} @ {_name(loc, 'item', s.item)}"
-            f" / {_name(loc, 'ability', s.ability)} / {_name(loc, 'nature', s.nature)}"
+            f" / {_name(loc, 'ability', s.ability)} / {nature}"
             f" / SP {sp}\n       {moves}"
         )
     del reg
@@ -993,9 +1000,14 @@ def species_types(reg: Regulation, species: str, current: Sequence[str] = ()) ->
 
 
 def sheet_view(
-    six: Sequence[SampledSet], loc: Any = None, reg: Regulation | None = None  # noqa: ANN401
+    six: Sequence[SampledSet], loc: Any = None, reg: Regulation | None = None,  # noqa: ANN401
+    *, hidden: str | None = None,
 ) -> list[dict[str, Any]]:
-    """A team sheet as plain values (what `render_sheet` prints), for a screen."""
+    """A team sheet as plain values (what `render_sheet` prints), for a screen. ``hidden``
+    (`render_sheet`'s) leaves the SP (and the nature) out: ``sp`` None, ``nature`` "?"."""
+    if hidden:
+        return [{**one, "sp": None, **({"nature": "?"} if hidden == "nature+sp" else {})}
+                for one in sheet_view(six, loc, reg)]
     return [
         {
             "species": _name(loc, "species", s.species),
@@ -2457,6 +2469,8 @@ def play(
     start: GameStart | None = None,
     probe: bool = False,
     picks: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+    agent_entry: BookEntry | None = None,
+    hidden: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], HumanGame]:
     """Plays one game. ``teams`` are side 0's and side 1's sheets. Returns the game's
     record line, its clock line, and the game object (for a caller that wants the board).
@@ -2471,6 +2485,12 @@ def play(
     (``priors`` None). ``probe`` stops after the first move decision (`HumanGame.probe`).
     ``picks`` are both sides' ordered fours where the caller has chosen them (a closed-sheet
     match, `ctsmatch`): no selection is solved or asked.
+
+    ``agent_entry`` is the agent's own selection solve, its team the row player, against
+    sheets it believes in (an open sheet with the SP hidden: `ctsmatch.solve_selection_seat`
+    over `ots_belief.OtsSeatBelief.sheets`): the agent draws its four from it and believes in
+    the person's from it; the person is asked as usual. ``hidden`` (``sp`` / ``nature+sp``)
+    shows the person the agent's sheet without its SP (and nature): `render_sheet`.
     """
     reg = agent.reg
     if agent_side not in (0, 1):
@@ -2484,7 +2504,8 @@ def play(
             "agentSide": agent_side, "personSide": you, "seed": seed, "gameIndex": game_index,
             "agent": agent.name, "seconds": agent.seconds, "clock": agent.clock,
             "cores": agent.cores,
-            "teams": [sheet_view(six[s], loc, reg) for s in (0, 1)],
+            "teams": [sheet_view(six[s], loc, reg, hidden=hidden if s == agent_side else None)
+                      for s in (0, 1)],
             "statNames": {
                 k: (loc.stat(k, short=True) if loc is not None else k)
                 for k in ("atk", "def", "spa", "spd", "spe", "accuracy", "evasion")
@@ -2500,7 +2521,8 @@ def play(
     deep_report: list[Any] = []
     sheets_sent = False
     selecting_person: _Asked | None = None
-    if start is None and picks is None and entry is None and agent.evaluate is not None:
+    if start is None and picks is None and entry is None and agent_entry is None \
+            and agent.evaluate is not None:
         from . import selection_deep
 
         reader = None
@@ -2534,13 +2556,17 @@ def play(
     selection_seconds = time.perf_counter() - started
     mine = (
         start.picks[agent_side] if start is not None
-        else picks[agent_side] if picks is not None else agent_pick(
+        else picks[agent_side] if picks is not None
+        else agent_pick(agent_entry, 0, six[agent_side], size,
+                        np.random.default_rng([seed, game_index, 1, agent_side]))
+        if agent_entry is not None else agent_pick(
             entry, agent_side, six[agent_side], size,
             np.random.default_rng([seed, game_index, 1, agent_side]),
         )
     )
     if out is not None:
-        out.write(f"\n相手のチーム（サイド {agent_side}）:\n{render_sheet(reg, six[agent_side], loc)}\n")
+        out.write(f"\n相手のチーム（サイド {agent_side}）:\n"
+                  f"{render_sheet(reg, six[agent_side], loc, hidden=hidden)}\n")
         out.write(f"\n自分のチーム（サイド {you}）:\n")
     if start is not None:
         yours = start.picks[you]
@@ -2562,6 +2588,12 @@ def play(
             BenchPrior.of(entry, side, species[side], epsilon=belief_epsilon, temperature=1.0)
             for side in (0, 1)
         )
+    elif agent_entry is not None and priors is None:
+        # The agent's belief in the person's four (the solve's column player); the person's
+        # side needs none.
+        held: list[BenchPrior | None] = [None, None]
+        held[you] = BenchPrior.of(agent_entry, 1, species[you], epsilon=belief_epsilon, temperature=1.0)
+        priors = (held[0], held[1])
     game = (make_game or HumanGame)(
         agent, person, agent_side=agent_side, sheets=six, picks=picks, bench_prior=priors,
         rng=np.random.default_rng([seed, game_index, 2]), max_turns=max_turns, loc=loc, out=out,
@@ -2571,11 +2603,14 @@ def play(
     game.inputs = inputs
     record = game.play()
     record.selection_source = (
-        "start" if start is not None else "solved" if entry is not None
+        "start" if start is not None else "solved" if entry is not None or agent_entry is not None
         else "given" if given else "uniform"
     )
     if entry is not None:
         record.selection_value = float(entry.value)
+    elif agent_entry is not None:
+        # In side 0's units, as an entry of the two sheets says it.
+        record.selection_value = float(agent_entry.value if agent_side == 0 else 1.0 - agent_entry.value)
     widths = [row["width"] for row in game.clock if row["kind"] == "move"] or [0]
     payload = record.to_json(objective=agent.name, search_limit=(max(widths), max(widths)))
     search_seconds = payload.pop("searchSeconds")
@@ -2588,9 +2623,14 @@ def play(
         "information": ["hidden-bench", "hidden-bench"],
         "rankFills": [agent.rank_fill if s == agent_side else "person" for s in (0, 1)],
         "benchDrops": [agent.bench_drop if s == agent_side else "person" for s in (0, 1)],
-        "books": ["solved" if entry is not None and s == agent_side else
+        "books": ["solved" if (entry is not None or agent_entry is not None) and s == agent_side else
                   "person" if s == you else "uniform" for s in (0, 1)],
     }
+    if hidden:
+        from .ots_belief import KNOWLEDGE
+
+        # What the agent was shown of the person's sheet (and the person of the agent's).
+        payload["format"] = KNOWLEDGE[hidden]
     payload["gameIndex"] = game_index
     payload["seed"] = seed
     payload["teams"] = [teams[0].id, teams[1].id]
