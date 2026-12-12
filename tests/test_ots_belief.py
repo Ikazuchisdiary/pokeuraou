@@ -111,7 +111,10 @@ def test_modes_and_beliefs_parse() -> None:
     assert ots_belief.parse_mode("nature-sp") == "nature+sp" == ots_belief.parse_mode("Nature_SP")
     with pytest.raises(ValueError):
         ots_belief.parse_mode("item")
-    assert sp_belief_config(None).kind == "evidence"
+    default = sp_belief_config(None)
+    assert (default.name, default.kind, default.hp, default.item) == (
+        "evidence+hp+item", "evidence", True, True,
+    )
     got = sp_belief_config("evidence+ev_guard+h3")
     assert (got.kind, got.evidence, got.hypotheses) == ("evidence", "guard", 3)
     assert got.name == "evidence+ev_guard+h3"
@@ -428,7 +431,7 @@ def test_the_condition_key_sp_belief() -> None:
     assert got.to_json()["sp_belief"] == "prior+h4"
     plain = timematch.parse_condition("a:seconds=1")
     assert plain.sp_belief is None and "sp_belief" not in plain.to_json()
-    assert ctsmatch.sp_belief_of(plain) == "evidence"
+    assert ctsmatch.sp_belief_of(plain) == "evidence+hp+item"
     with pytest.raises(ValueError):
         timematch.parse_condition("a:seconds=1,sp_belief=v3")
 

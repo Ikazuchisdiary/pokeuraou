@@ -99,7 +99,9 @@ def _skips(skipped: list[dict[str, Any]], reason: str) -> int:
 def test_md_reads_the_reference_pools_for_spreads() -> None:
     from pokeuraou.shipped import for_regulation
 
-    assert for_regulation(REG_MD)["spreadPools"] == ["regmc-matchupweb", "pool120"]
+    assert for_regulation(REG_MD)["spreadPools"] == [
+        "regmd-vgcpastes", "regmc-vgcpastes", "regmc-matchupweb", "pool120",
+    ]
     names = spread_pool_names(REG_MD)
     assert names.index("regmc-matchupweb") > names.index(for_regulation(REG_MD)["pool"])
     assert len(names) == len(set(names))

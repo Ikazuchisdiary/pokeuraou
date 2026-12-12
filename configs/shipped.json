@@ -44,6 +44,8 @@
       "pool": "regmd-eval",
       "expandedPool": "regmd-limitless",
       "spreadPools": [
+        "regmd-vgcpastes",
+        "regmc-vgcpastes",
         "regmc-matchupweb",
         "pool120"
       ],

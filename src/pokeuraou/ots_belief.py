@@ -16,19 +16,22 @@ nature too and reads it from the tournament field, for a format that shows less.
   it puts the exact SP first for 80.3% of the Pokemon (`FieldPrior.spread_archetypes` 79.4%),
   in its top 4 for 84.7% (83.3%) and the Speed stat right for 86.7% (85.6%). An extra
   (species, nature, item) tier changed none of the three on that sparse pool (360 Pokemon)
-  and is off by default; the ``+item`` knob (`SpBeliefConfig.item`) turns it on for the wide
-  pools (VGCPastes): the sheet's item is public, so a (species, item, nature) tier sits above
-  (species, nature) in the backoff (`ITEM_PSEUDO`) and separates, say, an Assault Vest set from
-  a Choice Scarf one of the same species and nature;
+  and used to be off by default on that sparse pool (360 Pokemon). With the wide VGCPastes
+  pools shipped, ``+item`` (`SpBeliefConfig.item`) and ``+hp`` (`SpBeliefConfig.hp`) are on
+  in `DEFAULT_SP_BELIEF` (``evidence+hp+item``): the sheet's item is public, so a
+  (species, item, nature) tier sits above (species, nature) in the backoff (`ITEM_PSEUDO`)
+  and separates, say, an Assault Vest set from a Choice Scarf one of the same species and
+  nature;
 - in ``nature+sp`` mode the natures are the field's posterior given the sheet's item,
   ability and moves (`FieldPrior.belief` observed), the ``MAX_NATURES`` likeliest, each
   crossed with its own SP hypotheses.
 
 What the seat believes (``sp_belief=``, `sp_belief_config`):
 
-- ``evidence`` (the default): the hypotheses reweighted by the Speed and damage evidence the
-  game has shown (`cts_likelihood.extract_match_evidence`, ``midturn`` reading by default,
-  scored by the Rust engine; `rankedentry.joint_posterior` is the update);
+- ``evidence`` (with ``+hp+item`` in `DEFAULT_SP_BELIEF`): the hypotheses reweighted by the
+  Speed, damage and fixed-fraction HP evidence the game has shown
+  (`cts_likelihood.extract_match_evidence`, ``midturn`` reading by default, scored by the Rust
+  engine; `rankedentry.joint_posterior` is the update);
 - ``prior``: the hypotheses at their prior weights, never updated;
 - ``neutral``: all mass on the neutral spread (with the sheet's nature in ``sp`` mode, the
   field's likeliest one in ``nature+sp`` mode): the lower bound;
@@ -82,7 +85,7 @@ DEFAULT_MODE = "sp"
 KNOWLEDGE = {"sp": "ots-sp", "nature+sp": "ots-nature-sp"}
 #: ``sp_belief=``'s kinds; `DEFAULT_SP_BELIEF` when a condition leaves it out.
 SP_BELIEFS = ("evidence", "prior", "oracle", "neutral")
-DEFAULT_SP_BELIEF = "evidence"
+DEFAULT_SP_BELIEF = "evidence+hp+item"
 #: The SP hypotheses kept per (species, nature) before the evidence reweights them.
 DEFAULT_HYPOTHESES = 8
 #: The Dirichlet backoff's pseudo-counts: (species, nature) towards the species, the species
@@ -115,8 +118,8 @@ class SpBeliefConfig:
     evidence (`cts_likelihood.EVIDENCE_READINGS`); ``hypotheses`` the SP hypotheses kept per
     (species, nature)."""
 
-    name: str = DEFAULT_SP_BELIEF
-    kind: str = DEFAULT_SP_BELIEF
+    name: str = "evidence"
+    kind: str = "evidence"
     evidence: str = "midturn"
     hypotheses: int = DEFAULT_HYPOTHESES
     #: Also score the fixed-fraction HP changes the per cent display showed (`hp_evidence`).
