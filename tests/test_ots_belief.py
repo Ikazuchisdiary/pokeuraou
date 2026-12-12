@@ -692,3 +692,77 @@ def test_the_item_tier_works_when_the_nature_is_hidden_too(md) -> None:  # noqa:
     for nature in ("Adamant", "Jolly"):
         assert (sum(h.prior for h in by_item if h.nature == nature)
                 == pytest.approx(sum(h.prior for h in plain if h.nature == nature)))
+
+
+# ----------------------------------------------------------------------------- +moves
+
+
+def test_the_moves_knob_parses_and_defaults_off() -> None:
+    assert sp_belief_config(None).moves is False
+    assert sp_belief_config("evidence+hp+item").moves is False
+    full = sp_belief_config("evidence+hp+item+moves")
+    assert (full.kind, full.hp, full.item, full.moves) == ("evidence", True, True, True)
+    assert sp_belief_config("prior+moves").moves is True
+
+
+CHOMP_ATK = (2, 32, 0, 0, 0, 32)
+CHOMP_SPA = (2, 0, 0, 32, 0, 32)
+
+
+@pytest.fixture(scope="module")
+def chomp_prior(md):  # noqa: ANN001, ANN201
+    spreads = ([("garchomp", "Modest", CHOMP_ATK)] * 4 + [("garchomp", "Modest", CHOMP_SPA)] * 2
+               + [("garchomp", "Adamant", CHOMP_SPA)] * 4 + [("garchomp", "Adamant", CHOMP_ATK)] * 2)
+    standings = Standings(event="Synthetic", event_format=REG_MD, player_count=0, teams=[])
+    return FieldPrior(md, standings, None, spread_sets=spreads)
+
+
+def _spreads(md, prior, nature, moves):  # noqa: ANN001, ANN202
+    return {sp for sp, _p, _s in sp_distribution(md, prior, "garchomp", nature, moves=moves)}
+
+
+def test_moves_filter_drops_unused_attack_spreads(md, chomp_prior) -> None:  # noqa: ANN001
+    special = ["earthpower", "dracometeor", "protect", "powergem"]
+    physical = ["earthquake", "dragonclaw", "protect", "rockslide"]
+    mixed = ["earthpower", "earthquake", "protect", "dragonclaw"]
+    off = _spreads(md, chomp_prior, "Modest", ())
+    assert {CHOMP_ATK, CHOMP_SPA} <= off
+    sp_only = _spreads(md, chomp_prior, "Modest", special)
+    assert sp_only and all(sp[1] == 0 for sp in sp_only)
+    ph_only = _spreads(md, chomp_prior, "Adamant", physical)
+    assert ph_only and all(sp[3] == 0 for sp in ph_only)
+    assert {CHOMP_ATK, CHOMP_SPA} <= _spreads(md, chomp_prior, "Modest", mixed)
+    got = sp_distribution(md, chomp_prior, "garchomp", "Modest", moves=special)
+    assert abs(sum(p for _s, p, _src in got) - 1.0) < 1e-9
+
+
+def test_moves_filter_falls_back_when_nothing_survives(md) -> None:  # noqa: ANN001
+    only_atk = FieldPrior(md, Standings(event="Synthetic", event_format=REG_MD, player_count=0, teams=[]),
+                          None, spread_sets=[("garchomp", "Modest", CHOMP_ATK)] * 3)
+    special = ["earthpower", "dracometeor", "protect", "powergem"]
+    got = sp_distribution(md, only_atk, "garchomp", "Modest", moves=special)
+    assert got and abs(sum(p for _s, p, _src in got) - 1.0) < 1e-9
+    # the neutral spread is not forced in when it invests in the dead stat
+    neutral = _sp(neutral_spread(md, "garchomp"))
+    assert all(sp[1] == 0 for sp, _p, _s in got) or neutral[1] > 0
+    assert sp_distribution(md, only_atk, "garchomp", "Modest") == sp_distribution(
+        md, only_atk, "garchomp", "Modest", moves=())
+
+
+def test_basis_spreads_respect_the_moves(md) -> None:  # noqa: ANN001
+    free = ots_belief.basis_spreads(md, "Serious")
+    cut = ots_belief.basis_spreads(md, "Serious", moves=["earthpower", "dracometeor", "protect"])
+    assert cut and all(sp[1] == 0 for sp, _w in cut) and any(sp[1] > 0 for sp, _w in free)
+    assert abs(sum(w for _sp, w in cut) - 1.0) < 1e-9
+
+
+@pytest.mark.parametrize("mode", ["sp", "nature+sp"])
+def test_the_moves_knob_shapes_the_seat_hypotheses(md, chomp_prior, mode) -> None:  # noqa: ANN001
+    sheet = [replace(SPECIAL_CHOMP, sp=dict(zip(STAT_IDS, CHOMP_ATK, strict=True)),
+                     moves=["earthpower", "dracometeor", "protect", "powergem"])]
+    base = OtsSeatBelief(md, chomp_prior, sheet, mode=mode, config="prior+item")
+    filt = OtsSeatBelief(md, chomp_prior, sheet, mode=mode, config="prior+item+moves")
+    assert any(h.sp[1] > 0 for h in base.hypotheses("garchomp"))
+    hyps = filt.hypotheses("garchomp")
+    assert hyps and all(h.sp[1] == 0 for h in hyps)
+    assert abs(sum(h.prior for h in hyps) - 1.0) < 1e-9

@@ -442,3 +442,77 @@ def test_cli_single_variant_replaces_in_place_and_stops_on_a_broken_team(
     assert tool.main(["--in", str(bad), "--out", str(tmp_path / "bad-sp.json"), "--spread-pools"]) == 1
     assert not (tmp_path / "bad-sp.json").exists()
     assert "refusing to write" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------------------
+# Move category: multi-hit weighing and the dead-stat filter on real pastes
+
+
+def test_multihit_moves_count_as_real_attacks_but_light_single_hits_do_not() -> None:
+    for move in ("dualwingbeat", "scaleshot", "tripleaxel", "dragondarts", "populationbomb"):
+        prof = sa.offense_profile(REG, [move])
+        assert prof.physical == 1, move
+    assert sa.offense_profile(REG, ["twinbeam"]).special == 1
+    for move in ("fakeout", "nuzzle", "feint"):
+        assert not sa.offense_profile(REG, [move]).known, move
+    assert sa.effective_power(REG.moves["dualwingbeat"]) == 80
+    assert sa.effective_power(REG.moves["scaleshot"]) == 50
+    assert sa.effective_power(REG.moves["fakeout"]) == 40
+
+
+def test_dead_offense_stats_by_category() -> None:
+    assert sa.dead_offense_stats(REG, ["earthpower", "protect"]) == {"atk"}
+    assert sa.dead_offense_stats(REG, ["dragonclaw", "protect"]) == {"spa"}
+    assert sa.dead_offense_stats(REG, ["overheat", "dualwingbeat"]) == frozenset()
+    assert sa.dead_offense_stats(REG, ["protect", "tailwind"]) == frozenset()
+    assert sa.dead_offense_stats(REG, []) == frozenset()
+
+
+CHOMP_ATK = (2, 32, 0, 0, 0, 32)
+CHOMP_SPA = (2, 0, 0, 32, 0, 32)
+SPECIAL_CHOMP_MOVES = ["earthpower", "dragonpulse", "powergem", "protect"]
+
+
+def test_a_special_attacker_never_takes_an_attack_paste() -> None:
+    lib = library(*[("garchomp", "lifeorb", "Modest", CHOMP_ATK)] * 3,
+                  *[("garchomp", "lifeorb", "Modest", CHOMP_SPA)] * 2)
+    got = sa.candidate_spreads(REG, lib, "garchomp", "Modest", "lifeorb", SPECIAL_CHOMP_MOVES)
+    assert all(c.sp[1] == 0 for c in got)
+    assert got[0].sp == CHOMP_SPA and got[0].tag.startswith("real:")
+    # With no moves the behaviour is unchanged: the commonest paste, atk and all.
+    same = sa.candidate_spreads(REG, lib, "garchomp", "Modest", "lifeorb")
+    assert [c.sp for c in same] == [CHOMP_ATK, CHOMP_SPA]
+
+
+def test_all_pastes_dead_falls_back_to_custom_candidates() -> None:
+    lib = library(*[("garchomp", "lifeorb", "Modest", CHOMP_ATK)] * 4)
+    got = sa.candidate_spreads(REG, lib, "garchomp", "Modest", "lifeorb", SPECIAL_CHOMP_MOVES)
+    assert got and all(c.sp[1] == 0 for c in got)
+    assert all(c.tag.startswith("custom:") for c in got)
+    assert abs(sum(c.weight for c in got) - 1.0) < 1e-9
+
+
+def test_a_filtered_bucket_below_min_samples_blends_in_custom() -> None:
+    lib = library(*[("garchomp", "lifeorb", "Modest", CHOMP_ATK)] * 3,
+                  ("garchomp", "lifeorb", "Modest", CHOMP_SPA))
+    got = sa.candidate_spreads(REG, lib, "garchomp", "Modest", "lifeorb", SPECIAL_CHOMP_MOVES)
+    assert all(c.sp[1] == 0 for c in got)
+    tags = {c.tag.split(":")[0] for c in got}
+    assert tags == {"real", "custom"} and any(c.sp == CHOMP_SPA for c in got)
+
+
+def test_a_physical_attacker_never_takes_a_special_attack_paste() -> None:
+    lib = library(*[("dragapult", "choicescarf", "Jolly", CHOMP_SPA)] * 3,
+                  *[("dragapult", "choicescarf", "Jolly", CHOMP_ATK)] * 3)
+    got = sa.candidate_spreads(REG, lib, "dragapult", "Jolly", "choicescarf",
+                               ["dragondarts", "phantomforce", "uturn", "protect"])
+    assert got and all(c.sp[3] == 0 for c in got)
+    assert got[0].sp == CHOMP_ATK
+
+
+def test_a_mixed_attacker_keeps_both_attack_pastes() -> None:
+    lib = library(*[("talonflame", "sitrusberry", "Jolly", CHOMP_ATK)] * 2,
+                  *[("talonflame", "sitrusberry", "Jolly", CHOMP_SPA)] * 2)
+    got = sa.candidate_spreads(REG, lib, "talonflame", "Jolly", "sitrusberry",
+                               ["overheat", "dualwingbeat", "protect", "tailwind"])
+    assert {c.sp for c in got} == {CHOMP_ATK, CHOMP_SPA}

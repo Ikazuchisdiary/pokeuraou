@@ -57,6 +57,7 @@ from typing import Any
 
 import numpy as np
 
+from . import sp_augment
 from .cts_belief import CtsCandidateSet, SpeciesCtsBelief
 from .cts_likelihood import EVIDENCE_READINGS, evidence_json
 from .priors import SampledSet
@@ -139,6 +140,9 @@ class SpBeliefConfig:
     item: bool = False
     #: Its pseudo-count towards the (species, nature) read (``itemp<x>``).
     item_pseudo: float = ITEM_PSEUDO
+    #: Drop SP hypotheses that put points in an attacking stat the sheet's moves never use
+    #: (``moves``; `sp_augment.dead_offense_stats`). Off: the prior is exactly as before.
+    moves: bool = False
 
 
 def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
@@ -149,7 +153,8 @@ def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
     ``hpfresh`` (``hp``, but not a change right after a hit), ``hpeps<x>`` (their floor, e.g.
     ``hpeps0.02``), ``basis<x>`` (the basis spreads' mass, e.g. ``basis0.05``), ``item`` (an
     extra (species, item, nature) tier in the SP prior) and ``itemp<x>`` (``item``, with
-    pseudo-count ``x`` > 0, e.g. ``itemp1``). None is `DEFAULT_SP_BELIEF`."""
+    pseudo-count ``x`` > 0, e.g. ``itemp1``) and ``moves`` (drop spreads that
+    invest in an attack the sheet's moves never use). None is `DEFAULT_SP_BELIEF`."""
     if isinstance(spec, SpBeliefConfig):
         return spec
     text = (spec or DEFAULT_SP_BELIEF).strip().lower()
@@ -177,11 +182,14 @@ def sp_belief_config(spec: str | SpBeliefConfig | None) -> SpBeliefConfig:
             cfg = replace(cfg, basis=_fraction(token[5:]))
         elif token == "item":
             cfg = replace(cfg, item=True)
+        elif token == "moves":
+            cfg = replace(cfg, moves=True)
         elif token.startswith("itemp") and _positive(token[5:]) is not None:
             cfg = replace(cfg, item=True, item_pseudo=_positive(token[5:]))
         else:
             raise ValueError(f"unknown knob {token!r} in SP belief {spec!r} "
-                             "(ev_<reading>, h<N>, hp, hpinfer, hpfresh, hpeps<x>, basis<x>, item, itemp<x>)")
+                             "(ev_<reading>, h<N>, hp, hpinfer, hpfresh, hpeps<x>, basis<x>, item, itemp<x>, "
+                             "moves)")
     return cfg
 
 
@@ -239,6 +247,7 @@ def _legal(reg: Regulation, sp: tuple[int, ...]) -> bool:
 def sp_distribution(
     reg: Regulation, prior: FieldPrior | None, species_id: str, nature: str,
     *, hypotheses: int = DEFAULT_HYPOTHESES, item: str | None = None, item_pseudo: float = ITEM_PSEUDO,
+    moves: Sequence[str] = (),
 ) -> list[tuple[tuple[int, ...], float, str]]:
     """(SP, probability, source) of one (species, nature), heaviest first, summing to 1: the
     pasted spreads of the species with that nature, backed off to the species' and to its
@@ -247,7 +256,29 @@ def sp_distribution(
 
     ``item`` (an item id; None: off, the read above exactly) adds a tier on top: the pasted
     spreads with that nature *and* item, backed off to the (species, nature) read with
-    ``item_pseudo`` pseudo-counts, so an item with no paste leaves (species, nature) as is."""
+    ``item_pseudo`` pseudo-counts, so an item with no paste leaves (species, nature) as is.
+
+    ``moves`` (empty: off, the read above exactly) drops every spread that puts points in an
+    attacking stat the moves never use (`sp_augment.dead_offense_stats`) from every tier,
+    the neutral spread's pseudo-count included. When nothing survives the read is the
+    unfiltered one."""
+    dead = sp_augment.dead_offense_stats(reg, moves) if moves else frozenset()
+    if dead:
+        out = _sp_distribution(reg, prior, species_id, nature, hypotheses, item, item_pseudo, dead)
+        if out:
+            return out
+    return _sp_distribution(reg, prior, species_id, nature, hypotheses, item, item_pseudo, frozenset())
+
+
+def _sp_distribution(
+    reg: Regulation, prior: FieldPrior | None, species_id: str, nature: str,
+    hypotheses: int, item: str | None, item_pseudo: float, dead: frozenset[str],
+) -> list[tuple[tuple[int, ...], float, str]]:
+    idx = [STAT_IDS.index(k) for k in dead]
+
+    def ok(sp: tuple[int, ...]) -> bool:
+        return all(sp[i] == 0 for i in idx)
+
     neutral = tuple(neutral_spread(reg, species_id)[k] for k in STAT_IDS)
     nature = canonical_nature(reg, nature)
     have = [(canonical_nature(reg, nat), tuple(int(v) for v in sp))
@@ -255,17 +286,17 @@ def sp_distribution(
     items = prior.spread_item_ids(species_id) if prior is not None and item else []
     if item:
         rows = [(nat, sp, itm) for (nat, sp), itm in zip(
-            have, items or [""] * len(have), strict=True) if _legal(reg, sp)]
+            have, items or [""] * len(have), strict=True) if _legal(reg, sp) and ok(sp)]
         have = [(nat, sp) for nat, sp, _itm in rows]
         item_sps = Counter(sp for nat, sp, itm in rows if nat == nature and itm == item)
     else:
-        have = [(nat, sp) for nat, sp in have if _legal(reg, sp)]
+        have = [(nat, sp) for nat, sp in have if _legal(reg, sp) and ok(sp)]
         item_sps = Counter()
     species = Counter(sp for _nat, sp in have)
     same = Counter(sp for nat, sp in have if nat == nature)
     n_species, n_same = sum(species.values()), sum(same.values())
     p_species = {sp: (species.get(sp, 0) + SPECIES_PSEUDO * (sp == neutral)) / (n_species + SPECIES_PSEUDO)
-                 for sp in {*species, neutral}}
+                 for sp in ({*species, neutral} if ok(neutral) else {*species})}
     p = {sp: (same.get(sp, 0) + NATURE_PSEUDO * p_species.get(sp, 0.0)) / (n_same + NATURE_PSEUDO)
          for sp in {*same, *p_species}}
     if item_sps:
@@ -273,6 +304,8 @@ def sp_distribution(
         p = {sp: (item_sps.get(sp, 0) + item_pseudo * p.get(sp, 0.0)) / (n_item + item_pseudo)
              for sp in {*item_sps, *p}}
     ranked = sorted(p.items(), key=lambda kv: (-kv[1], kv[0]))[: max(1, hypotheses)]
+    if not ranked:
+        return []
     total = sum(v for _sp, v in ranked) or 1.0
     out = []
     for sp, v in ranked:
@@ -287,13 +320,14 @@ BASIS_KEEP = 12
 
 
 def basis_spreads(
-    reg: Regulation, nature: str, *, keep: int = BASIS_KEEP,
+    reg: Regulation, nature: str, *, keep: int = BASIS_KEEP, moves: Sequence[str] = (),
 ) -> list[tuple[tuple[int, ...], float]]:
     """Standard spreads a player may paste that no pool shows (``basis<x>``): two stats at the
     per-stat cap and the rest in a third (32/32/2 in Reg M-D), each weighted by how well it
     suits the nature (its raised stat capped x4; HP or Speed capped x2 each; the rest in HP,
     Defense or Sp. Def x2; nothing in its lowered stat, never both attacks capped), the
-    ``keep`` heaviest, summing to 1."""
+    ``keep`` heaviest, summing to 1. ``moves`` drops the spreads that invest in an attack the
+    moves never use (`sp_augment.dead_offense_stats`), unless that leaves none."""
     cap, total = reg.meta.sp_per_stat_max, reg.meta.sp_limit
     rest = total - 2 * cap
     nat = reg.natures.get(canonical_nature(reg, nature))
@@ -321,6 +355,11 @@ def basis_spreads(
                 key = tuple(sp)
                 if _legal(reg, key):
                     out[key] = max(out.get(key, 0.0), w)
+    dead = sp_augment.dead_offense_stats(reg, moves) if moves else frozenset()
+    if dead:
+        idx = [STAT_IDS.index(k) for k in dead]
+        alive = {sp: w for sp, w in out.items() if all(sp[i] == 0 for i in idx)}
+        out = alive or out
     ranked = sorted(out.items(), key=lambda kv: (-kv[1], kv[0]))[: max(0, keep)]
     norm = sum(w for _sp, w in ranked) or 1.0
     return [(sp, w / norm) for sp, w in ranked]
@@ -426,12 +465,13 @@ class OtsSeatBelief:
                 got = []
                 for nature, p_nature in natures:
                     item = to_id(public.item) if cfg.item and public.item else None
+                    moves = list(public.moves) if cfg.moves else ()
                     rows = {sp: (p_sp, source) for sp, p_sp, source in sp_distribution(
                         reg, self.prior, sid, nature, hypotheses=cfg.hypotheses, item=item,
-                        item_pseudo=cfg.item_pseudo)}
+                        item_pseudo=cfg.item_pseudo, moves=moves)}
                     if cfg.basis > 0.0:
                         mixed = {sp: ((1.0 - cfg.basis) * p, src) for sp, (p, src) in rows.items()}
-                        for sp, w in basis_spreads(reg, nature):
+                        for sp, w in basis_spreads(reg, nature, moves=moves):
                             p, src = mixed.get(sp, (0.0, "basis"))
                             mixed[sp] = (p + cfg.basis * w, src)
                         rows = mixed

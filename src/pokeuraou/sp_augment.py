@@ -331,21 +331,43 @@ class OffenseProfile:
         return self.physical + self.special > 0
 
 
+def effective_power(move: Any) -> int:  # noqa: ANN401 - a regulation Move
+    """A move's base power times its guaranteed hits (``multihit`` is an int, or a
+    ``[min, max]`` pair: the minimum counts). Dual Wingbeat is 80 and Scale Shot 50, while a
+    single-hit Fake Out stays 40."""
+    hits = move.raw.get("multihit") if getattr(move, "raw", None) else None
+    if isinstance(hits, (list, tuple)):
+        hits = hits[0] if hits else 1
+    return int(move.base_power) * (int(hits) if isinstance(hits, int) and hits > 1 else 1)
+
+
 def offense_profile(reg: Regulation, moves: Iterable[str]) -> OffenseProfile:
     """How many of ``moves`` attack off Attack and off Sp. Atk (light and fixed-damage
-    moves, and those reading another stat, do not count)."""
+    moves, and those reading another stat, do not count; a multi-hit move is weighed by
+    `effective_power`)."""
     physical = special = 0
     for raw in moves:
         move = reg.moves.get(to_id(raw))
         if move is None or move.category == "Status" or move.id in NO_OFFENSE_STAT_MOVES:
             continue
-        if 0 < move.base_power <= LIGHT_MOVE_POWER:
+        if 0 < effective_power(move) <= LIGHT_MOVE_POWER:
             continue
         if move.category == "Physical":
             physical += 1
         elif move.category == "Special":
             special += 1
     return OffenseProfile(physical, special)
+
+
+def dead_offense_stats(reg: Regulation, moves: Iterable[str]) -> frozenset[str]:
+    """The attacking stats a set's moves never use: Attack for a special-only attacker,
+    Sp. Atk for a physical-only one; empty for a mixed or status-only set."""
+    prof = offense_profile(reg, moves)
+    if prof.physical == 0 and prof.special > 0:
+        return frozenset({"atk"})
+    if prof.special == 0 and prof.physical > 0:
+        return frozenset({"spa"})
+    return frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,6 +647,20 @@ def candidate_spreads(
     real bucket that has enough (``min_samples / 2`` shared out by frequency) and the custom
     spreads (``min_samples`` shared out by role weight) are blended."""
     res = library.resolve(species_id, item, nature)
+    dead = dead_offense_stats(reg, moves) if moves else frozenset()
+    if dead:
+        idx = [STAT_IDS.index(s) for s in dead]
+
+        def alive(sp: tuple[int, ...]) -> bool:
+            return all(sp[i] == 0 for i in idx)
+
+        res = Resolution(
+            Counter({sp: n for sp, n in res.exact.items() if alive(sp)}), res.level, res.tag,
+            Counter({sp: n for sp, n in res.dist.items() if alive(sp)}),
+        )
+        if res.level == "item+nature" and sum(res.dist.values()) < library.min_samples:
+            # Too thin once the dead-stat pastes are gone: blend (exact + custom) below.
+            res = Resolution(res.exact, None, None, Counter())
     if res.level == "item+nature":
         total = sum(res.dist.values())
         parts = [
@@ -933,6 +969,8 @@ __all__ = [
     "augment_entry",
     "augment_pool_data",
     "candidate_spreads",
+    "dead_offense_stats",
+    "effective_power",
     "custom_sp_candidates",
     "frozen_stats",
     "mode_candidate",

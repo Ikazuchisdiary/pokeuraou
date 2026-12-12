@@ -125,7 +125,7 @@ def _damaging(reg: Regulation, move_id: str) -> Any:  # noqa: ANN401 - a Move or
     """The move when it is a hit that says what the user invests in, else None."""
     move = reg.moves.get(move_id)
     if (move is None or move.category == "Status" or move.id in sp_augment.NO_OFFENSE_STAT_MOVES
-            or move.base_power <= sp_augment.LIGHT_MOVE_POWER):
+            or sp_augment.effective_power(move) <= sp_augment.LIGHT_MOVE_POWER):
         return None
     return move
 
