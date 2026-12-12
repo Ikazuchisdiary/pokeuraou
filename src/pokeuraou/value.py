@@ -170,6 +170,55 @@ class ValueConfig:
     #: built after the head's own modules (before the auxiliary heads) and then put in front of
     #: its last Linear, so every module up to the head draws the same initialisation as at 2.
     head_layers: int = 2
+    #: Offline-only experiment (Candidate A): this many pre-LN Transformer blocks over the
+    #: 2 x picked_team_size Pokemon tokens, after `mon_mlp` (and IKA-90's `attention`) and
+    #: before the pooling. Each block is `_MonAttention` (same-/opposite-side bias, keys
+    #: masked by presence) and a GELU FFN, both residual, with small (not zero) output
+    #: projections so a from-scratch net trains every parameter from its first step. Absent
+    #: tokens leave the trunk as zeros. 0 builds nothing: the net, its keys and its answers
+    #: are those of every earlier model (a stored config without it reads back as 0). Not
+    #: exported to Rust (`rustnet` refuses it).
+    trunk_blocks: int = 0
+    trunk_heads: int = 4
+    #: The FFN's hidden width is ``int(mon_dim * trunk_ffn_mult)``.
+    trunk_ffn_mult: float = 2.0
+    #: Offline-only experiment (Candidate B): a field FiLM on the Pokemon tokens (zero-init,
+    #: so it starts as the identity) and a pairwise own x foe relation layer whose per-own-
+    #: Pokemon pool (masked mean and max over the present foes) is added back into each token.
+    #: False builds nothing. Not exported to Rust (`rustnet` refuses it).
+    pairwise_relation: bool = False
+    pairwise_dim: int = 64
+
+
+#: Offline-only architecture fields and their defaults. A stored config omits them at their
+#: defaults, so a file of a default net reads in code from before they existed.
+EXPERIMENTAL_DEFAULTS: dict[str, Any] = {
+    "trunk_blocks": 0,
+    "trunk_heads": 4,
+    "trunk_ffn_mult": 2.0,
+    "pairwise_relation": False,
+    "pairwise_dim": 64,
+}
+
+
+def is_offline_only(config: Any) -> bool:  # noqa: ANN401
+    """Whether `config` (a `ValueConfig`) uses an architecture the Rust forward pass lacks."""
+    return int(getattr(config, "trunk_blocks", 0)) > 0 or bool(getattr(config, "pairwise_relation", False))
+
+
+def stored_config(config: ValueConfig) -> dict[str, Any]:
+    """`config` as a file stores it: every field but the experimental ones at their defaults,
+    `aux_targets` when empty and `head_layers` when 2 (what code from before them reads)."""
+    out = {}
+    for k, v in asdict(config).items():
+        if k == "aux_targets" and not v:
+            continue
+        if k == "head_layers" and v == 2:
+            continue
+        if k in EXPERIMENTAL_DEFAULTS and v == EXPERIMENTAL_DEFAULTS[k]:
+            continue
+        out[k] = v
+    return out
 
 
 class _GroupLayerNorm(nn.Module):
@@ -248,6 +297,88 @@ class _MonAttention(nn.Module):
         attn = torch.softmax(scores.masked_fill(~keys, -1e9), dim=-1)
         mixed = (attn @ v).transpose(1, 2).reshape(b, n, d)
         return mon + self.out(mixed).view(b, sides, m, d)
+
+
+def _small_init(linear: nn.Linear, std: float) -> None:
+    nn.init.normal_(linear.weight, std=std)
+    nn.init.zeros_(linear.bias)
+
+
+class _TrunkBlock(nn.Module):
+    """Candidate A: one pre-LN Transformer block over both sides' Pokemon tokens.
+
+    The attention is `_MonAttention` (side read only as same/opposite, so the block commutes
+    with the side swap); the FFN is per token. Both residual branches end in a projection
+    drawn small rather than zero, so every parameter has a gradient at the first step of a
+    from-scratch run (a zero projection would leave the attention's qkv without one).
+    """
+
+    def __init__(self, dim: int, heads: int, tokens_per_side: int, ffn_mult: float, out_std: float) -> None:
+        super().__init__()
+        hidden = int(dim * ffn_mult)
+        if hidden < 1:
+            raise ValueError(f"trunk_ffn_mult {ffn_mult}: the FFN would have no units")
+        self.attn = _MonAttention(dim, heads, tokens_per_side)
+        _small_init(self.attn.out, out_std)
+        self.ffn_norm = nn.LayerNorm(dim)
+        self.ffn_in = nn.Linear(dim, hidden)
+        self.ffn_out = nn.Linear(hidden, dim)
+        _small_init(self.ffn_out, out_std)
+
+    def forward(self, mon: Tensor, present: Tensor) -> Tensor:
+        """`mon` (B,2,M,D), `present` (B,2,M,1) -> (B,2,M,D)."""
+        x = self.attn(mon, present)
+        return x + self.ffn_out(nn.functional.gelu(self.ffn_in(self.ffn_norm(x))))
+
+
+class _FieldFiLM(nn.Module):
+    """Candidate B: ``(1 + gamma) * h + beta`` with (gamma, beta) from the field columns.
+
+    The field is the same for both sides, so the modulation is too and the side swap is
+    untouched. The projection starts at zero: the identity until trained.
+    """
+
+    def __init__(self, field_width: int, dim: int) -> None:
+        super().__init__()
+        self.proj = nn.Linear(field_width, 2 * dim)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, mon: Tensor, field: Tensor) -> Tensor:
+        gamma, beta = self.proj(field).chunk(2, dim=-1)  # (B,D) each
+        return mon * (1.0 + gamma[:, None, None]) + beta[:, None, None]
+
+
+class _PairwiseRelation(nn.Module):
+    """Candidate B: every (own i, foe j) pair through one MLP on ``[h_i, h_j, h_i * h_j]``.
+
+    Side s's foes are side 1 - s's tokens, with the same weights for both sides, so
+    exchanging the sides exchanges the outputs. Each own token pools its pairs over the
+    present foes (masked mean and max) and adds a projection of that pool to itself; an
+    absent own token gets nothing added and an absent foe contributes nothing.
+    """
+
+    def __init__(self, dim: int, pdim: int, out_std: float) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(3 * dim, pdim), nn.GELU(), nn.Linear(pdim, pdim), nn.GELU()
+        )
+        self.out = nn.Linear(2 * pdim, dim)
+        _small_init(self.out, out_std)
+
+    def forward(self, mon: Tensor, present: Tensor) -> Tensor:
+        """`mon` (B,2,M,D), `present` (B,2,M,1) -> (B,2,M,D)."""
+        b, sides, m, d = mon.shape
+        h = self.norm(mon)
+        own = h.unsqueeze(3).expand(b, sides, m, m, d)  # [b, s, i, j] = own i
+        foe = h.flip(1).unsqueeze(2).expand(b, sides, m, m, d)  # [b, s, i, j] = foe j
+        pair = self.mlp(torch.cat([own, foe, own * foe], dim=-1))  # (B,2,M,M,P)
+        foe_present = present.flip(1).unsqueeze(2)  # (B,2,1,M,1)
+        mean = (pair * foe_present).sum(dim=3) / foe_present.sum(dim=3).clamp(min=1.0)
+        top = pair.masked_fill(foe_present <= 0, float("-inf")).max(dim=3).values
+        top = torch.where(torch.isfinite(top), top, torch.zeros_like(top))
+        return mon + self.out(torch.cat([mean, top], dim=-1)) * present
 
 
 class ValueNet(nn.Module):
@@ -360,6 +491,27 @@ class ValueNet(nn.Module):
                 else:
                     heads[name] = nn.Linear(config.head_dim, dim)
             self.aux_heads = nn.ModuleDict(heads)
+        # Offline-only experiments, built after every other module so that those draw the
+        # same initialisation as without them.
+        if config.trunk_blocks < 0:
+            raise ValueError(f"trunk_blocks {config.trunk_blocks}: at least 0")
+        if config.pairwise_relation:
+            if config.pairwise_dim < 1:
+                raise ValueError(f"pairwise_dim {config.pairwise_dim}: at least 1")
+            self.field_film = _FieldFiLM(widths["field"], config.mon_dim)
+            self.pairwise = _PairwiseRelation(config.mon_dim, config.pairwise_dim, 0.02)
+        if config.trunk_blocks > 0:
+            out_std = 0.02 / (2 * config.trunk_blocks) ** 0.5
+            self.trunk_blocks = nn.ModuleList(
+                _TrunkBlock(
+                    config.mon_dim,
+                    config.trunk_heads,
+                    encoder.mons_per_side,
+                    config.trunk_ffn_mult,
+                    out_std,
+                )
+                for _ in range(config.trunk_blocks)
+            )
 
     def columns(self, batch: dict[str, Tensor], name: str) -> Tensor:
         """`batch[name]` ("mon", "side" or "field") cut to the columns this net reads.
@@ -422,8 +574,15 @@ class ValueNet(nn.Module):
             mon = nn.functional.dropout(mon, self.config.encoder_dropout, self.training)
 
         present = batch["mask"].unsqueeze(-1)
+        if self.config.pairwise_relation:
+            mon = self.field_film(mon, self.columns(batch, "field"))
+            mon = self.pairwise(mon, present)
         if self.config.attention:
             mon = self.mon_attention(mon, present)
+        if self.config.trunk_blocks > 0:
+            for block in self.trunk_blocks:
+                mon = block(mon, present)
+            mon = mon * present
         is_active = batch["mon"][..., self.active_feature].unsqueeze(-1)
         active = present * is_active
         bench = present * (1.0 - is_active)
@@ -596,6 +755,8 @@ def widen_net(net: ValueNet, encoder: Encoder, factor: int, *, seed: int = 0) ->
         raise ValueError("widen_net does not handle the move-property branch")
     if config.attention:
         raise ValueError("widen_net does not handle the attention layer")
+    if is_offline_only(config):
+        raise ValueError("widen_net does not handle the trunk blocks or the pairwise relation")
     if config.width_groups != 1:
         raise ValueError("widen_net grows a net that has not been widened")
     from dataclasses import replace
@@ -2486,11 +2647,8 @@ def save_model(
             # IKA-428: `aux_targets` is written only when set, so a model trained without
             # it (or saved for use, which drops it) reads back in code from before it.
             # IKA-439: `head_layers` likewise only when it is not the usual 2.
-            "config": {
-                k: v
-                for k, v in asdict(config).items()
-                if (k != "aux_targets" or v) and (k != "head_layers" or v != 2)
-            },
+            # The offline-only fields likewise only away from their defaults (`stored_config`).
+            "config": stored_config(config),
             "format_id": vocab.format_id,
             "vocab_fingerprint": vocab.fingerprint(),
             # Rows per table, index 0 included -- what `load_model` cuts the current
@@ -2720,6 +2878,7 @@ __all__ = [
     "Dataset",
     "END",
     "EpochReport",
+    "EXPERIMENTAL_DEFAULTS",
     "ValueConfig",
     "ValueNet",
     "auc",
@@ -2729,6 +2888,7 @@ __all__ = [
     "grow_bind_inputs",
     "grow_mon_inputs",
     "grow_state_inputs",
+    "is_offline_only",
     "net_widths",
     "load_dataset",
     "load_model",
@@ -2741,6 +2901,7 @@ __all__ = [
     "save_dataset",
     "save_model",
     "split_for",
+    "stored_config",
     "train",
     "widen_mon_state",
     "widen_net",

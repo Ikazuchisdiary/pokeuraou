@@ -63,7 +63,9 @@ class VPQConfig:
     #: action reads the port's per-candidate numbers (`qhead.port_features`). False: ids only.
     properties: bool = True
     #: One round of attention over the Pokemon rows before the actions read them (Milestone 0's
-    #: P-vtrunk). The Rust server implements the branch with it only.
+    #: P-vtrunk). The Rust server implements the branch with it only. A trunk with its own
+    #: Transformer blocks (`ValueConfig.trunk_blocks`, offline only) already attends, so
+    #: `tools/train_vpq.py` turns this off for one unless told otherwise (`--policy-attend`).
     attend: bool = True
 
 

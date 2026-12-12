@@ -63,6 +63,14 @@ the policy's, one clipping of every gradient and one optimiser step, in both loo
 its config's default (or the warm start's). A size a warm start fixes (the trunk's under
 `--init-value`, every size under `--init-vpq`) must agree with the file's or the run stops.
 
+Offline-only trunk experiments (`value.ValueConfig`; `rustnet` refuses to export them):
+`--trunk-blocks N` (Candidate A: N pre-LN Transformer blocks over the eight Pokemon tokens,
+`--trunk-heads`, `--trunk-ffn-mult`) and `--pairwise-relation` (Candidate B: a field FiLM and a
+pairwise own x foe relation layer, `--pairwise-dim`). With trunk blocks the policy branch reads
+the trunk's tokens without its own attention unless `--policy-attend` says otherwise (the
+choice is `VPQConfig.attend`, saved in the file). None of them set: the run is the one before
+they existed, bit for bit. `--holdout-pool` gives the team-disjoint held-out set for such an A/B.
+
 `--average ema|swa` (with `--keep last`) writes averaged weights in place of the last epoch's, by
 `value.train`'s rules: an EMA of the parameters after every optimiser step (`--ema-decay`), or the
 mean of the end-of-epoch parameters from epoch ``ceil(swa_from * epochs)`` (`--swa-from`). Both
@@ -94,6 +102,9 @@ ENCODED = ("species", "ability", "item", "moves", "mon", "mask", "side", "field"
 #: The capacity flags: the trunk's (`value.ValueConfig`) and the policy branch's (`vpq.VPQConfig`).
 TRUNK_DIMS = ("mon_dim", "side_dim", "head_dim", "head_layers")
 POLICY_DIMS = ("act_dim", "policy_hidden")
+#: The trunk's offline-only architecture flags (`value.EXPERIMENTAL_DEFAULTS`); set ones join
+#: the trunk's config like the capacity flags and must agree with a warm start's.
+TRUNK_ARCH = ("trunk_blocks", "trunk_heads", "trunk_ffn_mult", "pairwise_relation", "pairwise_dim")
 
 
 def log(*parts: Any) -> None:  # noqa: ANN401
@@ -792,6 +803,33 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument(
         "--head-layers", type=int, default=None, help="the value head's hidden layers (default 2)"
     )
+    ap.add_argument(
+        "--trunk-blocks",
+        type=int,
+        default=None,
+        help="offline only (Candidate A): pre-LN Transformer blocks over the Pokemon tokens (default 0)",
+    )
+    ap.add_argument("--trunk-heads", type=int, default=None, help="the trunk blocks' heads (default 4)")
+    ap.add_argument(
+        "--trunk-ffn-mult",
+        type=float,
+        default=None,
+        help="the trunk blocks' FFN width / mon_dim (default 2.0)",
+    )
+    ap.add_argument(
+        "--pairwise-relation",
+        action="store_true",
+        default=None,
+        help="offline only (Candidate B): field FiLM and a pairwise own x foe relation layer",
+    )
+    ap.add_argument("--pairwise-dim", type=int, default=None, help="the pairwise layer's width (default 64)")
+    ap.add_argument(
+        "--policy-attend",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="the policy branch's own attention round (VPQConfig.attend); "
+        "default on, off with --trunk-blocks",
+    )
     ap.add_argument("--act-dim", type=int, default=None, help="the policy's action width (default 128)")
     ap.add_argument(
         "--policy-hidden", type=int, default=None, help="the policy head's hidden width (default 128)"
@@ -987,6 +1025,19 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
             ap.error(f"--{name.replace('_', '-')} {value}: at least 1")
     if args.head_layers is not None and args.head_layers < 2:
         ap.error(f"--head-layers {args.head_layers}: the value head has at least 2")
+    if args.trunk_blocks is not None and args.trunk_blocks < 0:
+        ap.error(f"--trunk-blocks {args.trunk_blocks}: at least 0")
+    for name in ("trunk_heads", "pairwise_dim"):
+        value = getattr(args, name)
+        if value is not None and value < 1:
+            ap.error(f"--{name.replace('_', '-')} {value}: at least 1")
+    ffn = args.trunk_ffn_mult
+    if ffn is not None and not (math.isfinite(ffn) and ffn > 0):
+        ap.error(f"--trunk-ffn-mult {args.trunk_ffn_mult}: above 0")
+    if args.trunk_heads is not None:
+        mon = args.mon_dim if args.mon_dim is not None else 160
+        if mon % args.trunk_heads:
+            ap.error(f"--trunk-heads {args.trunk_heads}: does not divide the Pokemon width {mon}")
     return args
 
 
@@ -1043,8 +1094,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
     reg = load_regulation(args.regulation)
     register_mega_stones(reg)
     encoder = Encoder(reg)
-    trunk_dims = dims_given(args, TRUNK_DIMS)
+    trunk_dims = dims_given(args, TRUNK_DIMS + TRUNK_ARCH)
     policy_dims = dims_given(args, POLICY_DIMS)
+    if args.policy_attend is not None:
+        policy_dims["attend"] = args.policy_attend
+    elif trunk_dims.get("trunk_blocks", 0) > 0 and args.init_vpq is None:
+        # The trunk's blocks already attend over the tokens the policy reads.
+        policy_dims["attend"] = False
     config = vpq.VPQConfig(properties=args.properties, **policy_dims)
     grow_mon = args.grow_mon_inputs is not None
     try:
@@ -1096,6 +1152,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:  # noqa: C901, PLR091
         f"act {net.config.act_dim} policy_hidden {net.config.policy_hidden}, "
         f"{sum(p.numel() for p in net.parameters())} parameters"
     )
+    if tc.trunk_blocks or tc.pairwise_relation:
+        log(
+            f"offline-only trunk: blocks {tc.trunk_blocks} "
+            f"(heads {tc.trunk_heads}, ffn x{tc.trunk_ffn_mult}), "
+            f"pairwise {tc.pairwise_relation} (dim {tc.pairwise_dim}), policy attend {net.config.attend}"
+        )
     if args.dropout is not None:
         # The trunk's record and its head's Dropout modules (built from the record) alike; a
         # trunk regrown below for the aux heads is built from the same record.

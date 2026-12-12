@@ -39,9 +39,23 @@ def file_sha256(path: str | Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def refuse_offline_only(config: Any) -> None:  # noqa: ANN401
+    """Raise for a trunk (`value.ValueConfig`) with an offline-only experimental architecture
+    (``trunk_blocks`` > 0 or ``pairwise_relation``): the Rust CUDA forward pass has neither."""
+    from .value import is_offline_only
+
+    if is_offline_only(config):
+        raise ValueError(
+            f"trunk_blocks={config.trunk_blocks}, pairwise_relation={config.pairwise_relation}: "
+            "an offline-only experimental architecture, not yet ported to the Rust CUDA forward "
+            "pass; it cannot be exported as .rnet"
+        )
+
+
 def net_header(net: Any, encoder: Any) -> dict[str, Any]:  # noqa: ANN401
     """The header's fields that describe how the net reads a row (no tensors yet)."""
     config = net.config
+    refuse_offline_only(config)
     if config.attention or config.move_properties or config.width_groups != 1:
         raise ValueError(
             "the Rust forward pass has no attention, move-property layers or grouped LayerNorm"
@@ -199,6 +213,7 @@ def write_vpq(
     from . import qhead
 
     config = net.config
+    refuse_offline_only(net.trunk.config)
     if not config.attend:
         raise ValueError("the Rust VPQ reads a policy branch with attention")
     header = net_header(net.trunk, encoder)
