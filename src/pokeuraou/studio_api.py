@@ -396,7 +396,12 @@ def handle_studio_http(
         except Exception as exc:  # noqa: BLE001
             return json_error(400, str(exc))
 
-    # 3. AI self-play JSONL browser endpoints
+    # 3. The strategic coach (`studio_coach`): a decision's root game, decomposed
+    answered = _coach_routes(host, method, path, qs, body, loc)
+    if answered is not None:
+        return answered
+
+    # 4. AI self-play JSONL browser endpoints
     if method == "GET" and path == "/api/selfplay/files":
         return 200, {"ok": True, "files": list_selfplay_files(data_dir)}
 
@@ -433,6 +438,90 @@ def handle_studio_http(
         return 200, {"ok": True, "match": match}
 
     return None
+
+
+#: The answer when a decision has no saved root game.
+COACH_UNAVAILABLE = "このターンの戦略コーチ用データがありません。再解析を実行してください。"
+
+
+def _coach_params(payload: dict[str, Any]) -> dict[str, Any]:
+    """`studio_coach.explain_turn_coach`'s keyword arguments from a request body."""
+    def count(key: str, default: int) -> int:
+        raw = payload.get(key)
+        return default if raw is None else max(0, min(20, int(raw)))
+
+    cand = payload.get("candidateChoice")
+    return {
+        "candidate_choice": str(cand) if cand not in (None, "") else None,
+        "baseline": str(payload.get("baseline") or "best"),
+        "top_refutations": count("topRefutations", 3),
+        "top_upsides": count("topUpsides", 2),
+        "top_action_reads": count("topActionReads", 5),
+        "resolve_turns": payload.get("resolveTurns", True) is not False,
+    }
+
+
+def _coach_routes(
+    host: StudioHost,
+    method: str,
+    path: str,
+    qs: dict[str, list[str]],
+    body: bytes,
+    loc: Localiser,
+) -> tuple[int, dict[str, Any]] | None:
+    """``GET /api/matches/<id>/coach/choices?decision=N``, ``POST /api/matches/<id>/coach``
+    and ``POST /api/studio/coach`` (a bundle in the body). `EngineUnavailable` is not caught."""
+    from .studio_coach import choices_table, explain_turn_coach
+
+    reg = host.reg
+    if method == "POST" and path == "/api/studio/coach":
+        payload = json.loads(body.decode("utf-8")) if body else {}
+        bundle = payload.get("bundle") if isinstance(payload, dict) else None
+        if not isinstance(bundle, dict):
+            return json_error(400, "bundle が必要です")
+        try:
+            got = explain_turn_coach(reg, bundle, loc=loc, **_coach_params(payload))
+        except (ValueError, TypeError) as exc:
+            return json_error(400, str(exc))
+        return 200, {"ok": True, **got}
+
+    if not path.startswith("/api/matches/"):
+        return None
+    parts = path[len("/api/matches/"):].strip("/").split("/")
+    want_choices = method == "GET" and len(parts) == 3 and parts[1:] == ["coach", "choices"]
+    want_explain = method == "POST" and len(parts) == 2 and parts[1] == "coach"
+    if not (want_choices or want_explain):
+        return None
+    match_id = parts[0]
+    match = host.match_store.get(match_id)
+    if match is None:
+        return json_error(404, "試合が見つかりません")
+    payload: dict[str, Any] = {}
+    if want_explain:
+        payload = json.loads(body.decode("utf-8")) if body else {}
+        if not isinstance(payload, dict):
+            return json_error(400, "リクエストはオブジェクトにしてください")
+        raw_dec = payload.get("decision", 0)
+    else:
+        raw_dec = (qs.get("decision") or ["0"])[0]
+    decs = match.get("decisions") or []
+    try:
+        dec_idx = int(raw_dec)
+    except (TypeError, ValueError):
+        return json_error(400, f"decision は整数です: {raw_dec!r}")
+    if not 0 <= dec_idx < len(decs):
+        return json_error(400, f"decision は 0 から {len(decs) - 1} です")
+    bundle = host.match_store.get_coach_bundle(match_id, dec_idx)
+    if bundle is None:
+        return json_error(409, COACH_UNAVAILABLE, code="coach_unavailable")
+    head = {"ok": True, "matchId": match_id, "decision": dec_idx}
+    try:
+        if want_choices:
+            return 200, {**head, **choices_table(reg, bundle, loc=loc)}
+        got = explain_turn_coach(reg, bundle, loc=loc, **_coach_params(payload))
+    except (ValueError, TypeError) as exc:
+        return json_error(400, str(exc))
+    return 200, {**head, **got}
 
 
 def _compute_action_order(
@@ -637,18 +726,25 @@ def simulate_what_if(
     foe_choice: str,
     *,
     loc: Localiser | None = None,
+    own_side: int = 0,
 ) -> dict[str, Any]:
-    """Run Rust `engine.turn` on one `(ownChoice, foeChoice)` pair for instant what-if preview."""
+    """Run Rust `engine.turn` on one `(ownChoice, foeChoice)` pair for instant what-if preview.
+
+    ``own_side`` is the side ``own_choice`` is for (the other side plays ``foe_choice``);
+    the outcome's ``sides`` stay in the position's side order."""
     from . import engine
     from .actions import side_actions
     from .chance import ChanceConfig
     from .humanplay import parse_choice
 
+    if own_side not in (0, 1):
+        raise ValueError(f"own_side は 0 か 1 です: {own_side}")
     loc_obj = loc or localiser(reg, "ja")
     pos = Position.from_json(position_dict)
-    own_act = parse_choice(own_choice, side_actions(reg, pos, 0))
-    foe_act = parse_choice(foe_choice, side_actions(reg, pos, 1))
-    res = engine.turn(reg, pos, [own_act, foe_act], ChanceConfig(), full=True)
+    own_act = parse_choice(own_choice, side_actions(reg, pos, own_side))
+    foe_act = parse_choice(foe_choice, side_actions(reg, pos, 1 - own_side))
+    acts = [own_act, foe_act] if own_side == 0 else [foe_act, own_act]
+    res = engine.turn(reg, pos, acts, ChanceConfig(), full=True)
     if not res.outcomes:
         raise ValueError("シミュレーション結果が空でした")
 
@@ -747,7 +843,7 @@ def simulate_what_if(
         branches_summary.append({"prob": b_dict["prob"], "summary": b_sum})
 
     try:
-        action_order = _compute_action_order(reg, pos, own_act, foe_act, loc_obj)
+        action_order = _compute_action_order(reg, pos, acts[0], acts[1], loc_obj)
     except Exception:  # noqa: BLE001
         action_order = []
 

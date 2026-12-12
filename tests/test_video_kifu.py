@@ -596,6 +596,8 @@ def test_match_v2_timeline_store_and_api(tmp_path: Path) -> None:
         "actor": "floetteeternal",
         "direction": "in",
         "reason": "faint",
+        # Basculegion fainted on the left: the one open slot (S2).
+        "slot": 0,
     }
 
     # Verify MatchStore + direct load_games compatibility + Service HTTP API

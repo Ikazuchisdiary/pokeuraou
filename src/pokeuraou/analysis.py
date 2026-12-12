@@ -70,6 +70,7 @@ from .humanplay import (
     BELIEF_EPSILON,
     PLAY_DISCOUNT,
     board_view,
+    open_spreads,
     sheet_view,
     solve_entry,
     solve_move,
@@ -818,6 +819,12 @@ class Result:
     foe_ev_loss: list[float] | None = None
     #: Expected win-rate payoff matrix (len(ours), len(theirs)) in `side`'s units [0, 1].
     payoff: np.ndarray | None = None
+    #: The root the read solved (`humanplay.SolvedMove.q_source`) and the other side's
+    #: completions it was solved over, in order (`hidden.Determinization`; None for a CTS
+    #: root, whose types are its worlds): what the strategic coach decomposes
+    #: (`studio_coach`). Not in `to_json`.
+    q_source: tuple[Any, ...] | None = None
+    root_items: list[Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1123,7 +1130,9 @@ class Analyzer:
             memory=None if watch is None else watch.peak,
             width=int(state["width"]), widened_to=widened_to,
             ev_loss=solved.ev_loss, foe_ev_loss=solved.foe_ev_loss,
-            payoff=solved.payoff,
+            payoff=solved.payoff, q_source=solved.q_source,
+            root_items=None if worlds is not None else (
+                open_spreads(pos)[you] if exact or spreads is None else list(spreads[you])),
         )
         if status is not None:
             status(session, Reading() if watch is None else watch.last, "done:" + reason)
@@ -1614,6 +1623,14 @@ class Service:
                 bench_belief=bench_belief,
                 meta=search_meta,
             )
+        coach_bundle = self._coach_bundle(
+            pos, point, result, cts_worlds, world_results, bayesian=bayesian, notes=notes)
+        if bayesian and coach_bundle is not None:
+            # The Bayesian root's per-world rows (`combine_world_results` has none to read).
+            from .studio_coach import cts_world_summaries
+
+            summary["ctsWorlds"] = cts_world_summaries(
+                self.analyzer.reg, coach_bundle, loc=self.analyzer.loc)
         if len(world_results) > 1:
             # The decision's mixtures (``ownPolicy``, ``foePolicy``) are saved from one read;
             # the win rate and the choices above are the worlds' together.
@@ -1630,9 +1647,64 @@ class Service:
             result=result,
             summary=summary,
             cts_belief=cts_belief_json,
+            coach_bundle=coach_bundle,
         )
         self.results.append(result)
         return result
+
+    def _coach_bundle(
+        self,
+        pos: Position,
+        point: Point,
+        result: Result,
+        cts_worlds: Sequence[Any],
+        world_results: Sequence[Result],
+        *,
+        bayesian: bool,
+        notes: list[str],
+    ) -> dict[str, Any] | None:
+        """The decision's root game for the strategic coach (`studio_coach`), whichever way
+        it was read: the Bayesian CTS root (A), the worlds read one by one (B), or one read
+        over its completions or one exact world (C). None, with a note, when it cannot be
+        built (the read kept no root)."""
+        from .studio_coach import CoachWorldInput, bundle_from_q_source, bundle_from_world_game
+
+        reg = self.analyzer.reg
+        loc = self.analyzer.loc
+        played, foe_played = point.played[0], point.played[1]
+        try:
+            if cts_worlds and world_results and not bayesian:
+                from .cts_belief import solve_world_game
+
+                game = solve_world_game([float(w.weight) for w in cts_worlds], world_results)
+                return bundle_from_world_game(
+                    reg, side=result.side, turn=point.turn, worlds=cts_worlds, game=game,
+                    world_results=world_results, played_choice=played, foe_played_choice=foe_played)
+            if result.q_source is None:
+                notes.append("戦略コーチ用の根の利得行列が無い（この読みは根を残していない）")
+                return None
+            if bayesian:
+                worlds = [CoachWorldInput(w.label, float(w.weight), w.position, list(w.diff_tags))
+                          for w in cts_worlds]
+                by_key = True
+            else:
+                items = result.root_items or []
+                exact = len(items) == 1 and bool(getattr(items[0], "exact", False))
+                worlds = []
+                for k, item in enumerate(items):
+                    bench = [loc.species(s) if loc is not None else s for s in item.species]
+                    label = ("公開シート" if exact else
+                             ("控え: " + "・".join(bench)) if bench else f"決定化 {k + 1}")
+                    worlds.append(CoachWorldInput(label, float(item.weight), item.position))
+                by_key = False
+            return bundle_from_q_source(
+                reg, side=result.side, turn=point.turn, ours=result.ours, theirs=result.theirs,
+                strategy=result.strategy, q_source=result.q_source, worlds=worlds,
+                match_by_key=by_key, played_choice=played, foe_played_choice=foe_played)
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            self.say(f"coach bundle skipped: {type(exc).__name__}: {exc}")
+            notes.append(f"戦略コーチ用のデータを作れなかった（{type(exc).__name__}: {exc}）")
+            return None
 
     # -- `studio_api.StudioHost`: what the studio endpoints read
     @property

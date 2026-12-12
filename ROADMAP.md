@@ -5,7 +5,7 @@
 > - 大きな節目で数値や設計が変わったら [docs/current-state.md](docs/current-state.md) を更新し、末尾「最近の節目」の表は直近の主要項目だけに保つ。
 > - Notion（Issues `IKA-1`〜`IKA-479`・Documents）は 2026-11-30 時点で凍結し、過去ログの参照専用とする。
 
-最終更新: 2026-12-12（`origin/master` = `044413dd`＋本更新）
+最終更新: 2026-12-12（`origin/master` = `2cc198f2`＋本更新）
 
 ---
 
@@ -46,7 +46,7 @@
 ### 優先度 3: CTS/OTS 細部仕上げ（S2 偽ゼロ・`+moves` 既定化・UI）
 - **内容:**
   1. `ots_belief +moves`（500 局全帯単調改善・サポート損ゼロ）の `DEFAULT_SP_BELIEF` 編入要否を判断する。
-  2. CTS 信念の S2 構造化場記録に残る偽ゼロ（11 / 5,566）を解消し、`live_capture` / `kifu` を S2 形式へ対応させる。
+  2. CTS 信念の S2 構造化場記録に残る偽ゼロ（11 / 5,566）を解消し、`live_capture` を S2 形式へ対応させる（`kifu` / `match_store` の因果的 S2・CTS `v3` 対応は完了）。
   3. `play_human.py --hidden-sp` のブラウザ UI 表示を確認する。
 
 ### 優先度 4: 環境最適化 SP 実戦比較と探索・品質クリーンアップ
@@ -84,4 +84,4 @@
 | 12/06〜12/09 | Reg M-D 評価モデル `md1`〜`md4` 構築と本番昇格 | `md1`（対ゼロショット AIVAT `+30.2`）→ `md2`（`+15.0`）→ `md3`（`+14.2`）→ `md4`（`-1.2` H0・オフライン 8.3〜9.7σ 改善で承認昇格）。現行 768 sim 教師の飽和を確認 | [Gen-1](records/2026-12-06-regmd-gen1-training.md), [Gen-2](records/2026-12-07-regmd-gen2-training.md), [Gen-3](records/2026-12-08-regmd-gen3b-md3-promotion.md), [Gen-4](records/2026-12-09-regmd-gen4-md4-eval.md) (`222eb3b1`, `bc7f316a`) |
 | 12/09〜12/11 | M-SM の 1 対戦大幅高速化 | `sm_pipe=2`（ステップ `+27.7%`）・交代待ちパイプライン（OTS `+12%` / CTS `+23.4%`）・CTS 並列パック（10s K=24 `+50.7%`）・`sm_async_oracle + sm_lanes=4`（4 スレッド SPRT 262 組 H1・AIVAT `+1.48 Elo`・ステップ **`+37.9%`**）を既定昇格 | [wave1](records/2026-12-09-rust-msm-cpu-profiling-and-wave1.md), [mt-pack](records/2026-12-10-single-match-mt-profile-and-pack.md), [pipe2](records/2026-12-10-sm-pipe2-sprt-promotion.md), [rep-pipe](records/2026-12-10-replace-resume-pipeline.md), [A-3](records/2026-12-10-stepA3-a1-l4-sprt.md) (`8c5c082f`..`8b5dd3b5`) |
 | 12/11 | 3 本柱診断・CTS `v3`（+34.0 Elo）・真 OTS 非公開 SP（+68.0 Elo）・CI 緑化・Git 正本一本化 | CTS `v3` を既定昇格（累計約 `+39 Elo`）、真 OTS `evidence` 対 `neutral` `+68.0 Elo`、対人選出 `M-SM 512`（1.56 秒）、CI 全通過、タスク管理を Git 一本化（`89ffbcc9`） | [3本柱](records/2026-12-11-gamechanger-3pillar-diagnosis.md), [v3/OTS](records/2026-12-11-cts-belief-v3-and-true-ots-sp.md) (`f38d1c1e`..`3ba58d43`) |
-| 12/12 | Gen-5 評価・新 SPRT 基準・OTS 既定昇格・SP 最適化検証・NN 候補 A/B・Gen-6 起動 | `md5` 互角（`+0.4〜+0.8 Elo`）と 120 構築固定の限界を確認し 2 秒基準＋`promote --allow-aivat` を正式改訂。`evidence+hp+item` を 2 秒実時間確認（`+1.39 Elo`・世界数 `-8.4%`）のうえ `spreadPools`（VGCPastes）と併せ既定昇格。`+moves`・連続技補正・`optimize_sp --scorer selection`（`+2.29 pt`）・Python 側 NN 候補 A/B を統合。82 大会 4,534 構築・8,000 ペアの Gen-6 事前選出解決完了・20 万局自己対戦を起動 | [夜間評価](records/2026-12-12-gen5-md5-scaling-and-overnight-evals.md), [午前整備](records/2026-12-12-de-dilution-sp-pipeline-and-eval-standard.md), [午後・Gen-6起動](records/2026-12-12-ots-default-sp-optimizer-and-gen6-launch.md) (`7d9d9af8`..`044413dd`) |
+| 12/12 | Gen-5 評価・新 SPRT 基準・OTS 既定昇格・SP 最適化検証・NN 候補 A/B・Gen-6 起動・戦略コーチ API | `md5` 互角（`+0.4〜+0.8 Elo`）と 120 構築固定の限界を確認し 2 秒基準＋`promote --allow-aivat` を正式改訂。`evidence+hp+item` を 2 秒実時間確認（`+1.39 Elo`・世界数 `-8.4%`）のうえ `spreadPools`（VGCPastes）と併せ既定昇格。`+moves`・連続技補正・`optimize_sp --scorer selection`（`+2.29 pt`）・Python 側 NN 候補 A/B・戦略コーチ分解 API・`kifu` 因果的 S2 / CTS `v3` 対応を統合。82 大会 4,534 構築・8,000 ペアの Gen-6 事前選出解決完了・20 万局自己対戦を起動 | [夜間評価](records/2026-12-12-gen5-md5-scaling-and-overnight-evals.md), [午前整備](records/2026-12-12-de-dilution-sp-pipeline-and-eval-standard.md), [午後・Gen-6起動](records/2026-12-12-ots-default-sp-optimizer-and-gen6-launch.md), [戦略コーチ・因果S2](records/2026-12-12-studio-coach-api-and-causal-s2.md) (`7d9d9af8`..`2cc198f2`) |

@@ -8,11 +8,11 @@ Supports both CTS (closed team sheets -- the default for ranked video recordings
   from the regulation's usage prior (`data/priors/`) and pool (`data/pool/`), then
   overrides every field observed in the kifu (moves used, revealed ability/item, Mega
   Evolution). Two analysis perspectives are available:
-  - ``live`` (default, label 「裏の種族を隠す」): only *which species* are known is per turn.
-    Each turn's ``shownIdentities`` lists the species seen up to that turn, so bench members
-    not yet seen are left to `pokeuraou`'s hidden-bench belief. The sets themselves (moves,
-    ability, item) are completed once from the whole match's observations, so a move first
-    used on turn 5 is already on the turn-1 sheet. This is not a true per-turn view.
+  - ``live`` (default, label 「裏の種族を隠す」): strictly causal. Each turn's
+    ``shownIdentities`` lists the species seen up to that turn, so bench members not yet
+    seen are left to `pokeuraou`'s hidden-bench belief, and each turn's opponent sets are
+    completed from what was seen before that turn only (CTS v3, `_CausalSets`): a move first
+    used on turn 5 is on the turn-5 position, not on turn 1's nor on the sheet.
   - ``postgame`` (label 「事後公開」): everything observed by the end of the match is
     revealed from turn 1.
 * **OTS mode** takes a PokePaste or Roster JSON for the opponent and uses it verbatim.
@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -584,6 +585,127 @@ def _build_roster_six(
     return roster, fabricated
 
 
+def _start_mega_observations(reg: Regulation, turns: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """What the first turn's start board shows of the opponent's sets: a Mega forme only."""
+    slots = ((turns[0].get("boardStart") or {}).get("slots") or {}) if turns else {}
+    out: dict[str, dict[str, Any]] = {}
+    for key in ("opp_left", "opp_right"):
+        sp = reg.species.get(to_id(str((slots.get(key) or {}).get("species") or "")))
+        if sp is not None and sp.is_mega and sp.changes_from:
+            out[to_id(sp.changes_from)] = {"mega": True}
+    return out
+
+
+def _overlay_observed(
+    reg: Regulation, completer: PriorCompleter, top: SampledSet, obs: dict[str, Any],
+) -> SampledSet:
+    """A belief's set with every observed fact laid over it (as `PriorCompleter.complete_set`
+    lays them over a template), topped up to four moves from the completer's set."""
+    base = completer._base_species(top.species)
+    fill = completer.complete_set(
+        base,
+        observed_moves=obs.get("moves") or (),
+        observed_ability=obs.get("ability"),
+        observed_item=obs.get("item"),
+        observed_mega=bool(obs.get("mega")),
+    )
+    sp_obj = reg.species[base]
+    legal_abs = {to_id(a) for a in sp_obj.abilities}
+    ability = top.ability if top.ability in legal_abs else fill.ability
+    if obs.get("ability") and obs["ability"] in legal_abs:
+        ability = obs["ability"]
+    item = top.item
+    if obs.get("item") and obs["item"] in reg.items:
+        item = obs["item"]
+    elif obs.get("mega") and not (item and reg.items.get(item) and reg.items[item].mega_stone):
+        item = fill.item
+    moves: list[str] = []
+    for mv in [*(obs.get("moves") or ()), *top.moves, *fill.moves]:
+        if mv in reg.moves and mv not in moves:
+            moves.append(mv)
+        if len(moves) == 4:
+            break
+    return SampledSet(
+        species=base,
+        ability=ability,
+        item=item,
+        nature=top.nature if top.nature in reg.natures else fill.nature,
+        sp=dict(top.sp) if top.sp else dict(fill.sp),
+        moves=moves or list(fill.moves),
+    )
+
+
+class _CausalSets:
+    """The live CTS view's opponent sets: each turn's completed from the turns before it.
+
+    With the regulation's tournament data, the top set of a CTS v3 seat's read of the turns
+    so far (`cts_belief.SeatBelief`); without it, the usage prior and pool
+    (`PriorCompleter`). Either way every fact seen before the turn is laid over the set."""
+
+    def __init__(self, reg: Regulation, completer: PriorCompleter, six: Sequence[str]) -> None:
+        from .cts_belief import SeatBelief, belief_config, load_field_prior
+
+        self.reg = reg
+        self.completer = completer
+        self.six = [s for s in (completer._base_species(to_id(x)) for x in six) if s in reg.species]
+        fp, why = load_field_prior(reg.meta.format_id)
+        self.seat = SeatBelief(reg, fp, belief_config("v3")) if fp is not None else None
+        self.note = ("相手の型はターンごとに、それより前の観測だけから CTS v3 の信念で補完した"
+                     if self.seat is not None else
+                     f"相手の型はターンごとに、それより前の観測だけから使用率とプールで補完した（{why}）")
+        #: The record so far: each earlier turn's start position and timeline.
+        self.decisions: list[dict[str, Any]] = []
+
+    def observations(self, live: Sequence[Pokemon]) -> dict[str, dict[str, Any]]:
+        from .cts_belief import extract_turn_observations
+
+        obs = extract_turn_observations({"decisions": self.decisions}, self.reg, len(self.decisions))
+        for mon in live:
+            if mon.is_mega:
+                obs.setdefault(mon.base_species, {"moves": []})["mega"] = True
+        return obs
+
+    def sets(self, species: Sequence[str], live: Sequence[Pokemon] = (),
+             start: dict[str, dict[str, Any]] | None = None) -> dict[str, SampledSet]:
+        obs = self.observations(live)
+        for sid, extra in (start or {}).items():
+            obs.setdefault(sid, {"moves": []}).update(extra)
+        tops: dict[str, SampledSet] = {}
+        if self.seat is not None and self.six:
+            from .ctsmatch import blank_set
+
+            beliefs = self.seat.read(
+                {"decisions": list(self.decisions), "foeSix": list(self.six)}, self.six,
+                {sid: blank_set(self.reg, sid) for sid in self.six}, particles=4)
+            tops = {sid: b.candidates[0].sampled for sid, b in beliefs.items() if b.candidates}
+        out: dict[str, SampledSet] = {}
+        for sid in species:
+            base = self.completer._base_species(sid)
+            o = obs.get(base) or {}
+            top = tops.get(base)
+            out[base] = (
+                _overlay_observed(self.reg, self.completer, top, o) if top is not None
+                else self.completer.complete_set(
+                    base,
+                    observed_moves=o.get("moves") or (),
+                    observed_ability=o.get("ability"),
+                    observed_item=o.get("item"),
+                    observed_mega=bool(o.get("mega")),
+                )
+            )
+        return out
+
+    def add_turn(self, t_num: int, position: dict[str, Any], turn_obj: dict[str, Any]) -> None:
+        from .match_store import SEEN_VERSION, build_turn_timeline
+
+        self.decisions.append({
+            "turn": t_num, "kind": "move", "position": position,
+            "timeline": build_turn_timeline(turn_obj.get("events") or [], self.reg,
+                                            turn_obj.get("boardStart") or {}),
+            "seenVersion": SEEN_VERSION,
+        })
+
+
 def _best_choice_string(
     reg: Regulation,
     pos: Position,
@@ -691,16 +813,26 @@ def kifu_to_record(
         notes.append("味方パーティ未指定のため、棋譜と使用率から仮補完しました（--own-team で厳密指定可）")
 
     foe_is_ots = foe_roster is not None
+    turns = kifu.get("turns") or []
+    #: The live CTS view: no set field seen later reaches an earlier turn (`_CausalSets`).
+    causal: _CausalSets | None = None
     if foe_roster is None:
+        start_obs = _start_mega_observations(reg, turns)
         foe_roster, foe_fabricated = _build_roster_six(
             reg,
             completer,
             foe_info.get("six") or foe_info.get("seen") or [],
-            foe_obs_all,
+            start_obs if view == "live" else foe_obs_all,
             name="相手(CTS推定)",
             roster_id="kifu-foe",
             notes=notes,
         )
+        if view == "live":
+            causal = _CausalSets(reg, completer, [s.species for s in foe_roster.sets])
+            first = causal.sets([s.species for s in foe_roster.sets], start=start_obs)
+            foe_roster = replace(
+                foe_roster, sets=[first.get(s.species, s) for s in foe_roster.sets])
+            notes.append(causal.note)
         if len(foe_info.get("six") or []) < 6:
             notes.append(
                 f"相手6体が未確定（観測 {len(foe_info.get('seen') or [])} 体）。"
@@ -709,7 +841,6 @@ def kifu_to_record(
         notes.append("相手シートは CTS モード（使用率仮定＋観測上書き）")
 
     # 2. Pick ordered 4-member teams (leads first)
-    turns = kifu.get("turns") or []
     t1_slots = (turns[0].get("boardStart") or {}).get("slots") or {} if turns else {}
     ally_leads = [
         t1_slots[k]["species"]
@@ -789,6 +920,29 @@ def kifu_to_record(
     foe_shown: set[str] = {m.base_species for m in foe_mons[:2]}
     endured_exact_one: set[tuple[int, str]] = set()
     decisions: list[dict[str, Any]] = []
+    #: PP an opponent spent on a move its causal set did not hold yet (live CTS view).
+    foe_pp_spent: dict[tuple[str, str], int] = {}
+
+    def apply_causal_sets() -> None:
+        """Turn ``t``'s causal sets on the live opponent, keeping the battle state."""
+        if causal is None:
+            return
+        from .cts_belief import _apply_set_to_mon  # noqa: PLC2701
+
+        sets = causal.sets([m.base_species for m in foe_mons], foe_mons)
+        for mon in foe_mons:
+            chosen = sets.get(mon.base_species)
+            if chosen is None:
+                continue
+            _apply_set_to_mon(reg, mon, chosen)
+            for ms in mon.moves:
+                spent = foe_pp_spent.get((mon.base_species, ms.id), 0)
+                if spent and not ms.used:
+                    ms.pp = max(0, ms.maxpp - spent)
+                    ms.used = True
+        foe_side.mega_capable_slots = [
+            m.slot for m in foe_mons if m.item and reg.items.get(m.item) and reg.items[m.item].mega_stone
+        ]
 
     def sync_active(
         side_obj: Side, left_sp: str | None, right_sp: str | None, *, t_num: int, label: str
@@ -902,6 +1056,8 @@ def kifu_to_record(
                 field_state.terrain = eff
                 field_state.terrain_duration = rem or 5
 
+        if decisions:
+            apply_causal_sets()
         pos = Position(
             format=reg.meta.format_id,
             sides=[own_side.copy(), foe_side.copy()],
@@ -942,6 +1098,8 @@ def kifu_to_record(
                 "shownIdentities": shown_snapshot,
             }
         )
+        if causal is not None:
+            causal.add_turn(t_num, decisions[-1]["position"], turn_obj)
 
         # Advance battle state through this turn's events for the next turn
         for ev in turn_events:
@@ -963,6 +1121,9 @@ def kifu_to_record(
                 if ms is not None and ms.pp > 0:
                     ms.pp -= 1
                     ms.used = True
+                elif ms is None and side_obj is foe_side:
+                    key = (mon.base_species, mv_id)
+                    foe_pp_spent[key] = foe_pp_spent.get(key, 0) + 1
             elif kind == "stat-change" and mon is not None:
                 for st, delta in (ev.get("changes") or {}).items():
                     nxt = max(-6, min(6, mon.boosts.get(st, 0) + int(delta)))

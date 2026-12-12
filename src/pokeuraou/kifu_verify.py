@@ -28,9 +28,9 @@ from .actions import MoveAction, SideAction, SlotAction, SwitchAction, side_acti
 from .chance import ChanceConfig
 from .engine_client import PortBranch, PortPause
 from .names import Localiser, localiser
-from .position import Pokemon, Position
+from .position import MoveSlot, Pokemon, Position
 from .progress import action_label
-from .regulation import Regulation
+from .regulation import Regulation, to_id
 
 DEFAULT_VERIFY_BUDGET = ChanceConfig(
     damage_rolls=16,
@@ -231,6 +231,85 @@ def _candidate_actions(
     hits, _tl_faint = _observed_timeline_hits(timeline)
     order = sorted(range(len(cands)), key=lambda i: (-_target_hint(pos, side_idx, cands[i], hits), i))
     return [cands[i] for i in order], warnings
+
+
+def _base_of(reg: Regulation, sid: str) -> str:
+    sp = reg.species.get(to_id(sid))
+    if sp is not None and sp.is_mega and sp.changes_from:
+        return to_id(sp.changes_from)
+    return to_id(sid)
+
+
+def _stone_for(reg: Regulation, mon: Pokemon, to: str | None) -> str | None:
+    """A Mega stone that turns ``mon`` into ``to`` (any of its stones when ``to`` is None)."""
+    stones = [iid for iid, item in reg.items.items()
+              if item.mega_stone and mon.base_species in {to_id(k) for k in item.mega_stone}]
+    if to:
+        for iid in stones:
+            if reg.mega_target(mon.species, iid) == to:
+                return iid
+    return stones[0] if stones else None
+
+
+def _with_revealed(
+    reg: Regulation, pos: Position, timeline: Sequence[dict[str, Any]],
+) -> tuple[Position, list[dict[str, Any]]]:
+    """A CTS turn's position with what the opponent shows this turn and its guessed set
+    lacks: a move it uses (put in a slot it has not used) and a Mega Evolution (its stone).
+    The record's position is not changed; the copy is only for checking the turn."""
+    used_move, mega_sps, _faint = _observed_turn_actions(timeline, "opponent")
+    used = {_base_of(reg, sp): mv for sp, mv in used_move.items()}
+    megas = {_base_of(reg, sp) for sp in mega_sps}
+    mega_to = {
+        _base_of(reg, str(n.get("actor"))): str(n.get("to") or "")
+        for n in timeline if n.get("kind") == "mega" and n.get("side") == "opponent" and n.get("actor")
+    }
+    out: Position | None = None
+    revealed: list[dict[str, Any]] = []
+    for mon in pos.sides[1].active_pokemon():
+        if mon is None or mon.fainted:
+            continue
+        mv = to_id(used.get(mon.base_species, ""))
+        need_move = bool(mv) and mv in reg.moves and mon.move_slot(mv) is None
+        held = reg.items.get(mon.item or "")
+        need_mega = (mon.base_species in megas and not mon.is_mega
+                     and not (held is not None and held.mega_stone))
+        if not (need_move or need_mega):
+            continue
+        if out is None:
+            out = pos.copy()
+        tgt = next(m for m in out.sides[1].pokemon if m.slot == mon.slot)
+        if need_move:
+            start_pp = int(reg.moves[mv].start_pp)
+            slot = MoveSlot(id=mv, pp=start_pp, maxpp=start_pp, disabled=False, used=False)
+            if len(tgt.moves) < 4:
+                tgt.moves.append(slot)
+            else:
+                free = [i for i, ms in enumerate(tgt.moves) if not ms.used]
+                tgt.moves[free[-1] if free else len(tgt.moves) - 1] = slot
+            revealed.append({"species": mon.base_species, "move": mv})
+        if need_mega:
+            stone = _stone_for(reg, tgt, mega_to.get(mon.base_species) or None)
+            if stone is not None:
+                tgt.item = stone
+                tgt.base_item = stone
+                if tgt.slot not in out.sides[1].mega_capable_slots:
+                    out.sides[1].mega_capable_slots.append(tgt.slot)
+                revealed.append({"species": mon.base_species, "item": stone})
+    return (out if out is not None else pos), revealed
+
+
+def _same_action_on(reg: Regulation, pos: Position, side_idx: int, action: SideAction) -> bool:
+    """Whether ``action``'s choice string means the same moves at ``pos`` (move slots are
+    numbered by the set, so a slot filled for checking may hold another move there)."""
+    from .engine_deepen import world_key
+    from .humanplay import parse_choice
+
+    try:
+        there = parse_choice(action.to_choice(), side_actions(reg, pos, side_idx))
+    except ValueError:
+        return False
+    return world_key(there) == world_key(action)
 
 
 def _trim_pairs(
@@ -510,7 +589,13 @@ def verify_turn(
     Raises `engine_client.EngineUnavailable` when there is no port to ask."""
     loc_obj = loc or localiser(reg, "ja")
     dec = decisions[turn_idx]
-    pos = Position.from_json(dec["position"])
+    record_pos = Position.from_json(dec["position"])
+    pos = record_pos
+    revealed: list[dict[str, Any]] = []
+    if not is_ots:
+        # A CTS position holds the sets guessed before the turn: a move first shown this
+        # turn is put in a copy so the port can play the turn (`_with_revealed`).
+        pos, revealed = _with_revealed(reg, record_pos, dec.get("timeline") or [])
     is_last = turn_idx == len(decisions) - 1
     next_dec = decisions[turn_idx + 1] if not is_last else None
     next_pos = Position.from_json(next_dec["position"]) if next_dec is not None else None
@@ -523,6 +608,8 @@ def verify_turn(
         return {"status": "skipped", "warnings": ["合法手候補を取得できませんでした"]}
     own_cands, foe_cands, truncated = _trim_pairs(own_cands, foe_cands, max_pairs)
     notes = own_warn + foe_warn
+    if revealed:
+        notes.append("このターンに初めて見えた相手の技・持ち物を推定の型に足して照合した")
     if truncated:
         notes.append(f"候補の組が多いので {len(own_cands)}×{len(foe_cands)} 組に絞って照合した")
 
@@ -660,6 +747,9 @@ def verify_turn(
         "hpDiffs": sc.hp_diffs,
         "chances": _format_chances_ja(best.chances),
         "warnings": [*notes, *sc.warnings],
+        **({"revealed": revealed} if revealed else {}),
+        # Whether ``foeChoice`` means the same moves on the record's own position.
+        "foeChoiceOnRecord": (pos is record_pos) or _same_action_on(reg, record_pos, 1, fa),
     }
 
 
@@ -674,7 +764,9 @@ def verify_match(
     """Verify every turn of a ``pokeuraou-match-v2`` dict in place and return summary stats.
 
     With ``update_choices`` a turn's ``ownChosen`` / ``foeChosen`` are replaced by the
-    port's resolution only when it matched (``exact`` or ``cts-plausible``)."""
+    port's resolution only when it matched (``exact`` or ``cts-plausible``); ``foeChosen``
+    only when the choice means the same moves on the record's position (a move first shown
+    that turn was checked in a slot the record's guessed set fills with another move)."""
     loc_obj = loc or localiser(reg, "ja")
     decs = match.get("decisions") or []
     is_ots = match.get("format") == "ots"
@@ -694,14 +786,11 @@ def verify_match(
         dec["verify"] = ver
         st = ver.get("status", "skipped")
         counts[st] = counts.get(st, 0) + 1
-        if (
-            update_choices
-            and st in ("exact", "cts-plausible")
-            and ver.get("ownChoice")
-            and ver.get("foeChoice")
-        ):
-            dec["ownChosen"] = ver["ownChoice"]
-            dec["foeChosen"] = ver["foeChoice"]
+        if update_choices and st in ("exact", "cts-plausible"):
+            if ver.get("ownChoice"):
+                dec["ownChosen"] = ver["ownChoice"]
+            if ver.get("foeChoice") and ver.get("foeChoiceOnRecord", True):
+                dec["foeChosen"] = ver["foeChoice"]
 
     verified = counts["exact"] + counts["cts-plausible"]
     if counts["mismatch"] > 0:

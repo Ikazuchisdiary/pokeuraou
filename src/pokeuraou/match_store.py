@@ -24,6 +24,7 @@ import json
 import re
 import secrets
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -77,15 +78,70 @@ def _mega_target_id(reg: Regulation, base_sid: str) -> str:
     return base_sid
 
 
-def build_turn_timeline(raw_events: Sequence[dict[str, Any]], reg: Regulation) -> list[dict[str, Any]]:
+#: Field effects by the scope a structured (S2, ``seenVersion`` 2) record gives them, as
+#: `cts_likelihood._build_turn_plan` replays them.
+FIELD_SCOPES: dict[str, str] = {
+    **dict.fromkeys(("sunnyday", "raindance", "sandstorm", "snow", "snowscape", "hail",
+                     "desolateland", "primordialsea", "deltastream"), "weather"),
+    **dict.fromkeys(("trickroom", "magicroom", "wonderroom", "gravity", "fairylock"), "pseudo"),
+    **dict.fromkeys(("tailwind", "reflect", "lightscreen", "auroraveil", "safeguard", "mist",
+                     "luckychant", "stealthrock", "spikes", "toxicspikes", "stickyweb"), "side"),
+}
+#: The ``seenVersion`` of a record whose timeline carries structured field effects and
+#: switch-in slots (`build_turn_timeline`).
+SEEN_VERSION = 2
+_SLOT_KEYS = {"ally": ("ally_left", "ally_right"), "opponent": ("opp_left", "opp_right")}
+
+
+def field_scope(effect: str) -> str | None:
+    """``weather`` / ``terrain`` / ``pseudo`` / ``side`` for a field effect id, else None."""
+    eff = to_id(effect)
+    if eff in FIELD_SCOPES:
+        return FIELD_SCOPES[eff]
+    if eff.endswith("terrain"):
+        return "terrain"
+    return None
+
+
+def _event_slot(raw: Any) -> int | None:  # noqa: ANN401
+    if raw in (0, 1) and not isinstance(raw, bool):
+        return int(raw)
+    if isinstance(raw, str):
+        return {"left": 0, "right": 1, "0": 0, "1": 1}.get(raw.strip().lower())
+    return None
+
+
+def build_turn_timeline(
+    raw_events: Sequence[dict[str, Any]],
+    reg: Regulation,
+    board_start: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Structure flat turn events into a clean hierarchical ``action -> effects`` timeline.
 
-    Drops OCR noise (``other``) and deduplicates consecutive identical banner events.
+    Drops OCR noise (``other``) and deduplicates consecutive identical banner events. A
+    ``field`` effect carries its ``scope`` (`field_scope`); a switch-in carries its active
+    ``slot`` when the event names it or when ``board_start`` (the turn's start board) and the
+    switch-outs and faints before it leave exactly one slot of that side open.
     """
     timeline: list[dict[str, Any]] = []
     current_node: dict[str, Any] | None = None
     fainted_sides: set[str] = set()
     last_ability: tuple[str | None, str | None, str | None] | None = None
+    # Who is in each active slot as the turn goes (None: unknown or open).
+    occupant: dict[str, list[str | None]] = {}
+    for side_name, keys in _SLOT_KEYS.items():
+        slots = (board_start or {}).get("slots") or {}
+        occupant[side_name] = [(slots.get(k) or {}).get("species") or None for k in keys]
+    opened: dict[str, set[int]] = {"ally": set(), "opponent": set()}
+
+    def vacate(side_name: Any, species: Any) -> None:  # noqa: ANN401
+        occ = occupant.get(str(side_name))
+        if occ is None or not species:
+            return
+        for i, who in enumerate(occ):
+            if who == species:
+                occ[i] = None
+                opened[str(side_name)].add(i)
 
     def attach(effect: dict[str, Any]) -> None:
         if current_node is not None and "effects" in current_node:
@@ -139,9 +195,19 @@ def build_turn_timeline(raw_events: Sequence[dict[str, Any]], reg: Regulation) -
                     "direction": "in",
                     "reason": reason,
                 }
+                slot = _event_slot(ev.get("slot"))
+                open_now = opened.get(str(side), set())
+                if slot is None and len(open_now) == 1:
+                    slot = next(iter(open_now))
+                if slot is not None:
+                    node["slot"] = slot
+                    if str(side) in occupant:
+                        occupant[str(side)][slot] = sp
+                        open_now.discard(slot)
                 timeline.append(node)
                 current_node = None
             else:
+                vacate(side, sp)
                 attach({"kind": "switch-out", "side": side, "target": sp})
             continue
 
@@ -238,19 +304,22 @@ def build_turn_timeline(raw_events: Sequence[dict[str, Any]], reg: Regulation) -
             continue
 
         if kind == "field" and ev.get("effect"):
-            attach(
-                {
-                    "kind": "field",
-                    "side": side,
-                    "effect": ev["effect"],
-                    "active": bool(ev.get("active", True)),
-                }
-            )
+            field_eff: dict[str, Any] = {
+                "kind": "field",
+                "side": side,
+                "effect": ev["effect"],
+                "active": bool(ev.get("active", True)),
+            }
+            scope = field_scope(str(ev["effect"]))
+            if scope is not None:
+                field_eff["scope"] = scope
+            attach(field_eff)
             continue
 
         if kind == "faint" and sp:
             if side:
                 fainted_sides.add(side)
+            vacate(side, sp)
             attach({"kind": "faint", "side": side, "target": sp})
             continue
 
@@ -436,10 +505,11 @@ def build_match_v2(
         if idx < len(raw_turns):
             rt = raw_turns[idx]
             dec["boardDisplay"] = _clean_board_display(rt.get("boardStart") or {})
-            dec["timeline"] = build_turn_timeline(rt.get("events") or [], reg)
+            dec["timeline"] = build_turn_timeline(rt.get("events") or [], reg, rt.get("boardStart") or {})
         else:
             dec["boardDisplay"] = {"slots": {}, "field": []}
             dec["timeline"] = []
+        dec["seenVersion"] = SEEN_VERSION
         dec["analysis"] = None
 
     own_six = [m["species"] for m in base["teamSheets"][0]["sheet"]]
@@ -692,10 +762,14 @@ def format_analysis_summary(
 class MatchStore:
     """Thread-safe local JSON store for ``pokeuraou-match-v2`` files under ``data/matches/``."""
 
+    #: The coach sidecars held in memory (`get_coach_bundle`), most recent last.
+    COACH_CACHE = 16
+
     def __init__(self, root: Path) -> None:
         self.root = root
         self.lock = threading.Lock()
         self.root.mkdir(parents=True, exist_ok=True)
+        self._coach_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     def _path(self, match_id: str) -> Path:
         safe = _SAFE_ID_RE.sub("", match_id)
@@ -763,10 +837,67 @@ class MatchStore:
         except ValueError:
             return False
         with self.lock:
+            self._coach_cache.pop(match_id, None)
+            coach = self._coach_path(match_id)
+            if coach.is_file():
+                coach.unlink()
             if not target.is_file():
                 return False
             target.unlink()
             return True
+
+    # -- the strategic coach's sidecar (`<id>.coach.json`): one root game per decision
+    def _coach_path(self, match_id: str) -> Path:
+        return self._path(match_id).with_suffix(".coach.json")
+
+    def _read_coach_unlocked(self, match_id: str) -> dict[str, Any]:
+        cached = self._coach_cache.get(match_id)
+        if cached is not None:
+            self._coach_cache.move_to_end(match_id)
+            return cached
+        path = self._coach_path(match_id)
+        data: dict[str, Any] = {"schema": "pokeuraou-coach-v1", "matchId": match_id, "decisions": {}}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_bytes().decode("utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("decisions"), dict):
+                    data = loaded
+            except (OSError, ValueError):
+                pass
+        self._remember_coach(match_id, data)
+        return data
+
+    def _remember_coach(self, match_id: str, data: dict[str, Any]) -> None:
+        self._coach_cache[match_id] = data
+        self._coach_cache.move_to_end(match_id)
+        while len(self._coach_cache) > self.COACH_CACHE:
+            self._coach_cache.popitem(last=False)
+
+    def _write_coach_unlocked(self, match_id: str, decision_idx: int, bundle: dict[str, Any]) -> None:
+        data = dict(self._read_coach_unlocked(match_id))
+        data["decisions"] = {**data.get("decisions", {}), str(int(decision_idx)): bundle}
+        path = self._coach_path(match_id)
+        tmp = path.with_suffix(".json.tmp")
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes((json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8"))
+        tmp.replace(path)
+        self._remember_coach(match_id, data)
+
+    def save_coach_bundle(self, match_id: str, decision_idx: int, bundle: dict[str, Any]) -> None:
+        """Keep one decision's coach bundle (`studio_coach.make_bundle`) beside the match."""
+        self._path(match_id)
+        with self.lock:
+            self._write_coach_unlocked(match_id, decision_idx, bundle)
+
+    def get_coach_bundle(self, match_id: str, decision_idx: int) -> dict[str, Any] | None:
+        """One decision's coach bundle, or None (no read saved one, or no such match)."""
+        try:
+            self._path(match_id)
+        except ValueError:
+            return None
+        with self.lock:
+            got = self._read_coach_unlocked(match_id).get("decisions", {}).get(str(int(decision_idx)))
+        return got if isinstance(got, dict) else None
 
     def list_summaries(self) -> list[dict[str, Any]]:
         from .kifu_v2 import summary_fields
@@ -776,6 +907,8 @@ class MatchStore:
         loaded: list[tuple[Path, dict[str, Any]]] = []
         with self.lock:
             for f in sorted(self.root.glob("*.json")):
+                if f.name.endswith(".coach.json"):
+                    continue
                 try:
                     loaded.append((f, json.loads(f.read_bytes().decode("utf-8"))))
                 except (OSError, ValueError):
@@ -824,7 +957,10 @@ class MatchStore:
         result: Any,  # analysis.Result
         summary: dict[str, Any],
         cts_belief: dict[str, Any] | None = None,
+        coach_bundle: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
+        """Save one decision's read on the match, and its coach bundle (when given) in the
+        match's sidecar, under one lock."""
         with self.lock:
             target = self._path(match_id)
             if not target.is_file():
@@ -848,6 +984,8 @@ class MatchStore:
             tmp = target.with_suffix(".json.tmp")
             tmp.write_bytes((json.dumps(match, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
             tmp.replace(target)
+            if coach_bundle is not None:
+                self._write_coach_unlocked(match_id, decision_idx, coach_bundle)
             return match
 
     def set_status(self, match_id: str, status: str) -> None:
@@ -868,6 +1006,7 @@ __all__ = [
     "build_match_v2",
     "build_names_table",
     "build_turn_timeline",
+    "field_scope",
     "format_analysis_summary",
     "make_match_id",
 ]
