@@ -5,7 +5,7 @@
 > - 大きな節目で数値や設計が変わったら [docs/current-state.md](docs/current-state.md) を更新し、末尾「最近の節目」の表は直近の主要項目だけに保つ。
 > - Notion（Issues `IKA-1`〜`IKA-479`・Documents）は 2026-11-30 時点で凍結し、過去ログの参照専用とする。
 
-最終更新: 2026-12-12（`origin/master` = `3ba58d43`）
+最終更新: 2026-12-12（`master` = `edccbe5d`＋本更新）
 
 ---
 
@@ -15,23 +15,15 @@
 - **本番モデル:** `value-md4{,-s1}.pt` ＋ `vpq-md4{,-s1}.pt`（`q-mc6.pt` は `sm_root=q` / `d1` フォールバック専用）、`spreadPools: ["regmc-matchupweb", "pool120"]`
 - **既定探索:** M-SM ＋ VPQ（`search=sm`, `sm_prior=vp`, `sm_root=vp`, `sm_pipe=2`。実時間時は `sm_async_oracle=True`, `sm_lanes=4`。カウント時計時は決定性保護のため非同期・レーンを自動で無効化）
 - **既定選出:** `play_human.py` / `ranked_entry.py` は VPQ 有効時に `M-SM 512`（実測平均 **1.56 秒**）、VPQ 不在時は `d1`（最大 90 秒）へフォールバック
-- **既定の型・SP 推定:** CTS 信念は **`v3`**（`cts_belief.DEFAULT_BELIEF`）。真 OTS 非公開 SP（性格公開・SP 非公開）は `ots_belief.py`（`--ots-hidden sp` / `--hidden-sp`）対応済み
-- **CI:** 12/11 に `package-lock.json`（`pg` 本体不足）・pytest skip 上限・pipe 固定テストを修正し、GitHub Actions 全通過（`1ad5d246`・`1a2b18f4`）
+- **既定の型・SP 推定:** CTS 信念は **`v3`**（`cts_belief.DEFAULT_BELIEF`）。真 OTS 非公開 SP（性格公開・SP 非公開）は `ots_belief.py`（`--ots-hidden sp` / `--hidden-sp`）対応済みで、`oracle` 対 `evidence` は AIVAT `-1.5 Elo` と上限回収済み
+- **評価・SP 資産（`data/pool/` 配置済み）:** 未見 103 構築 `regmd-eval-unseen103.json`、プレイヤー完全分割 `regmd-sp-eval.json` / `regmd-sp-prior.json`、VGCPastes 実 SP `regmd-vgcpastes.json`（166 構築・138 名）・`regmc-vgcpastes.json`（751 構築・529 名）
+- **CI:** GitHub Actions 全通過（`1ad5d246`・`1a2b18f4`）
 
 ---
 
 ## 2. 進行中（Now）
 
-- **Gen-5（`md5 ×2`）の学習・オフライン評価:**
-  - レシピ C（`4,096/512 sims`, `batch 64`, `temp 0.5`, `width 16`, 終盤 `p_full 0.85`）での 20 万局生成（276 分。part1 で LP 異常打ち切り 1 局、part2〜4 は 0 局）と Gen-1〜5（115 万局）の変換（21.7 分、Value 1,413 万行 1.8 GB・Policy 308 万ビュー 累積 62.3 GB＝Gen-4 49.8 GB 比 +12.5 GB で正常・新規特徴量拒否 0 件）が完了。
-  - 現在 `C:/tmp/regmd_gen5/train_md5/` で `md5 ×2`（`s112`・`s111`）の学習とオフライン評価（未見 Gen-5 / Gen-4 切り出し＋Rust CUDA 一致確認）を実行中。
-  - 根拠: [records/2026-12-11-pillar2a-teacher-depth-ablation.md](records/2026-12-11-pillar2a-teacher-depth-ablation.md)（`2a5e41d3`）。
-- **真 OTS 非公開 SP の HP 固定割合尤度（`hp`）と標準基底候補（`basis`）の評価待ち:**
-  - 実装・レビュー修正（`71cf64c8`・`cd89e764`・`1a2b18f4`、既定挙動は不変）と、修正後コードでのオフライン再計測（`+hpinfer` で `P(真SP) 0.7244 → 0.7282`）が完了。
-  - 残作業: 4 秒実戦 SPRT による既定昇格の可否判定（`md5` 評価後に着手）。
-- **CTS 信念の控えの型不確実性（`benchu` / `bx`）の評価待ち:**
-  - 実装とレビュー統合が完了（`3ba58d43`、既定挙動は不変）。オフライン 436 局（8,988 読）で `benchu2+bx2` は控えの正解型カバー率 `43.0% → 55.3%`・勝敗に効く要素のカバー率 `67.4% → 78.5%`・場＋控え網羅率 `29.1% → 32.8%`（読み増加 +1〜7 ms）。
-  - 残作業: `md5` 評価後に 4 秒実時間 SPRT（`v3+benchu2+bx2` 対 `v3`、対照 `v3+worlds6` 対 `v3`）で評価。
+- なし（夜間自動実行キューは全工程完了。次はユーザー確認のうえ優先度 1 から着手）
 
 ---
 
@@ -39,38 +31,37 @@
 
 順序の基準は **期待 Elo ÷ 機械時間** とする。
 
-### 優先度 1: Gen-5（`md5 ×2`）のオフライン確認・対戦評価・昇格判断
-- **期待値:** **`+5〜+15 Elo`**（OTS・CTS 共通）
-- **内容:** 学習中の `md5 ×2` のオフライン評価と CUDA 一致を確認し、4 秒実時間またはカウント時計 AIVAT SPRT（`md5 ×2` 対 `md4 ×2`）で判定する。ユーザー承認後に `tools/promote.py` で昇格する。
-- **補足:** 自己対戦ワーカー（16 並列）は CPU 律速で GPU 使用率 54〜66% に留まるため、必要なら単一スレッド経路のホットスポット最適化も検討する。
+### 優先度 1: 既存 Gen-5 データでの学習希釈解除実験（追加生成ゼロ・約 40〜80 分）
+- **背景:** `md5 ×2`（115 万局均等混合・`w=0.35`・毎世代 M-C 初期化）はオフライン 8.7〜9.9σ 改善したものの、実戦では `regmd-eval` `+0.4 Elo`・未見 103 構築 `+0.8 Elo` に留まった。Gen-5（4,096 sims）が 17.4% に希釈され Value の 78.2% が生勝敗のままだったため。
+- **内容:** 統合済みの `tools/train_vpq.py` 新フラグ（`1e80d939`）を使い、62 GB `.vpqp` の再変換なしで以下を比較し、**未見 103 構築・2 秒カウント時計＋AIVAT（約 55 分）** で検証する。
+  1. Gen-1 除外（`--min-game 150000`）＋ Gen-5 重み 4 倍（`--game-weight 949999::4.0`）＋ Gen-5 探索値混合比引き上げ（`--search-value-weight-range 949999::0.75`）
+  2. 毎世代 M-C `s51/s52` リセットの代わりに **`md4` からの継続学習（低 LR ファインチューニング）** を並走比較する。
 
-### 優先度 2: 真 OTS 非公開 SP の残余ギャップ計測と仕上げ
-- **期待値:** `evidence` 対 `neutral` は **`+68.0 Elo`** を達成済み。オフラインの `P(真SP)` は `0.696`（`+hpinfer` で `0.7282`）に留まり、未観測 SP 差に伸びしろがある。
+### 優先度 2: 広域構築プール＋3 段ハイブリッド SP による Gen-6 生成と環境最適化 SP エンジン
+- **背景:** 従来の 120 構築固定（83% 集中）と $O(N^2)$ 全ペア事前解決の制約は、`fetch_vgcpastes.py`（917 構築実 SP）・`augment_pool_sp.py`（3 段ハイブリッド SP 水増し）・`sample_pairs.py`＋`selfplay --pair-list`（均等 $K$ ペア抽出）の統合（`7d9d9af8..f7891fe8`）で解消済み。
 - **内容:**
-  1. `evidence` 対 `oracle` および `evidence` 対 `prior` の 4 秒 SPRT で残余上限とオンライン尤度の上乗せを確定する。
-  2. 実装・オフライン再計測済みの `hp`（固定割合 HP 変化の逆算）と `basis`（標準基底 SP 候補）を 4 秒 SPRT で評価する。
-  3. `play_human.py --hidden-sp` のブラウザ UI 表示を確認する（端末表示と `sheets` イベントは秘匿済み）。
+  1. ステージング済みの最新 Limitless 82 大会（3,782 有効シート・2,036 アーキタイプ）を `data/standings/limitless-regmd` へ正式反映し、1 コマンド更新ツール（`tools/refresh_pools.py`）で完全未見評価プールと広域学習プール（2,000〜4,000 構築・3 段ハイブリッド SP 水増し）を再生成する。
+  2. `sample_pairs.py`（8,000 ペア抽出）＋ `--pair-list` ＋ `--selection-content-store` で **Gen-6 自己対戦** を回す（事前解決時間は約 70 分のまま構築多様性を 10 倍以上に拡張）。
+  3. **環境最適化 SP エンジン（独自 SP 自動設計）:** メタ上位 60〜100 構築に対し Rust ダメージ・素早さ境界からパレート最適 SP 候補を列挙し、`M-SM` 選出期待値で 6 体の SP を最適化するツールを整備する（実 SP プールとは由来タグで厳密分離）。
 
-### 優先度 3: CTS 信念の残余オラクル上限（残り約 +50 Elo）の回収
-- **現状:** `v1 → v2 (+5.1 Elo)` ＋ `v2_old → v3 (+34.0 Elo)` で約 `+39 Elo` を回収した。リーク除外オラクル上限（`+89.5 Elo`）の約半分が残っている。
+### 優先度 3: 現環境向け評価基準・`promote.py`・ドキュメントの正式改訂
+- **根拠:** 12/12 実測で M-SM 2 秒カウント時計が実時間約 4.5 秒・深さ 6・5,560 ステップに達し（`1s→2s +11.0 Elo`, `2s→4s +2.3 Elo`）、300 組 54.6 分・AIVAT 較正 α=5.2%/β=4.8% を確認した。
 - **内容:**
-  1. **控えポケモンの型不確実性（`benchu2+bx2`）の実戦評価:** 実装済み（`3ba58d43`）。4 秒実時間 SPRT（`v3+benchu2+bx2` 対 `v3`、対照 `v3+worlds6` 対 `v3`）で勝率と計算コストの引き換えを判定する。
-  2. **同一時間での世界数・粒子数拡張:** `max_worlds` 4 → 6〜8、`particles` 4 → 8（オフラインでフルセット網羅率 `68.8% → 73.9%`）を 4 秒 SPRT で検証する。
-  3. **S2 構造化場記録の仕上げ:** 新形式ログに残る偽ゼロ（11 / 5,566）を解消し、`live_capture` / `kifu` を S2 形式へ対応させる。
-  4. **実 SP データの拡充:** 新規大会・レンタル構築の実 SP を `spreadPools` へ追加し、Reg M-D 新規参入種族の無配分落ちを減らす。
-  5. **ターン 1 のカバー率改善:** 珍しい持ち物（下限 `1e-6` 落ち 14.3%）への平滑化強化と、構築軸別の事前分布を精緻化する。
+  1. `docs/training-pipeline.md` と `AGENTS.md` の評価基準を改訂する（NN・学習・コスト増なし信念比較は **未見プール＋2 秒カウント時計＋AIVAT**、スクリーニングは 1 秒、コスト込み探索変更は 4 秒実時間、`SPRT(0, +5)` または固定 300 組 CI 判定）。
+  2. カウント時計単価 `SM_LOCAL_1`（`src/pokeuraou/deepen.py:82`）を現行バイナリで再計測する。
+  3. `tools/promote.py` で較正確認済み `--sprt-aivat` 結果を正式受理できるようにし、`--force` 昇格を例外へ戻す。
 
-### 優先度 4: 長時間思考スケール（16 秒対 4 秒）と Gen-6 教師目標の質向上
-- **長い持ち時間で伸びない原因の解消（旧 `IKA-477`・`IKA-478`）:** 16 秒相当対 4 秒相当の `SPRT(0, +10)` が H1 に届いていない。対人戦（1 手 30〜45 秒）の強さに直結するため、原因を切り分けて改善する。
-- **Gen-6 向け教師目標の質向上（旧 `IKA-195`・`IKA-92`・`IKA-96`）:** 勝敗ラベルからの乱数運除去、TD 目標に混ぜる探索値の較正、既存 115 万局の新規 Value モデルによる読み直しを設計・検証する。
-- **その他の中位候補:** 構築分布のずれ対策（大会構築追加・探索器 `IKA-445`）、鏡の局 1 ターン目の席非対称性調査（`IKA-475`）、SPSA パラメータ調整（`IKA-290`）、評価モデルへの注意機構（`IKA-90`）。
+### 優先度 4: 実 SP 拡充（VGCPastes 917 構築＋`+item` 階層）の信念反映と CTS 強化
+- **背景:** 真 OTS 非公開 SP は `oracle` 対 `evidence` が `-1.5 Elo` と上限回収済み。CTS は `v3+benchu2+bx2` が 4 秒実時間 `-7.0 Elo` で不採用となったため、**計算コストを増やさず事前分布の精度自体を底上げする方向** へ絞る。
+- **内容:**
+  1. 統合済みの `ots_belief` `+item` 階層（`edccbe5d`）と VGCPastes 917 構築（`regmd-vgcpastes` / `regmc-vgcpastes`）を、プレイヤー完全分割環境（VGCPastes M-D 138 名分割を含む）でオフライン評価し、`configs/shipped.json` の `spreadPools` 拡充と `+item` の採否を判定する。
+  2. CTS 信念の S2 構造化場記録に残る偽ゼロ（11 / 5,566）を解消し、`live_capture` / `kifu` を S2 形式へ対応させる。
+  3. `play_human.py --hidden-sp` のブラウザ UI 表示を確認する。
 
-### 優先度 5: Reg M-D 乖離再計測と品質・運用整備
-- `tools/diverge_report.py` を Reg M-D の実大会チームで回し、Showdown との乖離内訳を更新する（現在の詳細内訳は Reg M-C 時代の数値のみ）。
-- `rust/src/deepen/sm/decide.rs` の LP 失敗診断を改善する（非有限値検査を `solved` より前へ移動し、`root.solves > 1` 時の直前均衡フォールバック・失敗理由ログを追加。Gen-5 part1 の game 12984 で 1 局再現確認）。
-- プレイヤー分割実 SP 評価プール（現状 `C:/tmp/ika_ots_cts3/player_split/`）と生成スクリプトを `data/pool/` 等へ恒久配置する。
-- 必要なら `tools/time_match.py` の OTS 選出へ `M-SM 512`（1 組 0.8〜1.5 秒）をオプションまたは既定で導入する。
-- 統合済みの古い worktree を `uv run python tools/worktree.py prune-merged` で棚卸しする。
+### 優先度 5: NN 構造刷新・探索整備・品質クリーンアップ
+- **NN 構造・教師目標:** 対面相互作用（Attention・旧 `IKA-90`）、勝敗ラベルの乱数運除去（旧 `IKA-195`）、既存局の新 Value 読み直し（旧 `IKA-96`）。
+- **探索設定の一貫性:** 素 OTS の `oracle=sall`（609 ms 消費）対 `oracle=none` の比較検証、M-SM 未使用定数（`PLAY_DISCOUNT`・`PLAY_MAX_LEVELS`）と初期値 `SM_PRIOR/ROOT="q"` の整理。
+- **品質・保守:** Reg M-D 実大会チームでの `tools/diverge_report.py` 再計測、`rust/src/deepen/sm/decide.rs` の LP 失敗診断改善（Gen-5 part1 game 12984 再現確認）、`tools/worktree.py prune-merged` による統合済み worktree 棚卸し、旧 `q-mc6.pt` / `search=deepen` の段階整理。
 
 ---
 
@@ -78,6 +69,8 @@
 
 | 項目 | 棄却根拠 |
 |---|---|
+| 均等累積＋生勝敗 78% のまま深い教師 20 万局を足すだけ（`md5` 現行レシピ） | Gen-5（4,096 sims）が 17.4% に希釈され、実戦は `regmd-eval` 4 秒 `+0.4 Elo`（367 組 H0）・未見 103 構築 2 秒 `+0.8 Elo` とほぼ互角 |
+| CTS 控えの型の単純世界追加（`v3+benchu2+bx2` の既定化） | 4 秒実時間 250 組でノードセル `+37.9%`・探索ステップ `-7.9%` となり AIVAT **`-7.0 Elo [-22.8, +8.7]`**（既定 `v3` 維持） |
 | NN 幅 1.5 倍・スリム化・安価状態特徴量 60 種 | 幅 1.5 倍は実戦 `−10.5 Elo`。スリム化は 1 ワーカーで速度差なし。安価特徴量 60 種は Value Δlogloss ≈ 0 |
 | `sm_skip_done` ＋ `sm_oracle_ms=250` の既定化 | 400 組 4 秒実時間 SPRT で AIVAT `−4.22 Elo`（ステップ `−31.2%`）。既定 OFF を維持 |
 | `sm_trees > 1`（ルート並列）の既定化 | 独立木分割により最大深さが低下し浅木バイアスが出る。既定 `1` を維持 |
@@ -88,7 +81,7 @@
 
 ---
 
-## 5. 最近の節目（2026-12-04〜12-11）
+## 5. 最近の節目（2026-12-04〜12-12）
 
 詳細な条件・全数値は各記録ファイルを参照する。
 
@@ -99,6 +92,5 @@
 | 12/07 | コード整理（Phase A〜F） | 推論サーバ統合・`shipped.json` schema 2・プロトコル v3・`deepen/`・`smnode/` 分割・内容ハッシュ選出ストアを整備 | [A–D](records/2026-12-07-phases-a-to-d-clean-sheet.md), [E](records/2026-12-07-phase-e-modernization.md), [F](records/2026-12-07-phase-f-structural-cleanup.md) (`c5be0ea2` ほか) |
 | 12/06〜12/09 | Reg M-D 評価モデル `md1`〜`md4` 構築と本番昇格 | `md1`（対ゼロショット AIVAT `+30.2`）→ `md2`（`+15.0`）→ `md3`（`+14.2`）→ `md4`（`-1.2` H0・オフライン 8.3〜9.7σ 改善で承認昇格）。現行 768 sim 教師の飽和を確認 | [Gen-1](records/2026-12-06-regmd-gen1-training.md), [Gen-2](records/2026-12-07-regmd-gen2-training.md), [Gen-3](records/2026-12-08-regmd-gen3b-md3-promotion.md), [Gen-4](records/2026-12-09-regmd-gen4-md4-eval.md) (`222eb3b1`, `bc7f316a`) |
 | 12/09〜12/11 | M-SM の 1 対戦大幅高速化 | `sm_pipe=2`（ステップ `+27.7%`）・交代待ちパイプライン（OTS `+12%` / CTS `+23.4%`）・CTS 並列パック（10s K=24 `+50.7%`）・`sm_async_oracle + sm_lanes=4`（4 スレッド SPRT 262 組 H1・AIVAT `+1.48 Elo`・ステップ **`+37.9%`**）を既定昇格 | [wave1](records/2026-12-09-rust-msm-cpu-profiling-and-wave1.md), [mt-pack](records/2026-12-10-single-match-mt-profile-and-pack.md), [pipe2](records/2026-12-10-sm-pipe2-sprt-promotion.md), [rep-pipe](records/2026-12-10-replace-resume-pipeline.md), [A-3](records/2026-12-10-stepA3-a1-l4-sprt.md) (`8c5c082f`..`8b5dd3b5`) |
-| 12/11 | 3 本柱の定量診断・選出 `M-SM 512` 化・教師深さ切り分け | CTS 信念オラクル上限 **`+72.7〜+89.5 Elo`** を特定。対人選出を `d1` → `M-SM 512`（**1.56 秒**）へ更新。教師 `768 → 4,096 sims` で中盤最善手一致率 **`41% → 74%`** を確認し Gen-5 レシピ C を確定 | [3本柱](records/2026-12-11-gamechanger-3pillar-diagnosis.md), [柱2-a](records/2026-12-11-pillar2a-teacher-depth-ablation.md) (`f19f2551`, `d73d634a`, `2a5e41d3`) |
-| 12/11 | CTS 信念 `v2`→`v3` 昇格と真 OTS 非公開 SP 実装 | CTS `v2`（`+5.10 Elo`）→ `v3`（プレイヤー分割実 SP 215 組 H1・AIVAT **`+33.95 Elo`**、累計約 `+39 Elo`）。真 OTS 非公開 SP `evidence` 対 `neutral` 95 組 H1・AIVAT **`+68.0 Elo`** | [v2](records/2026-12-11-cts-belief-v2-sprt.md), [v3/OTS](records/2026-12-11-cts-belief-v3-and-true-ots-sp.md) (`f0c8089f`..`cae0b8fa`) |
-| 12/11 | CI 復旧・HP 固定割合尤度・Git 正本一本化・CTS 控えの型実装 | CI 緑化（`1ad5d246`）、真 OTS `hp`/`basis` 尤度実装・再計測（`+hpinfer` `P(真SP) 0.7282`）、タスク管理 Git 一本化（`89ffbcc9`）、CTS 控えの型 `benchu`/`bx` 実装（`3ba58d43`、既定不変） | `1ad5d246`, `71cf64c8`..`1a2b18f4`, `89ffbcc9`, `3ba58d43` |
+| 12/11 | 3 本柱診断・CTS `v3`（+34.0 Elo）・真 OTS 非公開 SP（+68.0 Elo）・CI 緑化・Git 正本一本化 | CTS `v3` を既定昇格（累計約 `+39 Elo`）、真 OTS `evidence` 対 `neutral` `+68.0 Elo`、対人選出 `M-SM 512`（1.56 秒）、CI 全通過、タスク管理を Git 一本化（`89ffbcc9`） | [3本柱](records/2026-12-11-gamechanger-3pillar-diagnosis.md), [v3/OTS](records/2026-12-11-cts-belief-v3-and-true-ots-sp.md) (`f38d1c1e`..`3ba58d43`) |
+| 12/12 | Gen-5 `md5` 評価・M-SM 時間勾配・真 OTS 上限・CTS 控え検証・次世代 SP/広域基盤統合 | `md5` は実戦互角（`+0.4〜+0.8 Elo`）で希釈が主因と判明。M-SM `1s→2s +11.0` / `2s→4s +2.3 Elo` で 2 秒基準を裏付け。真 OTS `oracle` 対 `evidence` `-1.5 Elo`（上限回収済み）。CTS `v3+benchu2+bx2` は `-7.0 Elo` で不採用。VGCPastes 917 構築実 SP・3 段ハイブリッド SP 水増し・`--pair-list`・`train_vpq` 重み付け・`ots_belief +item` を統合 | [2026-12-12-gen5-md5-scaling-and-overnight-evals.md](records/2026-12-12-gen5-md5-scaling-and-overnight-evals.md) (`7d9d9af8`..`edccbe5d`) |
