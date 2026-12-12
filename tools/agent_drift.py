@@ -76,6 +76,9 @@ OWN_RESOLUTION = {
     "game (IKA-407)",
     "show_game.py": "--reread re-solves a recorded generation game with the Q the record names "
     "(its qModel, checked against qModelSha256), not the default; plays no game",
+    "optimize_sp.py": "--scorer selection reads only the value arm's selection game "
+    "(`selection.solve_selection`), no menus and no Q; --q-model is accepted for the shared "
+    "flags and ignored with a note; plays no game",
 }
 
 
