@@ -5,7 +5,19 @@ The gate is the SPRT of `configs/shipped.json` for the model's kind (`gates.valu
 needs that run's `sprt.json` to say H1 under a test at least as strict as the gate (elo0 and
 elo1 no lower, alpha no higher), and the run not to have been stopped by a failed worker
 (`workers.json`). A run whose stop the AIVAT test drove (``aivat.drive`` "aivat") is
-refused; a shadow is not.
+refused unless `--allow-aivat` governs it (below); a shadow is not.
+
+`--allow-aivat` accepts a `time_match.py --sprt-aivat` run (never a `match_queue` one:
+`sprt.AIVAT_DRIVE_ALLOWED`) whose normal GSPRT on the AIVAT-corrected pairs said H1, and
+only when all of these hold: `settings.json` names ``tool`` "time_match"; the AIVAT test's
+registration is at least as strict as the gate (elo0, elo1 no lower, alpha and beta no
+higher) with the burn-in and relative variance floor no weaker than `sprt`'s defaults; the
+test read more pairs than its burn-in and its LLR is past the upper bound; the relative
+variance floor did not engage (`aivat.varFloored`); every available pair-clustered bias z
+(``zC``, ``zCResumed``, ``zA0``, ``zA1``) has |z| <= `--max-bias-z` (default 3). With
+`--calibrate N` it also replays N redrawn paths (`sprt_replay.calibrate`, cap 5000) and
+needs the realised alpha and beta within 0.2x..1.5x of the registered rates; the
+calibration stays off by default so a promotion is not slowed.
 
     uv run python tools/promote.py --kind value --model a.pt a-s1.pt --name value-mc8 \\
         --sprt data/matches/gate-mc8                # dry run: prints what it would do
@@ -56,6 +68,13 @@ TRAINING_KEYS = frozenset({
     "pct_start", "weight_decay", "keep", "average", "dropout", "encoder_dropout",
     "aux_weight", "aux_targets",
 })
+#: `--allow-aivat`: the largest |z| a pair-clustered bias test may show (``--max-bias-z``).
+MAX_BIAS_Z = 3.0
+#: `--calibrate`: realised alpha / beta must lie in [LOW, HIGH] x the registered rate. The
+#: lower bound catches a collapsed variance (0% error rates), the upper a miscalibrated test.
+CALIBRATION_LOW, CALIBRATION_HIGH = 0.2, 1.5
+CALIBRATION_CAP = 5000
+BIAS_KEYS = (("zC", "C"), ("zCResumed", "C resumed"), ("zA0", "A0"), ("zA1", "A1"))
 
 
 class Refused(Exception):
@@ -98,33 +117,157 @@ def sprt_record(path: Path) -> Path:
     return path / "sprt.json" if path.is_dir() else path
 
 
-def check_gate(kind: str, gate: dict[str, Any], record_path: Path) -> dict[str, Any]:
-    """The `sprt.json` at `record_path`, if it passes `gate`; `Refused` otherwise."""
+def _weaker(registered: dict[str, Any], gate: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
+    """How `registered` is weaker than `gate`: elo0/elo1 below it, alpha/beta above it."""
+    eps = 1e-9
+    out = []
+    for key in keys:
+        if key not in gate:
+            continue
+        have, want = float(registered[key]), float(gate[key])
+        if key in ("elo0", "elo1") and have < want - eps:
+            out.append(f"{key} {have:+g} below the gate's {want:+g}")
+        if key in ("alpha", "beta") and have > want + eps:
+            out.append(f"{key} {have:g} above the gate's {want:g}")
+    return out
+
+
+def _fmt_z(value: Any) -> str:  # noqa: ANN401
+    return "-" if value is None else f"{float(value):+.2f}"
+
+
+def check_aivat_drive(kind: str, gate: dict[str, Any], record_path: Path, state: dict[str, Any],
+                      *, max_bias_z: float = MAX_BIAS_Z, calibrate: int = 0) -> list[str]:
+    """`--allow-aivat`: whether the AIVAT-driven run `state` passes; `Refused` otherwise.
+    Returns the audit lines (what was read and what it said)."""
+    from pokeuraou import sprt
+
+    aivat = state["aivat"]
+    settings_path = record_path.parent / "settings.json"
+    tool = None
+    if settings_path.exists():
+        tool = json.loads(settings_path.read_bytes().decode("utf-8")).get("tool")
+    if tool not in sprt.AIVAT_DRIVE_ALLOWED:
+        raise Refused(f"{record_path}: an AIVAT-driven run passes only from "
+                      f"{sorted(sprt.AIVAT_DRIVE_ALLOWED)}, settings.json says tool {tool!r}")
+    if aivat.get("decision") != "H1":
+        raise Refused(f"{record_path}: the AIVAT test decided {aivat.get('decision')!r}, "
+                      "not H1 -- the gate was not passed")
+    reg = aivat.get("registered") or {}
+    try:
+        for key in ("elo0", "elo1", "alpha", "beta", "burnIn", "relVarFloor"):
+            float(reg[key])
+        lower, upper = (float(b) for b in reg["bounds"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise Refused(f"{record_path}: no registered AIVAT test ({error!r})") from error
+    weaker = _weaker(reg, gate, ("elo0", "elo1", "alpha", "beta"))
+    if float(reg["burnIn"]) < sprt.AIVAT_BURN_IN:
+        weaker.append(f"burn-in {reg['burnIn']} below {sprt.AIVAT_BURN_IN}")
+    if float(reg["relVarFloor"]) < sprt.AIVAT_REL_VAR_FLOOR:
+        weaker.append(f"relative variance floor {reg['relVarFloor']} below "
+                      f"{sprt.AIVAT_REL_VAR_FLOOR}")
+    if weaker:
+        raise Refused(f"{record_path}: the registered AIVAT test is weaker than the {kind} gate: "
+                      + "; ".join(weaker))
+    pairs = int(aivat.get("pairs") or 0)
+    if pairs <= int(reg["burnIn"]) or pairs < sprt.AIVAT_BURN_IN:
+        raise Refused(f"{record_path}: the AIVAT test read {pairs} pairs, within its burn-in "
+                      f"({reg['burnIn']})")
+    llr = float(aivat.get("llr", 0.0))
+    if llr < upper:
+        raise Refused(f"{record_path}: AIVAT LLR {llr:+.3f} is below its upper bound {upper:+.3f}")
+    if aivat.get("varFloored"):
+        raise Refused(f"{record_path}: the relative variance floor engaged (the corrected "
+                      "variance collapsed below it); the AIVAT LLR is not trusted")
+    zs = {name: aivat.get(key) for key, name in BIAS_KEYS}
+    available = {name: float(z) for name, z in zs.items() if z is not None}
+    if not available:
+        raise Refused(f"{record_path}: no bias z is recorded; the correction is unchecked")
+    bad = {name: z for name, z in available.items() if not abs(z) <= max_bias_z}
+    if bad:
+        raise Refused(f"{record_path}: bias |z| above {max_bias_z:g}: "
+                      + ", ".join(f"{name} {z:+.2f}" for name, z in bad.items()))
+    elo = aivat.get("correctedElo") or {}
+    ratio = aivat.get("ratio")
+    lines = [
+        f"gate test: AIVAT normal GSPRT (time_match, aivat.drive 'aivat'), not the trinomial "
+        f"test; H1 after {pairs} pairs, LLR {llr:+.3f} (bounds {lower:+.3f}, {upper:+.3f}), "
+        f"registered ({float(reg['elo0']):+g}, {float(reg['elo1']):+g}) alpha {float(reg['alpha']):g}"
+        f" beta {float(reg['beta']):g}, burn-in {reg['burnIn']}, floor {reg['relVarFloor']}",
+        f"AIVAT Elo {elo.get('elo')} [{elo.get('low')}, {elo.get('high')}] (95%), variance "
+        f"ratio {'-' if ratio is None else f'{float(ratio):.3f}'}, relative variance floor "
+        "not engaged",
+        "bias z (limit |z| <= " + f"{max_bias_z:g}): "
+        + ", ".join(f"{name} {_fmt_z(zs[name])}" for _key, name in BIAS_KEYS),
+    ]
+    if calibrate > 0:
+        lines.append(_calibration(record_path.parent, reg, calibrate))
+    else:
+        lines.append("calibration: not run (pass --calibrate N, e.g. 2000, to replay it)")
+    return lines
+
+
+def _calibration(directory: Path, reg: dict[str, Any], runs: int) -> str:
+    """Replays the run's corrected pairs under H0 and H1 (`sprt_replay.calibrate`); `Refused`
+    when a realised error rate leaves [CALIBRATION_LOW, CALIBRATION_HIGH] x the registered."""
+    import numpy as np
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import sprt_replay
+    finally:
+        sys.path.remove(str(ROOT / "tools"))
+    pairs = sprt_replay.corrected_pairs(directory)
+    if len(pairs) < 2:
+        raise Refused(f"{directory}: {len(pairs)} corrected pair(s) on disk; cannot calibrate")
+    raw = np.asarray([p.raw for p in pairs])
+    cor = np.asarray([p.corrected for p in pairs])
+    alpha, beta = float(reg["alpha"]), float(reg["beta"])
+    got = sprt_replay.calibrate(
+        cor, float(reg["elo0"]), float(reg["elo1"]), alpha=alpha, beta=beta,
+        burn=int(reg["burnIn"]), runs=runs, cap=CALIBRATION_CAP, rng=np.random.default_rng(89),
+        raw=raw, rel_floor=float(reg["relVarFloor"]))
+    out_of_band = [
+        f"{name} {got[name]:.1%} outside {CALIBRATION_LOW:g}x..{CALIBRATION_HIGH:g}x of {want:.1%}"
+        for name, want in (("alpha", alpha), ("beta", beta))
+        if not CALIBRATION_LOW * want <= got[name] <= CALIBRATION_HIGH * want
+    ]
+    if out_of_band:
+        raise Refused(f"{directory}: AIVAT calibration failed ({runs} paths): "
+                      + "; ".join(out_of_band))
+    return (f"calibration ({runs} paths of {CALIBRATION_CAP}): alpha {got['alpha']:.1%}, beta "
+            f"{got['beta']:.1%} (registered {alpha:.0%} / {beta:.0%}; band "
+            f"{CALIBRATION_LOW:g}x..{CALIBRATION_HIGH:g}x)")
+
+
+def check_gate(kind: str, gate: dict[str, Any], record_path: Path, *, allow_aivat: bool = False,
+               max_bias_z: float = MAX_BIAS_Z, calibrate: int = 0,
+               audit: list[str] | None = None) -> dict[str, Any]:
+    """The `sprt.json` at `record_path`, if it passes `gate`; `Refused` otherwise. An
+    AIVAT-driven run passes only with `allow_aivat` and `check_aivat_drive`'s conditions
+    (the `audit` list collects what it read)."""
     if not record_path.exists():
         raise Refused(f"no SPRT record at {record_path}")
     state = json.loads(record_path.read_bytes().decode("utf-8"))
-    if (state.get("aivat") or {}).get("drive") == "aivat":
-        # The run stopped where the AIVAT test said, which is not an approved promotion gate:
-        # whatever the trinomial test reads at that point does not pass. A shadow is fine.
+    aivat_driven = (state.get("aivat") or {}).get("drive") == "aivat"
+    if aivat_driven and not allow_aivat:
+        # The run stopped where the AIVAT test said, which is not an approved promotion gate
+        # by default: whatever the trinomial test reads at that point does not pass.
         raise Refused(f"{record_path}: the run was stopped by the AIVAT test (aivat.drive "
-                      "'aivat'), which is not approved as a promotion gate")
-    decision = state.get("decision")
-    if decision != "H1":
-        raise Refused(f"{record_path}: decision {decision!r}, not H1 -- the gate was not passed")
+                      "'aivat'), which is not approved as a promotion gate (a calibrated "
+                      "time_match run may pass with --allow-aivat)")
+    if not aivat_driven:
+        decision = state.get("decision")
+        if decision != "H1":
+            raise Refused(f"{record_path}: decision {decision!r}, not H1 -- the gate was not "
+                          "passed")
     registered = state.get("registered") or {}
     try:
         elo0, elo1 = float(registered["elo0"]), float(registered["elo1"])
         alpha = float(registered["alpha"])
     except (KeyError, TypeError, ValueError) as error:
         raise Refused(f"{record_path}: no registered elo0/elo1/alpha ({error!r})") from error
-    eps = 1e-9
-    weaker = []
-    if elo0 < float(gate["elo0"]) - eps:
-        weaker.append(f"elo0 {elo0:+g} below the gate's {float(gate['elo0']):+g}")
-    if elo1 < float(gate["elo1"]) - eps:
-        weaker.append(f"elo1 {elo1:+g} below the gate's {float(gate['elo1']):+g}")
-    if alpha > float(gate["alpha"]) + eps:
-        weaker.append(f"alpha {alpha:g} above the gate's {float(gate['alpha']):g}")
+    weaker = _weaker({"elo0": elo0, "elo1": elo1, "alpha": alpha}, gate, ("elo0", "elo1", "alpha"))
     if weaker:
         raise Refused(f"{record_path}: the registered test is weaker than the {kind} gate: "
                       + "; ".join(weaker))
@@ -134,6 +277,11 @@ def check_gate(kind: str, gate: dict[str, Any], record_path: Path) -> dict[str, 
         if run.get("stoppedForFailures"):
             raise Refused(f"{run_record}: the run stopped for failed workers "
                           f"({run['stoppedForFailures']}); its decision is not an answer")
+    if aivat_driven:
+        lines = check_aivat_drive(kind, gate, record_path, state, max_bias_z=max_bias_z,
+                                  calibrate=calibrate)
+        if audit is not None:
+            audit.extend(lines)
     return state
 
 
@@ -204,15 +352,21 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
     infos = ([] if args.no_check_model
              else check_models(args.kind, models, format_id, args.allow_regulation_mismatch))
     state = None
+    audit: list[str] = []
     if args.force:
         verdict = "skipped (--force)"
     else:
         if args.sprt is None:
             raise Refused("--sprt is required unless --force")
-        state = check_gate(gate_name, gate, sprt_record(args.sprt))
-        verdict = (f"H1 after {state.get('pairs')} pairs, LLR {float(state.get('llr', 0.0)):+.3f}, "
-                   f"registered ({state['registered']['elo0']:+g}, {state['registered']['elo1']:+g})"
-                   f", {gate_name} gate")
+        state = check_gate(gate_name, gate, sprt_record(args.sprt), allow_aivat=args.allow_aivat,
+                           max_bias_z=args.max_bias_z, calibrate=args.calibrate, audit=audit)
+        if audit:
+            verdict = f"AIVAT-driven H1 accepted (--allow-aivat), {gate_name} gate"
+        else:
+            verdict = (f"H1 after {state.get('pairs')} pairs, LLR "
+                       f"{float(state.get('llr', 0.0)):+.3f}, registered "
+                       f"({state['registered']['elo0']:+g}, {state['registered']['elo1']:+g})"
+                       f", {gate_name} gate")
     targets = destinations(args.kind, models, Path(args.models_dir), args.name)
     copies = []
     for source, target in zip(models, targets, strict=True):
@@ -238,7 +392,8 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
         if not inherits:
             del target["inherits"]
     return {"registry": registry, "updated": updated, "copies": copies, "verdict": verdict,
-            "state": state, "format_id": format_id, "infos": infos, "dropped_inherit": dropped}
+            "state": state, "format_id": format_id, "infos": infos, "dropped_inherit": dropped,
+            "audit": audit}
 
 
 def _copy(source: Path, target: Path) -> None:
@@ -267,6 +422,7 @@ def apply(args: argparse.Namespace, done: dict[str, Any]) -> None:
 def report(args: argparse.Namespace, done: dict[str, Any]) -> str:
     where = f"regulations[{done['format_id']}]"
     lines = [f"promote {args.kind} ({done['format_id']}, {where}): SPRT {done['verdict']}"]
+    lines.extend(f"  {line}" for line in done["audit"])
     if done["dropped_inherit"] is not None:
         lines.append(f"  drops inherits[{args.kind}] ({done['dropped_inherit']}): the model is "
                      "this regulation's own")
@@ -308,6 +464,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dry-run", action="store_true",
                     help="the default; refuses together with --apply")
     ap.add_argument("--force", action="store_true", help="skip the SPRT gate check")
+    ap.add_argument("--allow-aivat", action="store_true",
+                    help="accept a time_match run that --sprt-aivat stopped at H1, under the "
+                    "guards in the module doc (never a match_queue run)")
+    ap.add_argument("--max-bias-z", type=float, default=MAX_BIAS_Z,
+                    help="--allow-aivat: the largest |z| of a pair-clustered bias test "
+                    "(default %(default)s)")
+    ap.add_argument("--calibrate", type=int, default=0, metavar="N",
+                    help="--allow-aivat: also replay N redrawn paths under H0 and H1 and require "
+                    "the realised alpha/beta near the registered ones (0, the default, skips it)")
     ap.add_argument("--no-check-model", action="store_true",
                     help="do not read the model files as checkpoints of --kind")
     ap.add_argument("--allow-regulation-mismatch", action="store_true",
@@ -323,6 +488,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.apply and args.dry_run:
         ap.error("--apply and --dry-run contradict each other")
+    if (args.calibrate or args.max_bias_z != MAX_BIAS_Z) and not args.allow_aivat:
+        ap.error("--calibrate and --max-bias-z are --allow-aivat's")
+    if args.calibrate < 0 or args.max_bias_z <= 0:
+        ap.error("--calibrate is at least 0 and --max-bias-z above 0")
     try:
         done = plan(args)
         if args.apply:
