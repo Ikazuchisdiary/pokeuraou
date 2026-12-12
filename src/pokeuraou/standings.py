@@ -203,6 +203,7 @@ def load_standings(path: str | Path, reg: Regulation) -> Standings:
             if nature not in reg.natures:
                 problem = f"nature: {nature!r}"
                 break
+            nature = reg.natures[nature].name
 
             members.append(
                 TeamMember(
@@ -474,6 +475,7 @@ def parse_limitless_decklist(
         nature = str(mon.get("nature") or "")
         if nature not in reg.natures:
             return None, f"nature {nature or '-'}"
+        nature = reg.natures[nature].name
         ability = to_id(str(mon.get("ability") or "")) or None
         post_mega = False
         if ability is None:

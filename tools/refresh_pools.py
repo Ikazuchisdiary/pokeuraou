@@ -220,10 +220,10 @@ def build_pipeline(args: argparse.Namespace, paths: Paths) -> list[Step]:
     steps: list[Step] = []
     tools = ROOT / "tools"
 
+    moves = excluded_moves(args)
     if args.skip_fetch:
         steps.append(Step("fetch", [], note="skipped (--offline / --skip-fetch): the cache is used as it is"))
     else:
-        moves = excluded_moves(args)
         steps.append(Step(
             "fetch",
             [py, str(tools / "fetch_limitless_regmd.py"),
@@ -245,6 +245,7 @@ def build_pipeline(args: argparse.Namespace, paths: Paths) -> list[Step]:
         *(["--tournaments-from", *tournaments] if tournaments is not None else []),
         "--spread-pools", *spread,
         "--exclude-pool", *args.exclude_pool,
+        *(["--exclude-moves", *moves] if moves else []),
         "--disjoint-on", args.disjoint_on, "--near-dup", str(args.near_dup),
         "--holdout-fraction", str(args.holdout_fraction), "--holdout-out", str(paths.holdout),
         "--seed", str(args.seed),

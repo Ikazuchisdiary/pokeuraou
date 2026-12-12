@@ -283,8 +283,50 @@ def test_a_failing_step_stops_the_chain_with_its_exit_code(tmp_path, monkeypatch
 def test_a_missing_exclusion_pool_stops_a_real_run(tmp_path, monkeypatch, capsys) -> None:  # noqa: ANN001
     monkeypatch.setattr(tool, "run_step", lambda step: 0)
     code = tool.main(["--offline", "--exclude-pool", str(tmp_path / "nowhere.json"),
-                      "--train-out", str(tmp_path / "t.json"), "--work-dir", str(tmp_path / "w")])
+                      "--train-out", str(tmp_path / "t.json"),
+                      "--holdout-out", str(tmp_path / "h.json"),
+                      "--augmented-out", str(tmp_path / "a.json"),
+                      "--pair-list-out", str(tmp_path / "p.json"),
+                      "--work-dir", str(tmp_path / "w")])
     assert code == 1 and "is not on disk" in capsys.readouterr().err
+
+
+def test_offline_passes_exclude_moves_to_wide_pool(tmp_path) -> None:  # noqa: ANN001
+    ap = tool.build_parser()
+    args = ap.parse_args(["--offline", "--exclude-moves", "sleeptalk", "snore",
+                          "--train-out", str(tmp_path / "t.json"),
+                          "--holdout-out", str(tmp_path / "h.json"),
+                          "--augmented-out", str(tmp_path / "a.json"),
+                          "--pair-list-out", str(tmp_path / "p.json"),
+                          "--work-dir", str(tmp_path / "w")])
+    steps = {s.name: s for s in tool.build_pipeline(args, tool.resolve(args, ap))}
+    cmd = steps["wide_pool"].cmd
+    idx = cmd.index("--exclude-moves")
+    assert cmd[idx + 1:idx + 3] == ["sleeptalk", "snore"]
+
+
+def test_limitless_nature_canonicalizes_lowercase() -> None:
+    from pokeuraou.regulation import load_regulation
+    from pokeuraou.standings import parse_limitless_decklist
+
+    reg = load_regulation("gen9championsvgc2026regmd")
+    base = [
+        {"name": "Rillaboom", "ability": "Grassy Surge", "item": "Assault Vest",
+         "nature": "adamant", "attacks": ["Fake Out", "Wood Hammer", "Grassy Glide", "U-turn"]},
+        {"name": "Heatran", "ability": "Flash Fire", "item": "Leftovers",
+         "nature": "modest", "attacks": ["Heat Wave", "Earth Power", "Flash Cannon", "Protect"]},
+        {"name": "Sneasler", "ability": "Unburden", "item": "Grassy Seed",
+         "nature": "jolly", "attacks": ["Close Combat", "Dire Claw", "Acrobatics", "Protect"]},
+        {"name": "Whimsicott", "ability": "Prankster", "item": "Focus Sash",
+         "nature": "timid", "attacks": ["Moonblast", "Tailwind", "Encore", "Protect"]},
+        {"name": "Primarina", "ability": "Liquid Voice", "item": "Life Orb",
+         "nature": "Modest", "attacks": ["Hyper Voice", "Moonblast", "Haze", "Protect"]},
+        {"name": "Garchomp", "ability": "Rough Skin", "item": "Choice Scarf",
+         "nature": "Jolly", "attacks": ["Earthquake", "Dragon Claw", "Stomping Tantrum", "Protect"]},
+    ]
+    team, err = parse_limitless_decklist(base, reg)
+    assert not err and team is not None
+    assert [m.nature for m in team] == ["Adamant", "Modest", "Jolly", "Timid", "Modest", "Jolly"]
 
 
 # ------------------------------------------------------------------------- the result's checks
